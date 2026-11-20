@@ -1,0 +1,318 @@
+import AppKit
+import Combine
+import SwiftUI
+
+@MainActor
+enum WorkflowPerformance {
+    enum Failure: Error {
+        case render, eventTarget, eventConstruction, selection, filter, zoom, unrelatedLayout
+        case relatedLayout(String)
+        case layoutBudget, interactionBudget, incompleteActivityDetails
+        case unrelatedActivityRefresh
+    }
+
+    static func run(in directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var layoutTimes: [Double] = []
+        var detailIDs: [String] = []
+        var filter: Set<WorkflowCategory> = []
+        var zoom: DateInterval?
+        WorkflowView.measurement = { measurement in
+            switch measurement {
+            case .layout(let duration, let ids):
+                layoutTimes.append(Benchmark.milliseconds(duration))
+                detailIDs = ids
+            case .filter(let hidden): filter = hidden
+            case .zoom(let range): zoom = range
+            }
+        }
+        defer { WorkflowView.measurement = nil }
+
+        let workspace = makeInteractionWorkspace()
+        let fixture = makeWindow(workspace)
+        defer { fixture.close() }
+        try save(render(fixture), to: directory.appending(path: "workflow-before.png"))
+        var clickTimes: [Double] = []
+        var filterTimes: [Double] = []
+        var zoomTimes: [Double] = []
+        for trial in 0..<12 {
+            workspace.selectedActivity = nil
+            _ = try render(fixture)
+            let click = try measure(fixture, perform: { try mouseClick(fixture, at: CGPoint(x: 418, y: 379)) },
+                                    check: { workspace.activity?.item == "narrow" }, failure: .selection)
+            clickTimes.append(click.ms)
+            if trial == 0 { try save(click.image, to: directory.appending(path: "workflow-selected.png")) }
+        }
+        for trial in 0..<12 {
+            let expected: Set<WorkflowCategory> = trial.isMultiple(of: 2) ? [.guardian] : []
+            let toggled = try measure(fixture, perform: { try mouseClick(fixture, at: CGPoint(x: 598, y: 190)) },
+                                      check: { filter == expected }, failure: .filter)
+            filterTimes.append(toggled.ms)
+            if trial == 0 { try save(toggled.image, to: directory.appending(path: "workflow-filtered.png")) }
+        }
+        for trial in 0..<12 {
+            let pinched = try measure(fixture, perform: { try magnify(fixture, by: 1) },
+                                      check: { zoom.map { (110..<125).contains($0.duration) } ?? false }, failure: .zoom)
+            zoomTimes.append(pinched.ms)
+            if trial == 0 { try save(pinched.image, to: directory.appending(path: "workflow-zoomed.png")) }
+            _ = try measure(fixture, perform: { try magnify(fixture, by: -0.5) },
+                            check: { zoom == nil }, failure: .zoom)
+        }
+        var exceedsInteractionBudget = false
+        for (name, readings, budget) in [("click", clickTimes, 200.0), ("filter", filterTimes, 100.0), ("zoom", zoomTimes, 120.0)] {
+            let p95 = Benchmark.percentile95(readings)
+            print("Workflow \(name) to bitmap (ms): \(readings)")
+            print("Workflow \(name) p95: \(p95) ms (budget \(budget) ms)")
+            if p95 > budget { exceedsInteractionBudget = true }
+        }
+
+        let longHistory = Benchmark.makeRenderWorkspace()
+        let root = longHistory.selectedSession!
+        longHistory.consume(["method": "thread/started", "params": ["thread": ["id": "other", "name": "Other"]]])
+        let window = makeWindow(longHistory)
+        defer { window.close() }
+        _ = try render(window)
+        await Task.yield()
+        _ = try render(window)
+        let originalActivities = longHistory.lanes(root).flatMap { longHistory.activities(in: $0.session.id) }
+        guard detailIDs.count == 3_600, originalActivities.count == 3_600,
+              Set(detailIDs) == Set(originalActivities.map(\.id)) else {
+            throw Failure.incompleteActivityDetails
+        }
+        layoutTimes.removeAll()
+        var refreshes = 0
+        let observer = longHistory.objectWillChange.sink { refreshes += 1 }
+        defer { observer.cancel() }
+        let date = Date(timeIntervalSince1970: 1_700_108_000)
+        for count in 0..<20 {
+            let prior = layoutTimes.count
+            let newcomer = "new-session-\(count)"
+            for id in ["other", newcomer, root] {
+                let previousRefreshes = refreshes
+                let wire: JSONObject = ["method": "item/completed", "params": [
+                    "threadId": id, "turnId": "benchmark-turn",
+                    "item": ["type": "commandExecution", "id": "update-\(count)", "command": "Inspect source"]
+                ]]
+                longHistory.consume(wire, received: date.addingTimeInterval(Double(count)))
+                // Workspace publishes activity batches in a separate main-actor task.
+                // A yield alone can resume this check before that task runs.
+                if id == root {
+                    let deadline = ContinuousClock.now + .milliseconds(200)
+                    while refreshes == previousRefreshes, ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(1))
+                    }
+                    guard refreshes > previousRefreshes else {
+                        throw Failure.relatedLayout("no selected-session refresh on update \(count)")
+                    }
+                } else {
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                _ = try render(window)
+                if id == root {
+                    let deadline = ContinuousClock.now + .milliseconds(200)
+                    while layoutTimes.count == prior, ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(1))
+                        _ = try render(window)
+                    }
+                }
+                if id == "other", refreshes != previousRefreshes { throw Failure.unrelatedActivityRefresh }
+                if id != root, layoutTimes.count != prior { throw Failure.unrelatedLayout }
+            }
+            guard layoutTimes.count == prior + 1 else {
+                throw Failure.relatedLayout("update \(count) produced \(layoutTimes.count - prior) layouts")
+            }
+            longHistory.consume(["method": "turn/completed", "params": [
+                "threadId": newcomer, "turn": ["id": "turn-\(count)", "status": "completed"]
+            ]], received: date.addingTimeInterval(Double(count)))
+            await Task.yield()
+            _ = try render(window)
+            guard layoutTimes.count == prior + 1 else { throw Failure.unrelatedLayout }
+        }
+        let layoutP95 = Benchmark.percentile95(layoutTimes)
+        print("Workflow unrelated updates: 60, rebuilds: 0")
+        print("Workflow completions in an existing unrelated session: 20, refresh notifications: 0")
+        print("Workflow selected-session rebuilds (ms): \(layoutTimes)")
+        print("Workflow selected-session rebuild p95: \(layoutP95) ms")
+
+        longHistory.consume(["method": "item/commandExecution/requestApproval", "id": 2, "params": [
+            "threadId": root, "turnId": "benchmark-turn", "itemId": "approval", "reason": "Confirm scope"
+        ]], received: date)
+        await Task.yield()
+        _ = try render(window)
+        guard layoutTimes.count == 21, longHistory.pending.count == 1 else {
+            throw Failure.relatedLayout("request start produced \(layoutTimes.count - 20) layouts")
+        }
+        longHistory.consume(["method": "serverRequest/resolved", "params": ["threadId": root, "requestId": 2]],
+                            received: date.addingTimeInterval(1))
+        await Task.yield()
+        _ = try render(window)
+        guard layoutTimes.count == 22, longHistory.pending.isEmpty else {
+            throw Failure.relatedLayout("request resolution produced \(layoutTimes.count - 21) layouts")
+        }
+        // Activity details calls the same Workspace selection action as this loop.
+        for item in originalActivities {
+            longHistory.select(item)
+            guard longHistory.activity?.id == item.id else { throw Failure.selection }
+        }
+        print("Workflow activity details: all \(originalActivities.count) fixture items resolved by selection")
+        guard layoutP95 <= 16 else { throw Failure.layoutBudget }
+        guard !exceedsInteractionBudget else { throw Failure.interactionBudget }
+    }
+
+    private static func makeInteractionWorkspace() -> Workspace {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let root = "preview"
+        let guardian = "guardian"
+        let agent = "agent"
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+        func emit(_ method: String, _ params: JSONObject, at seconds: Double = 0, request: Int? = nil) {
+            var message: JSONObject = ["method": method, "params": params]
+            if let request { message["id"] = request }
+            workspace.consume(message, received: time.addingTimeInterval(seconds))
+        }
+        func thread(_ id: String, name: String, parent: String? = nil) {
+            var session: JSONObject = ["id": id, "name": name, "cwd": "/Projects/Checkout", "status": ["type": "idle"]]
+            if let parent { session["parentThreadId"] = parent }
+            emit("thread/started", ["thread": session])
+            emit("turn/started", ["threadId": id, "turn": ["id": id + "-turn", "status": "inProgress"]])
+        }
+        func item(_ id: String, _ kind: String, thread: String, from start: Double, to end: Double,
+                  fields: JSONObject = [:]) {
+            var record = fields
+            record["id"] = id
+            record["type"] = kind
+            let params: JSONObject = ["threadId": thread, "turnId": thread + "-turn", "item": record]
+            emit("item/started", params, at: start)
+            emit("item/completed", params, at: end)
+        }
+        thread(root, name: "Investigate checkout failures")
+        thread(agent, name: "Test runner", parent: root)
+        thread(guardian, name: "Guardian review", parent: root)
+        item("prompt", "userMessage", thread: root, from: 1, to: 1,
+             fields: ["content": [["type": "text", "text": "Investigate checkout failures"]]])
+        item("narrow", "commandExecution", thread: root, from: 6, to: 6, fields: ["command": "Check status"])
+        item("plan", "plan", thread: root, from: 15, to: 38, fields: ["text": "Trace checkout"])
+        item("tool", "commandExecution", thread: root, from: 41, to: 65, fields: ["command": "Inspect checkout logs"])
+        item("coordinate", "collabAgentToolCall", thread: root, from: 68, to: 87, fields: ["tool": "spawnAgent"])
+        item("edit", "fileChange", thread: root, from: 89, to: 116, fields: ["changes": [["path": "Checkout.swift"]]])
+        item("response", "agentMessage", thread: root, from: 151, to: 178, fields: ["text": "Found an invalid order state."])
+        item("test", "commandExecution", thread: agent, from: 86, to: 130,
+             fields: ["command": "Run checkout tests", "status": "failed"])
+        item("review", "agentMessage", thread: guardian, from: 119, to: 149, fields: ["text": "Reviewed the operation"])
+        item("other", "contextCompaction", thread: root, from: 181, to: 205)
+        emit("item/commandExecution/requestApproval", [
+            "threadId": root, "turnId": root + "-turn", "itemId": "approval",
+            "reason": "Review the test command."
+        ], at: 209, request: 1)
+        emit("serverRequest/resolved", ["threadId": root, "requestId": 1], at: 234)
+        for id in [root, agent, guardian] {
+            emit("turn/completed", ["threadId": id, "turn": ["id": id + "-turn", "status": "completed"]], at: 235)
+        }
+        workspace.selectedSession = root
+        return workspace
+    }
+
+    private static func makeWindow(_ workspace: Workspace) -> NSWindow {
+        // The fixture reads defaults from its own domain for reproducible legend and palette.
+        let defaults = UserDefaults(suiteName: "AgentTracter.WorkflowPerformance." + UUID().uuidString)!
+        let frame = NSRect(x: 0, y: 0, width: 1420, height: 850)
+        let host = NSHostingView(rootView: WorkView(workspace: workspace)
+            .frame(width: frame.width, height: frame.height)
+            .defaultAppStorage(defaults)
+            .environment(\.colorScheme, .dark))
+        host.frame = frame
+        let window = OffscreenWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = host
+        return window
+    }
+
+    private static func measure(_ window: NSWindow, perform: () throws -> Void, check: () -> Bool,
+                                failure: Failure) throws -> (ms: Double, image: NSBitmapImageRep) {
+        let start = ContinuousClock.now
+        try perform()
+        repeat {
+            RunLoop.main.run(until: Date.now.addingTimeInterval(0.001))
+            let image = try render(window)
+            let elapsed = start.duration(to: .now)
+            if check() { return (Benchmark.milliseconds(elapsed), image) }
+        } while start.duration(to: .now) < .seconds(1)
+        throw failure
+    }
+
+    private static func render(_ window: NSWindow) throws -> NSBitmapImageRep {
+        guard let host = window.contentView else { throw Failure.render }
+        host.layoutSubtreeIfNeeded()
+        guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw Failure.render }
+        host.cacheDisplay(in: host.bounds, to: image)
+        return image
+    }
+
+    private static func save(_ image: NSBitmapImageRep, to url: URL) throws {
+        guard let data = image.representation(using: .png, properties: [:]) else { throw Failure.render }
+        try data.write(to: url)
+    }
+
+    private static func mouseClick(_ window: NSWindow, at topLeft: CGPoint) throws {
+        guard let host = window.contentView else { throw Failure.eventTarget }
+        let point = NSPoint(x: topLeft.x, y: host.bounds.height - topLeft.y)
+        guard let target = host.hitTest(point) else { throw Failure.eventTarget }
+        func mouseEvent(_ type: NSEvent.EventType) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure.eventConstruction }
+            return event
+        }
+        let down = try mouseEvent(.leftMouseDown)
+        let up = try mouseEvent(.leftMouseUp)
+        if target is NSButton {
+            // Native buttons wait for mouse-up inside their tracking loop.
+            NSApp.postEvent(up, atStart: true)
+            target.mouseDown(with: down)
+        } else {
+            target.mouseDown(with: down)
+            target.mouseUp(with: up)
+        }
+    }
+
+    private static func magnify(_ window: NSWindow, by delta: CGFloat) throws {
+        let point = NSPoint(x: 650, y: 600)
+        guard let target = window.contentView?.hitTest(point) else { throw Failure.eventTarget }
+        let events: [(CGFloat, NSEvent.Phase)] = [(0, .began), (delta / 2, .changed), (delta / 2, .changed), (0, .ended)]
+        for (amount, phase) in events {
+            target.magnify(with: FixtureMagnificationEvent(window: window, at: point, amount: amount, phase: phase))
+        }
+    }
+}
+
+private final class OffscreenWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+}
+
+private final class FixtureMagnificationEvent: NSEvent {
+    let target: NSWindow
+    let point: NSPoint
+    let amount: CGFloat
+    let gesturePhase: NSEvent.Phase
+
+    init(window: NSWindow, at point: NSPoint, amount: CGFloat, phase: NSEvent.Phase) {
+        target = window
+        self.point = point
+        self.amount = amount
+        gesturePhase = phase
+        super.init()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var type: EventType { .magnify }
+    override var phase: Phase { gesturePhase }
+    override var window: NSWindow? { target }
+    override var windowNumber: Int { target.windowNumber }
+    override var locationInWindow: NSPoint { point }
+    override var magnification: CGFloat { amount }
+    override var timestamp: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    override var modifierFlags: ModifierFlags { [] }
+}

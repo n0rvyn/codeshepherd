@@ -1,0 +1,1292 @@
+import XCTest
+import SQLite3
+@testable import AgentTracter
+
+final class WorkspaceTests: XCTestCase {
+    @MainActor
+    func testInvalidUnixSocketPathReturnsAnError() {
+        for path in ["", "/tmp/has\0null", "/" + String(repeating: "界", count: 35)] {
+            XCTAssertThrowsError(try UnixWebSocket(path: path, onText: { _ in }, onError: { _ in })) { error in
+                guard case RPCError.launch = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+        }
+        XCTAssertNoThrow(try UnixWebSocket(path: "/tmp/codex-test.sock", onText: { _ in }, onError: { _ in }))
+    }
+
+    @MainActor
+    func testActiveTraceLinksRequireExactTurnAndConsistentSessionEvidence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func record(trace: String, span: String, attributes: [String: String]) -> TelemetryRecord {
+            let fields: [JSONObject] = attributes.map { ["key": $0.key, "value": ["stringValue": $0.value]] }
+            return OTLP.signalRecord(["traceId": trace, "spanId": span, "name": "test record", "attributes": fields],
+                                     resource: [:], isLog: false)
+        }
+        let matched = record(trace: String(repeating: "1", count: 32), span: String(repeating: "a", count: 16),
+                             attributes: ["turn.id": "turn-ok", "gen_ai.conversation.id": "conversation"])
+        let wrongTurn = record(trace: String(repeating: "2", count: 32), span: String(repeating: "b", count: 16),
+                               attributes: ["turn.id": "turn-ok-old", "thread.id": "thread"])
+        let disputed = record(trace: String(repeating: "3", count: 32), span: String(repeating: "c", count: 16),
+                              attributes: ["turn.id": "turn-ok", "thread.id": "thread", "thread_id": "other"])
+        let wrongScope = record(trace: String(repeating: "4", count: 32), span: String(repeating: "d", count: 16),
+                                attributes: ["turn.id": "turn-ok"])
+        let duplicate = record(trace: String(repeating: "1", count: 32), span: String(repeating: "a", count: 16),
+                               attributes: ["turn.id": "turn-ok", "thread.id": "thread"])
+        let swapped = record(trace: String(repeating: "5", count: 32), span: String(repeating: "e", count: 16),
+                             attributes: ["turn.id": "turn-ok", "thread.id": "conversation", "gen_ai.conversation.id": "thread"])
+        let direct = record(trace: String(repeating: "6", count: 32), span: String(repeating: "f", count: 16),
+                            attributes: ["turn.id": "turn-ok", "thread.id": "thread"])
+        let before = TelemetryStore(directory: directory)
+        try await before.acceptExport([matched, duplicate, wrongTurn, disputed, wrongScope, swapped, direct])
+        let store = TelemetryStore(directory: directory)
+        await store.restore()
+        let active = TelemetryTurnScope(id: "turn-ok", thread: "thread", conversations: ["thread", "conversation"])
+        let linked = try await store.traces(on: [active])
+        XCTAssertEqual(Set(linked.map(\.id)), [matched.id, direct.id])
+        let directOnly = TelemetryTurnScope(id: active.id, thread: active.thread, conversations: [])
+        let unambiguous = try await store.traces(on: [directOnly])
+        XCTAssertEqual(unambiguous.map(\.id), [direct.id])
+        let absent = try await store.traces(on: [])
+        XCTAssertTrue(absent.isEmpty)
+    }
+
+    func testDecodeRateInvertsIntervalAndPreservesOpenEnd() throws {
+        let rate = try XCTUnwrap(OutputTokenRate(secondsPerToken: .init(lowerExclusive: 0.02, upperInclusive: 0.1)))
+        XCTAssertEqual(rate.lowerInclusive, 10)
+        XCTAssertEqual(rate.upperExclusive, 50)
+        let firstBucket = try XCTUnwrap(OutputTokenRate(secondsPerToken: .init(lowerExclusive: nil, upperInclusive: 0.02)))
+        XCTAssertEqual(firstBucket.lowerInclusive, 50)
+        XCTAssertNil(firstBucket.upperExclusive)
+        XCTAssertNil(OutputTokenRate(secondsPerToken: .init(lowerExclusive: nil, upperInclusive: 0)))
+    }
+
+    @MainActor
+    func testRetrievalAndFailedSpanFiltersShareCanonicalTraceIdentity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let traceID = "10000000000000000000000000000000"
+        func span(_ id: String, operation: String, status: Int, error: String? = nil) -> TelemetryRecord {
+            var attributes: [JSONObject] = [
+                ["key": "gen_ai.operation.name", "value": ["stringValue": operation]],
+                ["key": "gen_ai.retrieval.top_k", "value": ["intValue": "5"]],
+                ["key": "gen_ai.data_source.id", "value": ["stringValue": "fixture-collection"]],
+                ["key": "gen_ai.embeddings.dimension.count", "value": ["intValue": "768"]],
+                ["key": "gen_ai.retrieval.query.text", "value": ["stringValue": "PRIVATE_RETRIEVAL_CANARY"]]
+            ]
+            if let error { attributes.append(["key": "error.type", "value": ["stringValue": error]]) }
+            return OTLP.signalRecord(["traceId": traceID, "spanId": id, "name": "Recorded operation",
+                                      "status": ["code": status], "attributes": attributes],
+                                     resource: ["service.name": "fixture-retriever"], isLog: false)
+        }
+        let retrieval = span("1000000000000001", operation: "retrieval", status: 0, error: "timeout")
+        let duplicate = span("1000000000000001", operation: "retrieval", status: 1)
+        let otherError = span("1000000000000002", operation: "execute_tool", status: 2)
+        let conflicting = span("1000000000000003", operation: "retrieval", status: 1, error: "timeout")
+        let invalid = span("0000000000000000", operation: "retrieval", status: 2)
+        let embedding = span("1000000000000004", operation: "embeddings", status: 1)
+        let records = [retrieval, duplicate, otherError, conflicting, invalid, embedding]
+        XCTAssertEqual(retrieval.attributes["gen_ai.retrieval.top_k"], "5")
+        XCTAssertEqual(retrieval.attributes["gen_ai.data_source.id"], "fixture-collection")
+        XCTAssertEqual(retrieval.attributes["gen_ai.embeddings.dimension.count"], "768")
+        XCTAssertFalse(retrieval.attributes.values.contains("PRIVATE_RETRIEVAL_CANARY"))
+        XCTAssertNil(otherError.attributes["gen_ai.retrieval.top_k"])
+        XCTAssertNil(otherError.attributes["gen_ai.data_source.id"])
+        XCTAssertNil(otherError.attributes["gen_ai.embeddings.dimension.count"])
+        XCTAssertNil(embedding.attributes["gen_ai.data_source.id"])
+        XCTAssertEqual(embedding.attributes["gen_ai.embeddings.dimension.count"], "768")
+
+        let memory = TelemetryStore(persistence: false)
+        memory.append(records)
+        let stored = TelemetryStore(directory: directory)
+        try await stored.acceptExport(records)
+        let reopened = TelemetryStore(directory: directory)
+        await reopened.restore()
+        for store in [memory, reopened] {
+            let retrievals = try await store.page(kind: nil, query: "fixture-retriever", before: nil, spanFilter: .retrieval)
+            let failures = try await store.page(kind: nil, query: "", before: nil, spanFilter: .failed)
+            let vectorSize = try await store.page(kind: .span, query: "768", before: nil)
+            XCTAssertEqual(retrievals.records.map(\.id), [conflicting.id, retrieval.id])
+            XCTAssertEqual(Set(vectorSize.records.map(\.id)), [conflicting.id, retrieval.id, duplicate.id, invalid.id, embedding.id])
+            XCTAssertEqual(failures.records.map(\.id), [otherError.id, retrieval.id])
+            XCTAssertEqual(failures.records.last?.spanFocus, TraceFocus(traceID: traceID, spanID: "1000000000000001"))
+        }
+    }
+
+    @MainActor
+    func testOpenTelemetryTokenModalitiesStaySearchableAndSeparateFromCodexPrices() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func field(_ key: String, _ value: String) -> JSONObject {
+            ["key": key, "value": ["stringValue": value]]
+        }
+        func point(_ key: String, _ value: String, _ amount: Int) -> JSONObject {
+            ["startTimeUnixNano": "1000000000", "timeUnixNano": "2000000000", "asInt": String(amount),
+             "attributes": [field(key, value), field("gen_ai.request.model", "fixture")]]
+        }
+        let counts: [JSONObject] = [point("gen_ai.token.modality", "text", 50),
+                                   point("gen_ai.token.modality", "audio", 23),
+                                   point("gen_ai.token.modality", "image", 11)]
+        let legacy: [JSONObject] = ["input", "output"].map { direction in
+            var sample = point("gen_ai.token.type", direction, 7)
+            sample.removeValue(forKey: "asInt")
+            sample["count"] = "1"
+            sample["sum"] = 7
+            sample["bucketCounts"] = ["1"]
+            sample["explicitBounds"] = []
+            return sample
+        }
+        let metrics: [JSONObject] = [
+            ["name": "gen_ai.client.inference.usage.input_tokens", "unit": "{token}",
+             "sum": ["aggregationTemporality": "AGGREGATION_TEMPORALITY_CUMULATIVE", "dataPoints": counts]],
+            ["name": "gen_ai.client.token.usage", "unit": "{token}",
+             "histogram": ["aggregationTemporality": "AGGREGATION_TEMPORALITY_CUMULATIVE", "dataPoints": legacy]]
+        ]
+        let records = try XCTUnwrap(OTLP.decode(
+            ["resourceMetrics": [["scopeMetrics": [["metrics": metrics]]]]], path: "/v1/metrics"))
+        XCTAssertEqual(Set(records.map(\.seriesKey)).count, 5)
+        let store = TelemetryStore(directory: directory)
+        try await store.acceptExport(records)
+        let reopened = TelemetryStore(directory: directory)
+        let audio = try await reopened.page(kind: .metric, query: "audio", before: nil)
+        XCTAssertEqual(audio.records.map { $0.attributes["gen_ai.token.modality"] }, ["audio"])
+        XCTAssertEqual(audio.records.first?.sum, 23)
+        let directions = try await reopened.page(kind: .metric, query: "gen_ai.client.token.usage", before: nil)
+        XCTAssertEqual(Set(directions.records.compactMap { $0.attributes["gen_ai.token.type"] }), ["input", "output"])
+        let codexUsage = try await reopened.finOpsUsage()
+        XCTAssertTrue(codexUsage.isEmpty)
+    }
+
+    @MainActor
+    func testStandardInferenceCountersDeduplicateWindowsWithoutMixingModalities() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func attribute(_ key: String, _ value: String) -> JSONObject {
+            ["key": key, "value": ["stringValue": value]]
+        }
+        func point(_ modality: String?, _ begin: Int, _ end: Int, _ tokens: UInt64,
+                   extra: [JSONObject] = []) -> JSONObject {
+            let labels = modality.map { [attribute("gen_ai.token.modality", $0)] } ?? []
+            return ["startTimeUnixNano": String(begin * 1_000_000_000), "timeUnixNano": String(end * 1_000_000_000),
+                    "asInt": String(tokens), "attributes": labels + [attribute("gen_ai.request.model", "standard-model")] + extra]
+        }
+        func metric(_ category: InferenceTokenUsage.Category, _ temporality: Int, _ points: [JSONObject],
+                    monotonic: Bool = true) -> JSONObject {
+            ["name": category.rawValue, "unit": "{token}",
+             "sum": ["isMonotonic": monotonic, "aggregationTemporality": temporality, "dataPoints": points]]
+        }
+        let repeated = point("text", 1, 3, 15)
+        let exact: UInt64 = 9_007_199_254_740_993
+        let metrics = [
+            metric(.input, 2, [point("text", 1, 2, 10), repeated, repeated, point("text", 3, 4, 2)]),
+            metric(.input, 1, [point("image", 1, 2, 7), point("image", 2, 3, 8)]),
+            metric(.input, 1, [point("audio", 1, 3, 60), point("audio", 2, 4, 90)]),
+            metric(.cacheRead, 1, [point("text", 1, 4, 4)]),
+            metric(.reasoning, 1, [point(nil, 1, 2, exact)]),
+            metric(.output, 1, [point("unknown", 1, 2, 0)]),
+            metric(.output, 1, [point("video", 1, 2, 30, extra: [attribute("server.address", "not retained")])]),
+            metric(.output, 1, [point("audio", 1, 2, 99)], monotonic: false)
+        ]
+        let identity: JSONObject = ["attributes": [attribute("service.name", "fixture"),
+                                                  attribute("service.instance.id", "fixture-producer")]]
+        let payload: JSONObject = ["resourceMetrics": [["resource": identity, "scopeMetrics": [[
+            "scope": ["name": "fixture-inference"], "metrics": metrics
+        ]]]]]
+        let records = try XCTUnwrap(OTLP.decode(payload, path: "/v1/metrics"))
+        let stored = TelemetryStore(directory: directory)
+        let memory = TelemetryStore(persistence: false)
+        try await stored.acceptExport(records)
+        memory.append(records)
+        for store in [memory, TelemetryStore(directory: directory)] {
+            let report = try await store.inferenceTokenUsage()
+            let amounts = Dictionary(uniqueKeysWithValues: report.totals.map { sample in
+                (sample.id.category.rawValue + ":" + (sample.id.dimensions["gen_ai.token.modality"] ?? ""), sample.tokens)
+            })
+            XCTAssertEqual(amounts, [
+                InferenceTokenUsage.Category.input.rawValue + ":text": 17,
+                InferenceTokenUsage.Category.input.rawValue + ":image": 15,
+                InferenceTokenUsage.Category.cacheRead.rawValue + ":text": 4,
+                InferenceTokenUsage.Category.reasoning.rawValue + ":": exact,
+                InferenceTokenUsage.Category.output.rawValue + ":unknown": 0
+            ])
+            XCTAssertEqual(report.incompatibleSeries, 1)
+            XCTAssertEqual(report.unavailableSamples, 2)
+            let codex = try await store.finOpsUsage()
+            XCTAssertTrue(codex.isEmpty)
+            let standard = try await store.finOpsUsage(source: .openTelemetry)
+            XCTAssertTrue(standard.allSatisfy { $0.scope.source == .openTelemetry })
+            let finOps = FinOpsReport(usage: standard, rates: [], attribution: [],
+                                     sessions: .init(threads: [], conversationIDs: [:]), filter: .init())
+            XCTAssertEqual(finOps.groups.map(\.id), ["standard-model"])
+            XCTAssertEqual(finOps.total.tokens[.input], 32)
+            XCTAssertEqual(finOps.total.tokens[.output], 0)
+            XCTAssertEqual(finOps.total.tokens[.cached], 4)
+            XCTAssertEqual(finOps.total.tokens[.reasoning], Decimal(exact))
+            XCTAssertTrue(finOps.total.estimates.isEmpty)
+            XCTAssertTrue(finOps.csv().contains("usage_source,provider,producer_instance,instrumentation_scope,token_modality"))
+            XCTAssertTrue(finOps.csv().contains("\"OpenTelemetry\",\"\",\"fixture-producer\",\"fixture-inference\",\"image\""))
+        }
+    }
+
+    @MainActor
+    func testOTLPMetadataDoesNotPersistRecognizedCredentials() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TelemetryStore(directory: directory)
+        func field(_ key: String, _ string: String) -> JSONObject {
+            ["key": key, "value": ["stringValue": string]]
+        }
+        let canary = "Authorization: Bearer METADATA_SECRET_CANARY"
+        let resource: JSONObject = ["attributes": [field("service.name", "collector \(canary)"),
+            field("conversation.id", "resource-conversation"), field("turn_id", "resource-turn")]]
+        let trace: JSONObject = ["traceId": "10000000000000000000000000000000", "spanId": "0000000000000001",
+                                 "name": "Request \(canary)", "attributes": [
+                                    field("thread.id", canary), field("turn.id", canary), field("tool", canary)]]
+        let event: JSONObject = ["eventName": "Event \(canary)", "attributes": [field("source", canary)]]
+        let gauge: JSONObject = ["name": "Gauge \(canary)", "unit": canary, "gauge": ["dataPoints": [
+            ["asInt": "3", "startTimeUnixNano": canary],
+            ["asInt": "4", "startTimeUnixNano": "1000000000"]
+        ]]]
+        let spans = try XCTUnwrap(OTLP.decode(
+            ["resourceSpans": [["resource": resource, "scopeSpans": [["spans": [trace]]]]]], path: "/v1/traces"))
+        let logs = try XCTUnwrap(OTLP.decode(
+            ["resourceLogs": [["resource": resource, "scopeLogs": [["logRecords": [event]]]]]], path: "/v1/logs"))
+        let metrics = try XCTUnwrap(OTLP.decode(
+            ["resourceMetrics": [["resource": resource, "scopeMetrics": [["metrics": [gauge]]]]]], path: "/v1/metrics"))
+        try await store.acceptExport(spans + logs + metrics)
+        let reopened = TelemetryStore(directory: directory)
+        let page = try await reopened.page(kind: nil, query: "", before: nil)
+        XCTAssertEqual(page.records.count, 4)
+        let serialized = try JSONEncoder().encode(page.records)
+        XCTAssertFalse(String(decoding: serialized, as: UTF8.self).contains("METADATA_SECRET_CANARY"))
+        let span = try XCTUnwrap(page.records.first { $0.kind == .span })
+        XCTAssertEqual(span.name, "Request [redacted]")
+        XCTAssertEqual(span.attributes["service.name"], "collector [redacted]")
+        XCTAssertEqual(span.attributes["tool"], "[redacted]")
+        XCTAssertNil(span.session)
+        XCTAssertNil(span.attributes["turn.id"])
+        XCTAssertNil(span.attributes["turn_id"])
+        XCTAssertEqual(page.records.first { $0.kind == .event }?.name, "Event [redacted]")
+        let gauges = page.records.filter { $0.kind == .metric }
+        XCTAssertEqual(gauges.map(\.session), ["resource-conversation", "resource-conversation"])
+        XCTAssertEqual(gauges.map(\.seriesStart), ["1000000000", nil])
+        XCTAssertEqual(gauges.map(\.unit), ["[redacted]", "[redacted]"])
+    }
+
+    @MainActor
+    func testTraceCandidatesPreserveNewAndArchivedEvidence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let badTrace = String(repeating: "a", count: 32)
+        let goodTrace = String(repeating: "b", count: 32)
+        let incomplete = String(repeating: "c", count: 32)
+        let root = "0000000000000001"
+        let child = "0000000000000002"
+        let start = "10000000000"
+        func field(_ key: String, _ value: Any, type: String = "stringValue") -> JSONObject {
+            ["key": key, "value": [type: value]]
+        }
+        func span(_ trace: String, _ id: String, status: Int, end: String? = nil,
+                  parent: String? = nil, response: String? = nil) -> TelemetryRecord {
+            var fields = [field("gen_ai.operation.name", "invoke_agent")]
+            if let response { fields.append(field("gen_ai.response.id", response)) }
+            var wire: JSONObject = ["traceId": trace, "spanId": id, "startTimeUnixNano": start,
+                                    "status": ["code": status], "attributes": fields]
+            wire["endTimeUnixNano"] = end
+            wire["parentSpanId"] = parent
+            return OTLP.signalRecord(wire, resource: [:], isLog: false)
+        }
+        func score(_ value: Double, response: String? = nil, trace: String? = nil,
+                   time: String = "12000000000", error: String? = nil) -> TelemetryRecord {
+            var fields = [field("gen_ai.evaluation.name", "Grounded"),
+                          field("gen_ai.evaluation.score.value", value, type: "doubleValue")]
+            if let response { fields.append(field("gen_ai.response.id", response)) }
+            if let error { fields.append(field("error.type", error)) }
+            var wire: JSONObject = ["eventName": EvaluationSignal.eventName, "timeUnixNano": time, "attributes": fields]
+            if let trace {
+                wire["traceId"] = trace
+                wire["spanId"] = root
+            }
+            return OTLP.signalRecord(wire, resource: [:], isLog: true)
+        }
+        let slow = span(badTrace, root, status: 1, end: "12500000000", response: "bad-original")
+        let failed = span(badTrace, child, status: 2, parent: root)
+        let successful = span(goodTrace, root, status: 1, end: "11000000000", response: "good-response")
+        let noEnd = span(incomplete, root, status: 1, response: "unique")
+        let orphan = span(incomplete, child, status: 0, end: "50000000000", parent: "0000000000000009")
+        let low = score(0, trace: badTrace)
+        let high = score(0.9, response: "good-response")
+        let records = [slow, failed, successful, noEnd, orphan,
+                       span(badTrace, root, status: 0, response: "conflicting"),
+                       low, high, score(0, response: "conflicting"), score(0, response: "unique", error: "Timeout"),
+                       score(0, response: "unique", time: "13000000000")]
+        let criteria = TraceCandidateCriteria(
+            interval: DateInterval(start: Date(timeIntervalSince1970: 10), end: Date(timeIntervalSince1970: 13)),
+            invocationMilliseconds: 2_500, scores: ["Grounded": .init(below: 0.25, atLeast: 0.8)])
+        let memory = TelemetryStore(persistence: false)
+        memory.append(records)
+        let archived = TelemetryStore(directory: directory)
+        try await archived.acceptExport(records)
+        for store in [memory, TelemetryStore(directory: directory)] {
+            let candidates = try await store.traceCandidates(matching: criteria)
+            XCTAssertEqual(Set(candidates.map(\.id)), [badTrace, goodTrace])
+            let bad = try XCTUnwrap(candidates.first { $0.id == badTrace })
+            XCTAssertEqual(bad.evidence.map(\.reason), [.slowInvocation, .failedSpan, .lowScore])
+            XCTAssertEqual(bad.evidence.map { $0.record.id }, [slow.id, failed.id, low.id])
+            XCTAssertEqual(bad.evidence.compactMap { $0.traceSource?.evaluationEventID }, [low.id])
+            let good = try XCTUnwrap(candidates.first { $0.id == goodTrace })
+            XCTAssertEqual(good.evidence.map(\.reason), [.successfulInvocation])
+            XCTAssertEqual(good.evidence.first?.record.id, high.id)
+            XCTAssertEqual(good.evidence.first?.focus, TraceFocus(traceID: goodTrace, spanID: root))
+            XCTAssertEqual(good.evidence.first?.traceSource?.evaluationEventID, high.id)
+
+            let workspace = Workspace(telemetry: store)
+            let operations = OperationsCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+            let choice = try XCTUnwrap(good.evidence.first)
+            var draft = try await operations.promotionDraft(from: choice, label: "Selected evidence", check: .contains)
+            XCTAssertEqual(draft.traceSource, choice.traceSource)
+            XCTAssertEqual([draft.input, draft.original, draft.expected], ["", "", ""])
+            XCTAssertFalse(draft.reviewed)
+            draft.expected = "reviewed fixture"
+            var dataset = try await operations.saveEvaluationDataset(.init(
+                name: "Trace promotion", kind: .production, cases: [draft]))
+            XCTAssertThrowsError(try EvaluationPackage(dataset: dataset, graders: [], candidates: []).data())
+            dataset.cases[0].reviewed = true
+            let reviewed = try await operations.saveEvaluationDataset(dataset)
+            let exported = try EvaluationPackage(dataset: reviewed, graders: [], candidates: []).data(as: .csv)
+            XCTAssertEqual(try EvaluationPackage.read(exported, as: .csv).dataset.cases.first?.traceSource, choice.traceSource)
+
+            try await store.acceptExport([span(goodTrace, root, status: 0, response: "late-conflict")])
+            do {
+                _ = try await operations.promotionDraft(from: choice, label: "Stale selection", check: .exact)
+                XCTFail("Stale trace evidence was promoted.")
+            } catch EvaluationDatasetError.traceEvidenceUnavailable { }
+            XCTAssertTrue(workspace.telemetry === store)
+        }
+    }
+
+    @MainActor
+    func testTraceReviewReturnsOnlyFinalRepliesFromItsUnambiguousTurn() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let telemetry = TelemetryStore(directory: directory.appending(path: "telemetry"))
+        let cache = SessionCache(directory: directory.appending(path: "sessions"))
+        let workspace = Workspace(telemetry: telemetry, cache: cache)
+        await workspace.restoreSavedData()
+        func session(_ id: String, _ conversation: String) {
+            workspace.consume(["method": "thread/started", "params": ["thread": ["id": id, "sessionId": conversation]]])
+        }
+        session("original", "origin-alias")
+        session("different", "other-alias")
+        func item(_ id: String, _ thread: String, _ turn: String, _ phase: String = "final_answer",
+                  text: String? = nil) {
+            workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": turn,
+                "item": ["id": id, "type": "agentMessage", "text": text ?? id, "phase": phase]]])
+        }
+        item("first-final", "original", "target")
+        let unredacted = "The selected answer. Authorization: Bearer TRACE_REVIEW_CANARY"
+        item("second-final", "original", "target", text: unredacted)
+        item("progress", "original", "target", "commentary")
+        item("wrong-turn", "original", "unrelated")
+        item("wrong-thread", "different", "target")
+        for id in ["first-tool", "selected-tool"] {
+            workspace.consume(["method": "item/completed", "params": ["threadId": "original", "turnId": "target",
+                "item": ["id": id, "type": "commandExecution", "command": "printf " + id,
+                         "aggregatedOutput": "result for " + id, "status": "completed"]]])
+        }
+        await workspace.flushCache()
+        let reopened = Workspace(telemetry: telemetry, cache: SessionCache(directory: directory.appending(path: "sessions")))
+
+        func failure(_ id: Int, scope: [String: String], repeated: [(String, String)] = [],
+                     resource: [String: String] = [:]) -> TelemetryRecord {
+            let attributes: [JSONObject] = (Array(scope) + repeated).map { key, value in
+                ["key": key, "value": ["stringValue": value]]
+            }
+            return OTLP.signalRecord(["traceId": String(repeating: "a", count: 32),
+                "spanId": String(format: "%016x", id), "status": ["code": 2], "attributes": attributes],
+                resource: resource, isLog: false)
+        }
+        let matches = failure(1, scope: ["thread.id": "original", "gen_ai.conversation.id": "origin-alias", "turn.id": "target"])
+        let aliasOnly = failure(2, scope: ["gen_ai.conversation.id": "origin-alias", "turn.id": "target"])
+        let wrongAlias = failure(3, scope: ["thread.id": "original", "gen_ai.conversation.id": "other-alias", "turn.id": "target"])
+        let conflictingTurn = failure(4, scope: ["thread.id": "original", "turn.id": "target", "turn_id": "unrelated"])
+        let missingTurn = failure(5, scope: ["thread.id": "original"])
+        let unresolved = failure(6, scope: ["gen_ai.conversation.id": "unresolved", "turn.id": "target"])
+        let duplicateThread = failure(7, scope: ["thread.id": "different", "turn.id": "target"],
+                                      repeated: [("thread.id", "original")])
+        let duplicateTurn = failure(8, scope: ["thread.id": "original", "turn.id": "unrelated"],
+                                    repeated: [("turn.id", "target")])
+        let resourceConflict = failure(9, scope: ["thread.id": "original", "turn.id": "target"],
+                                       resource: ["thread.id": "different"])
+        let identical = failure(10, scope: ["thread.id": "original", "turn.id": "target"],
+                                 repeated: [("thread.id", "original"), ("turn.id", "target")])
+        let unrelatedID = failure(11, scope: ["thread.id": "original", "thread_id": "different", "turn.id": "target"])
+        func explicitLink(_ id: Int, item: String, thread: String = "original") -> TelemetryRecord {
+            failure(id, scope: ["thread.id": thread, "turn.id": "target",
+                                "gen_ai.response.id": "fixture-completion-\(id)", "agenttracter.response.item_id": item])
+        }
+        let linked = explicitLink(12, item: "second-final")
+        let wrongItem = explicitLink(13, item: "wrong-turn")
+        let changedOwner = explicitLink(14, item: "second-final")
+        func toolLink(_ span: Int, item: String, turn: String = "target") -> TelemetryRecord {
+            failure(span, scope: ["thread.id": "original", "turn.id": turn,
+                                  "agenttracter.activity.item_id": item])
+        }
+        let linkedTool = toolLink(15, item: "selected-tool")
+        let conflict = toolLink(16, item: "first-tool")
+        let otherTurn = toolLink(17, item: "selected-tool", turn: "unrelated")
+        try await telemetry.acceptExport([matches, aliasOnly, wrongAlias, conflictingTurn, missingTurn, unresolved,
+                                          duplicateThread, duplicateTurn, resourceConflict, identical, unrelatedID,
+                                          linked, explicitLink(12, item: "second-final"), wrongItem, changedOwner,
+                                          explicitLink(14, item: "second-final", thread: "different"), linkedTool,
+                                          toolLink(15, item: "selected-tool"), conflict,
+                                          toolLink(16, item: "selected-tool"), otherTurn])
+        func evidence(_ span: TelemetryRecord) throws -> TraceCandidate.Evidence {
+            try .init(reason: .failedSpan, focus: XCTUnwrap(span.spanFocus), record: span)
+        }
+        for span in [matches, aliasOnly, identical] {
+            let replies = try await reopened.finalResponsesInTraceTurn(for: evidence(span))
+            XCTAssertEqual(Set(replies.map(\.id)), ["first-final", "second-final"])
+            XCTAssertEqual(Set(replies.map(\.thread)), ["original"])
+            XCTAssertEqual(Set(replies.map(\.turn)), ["target"])
+        }
+        for span in [wrongAlias, conflictingTurn, missingTurn, unresolved, duplicateThread, duplicateTurn,
+                     resourceConflict, unrelatedID] {
+            let replies = try await reopened.finalResponsesInTraceTurn(for: evidence(span))
+            XCTAssertTrue(replies.isEmpty)
+        }
+        let rows = try await telemetry.traceRecords(String(repeating: "a", count: 32))
+        for span in [duplicateThread, resourceConflict, unrelatedID] {
+            XCTAssertNil(rows.first { $0.id == span.id }?.session)
+        }
+        let exact = try await reopened.exactFinalResponse(for: evidence(linked))
+        XCTAssertEqual(exact?.id, "second-final")
+        let toolFocus = try XCTUnwrap(linkedTool.spanFocus)
+        let tool = try await reopened.activity(inTrace: toolFocus)
+        XCTAssertEqual(tool?.item, "selected-tool")
+        XCTAssertEqual(tool?.commandOutput, "result for selected-tool")
+        let toolID = try XCTUnwrap(tool?.id)
+        let opened = try await reopened.openTraceActivity(toolFocus, expectedID: toolID)
+        XCTAssertTrue(opened)
+        XCTAssertEqual(reopened.page, .work)
+        XCTAssertEqual(reopened.pane, .workflow)
+        XCTAssertEqual(reopened.selectedActivity, toolID)
+        for span in [matches, conflict, otherTurn, changedOwner] {
+            let activity = try await reopened.activity(inTrace: XCTUnwrap(span.spanFocus))
+            XCTAssertNil(activity)
+        }
+        let final = try await reopened.activity(inTrace: XCTUnwrap(linked.spanFocus))
+        XCTAssertEqual(final?.item, "second-final")
+        reopened.openTrace(try XCTUnwrap(wrongAlias.spanFocus))
+        await reopened.openTelemetrySession(for: wrongAlias)
+        XCTAssertEqual(reopened.traceFocus, wrongAlias.spanFocus)
+        XCTAssertEqual(reopened.error, "The telemetry does not identify a single session.")
+        reopened.error = nil
+        await reopened.openTelemetrySession(for: aliasOnly)
+        XCTAssertEqual(reopened.page, .work)
+        XCTAssertEqual(reopened.selectedSession, "original")
+        let operationsDirectory = directory.appending(path: "operations")
+        let operations = OperationsCoordinator(workspace: reopened, store: OperationsStore(directory: operationsDirectory))
+        let preview = try await operations.previewTraceReply(from: evidence(linked), selection: .producerLinked)
+        XCTAssertEqual(preview?.selection, .producerLinked)
+        XCTAssertEqual(preview?.text, "The selected answer. [redacted]")
+        XCTAssertEqual(preview?.originalDigest, EvaluationPrivacy.digest(unredacted))
+        XCTAssertEqual(preview?.changedByRedaction, true)
+        for span in [matches, wrongItem, changedOwner] {
+            let inferred = try await reopened.exactFinalResponse(for: evidence(span))
+            XCTAssertNil(inferred)
+        }
+        try await telemetry.acceptExport([explicitLink(12, item: "first-final")])
+        let conflicting = try await reopened.exactFinalResponse(for: evidence(linked))
+        XCTAssertNil(conflicting)
+        let stillReviewable = try await reopened.finalResponsesInTraceTurn(for: evidence(linked))
+        XCTAssertEqual(Set(stillReviewable.map(\.id)), ["first-final", "second-final"])
+        let stale = try await operations.previewTraceReply(from: evidence(linked), selection: .producerLinked)
+        XCTAssertNil(stale)
+        let reviewed = try await operations.previewTraceReply(from: evidence(linked), selection: .sameTurn(itemID: "second-final"))
+        XCTAssertEqual(reviewed?.selection, .sameTurn(itemID: "second-final"))
+        XCTAssertEqual(reviewed?.text, preview?.text)
+        let outOfScope = try await operations.previewTraceReply(from: evidence(linked), selection: .sameTurn(itemID: "wrong-turn"))
+        XCTAssertNil(outOfScope)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: operationsDirectory.appending(path: "operations.sqlite3").path))
+
+        var example = try await operations.promotionDraft(from: evidence(linked), label: "Reviewed fixture", check: .exact)
+        example.expected = "The selected answer."
+        example.reviewed = true
+        let dataset = EvaluationDataset(name: "Trace replies", kind: .production, cases: [example])
+        var unapproved = dataset
+        unapproved.cases[0].original = "Unapproved example reply"
+        do {
+            _ = try await operations.saveTracePromotion(unapproved, exampleID: example.id, evidence: evidence(linked),
+                                                        approvedReply: nil)
+            XCTFail("A reply without an approved preview was saved.")
+        } catch EvaluationDatasetError.traceContentUnapproved { }
+        unapproved = dataset
+        unapproved.cases[0].input = "Unapproved example prompt"
+        do {
+            _ = try await operations.saveTracePromotion(unapproved, exampleID: example.id, evidence: evidence(linked),
+                                                        approvedReply: XCTUnwrap(reviewed))
+            XCTFail("A prompt without an approved preview was saved.")
+        } catch EvaluationDatasetError.traceContentUnapproved { }
+        do {
+            _ = try await operations.saveTracePromotion(dataset, exampleID: example.id, evidence: evidence(linked),
+                                                        approvedReply: XCTUnwrap(preview))
+            XCTFail("A withdrawn reply preview was saved.")
+        } catch EvaluationDatasetError.traceReplyChanged { }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: operationsDirectory.appending(path: "operations.sqlite3").path))
+
+        let saved = try await operations.saveTracePromotion(dataset, exampleID: example.id, evidence: evidence(linked),
+                                                            approvedReply: XCTUnwrap(reviewed))
+        let package = EvaluationPackage(dataset: saved, graders: [], candidates: [])
+        let storedReply = try XCTUnwrap(saved.cases.first?.traceSource?.reply)
+        XCTAssertEqual(storedReply.association, .sameTurn)
+        XCTAssertEqual(storedReply.itemID, "second-final")
+        XCTAssertEqual(storedReply.originalDigest, EvaluationPrivacy.digest(unredacted))
+        XCTAssertEqual(saved.cases.first?.original, "The selected answer. [redacted]")
+        for format in [EvaluationPackage.FileFormat.json, .csv] {
+            let data = try package.data(as: format)
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("TRACE_REVIEW_CANARY"))
+            XCTAssertEqual(try EvaluationPackage.read(data, as: format).dataset, saved)
+        }
+        let documents = try await OperationsStore(directory: operationsDirectory).evaluationLibrary()
+        XCTAssertEqual(documents.datasets, [saved])
+        var tampered = saved
+        tampered.cases[0].original = "Edited without matching evidence"
+        XCTAssertThrowsError(try tampered.validatePortable())
+
+        reopened.consume(["method": "thread/started", "params": [
+            "thread": ["id": "ambiguous", "sessionId": "origin-alias"]]])
+        let ambiguous = try await reopened.finalResponsesInTraceTurn(for: evidence(aliasOnly))
+        XCTAssertTrue(ambiguous.isEmpty)
+    }
+
+    @MainActor
+    func testFailureRateIncludesOnlyClassifiedCountsAfterArchiveReopen() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TelemetryStore(directory: directory)
+        let date = Date()
+        let rows: [(String, [String: String], Double)] = [
+            ("api_request", ["status": "204"], 8),
+            ("api_request", ["status": "503"], 2),
+            ("api_request", ["status": "200", "success": "false"], 1),
+            ("api_request", ["status": "0"], 4),
+            ("tool.call", ["success": "true"], 5),
+            ("tool.call", ["result": "skipped"], 2),
+            ("mcp.call", ["result": "skipped"], 1),
+            ("hooks.run", ["success": "false"], 0)
+        ]
+        try await store.acceptExport(rows.map { name, attributes, sum in
+            TelemetryRecord(kind: .metric, name: "codex." + name, at: date,
+                            attributes: attributes, sum: sum)
+        })
+        let reopened = TelemetryStore(directory: directory)
+        await reopened.restore()
+        let api = reopened.outcomes("api_request")
+        XCTAssertEqual(api.failed, 3)
+        XCTAssertEqual(api.classified, 11)
+        XCTAssertEqual(api.other, 4)
+        XCTAssertEqual(try XCTUnwrap(api.failureRate), 3.0 / 11, accuracy: 0.0001)
+        XCTAssertEqual(reopened.outcomes("tool.call").failureRate, 0)
+        XCTAssertEqual(reopened.outcomes("tool.call").other, 2)
+        XCTAssertFalse(reopened.outcomes("mcp.call").hasClassifiedSamples)
+        XCTAssertTrue(reopened.outcomes("hooks.run").hasClassifiedSamples)
+        XCTAssertNil(reopened.outcomes("hooks.run").failureRate)
+    }
+
+    func testRuntimeConfigurationDistinguishesReportedSettingsFromDefaults() {
+        let settings = AgentRuntimeConfiguration(thread: [
+            "model": "effective-model", "modelProvider": "provider", "api_key": "PRIVATE_THREAD_KEY"
+        ], defaults: [
+            "model": "default-model", "model_reasoning_effort": "medium", "developer_instructions": "PRIVATE_PROMPT"
+        ])
+        XCTAssertEqual(settings.session.first { $0.label == "Model" }?.value, "effective-model")
+        XCTAssertEqual(settings.project.first { $0.label == "Model" }?.value, "default-model")
+        XCTAssertEqual(settings.session.first { $0.label == "Reasoning Effort" }?.value, "Not reported")
+        XCTAssertEqual(settings.project.first { $0.label == "Reasoning Effort" }?.value, "medium")
+        XCTAssertFalse((settings.session + settings.project).contains { $0.value.contains("PRIVATE_") })
+    }
+
+    func testPropagationProbeUsesExplicitHTTPSEndpointsOrLoopback() {
+        XCTAssertNotNil(TracePropagationProbe.endpoint("https://example.com/a2a"))
+        XCTAssertNotNil(TracePropagationProbe.endpoint("http://127.0.0.1:4712/mcp"))
+        XCTAssertNotNil(TracePropagationProbe.endpoint("http://[::1]:4712/mcp"))
+        XCTAssertNil(TracePropagationProbe.endpoint("http://example.com/mcp"))
+        XCTAssertNil(TracePropagationProbe.endpoint("https://user:password@example.com/mcp"))
+        XCTAssertNil(TracePropagationProbe.endpoint("file:///tmp/agent"))
+    }
+
+    func testHistogramQuantilesRetainObservedIntervalsAndRejectMalformedBuckets() throws {
+        let point: JSONObject = [
+            "count": "100", "sum": 5_000, "explicitBounds": [10, 100], "bucketCounts": ["15", "80", "5"]
+        ]
+        let histogram = try XCTUnwrap(MetricHistogram(point))
+        XCTAssertEqual(histogram.interval(forQuantile: 0.50), .init(lowerExclusive: 10, upperInclusive: 100))
+        XCTAssertEqual(histogram.interval(forQuantile: 0.95), .init(lowerExclusive: 10, upperInclusive: 100))
+        XCTAssertEqual(histogram.interval(forQuantile: 0.99), .init(lowerExclusive: 100, upperInclusive: nil))
+        XCTAssertNil(MetricHistogram(point.merging(["bucketCounts": [15, 80, 6]]) { _, candidate in candidate }))
+        XCTAssertNil(MetricHistogram(point.merging(["explicitBounds": [100, 10]]) { _, candidate in candidate }))
+        let metrics: [JSONObject] = [["name": "test.latency", "histogram": ["dataPoints": [point]]]]
+        let decoded = try XCTUnwrap(OTLP.decode(["resourceMetrics": [["scopeMetrics": [["metrics": metrics]]]]],
+                                                path: "/v1/metrics"))
+        let reopened = try JSONDecoder().decode([TelemetryRecord].self, from: JSONEncoder().encode(decoded))
+        XCTAssertEqual(reopened.first?.histogram, histogram)
+    }
+
+    func testLatencyDistributionsMergeOnlyIndependentCompatibleExports() throws {
+        let stream = MetricWindow.Stream(instance: "producer", scope: "latency-tests", version: nil)
+        func sample(start: UInt64, end: UInt64, counts: [UInt64], model: String = "good",
+                    bounds: [Double] = [100, 250, 500], type: MetricWindow.Temporality = .cumulative) throws -> TelemetryRecord {
+            let histogram = try XCTUnwrap(MetricHistogram(["count": String(counts.reduce(0, +)),
+                                                           "explicitBounds": bounds, "bucketCounts": counts.map(String.init)]))
+            return TelemetryRecord(kind: .metric, name: LatencyMetric.turn.rawValue, at: Date(timeIntervalSince1970: Double(end)),
+                                   attributes: ["model": model], unit: "ms", histogram: histogram,
+                                   histogramWindow: .init(stream: stream, start: start, end: end, temporality: type))
+        }
+        let previous = try sample(start: 1, end: 2, counts: [30, 5, 0, 0])
+        let latest = try sample(start: 1, end: 3, counts: [50, 40, 10, 0])
+        let reset = try sample(start: 4, end: 5, counts: [10, 0, 0, 0])
+        let overlapping = try sample(start: 1, end: 3, counts: [1, 0, 0, 0], model: "overlap", type: .delta)
+        let second = try sample(start: 2, end: 4, counts: [1, 0, 0, 0], model: "overlap", type: .delta)
+        let changed = try sample(start: 1, end: 2, counts: [1, 0, 0, 0], model: "bounds")
+        let differentlyBinned = try sample(start: 3, end: 4, counts: [1, 0, 0, 0], model: "bounds", bounds: [90, 250, 500])
+        let report = LatencyReport(metric: .turn, records: [previous, latest, latest, reset, overlapping, second, changed, differentlyBinned])
+        XCTAssertEqual(report.incompatibleSeries, 2)
+        XCTAssertEqual(report.distributions.count, 1)
+        let series = try XCTUnwrap(report.distributions.first)
+        XCTAssertEqual(series.histogram.counts, [60, 40, 10, 0])
+        XCTAssertEqual(series.histogram.observations, 110)
+        XCTAssertEqual(series.windows, 2)
+        XCTAssertEqual(series.histogram.interval(forQuantile: 0.95), .init(lowerExclusive: 250, upperInclusive: 500))
+
+        let different = try sample(start: 1, end: 2, counts: [1, 1, 0, 0],
+                                   model: "other", bounds: [90, 250, 500], type: .delta)
+        let zero = try sample(start: 1, end: 2, counts: [0, 0, 0, 0], model: "zero", type: .delta)
+        let heatmap = LatencyHeatmap(report: LatencyReport(metric: .turn, records: [latest, reset, different, zero]))
+        XCTAssertEqual(heatmap.groups.map(\.bounds), [[90, 250, 500], [100, 250, 500]])
+        XCTAssertEqual(heatmap.groups[0].rows.first?.share(in: 0), 0.5)
+        XCTAssertEqual(heatmap.groups[1].rows.first?.share(in: 0), 60.0 / 110)
+        XCTAssertEqual(heatmap.groups[1].rows.first?.share(in: 3), 0)
+        XCTAssertNil(heatmap.groups[1].rows.last?.share(in: 0))
+        XCTAssertEqual(heatmap.groups[1].intervals.last, .init(lowerExclusive: 500, upperInclusive: nil))
+    }
+
+    func testOTLPSpanDurationSubtractsNanosecondsBeforeConvertingToFloatingPoint() throws {
+        let span: JSONObject = [
+            "traceId": "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6", "spanId": "2222222222222222",
+            "startTimeUnixNano": "1785000000001000000", "endTimeUnixNano": "1785000000006000000"
+        ]
+        let record = OTLP.signalRecord(span, resource: [:], isLog: false)
+        XCTAssertEqual(record.sum, 5)
+        let reversed = span.merging(["endTimeUnixNano": "1785000000000999999"]) { _, end in end }
+        XCTAssertNil(OTLP.signalRecord(reversed, resource: [:], isLog: false).trace?.endedAt)
+    }
+
+    @MainActor
+    func testTelemetryExportAcknowledgesCommittedRetryAfterWriteFailure() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try Data().write(to: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TelemetryStore(directory: directory)
+        func export() -> TelemetryRecord {
+            TelemetryRecord(kind: .event, name: "fixture-retry", at: .now, attributes: [:])
+        }
+        do {
+            try await store.acceptExport([export()])
+            XCTFail("An export with an unavailable archive must fail.")
+        } catch {
+            XCTAssertNotNil(store.error)
+        }
+        try FileManager.default.removeItem(at: directory)
+        try await store.acceptExport([export()])
+        let reopened = TelemetryStore(directory: directory)
+        let records = try await reopened.page(kind: .event, query: "fixture-retry", before: nil).records
+        XCTAssertEqual(records.map(\.name), ["fixture-retry"])
+        XCTAssertNil(store.error)
+    }
+
+    func testHistorySearchBackfillsOldRowsAndPreservesLiteralQueriesAndCursors() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try Database(url: directory.appending(path: "telemetry.sqlite3"))
+        try database.execute("""
+            CREATE TABLE records(sequence INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+                search TEXT NOT NULL, payload BLOB NOT NULL)
+            """)
+        let name = #"Café "Alpha" ノート"#
+        let older = TelemetryRecord(kind: .event, name: name, at: .now, attributes: [:])
+        let metric = TelemetryRecord(kind: .metric, name: name, at: .now, attributes: [:])
+        for record in [older, metric] {
+            try database.query("INSERT INTO records(id, kind, search, payload) VALUES (?, ?, ?, ?)",
+                [.text(record.id.uuidString), .text(record.kind.rawValue), .text(record.name.lowercased()),
+                 .blob(try JSONEncoder().encode(record))])
+        }
+        let archive = TelemetryArchive(directory: directory)
+        let first = try await archive.page(kind: .event, query: #"CAFÉ "ALPHA""#, before: nil, after: nil, size: 1)
+        XCTAssertEqual(first.records.map(\.id), [older.id])
+        let newer = TelemetryRecord(kind: .event, name: name, at: .now, attributes: ["source": "mark\0needle"])
+        _ = try await archive.append([newer])
+        var finished = false
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        repeat {
+            try database.query("SELECT cursor = (SELECT MAX(sequence) FROM records) FROM records_search_progress") {
+                finished = sqlite3_column_int($0, 0) != 0
+            }
+            if !finished { try await Task.sleep(for: .milliseconds(10)) }
+        } while !finished && .now < deadline
+        XCTAssertTrue(finished)
+        try database.execute("INSERT INTO records_search(records_search, rank) VALUES ('integrity-check', 1)")
+        let reopened = TelemetryArchive(directory: directory)
+        let query = #""alpha" ノート"#
+        let page = try await reopened.page(kind: .event, query: query, before: nil, after: nil, size: 1)
+        XCTAssertEqual(page.records.map(\.id), [newer.id])
+        let cursor = try XCTUnwrap(page.next)
+        let previous = try await reopened.page(kind: .event, query: query, before: cursor, after: nil, size: 1)
+        XCTAssertEqual(previous.records.map(\.id), [older.id])
+        let oldest = try XCTUnwrap(previous.newest)
+        let updated = try await reopened.page(kind: .event, query: query, before: nil, after: oldest, size: 3)
+        XCTAssertEqual(updated.records.map(\.id), [newer.id])
+        let later = try await reopened.page(kind: .event, query: query, before: nil, after: cursor, size: 3)
+        XCTAssertTrue(later.records.isEmpty)
+        let short = try await reopened.page(kind: .event, query: "ノ", before: nil, after: nil, size: 3)
+        XCTAssertEqual(short.records.map(\.id), [newer.id, older.id])
+        let absent = try await reopened.page(kind: nil, query: "cafe", before: nil, after: nil, size: 3)
+        XCTAssertTrue(absent.records.isEmpty)
+        let afterNUL = try await reopened.page(kind: .event, query: "needle", before: nil, after: nil, size: 3)
+        XCTAssertEqual(afterNUL.records.map(\.id), [newer.id])
+        let foreign = TelemetryRecord(kind: .event, name: "Legacy writer marker", at: .now, attributes: [:])
+        try database.query("INSERT INTO records(id, kind, search, payload) VALUES (?, ?, ?, ?)",
+                           [.text(foreign.id.uuidString), .text("event"), .text(foreign.name.lowercased()),
+                            .blob(try JSONEncoder().encode(foreign))])
+        let added = try await reopened.page(kind: .event, query: "legacy writer", before: nil, after: nil, size: 3)
+        XCTAssertEqual(added.records.map(\.id), [foreign.id])
+    }
+
+    @MainActor
+    func testTraceArchiveCorrelatesValidatedIDsAcrossSignalsAfterReopen() async throws {
+        let traceID = "5B8EFFF798038103D269B633813FC60C"
+        let spanID = "0000000000000011"
+        let childID = "0000000000000012"
+        let outsideTrace = "5B8EFFF798038103D269B633813FC60D"
+        let linkedID = "0000000000000013"
+        let invalidSpanID = "0000000000000000"
+        let child: JSONObject = [
+            "traceId": traceID.lowercased(), "spanId": childID, "parentSpanId": spanID, "name": "child",
+            "startTimeUnixNano": "2000000000", "endTimeUnixNano": "2500000000",
+            "status": ["code": 2, "message": "secret-status-canary"],
+            "attributes": [
+                ["key": "error.type", "value": ["stringValue": "provider_error"]],
+                ["key": "gen_ai.response.finish_reasons", "value": ["arrayValue": ["values": [
+                    ["stringValue": "stop"], ["stringValue": "length"],
+                    ["stringValue": "secret-finish-canary"], ["stringValue": "content_filter"], ["stringValue": "error"]
+                ]]]]
+            ],
+            "links": [["traceId": outsideTrace, "spanId": linkedID], ["traceId": outsideTrace, "spanId": linkedID]]
+        ]
+        let root: JSONObject = [
+            "traceId": traceID, "spanId": spanID, "name": "root",
+            "startTimeUnixNano": "1000000000", "endTimeUnixNano": "1000000000",
+            "attributes": [["key": "gen_ai.input.messages", "value": ["stringValue": "secret-prompt-canary"]]]
+        ]
+        let spans: [JSONObject] = [child, root, [
+            "traceId": traceID, "spanId": invalidSpanID, "name": "invalid"
+        ], [
+            "traceId": outsideTrace, "spanId": linkedID, "name": "outside",
+            "startTimeUnixNano": "3000000000", "endTimeUnixNano": "2000000000"
+        ]]
+        let decoded = try XCTUnwrap(OTLP.decode(["resourceSpans": [["scopeSpans": [["spans": spans]]]]], path: "/v1/traces"))
+        let logs: [JSONObject] = [
+            ["traceId": traceID, "spanId": childID, "eventName": "operation.event", "timeUnixNano": "3000000000",
+             "body": ["stringValue": "secret-log-canary"]],
+            ["traceId": outsideTrace, "spanId": linkedID, "eventName": "outside.event"]
+        ]
+        let events = try XCTUnwrap(OTLP.decode(["resourceLogs": [["scopeLogs": [["logRecords": logs]]]]], path: "/v1/logs"))
+        XCTAssertNil(decoded[2].trace)
+        XCTAssertNil(decoded[3].trace?.endedAt)
+        XCTAssertNil(decoded[3].sum)
+        let retransmit = try XCTUnwrap(OTLP.decode(["resourceSpans": [["scopeSpans": [["spans": [child]]]]]],
+                                                  path: "/v1/traces"))
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TelemetryStore(directory: directory)
+        store.append(decoded + events + retransmit)
+        await store.flush()
+
+        let reopened = TelemetryStore(directory: directory)
+        let records = try await reopened.traceRecords(traceID)
+        XCTAssertEqual(records.map(\.name), ["root", "child", "operation.event"])
+        XCTAssertEqual(records.map { $0.trace?.spanID }, [spanID, childID, childID])
+        XCTAssertEqual(records[0].sum, 0)
+        XCTAssertEqual(records[1].trace?.parentID, spanID)
+        XCTAssertEqual(records[1].trace?.status, .error)
+        XCTAssertEqual(records[1].attributes["error.type"], "provider_error")
+        XCTAssertEqual(records[1].attributes["gen_ai.response.finish_reasons"], "stop, length, [unrecognized], content_filter, error")
+        XCTAssertEqual(records[1].trace?.links, [.init(traceID: outsideTrace.lowercased(), spanID: linkedID)])
+        XCTAssertEqual(records[1].sum, 500)
+        let timeline = try await reopened.traceTimeline(traceID)
+        XCTAssertEqual(timeline.rows.map(\.depth), [0, 1])
+        XCTAssertEqual(timeline.rows.map(\.relationship), [.root, .child])
+        XCTAssertEqual(timeline.events.map(\.name), ["operation.event"])
+        let persisted = String(decoding: try JSONEncoder().encode(records), as: UTF8.self)
+        XCTAssertFalse(persisted.contains("secret-"))
+
+        let memory = TelemetryStore(persistence: false)
+        memory.append(decoded + events + retransmit)
+        let memoryRecords = try await memory.traceRecords(traceID)
+        XCTAssertEqual(memoryRecords.map(\.id), records.map(\.id))
+        let legacy = try JSONDecoder().decode(TelemetryRecord.self, from: Data("""
+            {"id":"A38C85CE-83EE-4A36-8A15-5F4C1C5D3D29","kind":"span","name":"prior span","at":0,"attributes":{}}
+            """.utf8))
+        XCTAssertNil(legacy.trace)
+    }
+
+    @MainActor
+    func testEvaluationSignalsPreserveZeroAndResolveOnlyExplicitIdentities() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let traceID = "5b8efff798038103d269b633813fc60c"
+        let spanID = "0000000000000001"
+        let otherSpan = "0000000000000002"
+        let responseID = "completion-exact"
+        func field(_ key: String, _ value: Any, type: String = "stringValue") -> JSONObject {
+            ["key": key, "value": [type: value]]
+        }
+        func event(_ name: String, response: String? = nil, span: String? = nil, value: Any = 0.0) -> JSONObject {
+            var fields = [
+                field("gen_ai.evaluation.name", name),
+                field("gen_ai.evaluation.score.value", value, type: "doubleValue"),
+                field("gen_ai.evaluation.score.label", "fail"),
+                field("gen_ai.evaluation.explanation", "Insufficient evidence. Authorization: Bearer SCORE_CANARY")
+            ]
+            if let response { fields.append(field("gen_ai.response.id", response)) }
+            var result: JSONObject = ["eventName": EvaluationSignal.eventName, "timeUnixNano": "3000000000",
+                                      "attributes": fields, "body": ["stringValue": "RAW_SCORE_BODY_CANARY"]]
+            if let span {
+                result["traceId"] = traceID
+                result["spanId"] = span
+            }
+            return result
+        }
+        func spans(_ ids: [String], response: String = responseID) throws -> [TelemetryRecord] {
+            let spans: [JSONObject] = ids.map { id in
+                ["name": "Completion", "traceId": traceID, "spanId": id, "startTimeUnixNano": "3000000000",
+                 "attributes": [field("gen_ai.response.id", response)]]
+            }
+            return try XCTUnwrap(OTLP.decode(["resourceSpans": [["scopeSpans": [["spans": spans]]]]], path: "/v1/traces"))
+        }
+        let events = [event("Direct", span: spanID), event("Response", response: responseID),
+                      event("Unassociated", value: true), event("Conflict", response: "other", span: spanID)]
+        let logs = try XCTUnwrap(OTLP.decode(["resourceLogs": [["scopeLogs": [["logRecords": events]]]]], path: "/v1/logs"))
+        let store = TelemetryStore(directory: directory)
+        let revisionBeforeScores = store.evaluationRevision
+        store.append(logs)
+        await store.flush()
+        XCTAssertEqual(store.evaluationRevision, revisionBeforeScores + 1)
+        let focus = TraceFocus(traceID: traceID, spanID: spanID)
+        let waiting = try await store.evaluationTarget(for: logs[0])
+        XCTAssertEqual(waiting, .awaitingSpan(focus))
+        let standalone = try await store.evaluationTarget(for: logs[1])
+        XCTAssertEqual(standalone, .response(responseID))
+        store.append(try spans([spanID]))
+        await store.flush()
+        let reopened = TelemetryStore(directory: directory)
+        let scores = try await reopened.evaluationRecords()
+        XCTAssertEqual(scores.map { $0.evaluation?.name }, ["Conflict", "Unassociated", "Response", "Direct"])
+        XCTAssertEqual(scores.last?.evaluation?.value, 0)
+        XCTAssertNil(scores[1].evaluation?.value)
+        XCTAssertEqual(scores.last?.evaluation?.explanation, "Insufficient evidence. [redacted]")
+        for (record, expected) in zip(scores, [EvaluationTarget.conflict, .unavailable, .span(focus), .span(focus)]) {
+            let match = try await reopened.evaluationTarget(for: record)
+            XCTAssertEqual(match, expected)
+        }
+        let persisted = try Data(contentsOf: directory.appending(path: "telemetry.sqlite3-wal"))
+        XCTAssertFalse(String(decoding: persisted, as: UTF8.self).contains("SCORE_CANARY"))
+        XCTAssertFalse(String(decoding: persisted, as: UTF8.self).contains("RAW_SCORE_BODY_CANARY"))
+        let revisionBeforeSpan = reopened.evaluationRevision
+        let targetBeforeSpan = reopened.evaluationTargetRevision
+        reopened.append(try spans([otherSpan]))
+        await reopened.flush()
+        XCTAssertEqual(reopened.evaluationRevision, revisionBeforeSpan)
+        XCTAssertEqual(reopened.evaluationTargetRevision, targetBeforeSpan + 1)
+        let ambiguous = try await reopened.evaluationTarget(for: logs[1])
+        XCTAssertEqual(ambiguous, .ambiguous(responseID))
+        let direct = try await reopened.evaluationTarget(for: logs[0])
+        XCTAssertEqual(direct, .span(focus))
+
+        // Conflicting retransmissions for one span must never identify an exact response.
+        let alternateID = "completion-conflicting"
+        let alternateEvent = event("Alternate response", response: alternateID)
+        let scopedEvent = event("Scoped response", response: responseID, span: spanID)
+        let extra = try XCTUnwrap(OTLP.decode(
+            ["resourceLogs": [["scopeLogs": [["logRecords": [alternateEvent, scopedEvent]]]]]], path: "/v1/logs"))
+        let memory = TelemetryStore(persistence: false)
+        for candidate in [reopened, memory] {
+            candidate.append(try spans([spanID]))
+            candidate.append(try spans([spanID], response: alternateID))
+            await candidate.flush()
+            for score in extra {
+                let target = try await candidate.evaluationTarget(for: score)
+                XCTAssertEqual(target, .conflict)
+            }
+            let explicitSpan = try await candidate.evaluationTarget(for: logs[0])
+            XCTAssertEqual(explicitSpan, .span(focus))
+        }
+    }
+
+    @MainActor
+    func testAgentHandoffRestoresExplicitPeersAndRejectsContradictorySender() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        func push(_ item: JSONObject) {
+            workspace.consume(["method": "item/completed",
+                "params": ["threadId": "root", "turnId": "root-turn", "item": item]])
+        }
+        push(["id": "start", "type": "subAgentActivity", "kind": "started", "agentPath": "/root/calculator",
+              "agentThreadId": "child", "model": "fixture-model", "reasoningEffort": "low"])
+        push(["id": "bad", "type": "collabAgentToolCall", "senderThreadId": "other", "tool": "spawnAgent",
+              "receiverThreadIds": ["unverified"], "status": "completed"])
+        push(["id": "wait", "type": "collabAgentToolCall", "senderThreadId": "root", "tool": "wait",
+              "receiverThreadIds": ["child", "child"], "status": "completed",
+              "agentsStates": ["child": ["status": "completed", "message": "42. Authorization: Bearer AGENT_CANARY"]]])
+        XCTAssertEqual(workspace.lanes("root").map { $0.session.id }, ["root", "child"])
+        XCTAssertEqual(workspace.sessions["child"]?.alias, "calculator")
+        XCTAssertEqual(workspace.sessions["child"]?.status, "completed")
+        XCTAssertNil(workspace.sessions["unverified"])
+        await workspace.flushCache()
+
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: directory))
+        await reopened.restoreSavedData()
+        await reopened.loadAgentTopology("root")
+        let handoffs = reopened.activities(in: "root").compactMap(\.delegation)
+        XCTAssertEqual(handoffs.count, 2)
+        XCTAssertEqual(handoffs.first { $0.tool == .agentStarted }?.recipients.first?.model, "fixture-model")
+        let wait = handoffs.first { $0.tool == .wait }
+        XCTAssertEqual(wait?.recipients.map(\.thread), ["child"])
+        XCTAssertEqual(wait?.recipients.first?.message, "42. [redacted]")
+        XCTAssertEqual(reopened.lanes("root").map { $0.session.id }, ["root", "child"])
+    }
+
+    @MainActor
+    func testTraceContinuityDistinguishesLatePeerMissingEdgeAndExplicitLinkAfterReopen() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sameTrace = "5b8efff798038103d269b633813fc60c"
+        let differentTrace = "5b8efff798038103d269b633813fc60d"
+        let independentTrace = "5b8efff798038103d269b633813fc60e"
+        let client = "0000000000000001"
+        let peer = "0000000000000002"
+        let linkedPeer = "0000000000000003"
+        let mcp = UUID(), a2a = UUID(), linked = UUID()
+        func span(_ id: UUID, protocol name: String, side: String, trace: String, span: String,
+                  parent: String? = nil, links: [JSONObject] = []) throws -> TelemetryRecord {
+            let attributes: [JSONObject] = [("exchange_id", id.uuidString), ("protocol", name), ("side", side)].map {
+                ["key": "agenttracter.propagation." + $0.0, "value": ["stringValue": $0.1]]
+            }
+            var record: JSONObject = ["traceId": trace, "spanId": span, "attributes": attributes, "links": links]
+            if let parent { record["parentSpanId"] = parent }
+            let payload: JSONObject = ["resourceSpans": [["scopeSpans": [["spans": [record]]]]]]
+            return try XCTUnwrap(OTLP.decode(payload, path: "/v1/traces")?.first)
+        }
+        let caller = try span(mcp, protocol: "MCP", side: "client", trace: sameTrace, span: client)
+        let unknown = try span(UUID(), protocol: "MCP", side: "server", trace: sameTrace, span: peer, parent: client)
+        let store = TelemetryStore(directory: directory)
+        store.append([caller, unknown])
+        await store.flush()
+        let pending = try await store.traceContinuity(for: caller)
+        XCTAssertEqual(pending?.status, .waiting)
+        let server = try span(mcp, protocol: "MCP", side: "server", trace: sameTrace, span: "0000000000000004", parent: client)
+        let unlinkedCaller = try span(a2a, protocol: "A2A", side: "client", trace: differentTrace, span: client)
+        let unlinkedPeer = try span(a2a, protocol: "A2A", side: "server", trace: independentTrace, span: peer)
+        let linkedCaller = try span(linked, protocol: "A2A", side: "client", trace: sameTrace, span: linkedPeer)
+        let linkedServer = try span(linked, protocol: "A2A", side: "server", trace: independentTrace, span: linkedPeer,
+                                    links: [["traceId": sameTrace, "spanId": linkedPeer]])
+        store.append([server, unlinkedCaller, unlinkedPeer, linkedCaller, linkedServer, server])
+        await store.flush()
+        let reopened = TelemetryStore(directory: directory)
+        let cases: [(TelemetryRecord, TraceContinuity.Status, String)] = [
+            (caller, .parent, sameTrace), (unlinkedCaller, .missing, independentTrace), (linkedCaller, .linked, independentTrace)
+        ]
+        for (record, expected, trace) in cases {
+            let status = try await reopened.traceContinuity(for: record)
+            XCTAssertEqual(status?.status, expected)
+            XCTAssertEqual(status?.peer?.traceID, trace)
+        }
+        let extra = try span(a2a, protocol: "A2A", side: "server", trace: sameTrace, span: "0000000000000005")
+        reopened.append([extra])
+        await reopened.flush()
+        let ambiguous = try await reopened.traceContinuity(for: unlinkedCaller)
+        XCTAssertEqual(ambiguous?.status, .ambiguous)
+        XCTAssertNil(ambiguous?.peer)
+    }
+
+    func testTraceTimelineDistinguishesMissingAndCyclicParents() throws {
+        let id = "5b8efff798038103d269b633813fc60c"
+        let spans: [JSONObject] = [
+            ["traceId": id, "spanId": "0000000000000011", "parentSpanId": "0000000000000099", "name": "orphan"],
+            ["traceId": id, "spanId": "0000000000000012", "parentSpanId": "0000000000000013", "name": "cycle a"],
+            ["traceId": id, "spanId": "0000000000000013", "parentSpanId": "0000000000000012", "name": "cycle b"]
+        ]
+        let records = try XCTUnwrap(OTLP.decode(["resourceSpans": [["scopeSpans": [["spans": spans]]]]], path: "/v1/traces"))
+        let timeline = TraceTimeline(id: id, records: records)
+        XCTAssertEqual(timeline.rows.map(\.relationship), [.missingParent, .cycle, .child])
+        XCTAssertEqual(timeline.rows.map(\.depth), [0, 0, 1])
+        XCTAssertNil(timeline.begin)
+        XCTAssertNil(timeline.end)
+    }
+
+    func testLargeSavedHistoryPreservesEscapedOutputAndRejectsMalformedItems() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let thread = "root"
+        let line = #"Unicode 你好 🧪, "activities": [{"text":"\\\""}], trailing slash \"# + "\n"
+        let output = String(repeating: line, count: 1_400)
+        let items = try (0..<64).map { index in
+            let activity = try XCTUnwrap(Activity(
+                item: ["id": "item-\(index)", "type": "commandExecution", "aggregatedOutput": output + "\(index)"],
+                thread: thread, turn: "turn", started: .distantPast, finished: .distantPast))
+            return try SessionCache.History.Item(activity)
+        }
+        let history = SessionCache.History(activities: items, turns: [], requests: [], diffs: ["turn": "diff"],
+                                           usage: nil, reviewTurns: ["review"], version: .distantPast,
+                                           complete: true, includesPrompts: true)
+        try await cache.save(index: .init(sessions: [], selected: thread, lastRefreshed: nil),
+                             histories: [thread: history], removing: [])
+
+        let file = directory.appending(path: "\(Data(thread.utf8).base64EncodedString()).json")
+        let saved = try Data(contentsOf: file)
+        XCTAssertGreaterThan(saved.count, 4 * 1_024 * 1_024)
+        let results = try await cache.histories([thread])
+        let restored = try XCTUnwrap(results[thread])
+        XCTAssertEqual(restored.activities.map(\.id), items.map(\.id))
+        XCTAssertEqual(restored.activities.map(\.commandOutput), items.map(\.commandOutput))
+        XCTAssertEqual(restored.diffs, history.diffs)
+        XCTAssertEqual(restored.reviewTurns, history.reviewTurns)
+        XCTAssertEqual(restored.includesPrompts, true)
+
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        var malformed = try XCTUnwrap(json["activities"] as? [[String: Any]])
+        malformed[malformed.count / 2].removeValue(forKey: "title")
+        json["activities"] = malformed
+        try JSONSerialization.data(withJSONObject: json).write(to: file, options: .atomic)
+        do {
+            _ = try await cache.histories([thread])
+            XCTFail("A malformed item must fail the complete restore.")
+        } catch DecodingError.keyNotFound(let key, _) {
+            XCTAssertEqual(key.stringValue, "title")
+        }
+    }
+
+    func testLivePlotRefreshFollowsVisibleTimeScale() {
+        XCTAssertEqual(WorkflowZoom.plotRefreshInterval(duration: 600, width: 700), 1)
+        XCTAssertEqual(WorkflowZoom.plotRefreshInterval(duration: 3_600, width: 720), 2)
+        XCTAssertEqual(WorkflowZoom.plotRefreshInterval(duration: 172_800, width: 720), 60)
+    }
+
+    func testTimelineClickTargetsIncludeNearbyMarksAndKeepOverlapsSelectable() {
+        let first = CGRect(x: 10, y: 20, width: 3, height: 20)
+        let next = CGRect(x: 20, y: 20, width: 3, height: 20)
+        let otherTrack = CGRect(x: 10, y: 44, width: 3, height: 20)
+        let marks = [first, next, otherTrack]
+        XCTAssertEqual(WorkflowHitTest.matches(marks, rect: \.self, at: CGPoint(x: 15, y: 28)), [first])
+        XCTAssertEqual(WorkflowHitTest.matches(marks, rect: \.self, at: CGPoint(x: 16.5, y: 28)), [first, next])
+        XCTAssertEqual(WorkflowHitTest.matches(marks + [first], rect: \.self, at: CGPoint(x: 11, y: 28)), [first, first])
+        XCTAssertTrue(WorkflowHitTest.matches(marks, rect: \.self, at: CGPoint(x: 40, y: 28)).isEmpty)
+        XCTAssertEqual(WorkflowHitTest.matches(marks, rect: \.self, at: CGPoint(x: 11, y: 43)), [otherTrack])
+    }
+
+    func testWorkflowColorsKeepGuardianActivityDistinctFromMessages() throws {
+        let thread = Session(id: "root", title: "Checkout", cwd: "")
+        let review = Session(id: "review", title: "Guardian review", cwd: "", parent: thread.id)
+        let message = try XCTUnwrap(Activity(item: ["id": "message", "type": "agentMessage"],
+                                             thread: thread.id, turn: "turn", started: nil, finished: nil))
+        XCTAssertEqual(WorkflowCategory(item: message, session: thread), .messages)
+        XCTAssertEqual(WorkflowCategory(item: message, session: review), .guardian)
+        let override = WorkflowPalette.updating(Data(), category: .guardian, to: WorkflowPalette.color(0xFFCC44))
+        XCTAssertEqual(WorkflowPalette.overrides(from: override), ["guardian": 0xFFCC44])
+        XCTAssertEqual(WorkflowPalette.colors(from: override)[.messages], WorkflowCategory.messages.defaultColor)
+    }
+
+    func testPinchKeepsTimeUnderFingerAndReturnsToFullRange() {
+        let domain = DateInterval(start: Date(timeIntervalSince1970: 1_000), duration: 120)
+        let zoomed = WorkflowZoom.magnify(domain, within: domain, by: 4, anchor: 0.75)
+        XCTAssertEqual(zoomed.duration, 30)
+        XCTAssertEqual(zoomed.start.addingTimeInterval(zoomed.duration * 0.75),
+                       domain.start.addingTimeInterval(domain.duration * 0.75))
+        XCTAssertEqual(WorkflowZoom.magnify(zoomed, within: domain, by: 0.25, anchor: 0.75), domain)
+    }
+
+    func testHorizontalPanKeepsZoomAndStopsAtTimelineEdges() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let domain = DateInterval(start: start, duration: 120)
+        let zoomed = DateInterval(start: start.addingTimeInterval(30), duration: 40)
+        let later = WorkflowZoom.pan(zoomed, within: domain, delta: -100, width: 400)
+        XCTAssertEqual(later, DateInterval(start: start.addingTimeInterval(40), duration: 40))
+        XCTAssertEqual(WorkflowZoom.pan(later, within: domain, delta: 100, width: 400), zoomed)
+        XCTAssertEqual(WorkflowZoom.pan(zoomed, within: domain, delta: 1_000, width: 400).start, domain.start)
+        XCTAssertEqual(WorkflowZoom.pan(zoomed, within: domain, delta: -1_000, width: 400).end, domain.end)
+        XCTAssertEqual(WorkflowZoom.pan(domain, within: domain, delta: -100, width: 400), domain)
+    }
+
+    func testInspectorProjectionKeepsPromptAndCommandContent() throws {
+        let time = Date(timeIntervalSince1970: 100)
+        let prompt = try XCTUnwrap(Activity(item: [
+            "id": "prompt", "type": "userMessage",
+            "content": [["type": "text", "text": "First line\nSecond line"], ["type": "image"]]
+        ], thread: "root", turn: "turn", started: time, finished: nil))
+        XCTAssertEqual(prompt.detail, "First line\nSecond line\n\nAttachment")
+        XCTAssertFalse(prompt.isRunning)
+        let command = try XCTUnwrap(Activity(item: [
+            "id": "command", "type": "commandExecution",
+            "command": "printf first\n\nprintf second", "aggregatedOutput": "firstsecond"
+        ], thread: "root", turn: "turn", started: time, finished: time))
+        XCTAssertEqual(command.command, "printf first\n\nprintf second")
+        XCTAssertEqual(command.commandOutput, "firstsecond")
+    }
+
+    @MainActor
+    func testTelemetryMigratesOnceAndUpdatesDurableCumulativeTotals() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let at = Date(timeIntervalSince1970: 100)
+        let first = TelemetryRecord(kind: .metric, name: "codex.turn.ttft.duration_ms", at: at,
+                                    attributes: [:], count: 1, sum: 100, seriesStart: "test", cumulative: true)
+        var legacy = try JSONEncoder().encode(first)
+        legacy.append(10)
+        try legacy.write(to: directory.appending(path: "telemetry.jsonl"))
+        let store = TelemetryStore(directory: directory)
+        await store.restore()
+        XCTAssertEqual(store.mean("turn.ttft.duration_ms"), 100)
+        let second = TelemetryRecord(kind: .metric, name: first.name, at: at.addingTimeInterval(1),
+                                     attributes: [:], count: 2, sum: 300, seriesStart: "test", cumulative: true)
+        store.append([second, first])
+        await store.flush()
+        let reopened = TelemetryStore(directory: directory)
+        await reopened.restore()
+        XCTAssertEqual(reopened.mean("turn.ttft.duration_ms"), 150)
+        XCTAssertNil(reopened.total("api_request"))
+        let page = try await reopened.page(kind: .metric, query: "ttft", before: nil)
+        XCTAssertEqual(page.records.map(\.id), [second.id, first.id])
+    }
+
+    @MainActor
+    func testParallelChildrenAndRequestResolutionUseExactThread() throws {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": "parent", "name": "Parent"]]])
+        let completed = Date(timeIntervalSince1970: 100)
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": "parent", "turnId": "turn", "completedAtMs": 100_000,
+            "item": ["type": "collabAgentToolCall", "id": "spawn", "tool": "spawnAgent",
+                     "receiverThreadIds": ["a", "b"], "agentsStates": ["a": ["status": "running"], "b": ["status": "running"]]]
+        ]], received: completed)
+        for thread in ["a", "b"] {
+            workspace.consume(["id": "pending", "method": "item/tool/requestUserInput", "params": [
+                "threadId": thread, "turnId": thread + "-turn", "itemId": "choice",
+                "questions": [["id": "option", "question": "Pick one", "options": [["label": "Cedar"]]]]
+            ]], received: completed)
+        }
+        XCTAssertEqual(workspace.lanes("parent").map(\.session.id), ["parent", "a", "b"])
+        XCTAssertEqual(workspace.pending.count, 2)
+        let first = try XCTUnwrap(workspace.pending.first { $0.thread == "a" })
+        workspace.select(first)
+        XCTAssertEqual(workspace.selectedSession, "parent")
+        XCTAssertEqual(workspace.request?.thread, "a")
+        XCTAssertEqual(first.response(answers: ["option": "Cedar"])["answers"] as? [String: [String: [String]]],
+                       ["option": ["answers": ["Cedar"]]])
+
+        workspace.consume(["method": "serverRequest/resolved", "params": ["threadId": "b", "requestId": "pending"]],
+                          received: completed.addingTimeInterval(7))
+        XCTAssertEqual(workspace.pending.map(\.thread), ["a"])
+        XCTAssertEqual(workspace.requests.values.first { $0.thread == "b" }?.finished, completed.addingTimeInterval(7))
+    }
+
+    @MainActor
+    func testTimelineActivityRevisionsAreScopedToTheOwningThread() {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        for id in ["root", "unrelated"] {
+            workspace.consume(["method": "thread/started", "params": ["thread": ["id": id]]])
+        }
+        let structure = workspace.workflowStructureRevision
+        let selected = workspace.workflowActivityRevision(for: "root")
+        let unrelated = workspace.workflowActivityRevision(for: "unrelated")
+
+        func complete(_ thread: String) {
+            workspace.consume(["method": "item/completed", "params": [
+                "threadId": thread, "turnId": "turn", "item": ["id": "command", "type": "commandExecution"]
+            ]])
+        }
+
+        complete("unrelated")
+        XCTAssertEqual(workspace.workflowStructureRevision, structure)
+        XCTAssertEqual(workspace.workflowActivityRevision(for: "root"), selected)
+        XCTAssertNotEqual(workspace.workflowActivityRevision(for: "unrelated"), unrelated)
+
+        complete("root")
+        XCTAssertEqual(workspace.workflowStructureRevision, structure)
+        XCTAssertNotEqual(workspace.workflowActivityRevision(for: "root"), selected)
+    }
+
+    @MainActor
+    func testActivityIndexReplacesAnItemWithoutDuplicatingChanges() throws {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let start = Date(timeIntervalSince1970: 100)
+        let end = start.addingTimeInterval(5)
+        for thread in ["root", "unrelated"] {
+            let item: JSONObject = ["id": "edit", "type": "fileChange", "changes": [["path": "note.txt"]]]
+            let params: JSONObject = ["threadId": thread, "turnId": "turn", "item": item]
+            workspace.consume(["method": "item/started", "params": params], received: start)
+            workspace.consume(["method": "item/completed", "params": params], received: end)
+            workspace.consume(["method": "item/started", "params": params], received: start)
+        }
+
+        let root = workspace.activity(for: "root")
+        let item = try XCTUnwrap(root.first)
+        XCTAssertEqual(root.count, 1)
+        XCTAssertEqual(item.started, start)
+        XCTAssertEqual(item.finished, end)
+        XCTAssertEqual(workspace.changeCount(for: "root"), 1)
+        XCTAssertEqual(workspace.changeItems(for: "unrelated").count, 1)
+        workspace.select(item)
+        XCTAssertEqual(workspace.activity?.id, item.id)
+    }
+
+    @MainActor
+    func testTelemetryDistinguishesMissingMeasurementsAndReplacesCumulativeSamples() throws {
+        let store = TelemetryStore(persistence: false)
+        XCTAssertNil(store.mean("turn.ttft.duration_ms"))
+        XCTAssertNil(store.total("api_request"))
+        let metric: JSONObject = [
+            "resourceMetrics": [["scopeMetrics": [["metrics": [[
+                "name": "codex.turn.ttft.duration_ms", "unit": "ms",
+                "histogram": ["aggregationTemporality": 2, "dataPoints": [
+                    ["count": "1", "sum": 200, "startTimeUnixNano": "1000000000", "timeUnixNano": "2000000000"],
+                    ["count": "2", "sum": 500, "startTimeUnixNano": "1000000000", "timeUnixNano": "3000000000"]
+                ]]
+            ]]]]]]
+        ]
+        let decoded = try XCTUnwrap(OTLP.decode(metric, path: "/v1/metrics"))
+        store.append(decoded)
+        XCTAssertEqual(store.samples("turn.ttft.duration_ms").count, 1)
+        XCTAssertEqual(store.mean("turn.ttft.duration_ms"), 250)
+        XCTAssertNil(store.total("api_request"))
+    }
+
+    func testLogLinkRetainsSessionIDAndDiscardsRawBody() throws {
+        let payload: JSONObject = ["resourceLogs": [["scopeLogs": [["logRecords": [[
+            "body": ["stringValue": "codex.tool_result sensitive output"],
+            "attributes": [
+                ["key": "conversation.id", "value": ["stringValue": "conversation-123"]],
+                ["key": "output", "value": ["stringValue": "secret"]]
+            ]
+        ]]]]]]]
+        let records = try XCTUnwrap(OTLP.decode(payload, path: "/v1/logs"))
+        let entry = try XCTUnwrap(records.first)
+        XCTAssertEqual(entry.session, "conversation-123")
+        XCTAssertEqual(entry.name, "codex.tool_result")
+        XCTAssertNil(entry.attributes["output"])
+    }
+}

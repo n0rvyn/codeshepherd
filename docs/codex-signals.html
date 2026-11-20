@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex signals | AgentTracter reference</title>
+<style>
+:root { color-scheme: light dark; --paper:#f2f5f0; --panel:#fff; --ink:#172923; --muted:#465d54; --line:#d6e1d9; --accent:#11644e; --wash:#e6f1e9; }
+@media (prefers-color-scheme: dark) { :root { --paper:#111b17; --panel:#18241e; --ink:#eaf5ed; --muted:#b7c9bd; --line:#37483e; --accent:#96dfbd; --wash:#20382c; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.6 system-ui,sans-serif; }
+main { max-width:1170px; margin:auto; padding:clamp(20px,5vw,64px); }
+header { border-bottom:1px solid var(--line); padding-bottom:26px; }
+h1,h2,h3 { line-height:1.18; margin:0 0 .5em; letter-spacing:-.025em; }
+h1 { font-size:clamp(36px,6vw,67px); }
+h2 { font-size:clamp(26px,4vw,36px); }
+h3 { font-size:19px; margin-top:22px; }
+.lead { font-size:1.15rem; max-width:67ch; }
+p { margin:.65em 0; }
+small,.muted,caption { color:var(--muted); }
+a { color:var(--accent); text-underline-offset:.2em; }
+nav { display:flex; flex-wrap:wrap; gap:.45em 1.25em; margin-top:20px; }
+section { margin-top:42px; scroll-margin-top:20px; }
+.cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); gap:12px; margin:18px 0; }
+.card,details,.scroll { border:1px solid var(--line); border-radius:12px; background:var(--panel); }
+.card,details { padding:14px 17px; }
+.card strong { display:block; }
+.scroll { overflow:auto; margin:14px 0; }
+table { width:100%; border-collapse:collapse; text-align:left; }
+th,td { padding:11px 14px; vertical-align:top; border-bottom:1px solid var(--line); }
+thead th { background:var(--wash); }
+tbody th { width:22%; }
+tbody tr:last-child > * { border-bottom:0; }
+td:nth-child(2) { width:43%; }
+code { font: .91em ui-monospace,monospace; overflow-wrap:anywhere; }
+details { margin:12px 0; }
+summary { color:var(--accent); cursor:pointer; font-weight:650; }
+.schema { columns:3 16rem; padding-left:1.4em; }
+.schema li { break-inside:avoid; margin-bottom:.25em; }
+li { margin:.35em 0; }
+.foot { border-top:1px solid var(--line); margin-top:35px; padding-top:12px; }
+@media(max-width:620px) {
+  table.responsive, table.responsive tbody, table.responsive tr, table.responsive td, table.responsive tbody th { display:block; width:auto; }
+  table.responsive thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  table.responsive tr { padding:10px 14px; border-bottom:1px solid var(--line); }
+  table.responsive tr:last-child { border:0; }
+  table.responsive th,table.responsive td { border:0; padding:3px 0; }
+  table.responsive td:last-child::before { content:"Use · "; color:var(--accent); font-weight:650; }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Codex signals</h1>
+<p class="lead"><strong>App Server</strong> gives AgentTracter live session state, history, and controls. <strong>OpenTelemetry</strong> supplies the metrics, events, and spans used to measure performance and investigate failures across runs.</p>
+<p><small>Installed Codex CLI 0.169.1 · AgentTracter source and local archive checked November 19, 2026</small></p>
+<nav aria-label="Sections"><a href="#app-server">App Server</a><a href="#telemetry">OpenTelemetry</a><a href="#applications">What we can build</a><a href="#coverage">AgentTracter today</a><a href="#schema">Full App Server list</a></nav>
+</header>
+
+<section id="app-server">
+<h2>Codex App Server</h2>
+<p>A bidirectional JSON-RPC interface. The client calls methods, listens for updates and answers server requests. A thread holds the conversation, a turn is one run started by user input, and items are the messages, tools and other work inside that run.</p>
+<div class="scroll"><table class="responsive">
+<thead><tr><th scope="col">Capability</th><th scope="col">Signals and controls</th><th scope="col">What we can do</th></tr></thead>
+<tbody>
+<tr><th scope="row">Sessions and history</th><td>List, search, read, resume, fork, archive and load history by turn or item. Receive thread status updates.</td><td>Build a session browser, reconstruct timelines and follow active work across projects.</td></tr>
+<tr><th scope="row">Turn controls</th><td><code>turn/start</code>, <code>turn/steer</code>, <code>turn/interrupt</code> and turn lifecycle events. Goal and queue APIs also appear in the schema.</td><td>Start work, redirect a running turn, stop it, and measure completion or interruption.</td></tr>
+<tr><th scope="row">Live activity</th><td>Item start and completion, streamed assistant text and command output, plan and diff updates, shell and MCP tool items, subagent activity and reviews.</td><td>Show which agent is doing what, inspect changed files and measure time spent on individual activities when timing is available.</td></tr>
+<tr><th scope="row">Human requests</th><td>Command, file-change and permission approvals, structured user input and MCP elicitation. <code>serverRequest/resolved</code> confirms a request cleared.</td><td>Power <strong>Needs you</strong> and time the interval from request to resolution. Record the decision separately when the client sees it.</td></tr>
+<tr><th scope="row">Thread tokens and context</th><td><code>thread/tokenUsage/updated</code> carries cumulative and latest usage breakdowns, including input, cached input, cache-write input, output and reasoning output. The context-window size can be null.</td><td>Show a thread’s token use and monitor context pressure using the latest applicable context usage and model window.</td></tr>
+<tr><th scope="row">Account usage and limits</th><td><code>account/usage/read</code> offers account token summaries and daily buckets when the service returns them. <code>account/rateLimits/read</code> and <code>account/rateLimits/updated</code> expose ChatGPT limit snapshots.</td><td>Show account-wide activity, remaining quota where available and reset times. Account usage requires supported Codex-service authentication.</td></tr>
+<tr><th scope="row">Models and integrations</th><td>Model and provider discovery, skills, hook definitions and lifecycle, MCP status and OAuth, apps and plugins.</td><td>Build setup views, show integration health and surface model or connector availability.</td></tr>
+<tr><th scope="row">Host and additional APIs</th><td>Config, projects, files and watches, command and process controls, diagnostics, account management, remote environments, realtime and remote control.</td><td>Support administration and richer clients where the server version, configuration and permissions expose those features.</td></tr>
+</tbody></table></div>
+<p class="muted">Sources <a href="https://learn.chatgpt.com/docs/app-server">OpenAI App Server reference</a> and the locally generated 0.169.1 schema.</p>
+</section>
+
+<section id="telemetry">
+<h2>OpenTelemetry</h2>
+<div class="cards">
+<div class="card"><strong>Metrics</strong> Numeric counters and distributions. Compare volume, latency, token use and known outcomes.</div>
+<div class="card"><strong>Logs and events</strong> Discrete records, such as request retries, tool decisions and results. Investigate what happened at a particular time.</div>
+<div class="card"><strong>Traces</strong> Spans describe timed operations. Trace and parent IDs support a waterfall when the collector retains them.</div>
+</div>
+<p>Codex controls which signals it emits. Its logging, metrics and trace exporters are configured separately. Codex supports OTLP over HTTP and gRPC. AgentTracter’s managed process uses authenticated HTTP JSON export to loopback. An existing daemon uses its own exporter settings.</p>
+<div class="scroll"><table class="responsive">
+<thead><tr><th scope="col">Metric family</th><th scope="col">Representative Codex metric names</th><th scope="col">What we can do</th></tr></thead>
+<tbody>
+<tr><th scope="row">Turn latency</th><td><code>codex.turn.e2e_duration_ms</code>, <code>codex.turn.ttft.duration_ms</code>, <code>codex.turn.ttfm.duration_ms</code></td><td>Compare time to first token, first model output item and finished turn by time window or model.</td></tr>
+<tr><th scope="row">Tokens and cache</th><td><code>codex.turn.token_usage</code> by <code>token_type</code></td><td>Track total tokens, input, cached input, output and reasoning output. Compute cached input ÷ input over the same cohort.</td></tr>
+<tr><th scope="row">API reliability</th><td><code>codex.api_request</code>, <code>codex.api_request.duration_ms</code></td><td>Plot request volume, latency and failure rate by HTTP status or model where those dimensions are present.</td></tr>
+<tr><th scope="row">Streaming and transport</th><td><code>codex.sse_event*</code>, <code>codex.websocket.request*</code>, <code>codex.websocket.event*</code>, <code>codex.transport.fallback_to_http</code></td><td>Find stream error spikes and track fallback from WebSocket to HTTP.</td></tr>
+<tr><th scope="row">Model timing</th><td><code>codex.responses_api_inference_time.duration_ms</code>, <code>codex.responses_api_overhead.duration_ms</code>, <code>codex.responses_api_engine_*</code></td><td>Inspect inference, overhead and token timing on eligible responses that provide these measurements.</td></tr>
+<tr><th scope="row">Tool use</th><td><code>codex.tool.call</code>, <code>codex.tool.call.duration_ms</code>, <code>codex.turn.tool.call</code></td><td>Rank slow or failing tools and compare tool calls per turn.</td></tr>
+<tr><th scope="row">Approvals</th><td><code>codex.approval.requested</code>, labeled by tool and approval result</td><td>Count approval outcomes. Pair request and resolution timestamps from App Server to measure how long the prompt stayed open.</td></tr>
+<tr><th scope="row">MCP</th><td><code>codex.mcp.call*</code>, <code>codex.mcp.tools.list.duration_ms</code>, <code>codex.mcp.tools.fetch_uncached.duration_ms</code>, <code>codex.mcp.tools.cache_write.duration_ms</code></td><td>Measure tool-call health and discovery delays. Break down by tool or connector when the exporter includes those fields and storage retains them.</td></tr>
+<tr><th scope="row">Hooks</th><td><code>codex.hooks.run</code>, <code>codex.hooks.run.duration_ms</code></td><td>Identify slow or failing hooks by name and source.</td></tr>
+<tr><th scope="row">Sessions and features</th><td><code>codex.thread.started</code>, <code>codex.thread.fork</code>, <code>codex.conversation.turn.count</code>, <code>codex.task.compact</code>, <code>codex.task.review</code>, <code>codex.multi_agent.spawn</code>, <code>codex.skill.injected</code></td><td>See activity trends, compaction frequency, review volume, subagent spawns and skill injection outcomes.</td></tr>
+<tr><th scope="row">Startup and local state</th><td><code>codex.startup_prewarm.duration_ms</code>, <code>codex.remote_models.fetch_update.duration_ms</code>, <code>codex.plugins.startup_sync*</code>, <code>codex.db.backfill*</code>, <code>codex.db.error</code></td><td>Compare startup performance and identify slow model refreshes, plugin sync issues and database errors.</td></tr>
+<tr><th scope="row">Memory and platform</th><td><code>codex.turn.memory</code>, <code>codex.memory.phase1*</code>, <code>codex.memory.phase2*</code>, <code>codex.windows_sandbox.*</code></td><td>Measure memory job outcomes, latency and token use. Inspect Windows sandbox setup on Windows clients.</td></tr>
+</tbody></table></div>
+<p class="muted">An asterisk marks a family. Exported names and attributes depend on the Codex version and the code path exercised. See the <a href="https://learn.chatgpt.com/docs/config-file/config-advanced#metrics-catalog">OpenAI metric catalog</a>, <a href="https://learn.chatgpt.com/docs/config-file/config-advanced#observability-and-telemetry">Codex exporter and event reference</a>, and <a href="https://opentelemetry.io/docs/concepts/signals/">OpenTelemetry signal reference</a>.</p>
+</section>
+
+<section id="applications">
+<h2>What we can build with the data</h2>
+<ol>
+<li><strong>Speed comparison.</strong> Compare time to first token and full-turn duration by model and Codex version. Show sample counts and calculate weighted means from sums and counts. For estimated p50 and p95, retain and combine compatible histogram buckets. <a href="https://opentelemetry.io/docs/specs/otel/metrics/data-model/">OpenTelemetry metrics data model</a></li>
+<li><strong>Reliability dashboard.</strong> Show failed calls ÷ calls with known outcomes for the same time window and category. Use logs to inspect retries and errors. Differences between counting complete turns and counting each request attempt matter when diagnosing failures.</li>
+<li><strong>Usage and context.</strong> Show per-thread consumption from App Server, aggregate workload from OTLP, and account quota from the account API. Show token categories individually because cached input and reasoning output are breakdowns of broader categories. Dollar estimates require provider pricing and billing-specific rules. <a href="https://learn.chatgpt.com/docs/app-server#account">App Server account API</a></li>
+<li><strong>Where a turn spent its time.</strong> Combine thread, turn and item events with spans when records carry explicit matching identifiers. App Server can measure approval wait directly from events. Overlapping agent or tool durations can exceed the wall-clock duration when summed.</li>
+<li><strong>Regression alerts.</strong> Track latency, failure rates or fallback counts by version over time. For cumulative counters, compute changes within each series and handle resets. Treat periods with no samples as missing. <a href="https://opentelemetry.io/docs/specs/otel/metrics/data-model/">OpenTelemetry metrics data model</a></li>
+</ol>
+</section>
+
+<section id="coverage">
+<h2>What AgentTracter has today</h2>
+<ul>
+<li><strong>Sessions, Workflow and Needs you.</strong> Session history, turn controls, subagent and tool activity, changes, and live human requests. Project verification recorded a daemon reconnect, approval and option replies, and continuation of the original turns.</li>
+<li><strong>Insights.</strong> Average turn and first-token times, failure counts for API, tools, MCP and hooks, plus four token categories. Searchable <strong>Telemetry</strong> records include metric values and sample counts, event names, span durations and selected attributes. <strong>Open session</strong> appears when a record supplies a recognized thread or conversation ID.</li>
+<li><strong>Stored detail.</strong> Insights currently retains histogram sums and counts, which support means. Percentiles need buckets. A span waterfall needs trace and parent IDs. Connector breakdowns need retained connector dimensions. Project verification recorded metrics, logs and spans from a real turn.</li>
+</ul>
+<details><summary>Observed local metric names (18)</summary><p>The saved archive contained 115 metric records, 3 event records and 258 spans. The metric names below describe this archive snapshot. Turn timing and token series were absent from this snapshot.</p>
+<ul class="schema">
+<li><code>codex.app_server.codex_home.size_bytes</code></li>
+<li><code>codex.auth.selection</code></li>
+<li><code>codex.auth.selection.duration</code></li>
+<li><code>codex.auth_storage.duration</code></li>
+<li><code>codex.auth_storage.operation</code></li>
+<li><code>codex.plugins.loaded_cache.event</code></li>
+<li><code>codex.process.start</code></li>
+<li><code>codex.remote_models.fetch_update.duration_ms</code></li>
+<li><code>codex.rollout_compression.read</code></li>
+<li><code>codex.rollout_compression.read.io_duration_ms</code></li>
+<li><code>codex.sqlite.fallback.count</code></li>
+<li><code>codex.sqlite.init.count</code></li>
+<li><code>codex.sqlite.init.duration_ms</code></li>
+<li><code>codex.sqlite.logs.write.bytes</code></li>
+<li><code>codex.sqlite.logs.write.count</code></li>
+<li><code>codex.sqlite.logs.write.duration_ms</code></li>
+<li><code>codex.sqlite.logs.write.entries</code></li>
+<li><code>codex.sqlite.logs.write.max_entry_bytes</code></li>
+</ul></details>
+<p class="muted">Project evidence <a href="../README.md">verification notes</a>, <a href="signals.md">signal coverage</a>, <a href="../AgentTracter/Telemetry.swift">telemetry decoder</a>, and <a href="../AgentTracter/InsightsView.swift">Insights source</a>.</p>
+</section>
+
+<section id="schema">
+<h2>Full installed App Server list</h2>
+<p>Generated from CLI 0.169.1. The default schema contains 109 client request methods, 1 client notification, 86 server notifications and 10 server request methods. With <code>--experimental</code>, the request counts rise to 184 client methods and 11 server methods. The marker identifies methods added by the flag. Individual fields can require experimental opt-in even when the method appears in both schemas.</p>
+<details><summary>Client requests (184)</summary>
+<ul class="schema">
+<li><code>account/bedrock/checkGovCloudRequirements</code> <small>(experimental)</small></li>
+<li><code>account/bedrock/discover</code> <small>(experimental)</small></li>
+<li><code>account/bedrock/setup</code> <small>(experimental)</small></li>
+<li><code>account/gatewayOAuth/cancel</code></li>
+<li><code>account/gatewayOAuth/login</code></li>
+<li><code>account/gatewayOAuth/read</code></li>
+<li><code>account/gcp/setup</code> <small>(experimental)</small></li>
+<li><code>account/login/cancel</code></li>
+<li><code>account/login/start</code></li>
+<li><code>account/logout</code></li>
+<li><code>account/rateLimitResetCredit/consume</code></li>
+<li><code>account/rateLimits/read</code></li>
+<li><code>account/read</code></li>
+<li><code>account/securitySetup/read</code></li>
+<li><code>account/sendAddCreditsNudgeEmail</code></li>
+<li><code>account/usage/read</code></li>
+<li><code>account/workspaceMessages/read</code></li>
+<li><code>accountSession/list</code> <small>(experimental)</small></li>
+<li><code>accountSession/switch</code> <small>(experimental)</small></li>
+<li><code>app/installed</code></li>
+<li><code>app/list</code></li>
+<li><code>app/read</code></li>
+<li><code>collaborationMode/list</code> <small>(experimental)</small></li>
+<li><code>command/exec</code></li>
+<li><code>command/exec/resize</code></li>
+<li><code>command/exec/terminate</code></li>
+<li><code>command/exec/write</code></li>
+<li><code>config/batchWrite</code></li>
+<li><code>config/mcpServer/reload</code></li>
+<li><code>config/read</code></li>
+<li><code>config/value/write</code></li>
+<li><code>configRequirements/read</code></li>
+<li><code>environment/add</code> <small>(experimental)</small></li>
+<li><code>environment/info</code> <small>(experimental)</small></li>
+<li><code>environment/status</code> <small>(experimental)</small></li>
+<li><code>experimentalFeature/enablement/set</code></li>
+<li><code>experimentalFeature/list</code></li>
+<li><code>externalAgentConfig/detect</code></li>
+<li><code>externalAgentConfig/import</code></li>
+<li><code>externalAgentConfig/import/readHistories</code></li>
+<li><code>externalAgentConfig/import/recordHistory</code></li>
+<li><code>feedback/save</code></li>
+<li><code>feedback/upload</code></li>
+<li><code>fs/copy</code></li>
+<li><code>fs/createDirectory</code></li>
+<li><code>fs/getMetadata</code></li>
+<li><code>fs/readDirectory</code></li>
+<li><code>fs/readFile</code></li>
+<li><code>fs/remove</code></li>
+<li><code>fs/unwatch</code></li>
+<li><code>fs/watch</code></li>
+<li><code>fs/writeFile</code></li>
+<li><code>fuzzyFileSearch</code></li>
+<li><code>fuzzyFileSearch/sessionStart</code> <small>(experimental)</small></li>
+<li><code>fuzzyFileSearch/sessionStop</code> <small>(experimental)</small></li>
+<li><code>fuzzyFileSearch/sessionUpdate</code> <small>(experimental)</small></li>
+<li><code>hooks/list</code></li>
+<li><code>initialize</code></li>
+<li><code>marketplace/add</code></li>
+<li><code>marketplace/remove</code></li>
+<li><code>marketplace/upgrade</code></li>
+<li><code>mcpServer/event/stream/start</code> <small>(experimental)</small></li>
+<li><code>mcpServer/event/stream/stop</code> <small>(experimental)</small></li>
+<li><code>mcpServer/oauth/login</code></li>
+<li><code>mcpServer/resource/read</code></li>
+<li><code>mcpServer/tool/call</code></li>
+<li><code>mcpServerStatus/list</code></li>
+<li><code>memory/reset</code> <small>(experimental)</small></li>
+<li><code>memory/status</code> <small>(experimental)</small></li>
+<li><code>mock/experimentalMethod</code> <small>(experimental)</small></li>
+<li><code>model/list</code></li>
+<li><code>modelProvider/capabilities/read</code></li>
+<li><code>modelProvider/config/write</code></li>
+<li><code>modelProvider/list</code></li>
+<li><code>permissionProfile/list</code></li>
+<li><code>plugin/install</code></li>
+<li><code>plugin/installed</code></li>
+<li><code>plugin/list</code></li>
+<li><code>plugin/read</code></li>
+<li><code>plugin/reconcile</code></li>
+<li><code>plugin/search</code> <small>(experimental)</small></li>
+<li><code>plugin/share/checkout</code></li>
+<li><code>plugin/share/delete</code></li>
+<li><code>plugin/share/list</code></li>
+<li><code>plugin/share/save</code></li>
+<li><code>plugin/share/updateTargets</code></li>
+<li><code>plugin/skill/read</code></li>
+<li><code>plugin/uninstall</code></li>
+<li><code>process/kill</code> <small>(experimental)</small></li>
+<li><code>process/resizePty</code> <small>(experimental)</small></li>
+<li><code>process/spawn</code> <small>(experimental)</small></li>
+<li><code>process/writeStdin</code> <small>(experimental)</small></li>
+<li><code>project/create</code> <small>(experimental)</small></li>
+<li><code>project/delete</code> <small>(experimental)</small></li>
+<li><code>project/import</code> <small>(experimental)</small></li>
+<li><code>project/list</code> <small>(experimental)</small></li>
+<li><code>project/move</code> <small>(experimental)</small></li>
+<li><code>project/read</code> <small>(experimental)</small></li>
+<li><code>project/update</code> <small>(experimental)</small></li>
+<li><code>remoteControl/client/list</code> <small>(experimental)</small></li>
+<li><code>remoteControl/client/revoke</code> <small>(experimental)</small></li>
+<li><code>remoteControl/disable</code> <small>(experimental)</small></li>
+<li><code>remoteControl/enable</code> <small>(experimental)</small></li>
+<li><code>remoteControl/pairing/start</code> <small>(experimental)</small></li>
+<li><code>remoteControl/pairing/status</code> <small>(experimental)</small></li>
+<li><code>remoteControl/status/read</code> <small>(experimental)</small></li>
+<li><code>review/start</code></li>
+<li><code>rollout/compress</code> <small>(experimental)</small></li>
+<li><code>server/diagnostics</code> <small>(experimental)</small></li>
+<li><code>skills/config/write</code></li>
+<li><code>skills/extraRoots/set</code></li>
+<li><code>skills/list</code></li>
+<li><code>thread/approveGuardianDeniedAction</code></li>
+<li><code>thread/archive</code></li>
+<li><code>thread/attachment/add</code></li>
+<li><code>thread/attachment/list</code></li>
+<li><code>thread/attachment/remove</code></li>
+<li><code>thread/attachmentOwner/list</code></li>
+<li><code>thread/backgroundTerminals/clean</code> <small>(experimental)</small></li>
+<li><code>thread/backgroundTerminals/list</code> <small>(experimental)</small></li>
+<li><code>thread/backgroundTerminals/terminate</code> <small>(experimental)</small></li>
+<li><code>thread/compact/start</code></li>
+<li><code>thread/decrement_elicitation</code> <small>(experimental)</small></li>
+<li><code>thread/delete</code></li>
+<li><code>thread/fork</code></li>
+<li><code>thread/goal/clear</code></li>
+<li><code>thread/goal/get</code></li>
+<li><code>thread/goal/set</code></li>
+<li><code>thread/guardianReview</code> <small>(experimental)</small></li>
+<li><code>thread/increment_elicitation</code> <small>(experimental)</small></li>
+<li><code>thread/inject_items</code></li>
+<li><code>thread/items/list</code></li>
+<li><code>thread/items/read</code> <small>(experimental)</small></li>
+<li><code>thread/list</code></li>
+<li><code>thread/loaded/list</code></li>
+<li><code>thread/memory/read</code> <small>(experimental)</small></li>
+<li><code>thread/memoryMode/set</code> <small>(experimental)</small></li>
+<li><code>thread/metadata/update</code></li>
+<li><code>thread/name/set</code></li>
+<li><code>thread/prediction/request</code> <small>(experimental)</small></li>
+<li><code>thread/prepareApprovedPlan</code> <small>(experimental)</small></li>
+<li><code>thread/queue/add</code> <small>(experimental)</small></li>
+<li><code>thread/queue/delete</code> <small>(experimental)</small></li>
+<li><code>thread/queue/list</code> <small>(experimental)</small></li>
+<li><code>thread/queue/reorder</code> <small>(experimental)</small></li>
+<li><code>thread/queue/start</code> <small>(experimental)</small></li>
+<li><code>thread/queue/update</code> <small>(experimental)</small></li>
+<li><code>thread/read</code></li>
+<li><code>thread/readState/update</code> <small>(experimental)</small></li>
+<li><code>thread/realtime/appendAudio</code> <small>(experimental)</small></li>
+<li><code>thread/realtime/appendSpeech</code> <small>(experimental)</small></li>
+<li><code>thread/realtime/appendText</code> <small>(experimental)</small></li>
+<li><code>thread/realtime/listVoices</code> <small>(experimental)</small></li>
+<li><code>thread/realtime/start</code> <small>(experimental)</small></li>
+<li><code>thread/realtime/stop</code> <small>(experimental)</small></li>
+<li><code>thread/resume</code></li>
+<li><code>thread/revert</code></li>
+<li><code>thread/sample</code> <small>(experimental)</small></li>
+<li><code>thread/sample/cancel</code> <small>(experimental)</small></li>
+<li><code>thread/search</code> <small>(experimental)</small></li>
+<li><code>thread/searchOccurrences</code> <small>(experimental)</small></li>
+<li><code>thread/section/move</code></li>
+<li><code>thread/settings/update</code> <small>(experimental)</small></li>
+<li><code>thread/shellCommand</code></li>
+<li><code>thread/start</code></li>
+<li><code>thread/timeline/list</code> <small>(experimental)</small></li>
+<li><code>thread/turns/list</code></li>
+<li><code>thread/unarchive</code></li>
+<li><code>thread/unsubscribe</code></li>
+<li><code>threadSection/create</code></li>
+<li><code>threadSection/delete</code></li>
+<li><code>threadSection/list</code></li>
+<li><code>threadSection/update</code></li>
+<li><code>turn/interrupt</code></li>
+<li><code>turn/settings/update</code> <small>(experimental)</small></li>
+<li><code>turn/start</code></li>
+<li><code>turn/steer</code></li>
+<li><code>userVerification/cancel</code> <small>(experimental)</small></li>
+<li><code>userVerification/delete</code> <small>(experimental)</small></li>
+<li><code>userVerification/enroll</code> <small>(experimental)</small></li>
+<li><code>userVerification/status</code> <small>(experimental)</small></li>
+<li><code>userVerification/verify</code> <small>(experimental)</small></li>
+<li><code>windowsSandbox/readiness</code></li>
+<li><code>windowsSandbox/setupStart</code></li>
+</ul></details>
+<details><summary>Client notifications (1)</summary>
+<ul class="schema">
+<li><code>initialized</code></li>
+</ul></details>
+<details><summary>Server notifications (86)</summary>
+<ul class="schema">
+<li><code>account/gatewayOAuth/changed</code></li>
+<li><code>account/login/completed</code></li>
+<li><code>account/rateLimits/updated</code></li>
+<li><code>account/updated</code></li>
+<li><code>app/list/updated</code></li>
+<li><code>autoApprovalReview/strictReviewRequired</code></li>
+<li><code>command/exec/outputDelta</code></li>
+<li><code>configWarning</code></li>
+<li><code>deprecationNotice</code></li>
+<li><code>error</code></li>
+<li><code>externalAgentConfig/import/completed</code></li>
+<li><code>externalAgentConfig/import/progress</code></li>
+<li><code>fs/changed</code></li>
+<li><code>fuzzyFileSearch/sessionCompleted</code></li>
+<li><code>fuzzyFileSearch/sessionUpdated</code></li>
+<li><code>guardianWarning</code></li>
+<li><code>hook/completed</code></li>
+<li><code>hook/started</code></li>
+<li><code>item/agentMessage/delta</code></li>
+<li><code>item/autoApprovalReview/completed</code></li>
+<li><code>item/autoApprovalReview/started</code></li>
+<li><code>item/commandExecution/outputDelta</code></li>
+<li><code>item/commandExecution/terminalInteraction</code></li>
+<li><code>item/completed</code></li>
+<li><code>item/fileChange/outputDelta</code></li>
+<li><code>item/fileChange/patchUpdated</code></li>
+<li><code>item/mcpToolCall/progress</code></li>
+<li><code>item/plan/delta</code></li>
+<li><code>item/reasoning/summaryPartAdded</code></li>
+<li><code>item/reasoning/summaryTextDelta</code></li>
+<li><code>item/reasoning/textDelta</code></li>
+<li><code>item/started</code></li>
+<li><code>mcpServer/event/stream/notification</code></li>
+<li><code>mcpServer/oauthLogin/completed</code></li>
+<li><code>mcpServer/startupStatus/updated</code></li>
+<li><code>model/rerouted</code></li>
+<li><code>model/safetyBuffering/updated</code></li>
+<li><code>model/verification</code></li>
+<li><code>modelProvider/authRecoveryCompleted</code></li>
+<li><code>modelProvider/authRecoveryStarted</code></li>
+<li><code>process/exited</code></li>
+<li><code>process/outputDelta</code></li>
+<li><code>project/changed</code></li>
+<li><code>remoteControl/status/changed</code></li>
+<li><code>serverRequest/resolved</code></li>
+<li><code>skills/changed</code></li>
+<li><code>thread/archived</code></li>
+<li><code>thread/attachment/updated</code></li>
+<li><code>thread/closed</code></li>
+<li><code>thread/compacted</code></li>
+<li><code>thread/deleted</code></li>
+<li><code>thread/environment/connected</code></li>
+<li><code>thread/environment/disconnected</code></li>
+<li><code>thread/goal/cleared</code></li>
+<li><code>thread/goal/updated</code></li>
+<li><code>thread/name/updated</code></li>
+<li><code>thread/prediction/updated</code></li>
+<li><code>thread/project/updated</code></li>
+<li><code>thread/queue/changed</code></li>
+<li><code>thread/readState/changed</code></li>
+<li><code>thread/realtime/closed</code></li>
+<li><code>thread/realtime/error</code></li>
+<li><code>thread/realtime/item/completed</code></li>
+<li><code>thread/realtime/item/started</code></li>
+<li><code>thread/realtime/item/transcript/delta</code></li>
+<li><code>thread/realtime/itemAdded</code></li>
+<li><code>thread/realtime/outputAudio/delta</code></li>
+<li><code>thread/realtime/sdp</code></li>
+<li><code>thread/realtime/started</code></li>
+<li><code>thread/realtime/transcript/delta</code></li>
+<li><code>thread/realtime/transcript/done</code></li>
+<li><code>thread/reverted</code></li>
+<li><code>thread/section/changed</code></li>
+<li><code>thread/settings/updated</code></li>
+<li><code>thread/started</code></li>
+<li><code>thread/status/changed</code></li>
+<li><code>thread/tokenUsage/updated</code></li>
+<li><code>thread/unarchived</code></li>
+<li><code>turn/completed</code></li>
+<li><code>turn/diff/updated</code></li>
+<li><code>turn/moderationMetadata</code></li>
+<li><code>turn/plan/updated</code></li>
+<li><code>turn/started</code></li>
+<li><code>warning</code></li>
+<li><code>windows/worldWritableWarning</code></li>
+<li><code>windowsSandbox/setupCompleted</code></li>
+</ul></details>
+<details><summary>Server requests (11)</summary>
+<ul class="schema">
+<li><code>account/chatgptAuthTokens/refresh</code></li>
+<li><code>applyPatchApproval</code></li>
+<li><code>attestation/generate</code></li>
+<li><code>currentTime/read</code> <small>(experimental)</small></li>
+<li><code>execCommandApproval</code></li>
+<li><code>item/commandExecution/requestApproval</code></li>
+<li><code>item/fileChange/requestApproval</code></li>
+<li><code>item/permissions/requestApproval</code></li>
+<li><code>item/tool/call</code></li>
+<li><code>item/tool/requestUserInput</code></li>
+<li><code>mcpServer/elicitation/request</code></li>
+</ul></details>
+</section>
+<footer class="foot"><small>References reflect the installed CLI, the current official documentation and the saved local archive. Runtime availability depends on the connected server, permissions, features and exporters.</small></footer>
+</main>
+</body>
+</html>

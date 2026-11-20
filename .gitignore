@@ -1,0 +1,11 @@
+# Local build and profiling output
+.build/
+DerivedData/
+*.xcresult
+
+# Per-user Xcode state
+xcuserdata/
+*.xcuserstate
+
+# Local OS metadata
+.DS_Store

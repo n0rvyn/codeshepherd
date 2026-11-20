@@ -1,0 +1,88 @@
+# AgentTracter
+
+AgentTracter is a native SwiftUI macOS app for following Codex sessions, handling pending requests, and looking up run telemetry.
+
+## Run
+
+Open `AgentTracter.xcodeproj` in Xcode and run the AgentTracter scheme. The checked-in Xcode project uses Apple frameworks and has no package dependencies. The app requires macOS 15 or later and a local Codex executable. If the executable is in a nonstandard location, set its path in Project Setup.
+
+- **Observability → Sessions** opens the last saved session and reconnects to the local Codex App Server in the background. **Browse Sessions** opens saved history and **New Session**. Live activity from external sessions requires a reachable control socket.
+- **New Session** takes a project folder and a task or Codex goal. Submitting starts an App Server child if no connection is available.
+- **Multi-Agent → Runs** keeps versioned templates, one-time and daily schedules, and run history. Schedules run while the app is open and the Mac is awake. Missed occurrences are skipped. On a daylight-saving transition, a daily schedule keeps only the first instance of a repeated local time and skips a nonexistent time. A schedule retains the template version it was created with.
+- Open a run’s **Session** to follow the live activity and answer requests in **Needs you**. Run History distinguishes App Server session token counts, turn-linked telemetry, and exporter-wide averages. Select a final response to save an eval, then rerun the exact-match or contains check offline.
+- **Needs you** shows requests from connected sessions. Select a request to see and answer the original question, permission, or command in **Multi-Agent → Approvals**.
+- **Observability → Insights** shows saved totals and per-signal records from the local telemetry collection. Open a trace link for the waterfall, including parent and child spans, correlated events, and an inspector. Open a session link to inspect its work. **Latency…** switches between **Histogram** and **Heatmap** for each measured model or tool.
+- **FinOps → Usage source** switches between Codex and OpenTelemetry counters. The totals, filters, model details, and CSV follow the selected source. OpenTelemetry estimates show **Unavailable** until a compatible tariff is supported.
+- **Prompt Cache**, below the FinOps group rows, compares reported cache reads and writes using the current source and filters. It distinguishes measured zero from an unreported count.
+- **FinOps → Rules** can trigger at a threshold of tokens observed in the last 60 seconds of each matching active turn. Choose the scope and threshold. New rules default to **Alert only**.
+- In **Workflow**, pinch over the time axis or activity bars to zoom around that point. Swipe left or right with two fingers to move through the zoomed timeline. Pinching out returns to the full timeline. **Your messages** sits above the agent lanes and opens the original prompt in the inspector.
+- The **Workflow** checkboxes filter activity categories. **Settings → Workflow** lets you change each category’s color and reset the palette. **Activity details** exposes each activity as a selectable row.
+
+The managed process exports to an authenticated listener bound to loopback using process-specific arguments. The app stores normalized telemetry and indexed totals in `~/Library/Application Support/AgentTracter/telemetry.sqlite3`. It imports the earlier JSONL file incrementally and leaves that file in place. The session snapshots in the adjacent `Sessions` directory exclude pending requests. An existing process keeps its own exporter configuration. See [Signal coverage](docs/signals.md).
+
+Open **Insights → Local Collector** to start an authenticated gRPC listener on loopback or copy HTTP JSON, HTTP Protobuf, or gRPC exporter settings.
+
+## Build
+
+```sh
+xcodebuild -project AgentTracter.xcodeproj -scheme AgentTracter \
+  -configuration Debug -destination 'platform=macOS' -derivedDataPath .build/Xcode build
+```
+
+The resulting bundle is at `.build/Xcode/Build/Products/Debug/AgentTracter.app`. The Xcode project can be regenerated from `project.yml` with XcodeGen when its file list changes. The app target builds directly in Xcode.
+
+Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`.
+
+For the acceptance probes, compile the native views and client into the offscreen verification tool.
+
+```sh
+xcodebuild -project AgentTracter.xcodeproj -scheme AgentTracterVerify \
+  -configuration Debug -destination 'platform=macOS' -derivedDataPath .build/Verify build
+verify="$PWD/.build/Verify/Build/Products/Debug/AgentTracterVerify"
+"$verify" existing
+"$verify" live
+"$verify" sessions /tmp/agenttracter-new-fixture
+"$verify" goal
+"$verify" operations /tmp/agenttracter-operations-fixture
+"$verify" runs-render /tmp/agenttracter-runs-render
+"$verify" trace /tmp/agenttracter-trace-fixture
+"$verify" platform-render /tmp/agenttracter-platform-render
+"$verify" prompt approval
+"$verify" prompt option
+"$verify" parallel
+CODEX_HOME="$(mktemp -d)" "$verify" render .build/AgentTracter-preview.png
+```
+
+`live` runs one short model turn. `sessions` runs two short turns and verifies offline restore and incremental refresh in a new fixture directory. The prompt and parallel checks use isolated test sessions with a harmless printf command, a sample choice, and simple arithmetic across two agents. `operations` exercises a due schedule, a real approval and subagent, local eval, recovery and a second manual run. The offscreen renders open no visible window and use example data. Run the AgentTracter scheme’s tests for event routing, schedule and eval persistence, and telemetry aggregation.
+
+## Verification on the development Mac
+
+- The native Unix client attached to the running App Server daemon (0.170.0) and reconnected while preserving the current session selection.
+- The SwiftUI views rendered offscreen with real pending command and option requests. Replies went through the same workspace actions as the controls. Codex resolved both requests and continued their original turns.
+- The installed CLI (0.169.1) produced two overlapping subagent runs. The session later reopened with three agent lanes and persisted activity, and its test history forked into a new session.
+- A real Codex turn produced numeric OTLP metrics, event logs, and spans. A session-linked record opened the original session. Project Setup used the connected session’s MCP state when available and server configuration otherwise.
+- The locally signed Release bundle builds for Intel and Apple silicon. The [performance baseline](docs/performance.md) records release results and the live-window check.
+
+## Workflow schedules
+
+In **Multi-Agent → Workflows**, select a saved workflow and choose **Schedule → Run Once** or **Run Daily**. Each occurrence uses the definition revision shown when you save the schedule. Review occurrences in **Runs → Schedules** and open the matching workflow run from there. Schedules skip occurrences due while AgentTracter is closed or the Mac is asleep.
+
+## Evaluation in CI
+
+Compare saved outputs offline with the same exact-match and contains checks used in the app. Pass each saved grader and output revision as `UUID/version`.
+
+```sh
+bash Tools/EvalGate.sh dataset.json "$GRADER" "$BASELINE" "$CANDIDATE"
+```
+
+In **Evaluation → Datasets**, export a selected revision as JSON or CSV. Both file formats include its reviewed cases, grader versions, and saved outputs. The CSV has one row per record, preserves quoted multiline text, and uses a reversible apostrophe prefix to protect formula-like text when opened in a spreadsheet. The CI command accepts either file extension.
+
+The command writes case IDs and verdicts as JSON. It returns 0 when all candidate outputs pass, 1 for a failed check or missing candidate output, and 2 for invalid input. It reads the supplied package locally and makes no model calls.
+
+### Model judge repeatability
+
+In **Evaluation → Graders**, save a **Model Judge** with the exact provider, model revision, and rubric. Select a reviewed case and a saved output version, then choose **Export Judge Input**. Run that unchanged request twice through your evaluator after approving any provider charges. Import one JSON array containing both measurements. Each object uses `id` (a distinct UUID per attempt), `inputDigest` (copied from the request), `provider`, `model`, `score` (finite JSON number), `label`, and optional `explanation`. The provider and model must match the saved definition. AgentTracter records both measurements and shows the score difference and label agreement.
+
+## Performance
+
+See [Performance baseline](docs/performance.md) for measured workloads, profiling findings, and the reproducible benchmark. Build, profile, and personal Xcode state files are ignored by Git.
