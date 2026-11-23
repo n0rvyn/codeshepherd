@@ -31,31 +31,49 @@ enum WorkflowPerformance {
 
         let workspace = makeInteractionWorkspace()
         var marker: CGPoint?
+        var filterTarget: CGPoint?
+        WorkflowView.filterTarget = { filterTarget = $0 }
         WorkflowView.interactionTarget = ("narrow", { marker = $0 })
         let fixture = makeWindow(workspace)
-        defer { fixture.close(); WorkflowView.interactionTarget = nil }
+        defer {
+            fixture.close()
+            WorkflowView.interactionTarget = nil
+            WorkflowView.filterTarget = nil
+        }
         try save(render(fixture), to: directory.appending(path: "workflow-before.png"))
-        guard let marker, let host = fixture.contentView,
-              let filterButton = findButton(in: host, label: WorkflowCategory.guardian.title) else {
+        guard let initialMarker = marker, let host = fixture.contentView else {
             throw Failure.eventTarget
         }
-        WorkflowView.interactionTarget = nil
         let titlebarInset = fixture.frame.height - host.bounds.height
-        let hit = CGPoint(x: marker.x, y: marker.y - titlebarInset)
-        let filterCenter = filterButton.convert(CGPoint(x: filterButton.bounds.midX, y: filterButton.bounds.midY), to: host)
-        let filterHit = CGPoint(x: filterCenter.x, y: host.isFlipped ? filterCenter.y : host.bounds.height - filterCenter.y)
+        let hit = CGPoint(x: initialMarker.x, y: initialMarker.y - titlebarInset)
         let plotHit = CGPoint(x: hit.x + 90, y: hit.y)
         var clickTimes: [Double] = []
         var filterTimes: [Double] = []
         var zoomTimes: [Double] = []
         for trial in 0..<12 {
-            workspace.selectedActivity = nil
+            workspace.clearInspectorSelection()
+            RunLoop.main.run(until: Date.now.addingTimeInterval(0.01))
             _ = try render(fixture)
-            let click = try measure(fixture, perform: { try mouseClick(fixture, at: hit) },
+            guard let marker else { throw Failure.eventTarget }
+            let target = CGPoint(x: marker.x, y: marker.y - titlebarInset)
+            let click = try measure(fixture, perform: { try mouseClick(fixture, at: target) },
                                     check: { workspace.activity?.item == "narrow" }, failure: .selection)
             clickTimes.append(click.ms)
             if trial == 0 { try save(click.image, to: directory.appending(path: "workflow-selected.png")) }
         }
+        WorkflowView.interactionTarget = nil
+        workspace.clearInspectorSelection()
+        RunLoop.main.run(until: Date.now.addingTimeInterval(0.01))
+        _ = try render(fixture)
+        guard let filterTarget else { throw Failure.eventTarget }
+        let filters = CGPoint(x: filterTarget.x, y: filterTarget.y - titlebarInset)
+        try mouseClick(fixture, at: filters)
+        _ = try render(fixture)
+        guard let filterButton = findButton(in: host, label: WorkflowCategory.guardian.title) else {
+            throw Failure.eventTarget
+        }
+        let filterCenter = filterButton.convert(CGPoint(x: filterButton.bounds.midX, y: filterButton.bounds.midY), to: host)
+        let filterHit = CGPoint(x: filterCenter.x, y: host.isFlipped ? filterCenter.y : host.bounds.height - filterCenter.y)
         for trial in 0..<12 {
             let expected: Set<WorkflowCategory> = trial.isMultiple(of: 2) ? [.guardian] : []
             let toggled = try measure(fixture, perform: { try mouseClick(fixture, at: filterHit) },
@@ -63,6 +81,8 @@ enum WorkflowPerformance {
             filterTimes.append(toggled.ms)
             if trial == 0 { try save(toggled.image, to: directory.appending(path: "workflow-filtered.png")) }
         }
+        try mouseClick(fixture, at: filters)
+        _ = try render(fixture)
         for trial in 0..<12 {
             let pinched = try measure(fixture, perform: { try magnify(fixture, at: plotHit, by: 1) },
                                       check: { zoom.map { (110..<125).contains($0.duration) } ?? false }, failure: .zoom)
@@ -162,12 +182,12 @@ enum WorkflowPerformance {
         guard layoutTimes.count == 22, longHistory.pending.isEmpty else {
             throw Failure.relatedLayout("request resolution produced \(layoutTimes.count - 21) layouts")
         }
-        // Activity details calls the same Workspace selection action as this loop.
+        // Waterfall activity buttons call the same Workspace selection action as this loop.
         for item in originalActivities {
             longHistory.select(item)
             guard longHistory.activity?.id == item.id else { throw Failure.selection }
         }
-        print("Workflow activity details: all \(originalActivities.count) fixture items resolved by selection")
+        print("Workflow activity history: all \(originalActivities.count) fixture items resolved by selection")
         guard layoutP95 <= 16 else { throw Failure.layoutBudget }
         guard !exceedsInteractionBudget else { throw Failure.interactionBudget }
     }

@@ -1367,6 +1367,263 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testWaterfallPreservesToolMetadataAndKeepsRequestSelectionInWorkflow() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        let start = Date(timeIntervalSince1970: 100)
+        let end = start.addingTimeInterval(2)
+        for item: JSONObject in [
+            ["id": "shell", "type": "commandExecution", "exitCode": 74, "durationMs": 2_000, "status": "failed"],
+            ["id": "call", "type": "mcpToolCall", "server": "fixture", "tool": "inspect", "durationMs": 2_000]
+        ] {
+            workspace.consume(["method": "item/completed", "params": [
+                "threadId": "root", "turnId": "turn", "item": item, "completedAtMs": end.timeIntervalSince1970 * 1000
+            ]], received: end)
+        }
+        workspace.consume(["method": "item/commandExecution/requestApproval", "id": 7, "params": [
+            "threadId": "root", "turnId": "turn", "itemId": "shell"
+        ]], received: end)
+        let request = try XCTUnwrap(workspace.pending.first)
+        workspace.selectWorkflowRequest(request)
+        XCTAssertEqual(workspace.page, .work)
+        XCTAssertEqual(workspace.request?.receipt, request.receipt)
+        workspace.clearInspectorSelection()
+        XCTAssertNil(workspace.request)
+        XCTAssertEqual(workspace.pending.first?.receipt, request.receipt)
+
+        await workspace.flushCache()
+        let restored = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await restored.restoreSavedData()
+        await restored.select("root")
+        let items = restored.activities(in: "root")
+        let shell = try XCTUnwrap(items.first { $0.item == "shell" })
+        XCTAssertEqual(shell.started, start)
+        XCTAssertEqual(shell.finished, end)
+        XCTAssertEqual(shell.reportedDuration, 2)
+        XCTAssertEqual(shell.exitCode, 74)
+        XCTAssertEqual(items.first { $0.item == "call" }?.toolServer, "fixture")
+    }
+
+    func testWorkflowOverviewNamesTheSequenceAndKeepsOutcomesVisible() {
+        let command = WorkflowOverviewLabel("Run command", plural: "commands")
+        let reply = WorkflowOverviewLabel("Final reply", plural: "final replies")
+        let hook = WorkflowOverviewLabel("Run hook", plural: "hook runs")
+        XCTAssertEqual(WorkflowOverviewLabel.summarize([command, reply]), "Run command → Final reply")
+        XCTAssertEqual(WorkflowOverviewLabel.summarize([command, command, reply]), "2 commands → Final reply")
+        XCTAssertEqual(WorkflowOverviewLabel.summarize([command, hook, command, reply]), "Final reply · 2 commands · Run hook")
+        XCTAssertEqual(WorkflowOverviewLabel.executable(in: "/bin/zsh -lc 'xcodebuild test'"), "xcodebuild")
+        XCTAssertNil(WorkflowOverviewLabel.executable(in: #"shot="$PWD/Findings-Live""#))
+    }
+
+    @MainActor
+    func testSessionFindingsRequireSameTurnAndSequentialCommandForRecovery() throws {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let start = Date(timeIntervalSince1970: 100)
+        func emit(_ id: String, turn: String, status: String, code: Int, command: String, end: Double) {
+            workspace.consume(["method": "item/completed", "params": [
+                "threadId": "root", "turnId": turn, "item": [
+                    "type": "commandExecution", "id": id, "command": command,
+                    "status": status, "exitCode": code, "durationMs": 2_000
+                ]
+            ]], received: start.addingTimeInterval(end))
+        }
+        emit("failure", turn: "first", status: "failed", code: 1, command: "build", end: 5)
+        emit("overlap", turn: "first", status: "completed", code: 0, command: "build", end: 6)
+        emit("different", turn: "first", status: "completed", code: 0, command: "test", end: 9)
+        emit("other-turn", turn: "second", status: "completed", code: 0, command: "build", end: 12)
+        func finding() throws -> SessionFinding {
+            try XCTUnwrap(SessionFinding.summarize(agents: workspace.workflowTimings(in: "root"),
+                                                   pending: [], handoffs: [], now: start).first)
+        }
+        XCTAssertEqual(try finding().title, "Command failed")
+        emit("verified-retry", turn: "first", status: "completed", code: 0, command: "build", end: 14)
+        let recovered = try finding()
+        XCTAssertEqual(recovered.title, "Command succeeded on a later attempt")
+        guard case .activity(let item) = recovered.evidence else { return XCTFail("Missing exact evidence") }
+        XCTAssertEqual(item.item, "failure")
+    }
+
+    func testInspectorDecodesStructuredApprovalAndLeavesPlainTextReadable() throws {
+        let data = #"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"One paragraph","nestedField":{"enabled":true,"count":1}}"#
+        let sections = try XCTUnwrap(InspectorDocument.sections(data))
+        guard case .data(.fields(let fields)) = sections.first else { return XCTFail("Expected named fields") }
+        XCTAssertEqual(fields.map(\.label), ["Risk", "User authorization", "Outcome", "Rationale", "Nested field"])
+        guard case .value(let risk) = fields[0].node else { return XCTFail("Expected risk value") }
+        XCTAssertEqual(risk, "Low")
+        XCTAssertNil(InspectorDocument.sections("Build log printed an error"))
+        let mixed = try XCTUnwrap(InspectorDocument.sections("Output\n\n" + data))
+        XCTAssertEqual(mixed.count, 2)
+    }
+
+    func testInspectorDecodesNestedMCPTextAndSummarizesTurnMessages() throws {
+        let cursor = #"{"turnStatus":"inProgress"}"#
+        let poll = try JSONSerialization.data(withJSONObject: ["timedOut": true, "cursor": cursor])
+        let envelope = try JSONSerialization.data(withJSONObject: [
+            "content": [["type": "text", "text": String(decoding: poll, as: UTF8.self)]]
+        ])
+        let sections = try XCTUnwrap(InspectorDocument.sections(String(decoding: envelope, as: UTF8.self)))
+        guard case .data(.fields(let outer)) = sections.first,
+              case .list(let content) = outer.first?.node,
+              case .fields(let block) = content.first,
+              case .fields(let result) = block.first(where: { $0.id == "text" })?.node,
+              case .fields(let state) = result.first(where: { $0.id == "cursor" })?.node,
+              case .value("inProgress") = state.first?.node else {
+            return XCTFail("Expected the nested MCP result and cursor to decode")
+        }
+        XCTAssertEqual(state.first?.label, "Turn status")
+        XCTAssertEqual(InspectorDocument.preview(#"{"risk_level":"low","outcome":"allow","rationale":"Local preview"}"#),
+                       "Allow · Local preview")
+        XCTAssertEqual(InspectorDocument.preview(#"<send_user_message_question_reply>[{"answer":"Proceed"}]</send_user_message_question_reply>"#),
+                       "Proceed")
+    }
+
+    func testWorkflowLocatePreservesZoomUntilActivityNeedsMoreRoom() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func range(_ from: Double, _ to: Double) -> DateInterval {
+            DateInterval(start: start.addingTimeInterval(from), end: start.addingTimeInterval(to))
+        }
+        let domain = range(0, 100)
+        let visible = range(70, 90)
+        XCTAssertEqual(WorkflowZoom.reveal(range(75, 75.5), in: visible, within: domain), visible)
+        XCTAssertEqual(WorkflowZoom.reveal(range(18, 22), in: visible, within: domain), range(10, 30))
+        XCTAssertEqual(WorkflowZoom.reveal(range(15, 65), in: visible, within: domain), range(15, 65))
+        XCTAssertEqual(WorkflowZoom.reveal(range(2, 3), in: visible, within: domain), range(0, 20))
+    }
+
+    @MainActor
+    func testSelectedTurnUsesOnlyScopedEvidenceAndUnionsMeasuredToolTime() throws {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        let turn = TurnSpan(id: "turn", thread: "root", started: base, finished: base.addingTimeInterval(30), status: "completed")
+        func command(_ id: String, _ thread: String, _ key: String, _ end: Double, _ duration: Int,
+                     _ command: String, _ output: String = "") throws -> Activity {
+            try XCTUnwrap(Activity(item: ["type": "commandExecution", "id": id, "command": command,
+                "aggregatedOutput": output, "exitCode": 0, "durationMs": duration], thread: thread, turn: key,
+                started: base, finished: base.addingTimeInterval(end)))
+        }
+        let test = try command("test", "root", "turn", 20, 10_000, "rg 'Executed|TEST SUCCEEDED' test.log",
+                               "800:Executed 73 tests, with 0 failures\n804:** TEST SUCCEEDED **")
+        let render = try command("render", "root", "turn", 25, 10_000, "swift winlist.swift CodeShepherd",
+                                 "12 layer=0 1920x994 CodeShepherd")
+        let detail = WorkflowTurnDetail(turn: turn, activities: [test, render], requests: [])
+        XCTAssertEqual(detail.recordedToolTime, 15)
+        XCTAssertEqual(detail.evidence.map(\.title), ["73 tests passed", "App window opened"])
+        let failed = try command("fake", "root", "turn", 20, 10_000, "xcodebuild test", "Executed 12 tests, with 0 failures")
+        XCTAssertTrue(WorkflowTurnDetail(turn: turn, activities: [failed], requests: []).evidence.isEmpty)
+    }
+
+    @MainActor
+    func testHookInvocationsUseMeasuredTimingAndRepairSavedReceiptIntervals() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        let epoch = 1_800_000_000.0
+        let start = Date(timeIntervalSince1970: epoch)
+        let received = start.addingTimeInterval(550)
+        func emit(_ method: String, startAt: Double, duration: Int? = nil) {
+            var run: JSONObject = ["id": "shared-handler", "eventName": "userPromptSubmit",
+                                   "startedAt": startAt, "status": duration == nil ? "running" : "completed"]
+            if let duration {
+                run["durationMs"] = duration
+                run["completedAt"] = startAt
+            }
+            workspace.consume(["method": method, "params": ["threadId": "root", "turnId": "turn", "run": run]],
+                              received: received)
+        }
+        emit("hook/started", startAt: epoch)
+        emit("hook/completed", startAt: epoch, duration: 85)
+        emit("hook/started", startAt: epoch + 3)
+        emit("hook/completed", startAt: epoch + 3, duration: 148)
+        let hooks = workspace.activities(in: "root").sorted { $0.timelineDate < $1.timelineDate }
+        XCTAssertEqual(hooks.count, 2)
+        XCTAssertEqual(hooks.map(\.started), [start, start.addingTimeInterval(3)])
+        for (hook, duration) in zip(hooks, [0.085, 0.148]) {
+            XCTAssertEqual(try XCTUnwrap(hook.finished).timeIntervalSince(XCTUnwrap(hook.started)), duration, accuracy: 0.000001)
+        }
+
+        // The old observer stored the notification's receipt time as the end.
+        let legacy = try XCTUnwrap(Activity(item: ["id": "legacy", "type": "hookRun", "durationMs": 85],
+                                            thread: "root", turn: "turn", started: start, finished: received))
+        workspace.selectedSession = "root"
+        await workspace.flushCache()
+        let saved = try await cache.histories(["root"])
+        let existing = try XCTUnwrap(saved["root"])
+        let history = SessionCache.History(activities: existing.activities + [try .init(legacy)],
+            turns: existing.turns, requests: existing.requests, diffs: existing.diffs, usage: existing.usage,
+            reviewTurns: existing.reviewTurns, version: existing.version, complete: existing.complete,
+            includesPrompts: existing.includesPrompts)
+        let index = try await cache.index()
+        try await cache.save(index: XCTUnwrap(index), histories: ["root": history], removing: [])
+        let restored = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await restored.restoreSavedData()
+        await restored.restoreCachedHistory("root")
+        let repaired = try XCTUnwrap(restored.activities(in: "root").first { $0.item == "legacy" })
+        XCTAssertEqual(try XCTUnwrap(repaired.finished).timeIntervalSince(XCTUnwrap(repaired.started)), 0.085, accuracy: 0.000001)
+    }
+
+    @MainActor
+    func testWorkflowTimingUnionsOverlappingToolsAndPreservesHookAndSkillEvidence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        let start = Date(timeIntervalSince1970: 100)
+        func emit(_ method: String, _ fields: JSONObject, _ second: TimeInterval, id: Int? = nil) {
+            var message: JSONObject = ["method": method, "params":
+                fields.merging(["threadId": "root", "turnId": "turn"]) { $1 }]
+            if let id { message["id"] = id }
+            workspace.consume(message, received: start.addingTimeInterval(second))
+        }
+        emit("turn/started", ["turn": ["id": "turn", "status": "inProgress"]], 0)
+        let shell: JSONObject = ["type": "commandExecution", "exitCode": 0, "status": "completed",
+                                 "commandActions": [["type": "read", "path": "/skills/a/SKILL.md"]]]
+        let items: [(JSONObject, TimeInterval)] = [
+            (shell.merging(["id": "skill", "durationMs": 6_000]) { $1 }, 8),
+            (shell.merging(["id": "failed", "exitCode": 1, "durationMs": 4_000]) { $1 }, 9),
+            (["id": "mcp", "type": "mcpToolCall", "durationMs": 5_000], 10)
+        ]
+        for (item, at) in items { emit("item/completed", ["item": item], at) }
+        let hook: JSONObject = ["id": "hook", "eventName": "preToolUse"]
+        emit("hook/started", ["run": hook.merging(["status": "running"]) { $1 }], 3)
+        emit("hook/completed", ["run": hook.merging(["status": "blocked", "durationMs": 2_000]) { $1 }], 5)
+        emit("item/commandExecution/requestApproval", ["itemId": "skill"], 3, id: 7)
+        emit("serverRequest/resolved", ["requestId": 7], 6)
+        emit("turn/completed", ["turn": ["id": "turn", "status": "completed"]], 12)
+
+        let timing = try XCTUnwrap(workspace.workflowTimings(in: "root").first)
+        XCTAssertEqual(timing.elapsed, 12)
+        XCTAssertEqual(timing.toolTime, 8)
+        XCTAssertEqual(timing.approvalTime, 3)
+        XCTAssertEqual(timing.tools.count, 3)
+        XCTAssertEqual(timing.skillReads.map(\.item), ["skill"])
+        let completed = try XCTUnwrap(timing.hooks.first)
+        XCTAssertEqual(timing.hooks.count, 1)
+        XCTAssertEqual(completed.started, start.addingTimeInterval(3))
+        XCTAssertEqual(completed.reportedDuration, 2)
+        XCTAssertEqual(completed.turn, "turn")
+        XCTAssertTrue(completed.failed)
+
+        workspace.showWorkflowAgent("root")
+        XCTAssertEqual(workspace.selectedWorkflowAgent, "root")
+        workspace.revealWorkflowActivity(completed)
+        XCTAssertNil(workspace.selectedWorkflowAgent)
+        XCTAssertEqual(workspace.activity?.id, completed.id)
+
+        await workspace.flushCache()
+        let restored = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await restored.restoreSavedData()
+        await restored.restoreCachedHistory("root")
+        let restoredTiming = try XCTUnwrap(restored.workflowTimings(in: "root").first)
+        XCTAssertEqual(restoredTiming.skillReads.first?.skillReadPaths, ["/skills/a/SKILL.md"])
+        XCTAssertEqual(restoredTiming.hooks.first?.id, completed.id)
+    }
+
+    @MainActor
     func testActivityIndexReplacesAndRestoresChangesWithoutDuplicates() async throws {
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
         let start = Date(timeIntervalSince1970: 100)

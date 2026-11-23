@@ -20,6 +20,7 @@ struct TelemetryPage {
 actor TelemetryArchive {
     struct Summary {
         let hasRecords: Bool
+        let lastArchivedSignal: Date?
         let rollups: [TelemetryRollup]
     }
 
@@ -399,8 +400,10 @@ actor TelemetryArchive {
 
     private func summary(_ database: Database) throws -> Summary {
         var hasRecords = false
-        try database.query("SELECT EXISTS(SELECT 1 FROM records)") { row in
-            hasRecords = sqlite3_column_int(row, 0) != 0
+        var lastArchivedSignal: Date?
+        try database.query("SELECT payload FROM records ORDER BY sequence DESC LIMIT 1") { row in
+            hasRecords = true
+            lastArchivedSignal = (try? decoder.decode(TelemetryRecord.self, from: Database.blob(row, 0)))?.at
         }
         var rollups: [TelemetryRollup] = []
         try database.query("SELECT name, outcome, token_type, value_count, total, mean_sum, mean_count FROM metric_rollups") { row in
@@ -409,7 +412,7 @@ actor TelemetryArchive {
                                           sum: sqlite3_column_double(row, 4), meanSum: sqlite3_column_double(row, 5),
                                           meanCount: sqlite3_column_double(row, 6)))
         }
-        return Summary(hasRecords: hasRecords, rollups: rollups)
+        return Summary(hasRecords: hasRecords, lastArchivedSignal: lastArchivedSignal, rollups: rollups)
     }
 
     private func withRecordInsertion(in database: Database, _ work: ((TelemetryRecord) throws -> Void) throws -> Void) throws {

@@ -51,12 +51,17 @@ struct Activity: Identifiable {
     let detail: String?
     let command: String?
     let commandOutput: String?
+    let exitCode: Int?
+    let reportedDuration: TimeInterval?
+    let toolServer: String?
+    let skillReadPaths: [String]?
     let started: Date?
     var finished: Date?
+    fileprivate(set) var finishedWithTurn: Bool?
     let result: String?
     let changes: [JSONObject]
     fileprivate(set) var delegation: AgentHandoff?
-    var failed: Bool { ["failed", "declined", "errored", "interrupted"].contains(result ?? "") }
+    var failed: Bool { ["failed", "declined", "errored", "interrupted", "blocked"].contains(result ?? "") }
 
     init?(item value: JSONObject, thread: String, turn: String, started: Date?, finished: Date?) {
         guard let item = value.string("id"), let kind = value.string("type"),
@@ -69,22 +74,41 @@ struct Activity: Identifiable {
         messagePhase = kind == "agentMessage" ? value.string("phase") : nil
         self.started = started
         self.finished = finished
+        finishedWithTurn = nil
         result = value.string("status")
         changes = value.objects("changes")
         delegation = AgentHandoff(value, thread: thread)
         command = kind == "commandExecution" ? value.string("command") : nil
         commandOutput = kind == "commandExecution" ? value.string("aggregatedOutput") : nil
+        exitCode = kind == "commandExecution" ? value.number("exitCode").flatMap { Int(exactly: $0) } : nil
+        reportedDuration = value.number("durationMs").flatMap { $0.isFinite && $0 >= 0 ? $0 / 1000 : nil }
+        toolServer = kind == "mcpToolCall" ? value.string("server") : nil
+        let skillPaths = kind == "commandExecution" && finished != nil && exitCode == 0 && result == "completed"
+            ? value.objects("commandActions").compactMap { action -> String? in
+                guard action.string("type") == "read", let path = action.string("path"),
+                      (path as NSString).lastPathComponent == "SKILL.md" else { return nil }
+                return path
+            } : []
+        skillReadPaths = skillPaths.isEmpty ? nil : skillPaths
         let arguments = value.object("arguments")
         switch kind {
         case "commandExecution":
             let action = value.objects("commandActions").first
-            switch action?.string("type") {
-            case "read": title = "Read " + (action?.string("name") ?? "file")
-            case "search": title = "Search files"
-            case "listFiles": title = "List files"
-            default: title = value.string("command") ?? "Run command"
+            if let path = skillPaths.first {
+                let skill = ((path as NSString).deletingLastPathComponent as NSString).lastPathComponent
+                title = skill.isEmpty ? "Read SKILL.md" : "Read skill · " + skill
+            } else {
+                switch action?.string("type") {
+                case "read": title = "Read " + (action?.string("name") ?? "file")
+                case "search": title = "Search files"
+                case "listFiles": title = "List files"
+                default: title = value.string("command") ?? "Run command"
+                }
             }
             detail = nil
+        case "hookRun":
+            title = "Hook · " + (value.string("eventName") ?? "Run")
+            detail = value.string("sourcePath")
         case "userMessage":
             title = "Your message"
             detail = value.objects("content").compactMap { content in
@@ -125,6 +149,13 @@ struct Activity: Identifiable {
         default:
             title = kind.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression).capitalized
             detail = nil
+        }
+    }
+
+    var isToolCall: Bool {
+        switch kind {
+        case "commandExecution", "mcpToolCall", "dynamicToolCall", "webSearch", "imageView", "imageGeneration": true
+        default: false
         }
     }
 
@@ -290,6 +321,10 @@ final class Workspace: ObservableObject {
     @Published var selectedSession: String? {
         didSet {
             if oldValue != selectedSession {
+                workflowSelection = []
+                focusedWorkflowTurn = nil
+                selectedWorkflowAgent = nil
+                workflowReveal = nil
                 selectedTurn = nil
                 selectedRuleHit = nil
                 scheduleCacheWrite()
@@ -298,7 +333,15 @@ final class Workspace: ObservableObject {
     }
     @Published var selectedRequest: String?
     @Published var selectedActivity: String?
+    enum WorkflowSelection: Hashable {
+        case activity(String), request(String)
+    }
+
+    @Published private(set) var workflowSelection: [WorkflowSelection] = []
+    @Published private(set) var selectedWorkflowAgent: String?
+    @Published private(set) var workflowReveal: UUID?
     @Published private(set) var selectedTurn: String?
+    @Published private(set) var focusedWorkflowTurn: String?
     @Published private(set) var selectedRuleHit: ExecutionRuleHit?
     @Published private(set) var attentionRuleHits: [ExecutionRuleHit] = []
     @Published var query = ""
@@ -320,9 +363,12 @@ final class Workspace: ObservableObject {
         didSet { workflowStructureRevision &+= 1; scheduleCacheWrite() }
     }
     private var activities: [String: Activity] = [:]
+    private var pendingHookItems: [String: [String]] = [:]
     private var activityIDsByThread: [String: Set<String>] = [:]
     private var changedActivityIDsByThread: [String: Set<String>] = [:]
     private var activityRefreshScheduled = false
+    private var insightsSession: String?
+    private(set) var workflowHandoffRevision: UInt64 = 0
     private(set) var workflowStructureRevision: UInt64 = 0
     private var activityRevisionsByThread: [String: UInt64] = [:]
     @Published private(set) var requests: [String: HumanRequest] = [:] {
@@ -583,7 +629,8 @@ final class Workspace: ObservableObject {
         defer {
             if inserted {
                 activityRevisionsByThread[thread, default: 0] &+= 1
-                if let selectedSession, reviewThreads[thread] == selectedSession || isInSession(thread, selectedSession) {
+                if let selected = page == .insights ? insightsSession : selectedSession,
+                   reviewThreads[thread] == selected || isInSession(thread, selected) {
                     scheduleActivityRefresh()
                 }
             }
@@ -1116,9 +1163,12 @@ final class Workspace: ObservableObject {
     private func select(_ session: String, activity: Activity?, failedTurn: TurnSpan? = nil) async {
         let root = root(for: session)
         selectedSession = root
+        selectedWorkflowAgent = nil
         selectedRequest = nil
+        workflowSelection = []
         selectedActivity = activity?.id
         selectedTurn = failedTurn?.id
+        focusedWorkflowTurn = failedTurn?.id
         selectedRuleHit = nil
         page = .work
         pane = .workflow
@@ -1152,9 +1202,11 @@ final class Workspace: ObservableObject {
 
     func selectRuleHit(_ hit: ExecutionRuleHit) {
         selectedSession = root(for: hit.thread)
+        selectedWorkflowAgent = nil
         selectedRequest = nil
         selectedActivity = nil
         selectedTurn = hit.turn
+        workflowSelection = []
         selectedRuleHit = hit
         page = .work
         pane = .workflow
@@ -1175,20 +1227,122 @@ final class Workspace: ObservableObject {
     }
 
     func select(_ request: HumanRequest) {
+        select(request, on: .approvals)
+    }
+
+    func selectWorkflowRequest(_ request: HumanRequest) {
+        select(request, on: .work)
+    }
+
+    private func select(_ request: HumanRequest, on destination: Page) {
         selectedSession = root(for: request.thread)
+        selectedWorkflowAgent = nil
+        workflowSelection = []
         selectedRequest = request.id
         selectedActivity = nil
         selectedTurn = nil
         selectedRuleHit = nil
-        page = .approvals
+        page = destination
         pane = .workflow
     }
 
+    func clearInspectorSelection() {
+        workflowSelection = []
+        selectedWorkflowAgent = nil
+        selectedActivity = nil
+        selectedRequest = nil
+        selectedTurn = nil
+        selectedRuleHit = nil
+    }
+
     func select(_ activity: Activity) {
+        workflowSelection = []
+        selectedWorkflowAgent = nil
         selectedActivity = activity.id
         selectedRequest = nil
         selectedTurn = nil
         selectedRuleHit = nil
+    }
+
+    func selectWorkflowBlock(_ primary: WorkflowSelection, nearby: [WorkflowSelection]) {
+        switch primary {
+        case .activity(let id):
+            guard let item = activities[id] else { return }
+            select(item)
+        case .request(let id):
+            guard let request = requests[id] else { return }
+            selectWorkflowRequest(request)
+        }
+        var seen = Set([primary])
+        workflowSelection = nearby.filter { seen.insert($0).inserted }
+    }
+
+    func workflowActivity(_ id: String) -> Activity? { activities[id] }
+
+    func showWorkflowAgent(_ thread: String, reveal: Bool = true) {
+        guard sessions[thread] != nil else { return }
+        selectedSession = root(for: thread)
+        clearInspectorSelection()
+        selectedWorkflowAgent = thread
+        page = .work
+        pane = .workflow
+        if reveal { workflowReveal = UUID() }
+    }
+
+    func revealWorkflowTurn(_ turn: TurnSpan, reveal: Bool = true) {
+        selectedSession = root(for: turn.thread)
+        clearInspectorSelection()
+        selectedTurn = turn.id
+        focusedWorkflowTurn = turn.id
+        page = .work
+        pane = .workflow
+        if reveal { workflowReveal = UUID() }
+    }
+
+    func closeWorkflowTurn() {
+        if selectedTurn == focusedWorkflowTurn { selectedTurn = nil }
+        focusedWorkflowTurn = nil
+    }
+
+    func workflowTurnDetail(_ turn: TurnSpan, liveEnd: Date? = nil) -> WorkflowTurnDetail {
+        WorkflowTurnDetail(turn: turn, activities: activities(in: turn.thread).filter { $0.turn == turn.id },
+            requests: requests.values.filter { $0.thread == turn.thread && $0.turn == turn.id },
+            liveEnd: runtimeConnected(for: turn.thread) && liveTurns[turn.thread] == turn.id ? liveEnd : nil)
+    }
+
+    func revealWorkflowActivity(_ item: Activity) {
+        selectedSession = root(for: item.thread)
+        select(item)
+        page = .work
+        pane = .workflow
+        workflowReveal = UUID()
+    }
+
+    func revealWorkflowRequest(_ request: HumanRequest) {
+        selectWorkflowRequest(request)
+        workflowReveal = UUID()
+    }
+
+    func locateWorkflowEntry(_ entry: WorkflowSelection) {
+        var nearby = workflowSelection
+        if let selectedActivity { nearby.insert(.activity(selectedActivity), at: 0) }
+        if let selectedRequest { nearby.insert(.request(selectedRequest), at: 0) }
+        selectWorkflowBlock(entry, nearby: nearby)
+        workflowReveal = UUID()
+    }
+
+    func loadInsightsSession(_ root: String) async {
+        if page == .insights { insightsSession = root }
+        await restoreCachedHistory(root)
+        if !Task.isCancelled { await history(root) }
+    }
+
+    func workflowHandoffs(in root: String, involving agents: Set<String>) -> [Activity] {
+        guard !agents.isEmpty else { return [] }
+        return lanes(root).flatMap { activities(in: $0.session.id) }.filter { activity in
+            guard let handoff = activity.delegation, !handoff.recipients.isEmpty else { return false }
+            return agents.contains(handoff.sender) || handoff.recipients.contains { agents.contains($0.thread) }
+        }.sorted { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }
     }
 
     func openTelemetrySession(_ identifier: String) async {
@@ -1238,6 +1392,7 @@ final class Workspace: ObservableObject {
         if needsRefresh {
             var cursor: String?
             repeat {
+                guard !Task.isCancelled else { return }
                 var params: JSONObject = ["ancestorThreadId": root, "sourceKinds": ["subAgent", "subAgentThreadSpawn", "subAgentReview", "subAgentOther"]]
                 if let cursor { params["cursor"] = cursor }
                 let children = try? await rpc.request("thread/list", params)
@@ -1386,7 +1541,9 @@ final class Workspace: ObservableObject {
                 let result = try await rpc.request("thread/timeline/list", params)
                 for entry in result.objects("data") {
                     if let item = entry.object("item"), let turn = entry.string("turnId") {
-                        add(item, thread: thread, turn: turn, start: nil, end: nil)
+                        add(item, thread: thread, turn: turn,
+                            start: dateFromMilliseconds(entry.number("startedAtMs") ?? item.number("startedAtMs")),
+                            end: dateFromMilliseconds(entry.number("completedAtMs") ?? item.number("completedAtMs")))
                     }
                 }
                 cursor = result.string("nextCursor")
@@ -2482,6 +2639,11 @@ final class Workspace: ObservableObject {
             if !isStart {
                 operationsObserver?.observeExecutionTool(thread: thread, turn: turn, item: item, at: received)
             }
+        case "hook/started", "hook/completed":
+            guard let thread = params.string("threadId"), let run = params.object("run") else { return }
+            ensure(thread)
+            observeHook(run, thread: thread, turn: params.string("turnId") ?? "",
+                        isStart: method == "hook/started", received: received)
         case "serverRequest/resolved":
             if let id = params["requestId"] {
                 let thread = params.string("threadId")
@@ -2572,6 +2734,40 @@ final class Workspace: ObservableObject {
         }
     }
 
+    private func observeHook(_ run: JSONObject, thread: String, turn: String, isStart: Bool, received: Date) {
+        guard let handler = run.string("id") else { return }
+        let base = "hook:" + handler
+        let prefix = thread + "/" + turn + "/"
+        let key = prefix + base
+        let itemID: String
+        if !isStart, var pending = pendingHookItems[key], !pending.isEmpty {
+            itemID = pending.removeFirst()
+            pendingHookItems[key] = pending.isEmpty ? nil : pending
+        } else {
+            itemID = activities[key] == nil ? base : base + "/" + UUID().uuidString
+            if isStart { pendingHookItems[key, default: []].append(itemID) }
+        }
+
+        // The server identifies the handler, and can report several invocations of it in a turn.
+        // The runtime timestamps are epoch seconds. Its duration retains millisecond precision.
+        func reportedDate(_ key: String) -> Date? {
+            run.number(key).flatMap { $0.isFinite && $0 > 0 ? Date(timeIntervalSince1970: $0) : nil }
+        }
+        let measured = run.number("durationMs").flatMap { $0.isFinite && $0 >= 0 ? $0 / 1000 : nil }
+        let end = reportedDate("completedAt")
+        let fromEnd = measured.flatMap { duration in end?.addingTimeInterval(-duration) }
+        let fromReceipt = measured.map { received.addingTimeInterval(-$0) }
+        let start = reportedDate("startedAt") ?? fromEnd ?? activities[prefix + itemID]?.started
+            ?? (isStart ? received : fromReceipt ?? end ?? received)
+        let finish = isStart ? nil : max(start, measured.map { start.addingTimeInterval($0) } ?? end ?? start)
+        var item = run
+        item["type"] = "hookRun"
+        item["id"] = itemID
+        if let activity = Activity(item: item, thread: thread, turn: turn, started: start, finished: finish) {
+            updateActivity(activity)
+        }
+    }
+
     private func add(_ item: JSONObject, thread: String, turn: String, start: Date?, end: Date?) {
         guard let id = item.string("id") else { return }
         let previous = activities[thread + "/" + turn + "/" + id]
@@ -2583,7 +2779,9 @@ final class Workspace: ObservableObject {
             applyHandoff(handoff, item: item)
             return
         }
-        let inferredStart = end.flatMap { date in item.number("durationMs").map { date.addingTimeInterval(-$0 / 1000) } }
+        let inferredStart = end.flatMap { date in
+            item.number("durationMs").flatMap { $0.isFinite && $0 >= 0 ? date.addingTimeInterval(-$0 / 1000) : nil }
+        }
         guard let activity = Activity(item: item, thread: thread, turn: turn,
                                       started: previous?.started ?? start ?? inferredStart, finished: end) else { return }
         updateActivity(activity)
@@ -2618,7 +2816,8 @@ final class Workspace: ObservableObject {
             (activity.delegation != nil) != (previous?.delegation != nil) ||
             (previous == nil && sessions[activity.thread]?.parent == nil && turnPlanProgress[activity.turn] == nil)
         ) && turns[activity.turn].map { $0.thread == root(for: activity.thread) } == true
-        if summaryChanged || selectedSession.map({ selected in
+        let visibleSession = page == .insights ? insightsSession : selectedSession
+        if summaryChanged || visibleSession.map({ selected in
             activity.id == selectedActivity || reviewThreads[activity.thread] == selected || isInSession(activity.thread, selected)
         }) == true {
             scheduleActivityRefresh()
@@ -2627,6 +2826,7 @@ final class Workspace: ObservableObject {
 
     private func recordActivity(_ activity: Activity) {
         let previous = activities.updateValue(activity, forKey: activity.id)
+        if previous?.delegation != activity.delegation { workflowHandoffRevision &+= 1 }
         if previous == nil {
             activityIDsByThread[activity.thread, default: []].insert(activity.id)
         }
@@ -2673,8 +2873,20 @@ extension Activity {
         detail = cached.detail
         command = cached.command
         commandOutput = cached.commandOutput
-        started = cached.started
-        finished = cached.finished
+        exitCode = cached.exitCode
+        reportedDuration = cached.reportedDuration
+        skillReadPaths = cached.skillReadPaths
+        toolServer = cached.toolServer
+        if cached.kind == "hookRun", let duration = cached.reportedDuration, duration.isFinite, duration >= 0,
+           let previousEnd = cached.finished {
+            let anchor = cached.started ?? previousEnd.addingTimeInterval(-duration)
+            started = anchor
+            finished = anchor.addingTimeInterval(duration)
+        } else {
+            started = cached.started
+            finished = cached.finished
+        }
+        finishedWithTurn = cached.finishedWithTurn
         result = cached.result
         delegation = cached.delegation
         changes = cached.changes == SessionCache.History.Item.noChanges
@@ -2684,6 +2896,195 @@ extension Activity {
     fileprivate func ending(at date: Date) -> Activity {
         var copy = self
         copy.finished = date
+        copy.finishedWithTurn = true
         return copy
+    }
+}
+
+struct WorkflowAgentTiming: Identifiable {
+    let session: Session
+    let title: String
+    let turns: [TurnSpan]
+    let elapsed: TimeInterval?
+    let tools: [Activity]
+    let toolTime: TimeInterval?
+    let approvals: [HumanRequest]
+    let approvalTime: TimeInterval?
+    let hooks: [Activity]
+    let skillReads: [Activity]
+    let hasIncompleteTiming: Bool
+
+    var id: String { session.id }
+
+    static func agentTitles(_ sessions: [Session]) -> [String: String] {
+        let grouped = Dictionary(grouping: sessions, by: \.titleForLane)
+        var titles: [String: String] = [:]
+        for (name, matches) in grouped {
+            if matches.count == 1, let session = matches.first {
+                titles[session.id] = name
+            } else {
+                for (index, session) in matches.sorted(by: { $0.id < $1.id }).enumerated() {
+                    titles[session.id] = "\(name) \(index + 1)"
+                }
+            }
+        }
+        return titles
+    }
+
+    static func coveredTime(_ intervals: [DateInterval]) -> TimeInterval? {
+        let ordered = intervals.sorted { $0.start < $1.start }
+        guard var current = ordered.first else { return nil }
+        var seconds: TimeInterval = 0
+        for interval in ordered.dropFirst() {
+            if interval.start <= current.end {
+                current.end = max(current.end, interval.end)
+            } else {
+                seconds += current.duration
+                current = interval
+            }
+        }
+        return seconds + current.duration
+    }
+
+    static func durationLabel(_ seconds: TimeInterval?) -> String {
+        guard let seconds else { return "—" }
+        if seconds < 1 {
+            return "\(Int((seconds * 1000).rounded())) ms"
+        }
+        if seconds < 60 {
+            return seconds.formatted(.number.precision(.fractionLength(0...1))) + " s"
+        }
+        return Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated,
+                                                          maximumUnitCount: 2))
+    }
+}
+
+extension Workspace {
+    func workflowTimings(in root: String, now: Date = .now) -> [WorkflowAgentTiming] {
+        let turnsByThread = Dictionary(grouping: turns.values, by: \.thread)
+        let requestsByThread = Dictionary(grouping: requests.values, by: \.thread)
+        let sessions = lanes(root).map(\.session)
+        let titles = WorkflowAgentTiming.agentTitles(sessions)
+        return sessions.map { session in
+            workflowTiming(for: session, title: titles[session.id] ?? session.titleForLane,
+                           turns: turnsByThread[session.id] ?? [], requests: requestsByThread[session.id] ?? [], now: now)
+        }
+    }
+
+    func workflowTiming(for session: Session, now: Date = .now) -> WorkflowAgentTiming {
+        workflowTiming(for: session, title: workflowAgentTitle(session),
+                       turns: turns.values.filter { $0.thread == session.id },
+                       requests: requests.values.filter { $0.thread == session.id }, now: now)
+    }
+
+    func workflowAgentTitle(_ session: Session) -> String {
+        let matches = lanes(root(for: session.id)).map(\.session).filter { $0.titleForLane == session.titleForLane }
+        return WorkflowAgentTiming.agentTitles(matches)[session.id] ?? session.titleForLane
+    }
+
+    private func workflowTiming(for session: Session, title: String, turns: [TurnSpan], requests: [HumanRequest],
+                                now: Date) -> WorkflowAgentTiming {
+        let liveTurn = runtimeConnected(for: session.id) ? liveTurns[session.id] : nil
+        let activities = activities(in: session.id)
+        let tools = activities.filter(\.isToolCall)
+        let approvals = requests.filter { $0.method.hasSuffix("/requestApproval") }.sorted { $0.started < $1.started }
+        func interval(_ start: Date?, _ end: Date?) -> DateInterval? {
+            guard let start, let end, start <= end else { return nil }
+            return DateInterval(start: start, end: end)
+        }
+        let turnIntervals = turns.compactMap { turn in
+            interval(turn.started, turn.finished ?? (turn.id == liveTurn ? now : nil))
+        }
+        let toolIntervals = tools.compactMap { item -> DateInterval? in
+            item.workflowToolInterval(liveEnd: item.turn == liveTurn ? now : nil)
+        }
+        let approvalIntervals = approvals.compactMap { request in
+            if let end = request.finished { return request.resolvedByServer ? interval(request.started, end) : nil }
+            return interval(request.started, request.turn != nil && request.turn == liveTurn ? now : nil)
+        }
+        return WorkflowAgentTiming(session: session, title: title, turns: turns.sorted { ($0.started ?? $0.finished ?? .distantPast, $0.id) <
+                ($1.started ?? $1.finished ?? .distantPast, $1.id) },
+            elapsed: WorkflowAgentTiming.coveredTime(turnIntervals), tools: tools,
+            toolTime: WorkflowAgentTiming.coveredTime(toolIntervals), approvals: approvals,
+            approvalTime: WorkflowAgentTiming.coveredTime(approvalIntervals),
+            hooks: activities.filter { $0.kind == "hookRun" }, skillReads: tools.filter { $0.skillReadPaths != nil },
+            hasIncompleteTiming: turnIntervals.count < turns.count ||
+                toolIntervals.count < tools.count || approvalIntervals.count < approvals.count)
+    }
+}
+
+
+extension Activity {
+    func workflowToolInterval(liveEnd: Date? = nil) -> DateInterval? {
+        guard isToolCall, finishedWithTurn != true,
+              let end = finished ?? (isRunning ? liveEnd : nil),
+              let start = reportedDuration.map({ end.addingTimeInterval(-$0) }) ?? started,
+              end >= start else { return nil }
+        return DateInterval(start: start, end: end)
+    }
+}
+
+struct WorkflowTurnDetail {
+    struct Evidence: Identifiable {
+        let id: String
+        let title: String
+        let activity: Activity
+    }
+
+    let turn: TurnSpan
+    let interval: DateInterval?
+    let recordedToolTime: TimeInterval?
+    let timedTools: Int
+    let tools: [Activity]
+    let hooks: [Activity]
+    let handoffs: [Activity]
+    let requests: [HumanRequest]
+    let prompt: Activity?
+    let reply: Activity?
+    let longestCalls: [(activity: Activity, duration: TimeInterval)]
+    let evidence: [Evidence]
+
+    init(turn: TurnSpan, activities: [Activity], requests: [HumanRequest], liveEnd: Date? = nil) {
+        self.turn = turn
+        let end = turn.finished ?? liveEnd
+        let bounds: DateInterval? = if let start = turn.started, let end, end >= start {
+            DateInterval(start: start, end: end)
+        } else { nil }
+        interval = bounds
+        let ordered = activities.sorted { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }
+        tools = ordered.filter(\.isToolCall)
+        hooks = ordered.filter { $0.kind == "hookRun" }
+        handoffs = ordered.filter { $0.delegation != nil }
+        self.requests = requests.sorted { $0.started < $1.started }
+        prompt = ordered.first { $0.kind == "userMessage" }
+        reply = ordered.last { $0.kind == "agentMessage" && $0.messagePhase == "final_answer" }
+        let timed = tools.compactMap { activity in
+            activity.workflowToolInterval(liveEnd: liveEnd).map { (activity, $0) }
+        }
+        timedTools = timed.count
+        recordedToolTime = bounds.flatMap { bounds in
+            WorkflowAgentTiming.coveredTime(timed.compactMap { _, interval in bounds.intersection(with: interval) })
+        }
+        longestCalls = timed.map { (activity: $0.0, duration: $0.1.duration) }
+            .sorted { ($0.duration, $0.activity.id) > ($1.duration, $1.activity.id) }
+        evidence = Self.verification(in: tools)
+    }
+
+    private static func verification(in tools: [Activity]) -> [Evidence] {
+        var tests: Evidence?
+        var window: Evidence?
+        let summary = /Executed ([0-9]+) tests?, with 0 failures/
+        for item in tools where item.kind == "commandExecution" {
+            guard let command = item.command, let output = item.commandOutput else { continue }
+            if item.exitCode == 0, output.contains(/(?m)^[ \t]*(?:[0-9]+:)?\*\* TEST SUCCEEDED \*\*[ \t]*$/),
+               let result = output.matches(of: summary).last, let count = Int(result.1), count > 0 {
+                tests = Evidence(id: "tests", title: "\(count.formatted()) tests passed", activity: item)
+            }
+            if command.contains("winlist.swift"), item.exitCode == 0,
+               output.contains(/(?m)^[0-9]+ layer=0 [1-9][0-9]*x[1-9][0-9]* CodeShepherd[ \t]*$/) {
+                window = Evidence(id: "window", title: "App window opened", activity: item)
+            }
+        }
+        return [tests, window].compactMap { $0 }
     }
 }

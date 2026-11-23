@@ -22,8 +22,13 @@ actor SessionCache {
             let detail: String?
             let command: String?
             let commandOutput: String?
+            let exitCode: Int?
+            let reportedDuration: TimeInterval?
+            let skillReadPaths: [String]?
+            let toolServer: String?
             let started: Date?
             let finished: Date?
+            let finishedWithTurn: Bool?
             let result: String?
             let changes: Data
             let delegation: AgentHandoff?
@@ -39,8 +44,13 @@ actor SessionCache {
                 detail = activity.detail
                 command = activity.command
                 commandOutput = activity.commandOutput
+                exitCode = activity.exitCode
+                reportedDuration = activity.reportedDuration
+                skillReadPaths = activity.skillReadPaths
+                toolServer = activity.toolServer
                 started = activity.started
                 finished = activity.finished
+                finishedWithTurn = activity.finishedWithTurn
                 result = activity.result
                 delegation = activity.delegation
                 changes = activity.changes.isEmpty ? Self.noChanges : try JSONSerialization.data(withJSONObject: activity.changes)
@@ -51,6 +61,7 @@ actor SessionCache {
             let message: Data
             let started: Date
             let finished: Date
+            let resolvedByServer: Bool?
 
             init?(_ request: HumanRequest) {
                 guard let finished = request.finished,
@@ -58,6 +69,7 @@ actor SessionCache {
                         "method": request.method, "params": request.data, "id": request.wireID
                       ]) else { return nil }
                 self.finished = finished
+                resolvedByServer = request.resolvedByServer
                 started = request.started
                 message = data
             }
@@ -66,6 +78,7 @@ actor SessionCache {
                 guard let wire = try JSONSerialization.jsonObject(with: message) as? JSONObject,
                       var request = HumanRequest(message: wire, received: started) else { return nil }
                 request.finished = finished
+                request.resolvedByServer = resolvedByServer ?? false
                 return request
             }
         }

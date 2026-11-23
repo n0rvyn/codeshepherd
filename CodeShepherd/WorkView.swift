@@ -404,7 +404,9 @@ struct WorkView: View {
             let showsTranscript = ClaudeCode.contains(session.id) && workspace.liveTurns[session.id] == nil
                 && (session.claudeManaged != true || !workspace.hasActivities(in: session.id))
                 && workspace.claudeHistory[session.id]?.isEmpty == false
-            let showsInspector = workspace.pane == .workflow && !showsTranscript
+            let showsInspector = workspace.pane == .workflow && !showsTranscript &&
+                (workspace.selectedRequest != nil || workspace.selectedActivity != nil ||
+                 workspace.selectedTurn != nil || workspace.selectedRuleHit != nil || workspace.selectedWorkflowAgent != nil)
             let detailLayout = showsInspector ? AnyLayout(WorkbenchSidebarLayout(
                 sidebar: .inspector, minimumFillPaneWidth: WorkbenchSidebarLayout.inspectorPreferred))
                 : AnyLayout(HStackLayout(spacing: 0))
@@ -427,7 +429,7 @@ struct WorkView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 if showsInspector {
                     Divider()
-                    InspectorView(workspace: workspace)
+                    InspectorView(workspace: workspace, close: workspace.clearInspectorSelection)
                         .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
                                idealWidth: WorkbenchSidebarLayout.inspectorPreferred,
                                maxWidth: WorkbenchSidebarLayout.inspectorPreferred)

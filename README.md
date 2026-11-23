@@ -18,7 +18,7 @@ Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app 
 - **Prompt Cache**, below the FinOps group rows, compares reported cache reads and writes using the current source and filters. It distinguishes measured zero from an unreported count.
 - **FinOps → Rules** can trigger at a threshold of tokens observed in the last 60 seconds of each matching active turn. Choose the scope and threshold. New rules default to **Alert only**.
 - In **Workflow**, pinch over the time axis or activity bars to zoom around that point. Swipe left or right with two fingers to move through the zoomed timeline. Pinching out returns to the full timeline. **Your messages** sits above the agent lanes and opens the original prompt in the inspector.
-- The **Workflow** checkboxes filter activity categories. **Settings → Workflow** lets you change each category’s color and reset the palette. **Activity details** exposes each activity as a selectable row.
+- The **Workflow** waterfall separates messages, the main agent, and subagents on a shared clock. Select an action to open the Inspector, or expand a group to select its individual actions. **Earlier** opens earlier history, **Follow Live** tracks the newest activity, and **Filters** controls which categories appear. **Settings → Workflow** changes the category colors.
 
 The managed process exports to an authenticated listener bound to loopback using process-specific arguments. The app stores normalized telemetry and indexed totals in `~/Library/Application Support/AgentTracter/telemetry.sqlite3`. It imports the earlier JSONL file incrementally and leaves that file in place. The session snapshots in the adjacent `Sessions` directory exclude pending requests. An existing process keeps its own exporter configuration. See [Signal coverage](docs/signals.md).
 
@@ -62,9 +62,10 @@ verify="$PWD/.build/Verify/Build/Products/Debug/CodeShepherdVerify"
 "$verify" prompt option
 "$verify" parallel
 CODEX_HOME="$(mktemp -d)" "$verify" render .build/CodeShepherd-preview.png
+CODEX_HOME="$(mktemp -d)" "$verify" waterfall-render .build/waterfall-preview
 ```
 
-`live` runs one short model turn. `sessions` runs two short turns and verifies offline restore and incremental refresh in a new fixture directory. The prompt and parallel checks use isolated test sessions with a harmless printf command, a sample choice, and simple arithmetic across two agents. `operations` exercises a due schedule, a real approval and subagent, local eval, recovery and a second manual run. The offscreen renders open no visible window and use example data. Run the CodeShepherd scheme’s tests for event routing, schedule and eval persistence, and telemetry aggregation.
+`live` runs one short model turn. `sessions` runs two short turns and verifies offline restore and incremental refresh in a new fixture directory. The prompt and parallel checks use isolated test sessions with a harmless printf command, a sample choice, and simple arithmetic across two agents. `operations` exercises a due schedule, a real approval and subagent, local eval, recovery and a second manual run. The offscreen renders open no visible window and use example data. The waterfall run checks live selection, timing, handoffs, hooks, skill reads, and the Insights drill-down. To render Insights using copied local data, run `"$verify" insights-cache-render <cache-copy-directory> <png>` with a copy containing the `Sessions` directory and a consistent `telemetry.sqlite3` snapshot. Run the CodeShepherd scheme’s tests for event routing, schedule and eval persistence, and telemetry aggregation.
 
 ## Verification on the development Mac
 

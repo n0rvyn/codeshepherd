@@ -526,6 +526,7 @@ final class TelemetryStore: ObservableObject {
         archive = persistence ? TelemetryArchive(directory: directory) : nil
     }
 
+    var lastArchivedSignal: Date? { summary?.lastArchivedSignal ?? records.last?.at }
     var hasRecords: Bool { summary?.hasRecords ?? !records.isEmpty }
 
     func restore() async {

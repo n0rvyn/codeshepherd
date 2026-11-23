@@ -12,7 +12,7 @@ Two runs per build on macOS 15.8.3, Intel, with the same synthetic history and r
 | Workspace changes published for 10,000 unused stream deltas | 10,000 | 0 |
 | Insights metric queries across 30 refresh passes and 90,000 records | 1.52–1.58 s | 1.19–1.22 ms |
 
-Historical views stop scheduling clock updates. Live lanes reuse their span arrangement between clock updates, and compact marks share one drawing surface per lane. Every item remains selectable, including in Activity details. Model lookups use a per-thread activity index. Insights indexes metric samples by name while retaining all telemetry records.
+Historical views stop scheduling clock updates. The waterfall reuses its span arrangement between clock updates and draws marks on one Canvas. Every item remains selectable directly or through its activity group. Model lookups use a per-thread activity index. Insights indexes metric samples by name while retaining all telemetry records.
 
 ## Workflow performance goal
 
@@ -79,7 +79,7 @@ Set `AGENTTRACTER_RELEASE_DERIVED_DATA` to an absolute path under `.build/` to r
 
 Run the check while the reference Mac is free of competing builds and disk-heavy workloads. Each run measures the native offscreen view's first render and the benchmark process's high-water RSS. A budget failure calls for a controlled rerun and diagnosis using the same reference workload. The release command never updates the budgets automatically.
 
-Before handing over a build, launch the exact signed bundle printed by the release command and verify the running executable path. Check that a real, dense session opens directly in Sessions, switch away from Workflow and back, then open Activity details and select an activity. Read the live accessibility tree during the check. The offscreen gate missed a stall in the live window when SwiftUI built a second set of accessibility buttons for compact marks. Activity details provides accessible buttons for those same activities.
+Before handing over a build, launch the exact signed bundle printed by the release command and verify the running executable path. Check that a real, dense session opens directly in Sessions, switch away from Workflow and back, then select an activity from a dense waterfall group. Read the live accessibility tree during the check. Earlier offscreen measurements missed a live stall caused by a second set of accessibility buttons for compact marks.
 
 The fix passed all existing budgets in `.build/releases/release.LrR4Ur/performance-cooled/` using the already-compiled benchmark after competing work and builds ended. Cold render measured 330.6 ms median and 86.2 MiB maximum RSS. Filter response was 69.2 ms p95. The signed app reopened the real session, switched tabs, changed the Guardian Review filter, and opened a tool call in the Inspector through Activity details.
 

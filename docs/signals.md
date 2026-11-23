@@ -7,6 +7,11 @@ The App Server inventory below was generated from installed Codex CLI **0.169.1*
 - Thread and turn events supply status, parent relationships, and live controls. Item start and completion events supply activity, duration, tool details, file changes, and review findings.
 - Pending server requests supply Needs you approvals and questions. The resolve event closes the matching request, including when someone responds from another client. The inspector marks a request resolved after that event and displays the status of its original turn when available. A turn ending can also close a request. Locally evaluated rule hits open the exact recorded thread and turn.
 - Security stores a local receipt and allowlisted approval phases. A reply sent through the app, an exact server resolution, a turn ending and a disconnect remain distinct. The journal excludes raw commands, grant payloads, hostnames and free-text answers.
+- **Sessions → Workflow** uses a shared horizontal local-time axis for the messages, main agent, and subagent lanes. Horizontal scrolling pans time and pinch zoom anchors at the pointer’s horizontal position. Turn and item intervals come from their observed start and end; a connected live turn can extend to Now. Shell exit codes and reported tool durations survive cache restore. Activity without a timestamp remains selectable from **Time not recorded**. **Follow Live** follows the latest time and leaves the Inspector selection in place. Select a colored block to open its exact activity in the Inspector. Dense blocks show the primary item immediately, with nearby activity and routine hooks available in the same panel. Request waits open the matching receipt.
+- **Selected turn** uses exact thread and turn IDs for the zoomed chart, request, and final reply. Its tool-time split merges overlapping measured intervals inside the turn. Time outside recorded calls is unclassified. Same-second Hook groups report the recorded entries and leave their order unspecified. Verifiable XCTest and window-list output can link back to the exact tool item. **Follow Live** shows incoming activity in a rolling list without replacing the selected turn or Inspector selection.
+- Selecting an agent shows the union of its observed turn intervals, tool intervals and approval waits as separate measurements. Tool intervals and approval waits can overlap. Missing or synthetic end times do not supply a measured duration. Handoff links use the reported sending and receiving threads, so users can jump between observed starts, waits and returns.
+- Hook notifications use the reported start and measured duration. Each invocation remains selectable when Codex reuses the same handler ID in a turn. Older saved records derive their end from the recorded start and measured duration when both are available. The notification supplies no tool item ID. A skill read requires a successful command with a structured read action for a file named `SKILL.md`. This records the file read and contributes to the underlying tool call time.
+- **Insights → Session Insights** shows findings from the selected Codex session. Each finding opens the original request, tool, handoff, or turn in Workflow. A later successful command is reported only when it matches the failed command in the same thread and turn and starts after the failure ends. Agent ranks remain available under **Agent activity**. **Exported telemetry** reports summary metric availability and the timestamp of the last archived record, and retains access to metrics, traces and raw records.
 - Security can record the requested and submitted filesystem and network capability categories plus the submitted grant duration. The local notification points to the receipt, and selection checks that the original request is still current.
 - The Security audit filters receipts by credential, email address, file path, and network destination. Credential and email patterns run on supported transient request text and submitted answers. File paths and destinations come from structured approval fields. The journal saves category names and shows every phase of a matching receipt. Historical records created before classification appear under All categories.
 - The approval inspector joins file changes to their exact thread, turn, and item. **Decline with Guidance** is available when the request supports a decline that continues the turn. While the approval is pending, the app queues guidance with `turn/steer.expectedTurnId`. After Codex confirms the exact turn, the app submits the decline to the original request. If Codex fails to confirm the guidance, the app keeps the approval available for a decision. Guidance text is excluded from the approval audit.
@@ -110,6 +115,8 @@ The Trace Inspector also shows the span's `gen_ai.response.finish_reasons` when 
 ### Server notifications used by Work or session diagnostics
 
 - `error`
+- `hook/completed`
+- `hook/started`
 - `item/completed`
 - `item/started`
 - `serverRequest/resolved`
@@ -146,8 +153,6 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - `fuzzyFileSearch/sessionCompleted`
 - `fuzzyFileSearch/sessionUpdated`
 - `guardianWarning`
-- `hook/completed`
-- `hook/started`
 - `item/agentMessage/delta`
 - `item/autoApprovalReview/completed`
 - `item/autoApprovalReview/started`

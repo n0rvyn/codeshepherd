@@ -34,6 +34,20 @@ struct Verify {
         case "workbench-render":
             guard args.count == 2 else { exit(2) }
             await renderWorkbench(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "waterfall-render":
+            guard args.count == 2 else { exit(2) }
+            do { try await renderWaterfall(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "insights-cache-render", "hook-cache-render":
+            guard args.count == 3 || (args.count == 4 && args[0] == "hook-cache-render") else { exit(2) }
+            do { try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true), path: args[2],
+                                                hookItem: args.count == 4 ? args[3] : nil) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "turn-cache-render":
+            guard args.count == 4 else { exit(2) }
+            do { try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                path: args[2], turnID: args[3]) }
+            catch { print(error.localizedDescription); exit(1) }
         case "workbench-live":
             guard args.count == 3 else { exit(2) }
             await verifyWorkbenchLive(at: URL(fileURLWithPath: args[1], isDirectory: true), executable: args[2])
@@ -51,7 +65,7 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             await history(id: args[1], forkSession: args[0] == "history")
         default:
-            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | waterfall-render <fixture-directory> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
         }
     }
@@ -126,6 +140,299 @@ struct Verify {
             capture(window, path: directory.appending(path: "Live-Resolved.png").path)
             print("App Server resolved receipt \(request.receipt) on \(approvalTurn ?? "unknown") and completed the original turn.")
         } catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    static func renderWaterfall(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not open the isolated Codex App Server.")
+
+        let start = Date.now.addingTimeInterval(-222)
+        let root = "review-export"
+        func emit(_ method: String, _ params: JSONObject, at seconds: TimeInterval, request: Int? = nil) {
+            var message: JSONObject = ["method": method, "params": params]
+            if let request { message["id"] = request }
+            workspace.consume(message, received: start.addingTimeInterval(seconds))
+        }
+        func thread(_ id: String, title: String, at seconds: TimeInterval, child: Bool = false) {
+            var data: JSONObject = ["id": id, "name": title, "cwd": "/Projects/Exports",
+                                    "status": ["type": "active"]]
+            if child {
+                data["parentThreadId"] = root
+                data["agentNickname"] = title
+            }
+            emit("thread/started", ["thread": data], at: seconds)
+            emit("turn/started", ["threadId": id, "turn": ["id": id + "-turn", "status": "inProgress"]],
+                 at: seconds)
+        }
+        func item(_ id: String, _ kind: String, thread: String, at seconds: TimeInterval,
+                  end: TimeInterval?, fields: JSONObject) {
+            let item = fields.merging(["id": id, "type": kind]) { _, candidate in candidate }
+            let params: JSONObject = ["threadId": thread, "turnId": thread + "-turn", "item": item]
+            emit("item/started", params, at: seconds)
+            if let end { emit("item/completed", params, at: end) }
+        }
+        thread(root, title: "Review export settings", at: 0)
+        thread("tester", title: "Tester", at: 64, child: true)
+        thread("scout", title: "Scout", at: 72, child: true)
+        for index in 1...16 {
+            let id = "worker-\(index)"
+            thread(id, title: "Worker \(index)", at: 79, child: true)
+            if index <= 14 {
+                emit("turn/completed", ["threadId": id, "turn": ["id": id + "-turn",
+                      "status": index == 1 ? "failed" : "completed"]], at: 125)
+            }
+        }
+        emit("item/completed", ["threadId": root, "turnId": "previous-turn", "item":
+            ["id": "older-read", "type": "commandExecution", "command": "Check export format",
+             "status": "completed", "durationMs": 3_000, "exitCode": 0]], at: -600)
+        item("initial", "userMessage", thread: root, at: 2, end: 2,
+             fields: ["content": [["type": "text", "text": "Review export settings"]]])
+        item("read", "commandExecution", thread: root, at: 61, end: 115,
+             fields: ["commandActions": [["type": "read", "name": "ExportSettings.swift"]],
+                      "command": "sed -n '1,40p' ExportSettings.swift", "exitCode": 0, "status": "completed"])
+        item("test", "commandExecution", thread: "tester", at: 117, end: 171,
+             fields: ["command": "Run export tests", "status": "failed", "exitCode": 1,
+                      "aggregatedOutput": "12 tests passed, 1 failed", "durationMs": 54_000])
+        item("search", "commandExecution", thread: "scout", at: 78, end: 102,
+             fields: ["commandActions": [["type": "search"]], "exitCode": 0, "status": "completed"])
+        item("spawn", "collabAgentToolCall", thread: root, at: 53, end: 58,
+             fields: ["tool": "spawnAgent", "receiverThreadIds": ["tester"],
+                      "agentsStates": ["tester": ["status": "running"]], "status": "completed"])
+        item("wait", "collabAgentToolCall", thread: root, at: 144, end: 174,
+             fields: ["tool": "wait", "receiverThreadIds": ["tester"],
+                      "agentsStates": ["tester": ["status": "completed"]], "status": "completed"])
+        item("close", "collabAgentToolCall", thread: root, at: 205, end: 210,
+             fields: ["tool": "closeAgent", "receiverThreadIds": ["tester"],
+                      "agentsStates": ["tester": ["status": "completed"]], "status": "completed"])
+        item("skill", "commandExecution", thread: root, at: 137, end: 142,
+             fields: ["command": "cat /skills/export-check/SKILL.md", "exitCode": 0, "status": "completed",
+                      "commandActions": [["type": "read", "name": "SKILL.md", "path": "/skills/export-check/SKILL.md"]]])
+        let hook: JSONObject = ["id": "check-hook", "eventName": "preToolUse", "sourcePath": "/Projects/Exports/.codex/hooks.json"]
+        emit("hook/started", ["threadId": root, "turnId": root + "-turn",
+                              "run": hook.merging(["status": "running"]) { $1 }], at: 121)
+        emit("hook/completed", ["threadId": root, "turnId": root + "-turn",
+                                "run": hook.merging(["status": "completed", "durationMs": 7_000]) { $1 }], at: 128)
+        item("steer", "userMessage", thread: root, at: 190, end: 190,
+             fields: ["content": [["type": "text", "text": "Check the CSV too"]]])
+        emit("item/commandExecution/requestApproval", [
+            "threadId": root, "turnId": root + "-turn", "itemId": "approval",
+            "command": "Run the export checker"
+        ], at: 168, request: 31)
+        emit("hook/completed", ["threadId": "tester", "turnId": "tester-turn", "run":
+             ["id": "test-setup", "eventName": "preToolUse", "status": "completed", "durationMs": 25]], at: 118)
+        workspace.selectedSession = root
+
+        var filter: CGPoint?
+        var failure: CGPoint?
+        var locate: CGPoint?
+        InspectorView.locateTarget = { locate = $0 }
+        WorkflowView.filterTarget = { filter = $0 }
+        WorkflowView.interactionTarget = ("test", { failure = $0 })
+        defer {
+            InspectorView.locateTarget = nil
+            WorkflowView.filterTarget = nil
+            WorkflowView.interactionTarget = nil
+        }
+        let size = CGSize(width: 1600, height: 900)
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: size, scheme: .dark)
+        defer { window.close() }
+        func snapshot(_ name: String) {
+            capture(window, path: directory.appending(path: name + ".png").path)
+            fflush(stdout)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        snapshot("Sessions")
+        guard let host = window.contentView else { throw RPCError.rejected("Missing native host.") }
+        let inset = window.frame.height - host.bounds.height
+        let filterPosition = try requireValue(filter, "The Workflow toolbar did not render.")
+        let togglePoint = CGPoint(x: size.width - 29, y: host.bounds.height - filterPosition.y + inset)
+        let toggle = try requireValue(host.hitTest(togglePoint), "The Follow Live switch did not render.")
+        if let control = toggle as? NSSwitch {
+            control.state = .on
+            try require(control.sendAction(control.action, to: control.target), "The Follow Live switch did not send its action.")
+        } else if let button = toggle as? NSButton {
+            button.performClick(nil)
+        } else {
+            try press(window, fromTopLeft: CGPoint(x: togglePoint.x, y: filterPosition.y - inset))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let failurePosition = try requireValue(failure, "The failed activity is missing from the waterfall.")
+        try press(window, fromTopLeft: CGPoint(x: failurePosition.x, y: failurePosition.y - inset))
+        let selected = await wait(.seconds(3)) { workspace.activity?.item == "test" }
+        try require(selected && workspace.activity?.exitCode == 1 && workspace.activity?.reportedDuration == 54,
+                    "The native waterfall did not open the exact failed command.")
+        try require(workspace.workflowSelection.contains(.activity("tester/tester-turn/hook:test-setup")),
+                    "The nearby hook did not remain in the Inspector after clicking the tool block.")
+        snapshot("Sessions-Live")
+        let newActivityTime = Date.now.timeIntervalSince(start)
+        item("scan", "commandExecution", thread: "scout", at: newActivityTime, end: nil,
+             fields: ["command": "Scan CSV headers", "status": "inProgress"])
+        try await Task.sleep(for: .milliseconds(1200))
+        snapshot("Sessions-Live-Next")
+        try require(workspace.activity?.item == "test" &&
+                    workspace.activities(in: "scout").contains { $0.item == "scan" && $0.isRunning },
+                    "The new activity did not arrive or following changed the Inspector selection.")
+
+        for index in 0..<48 {
+            let moment = 73 + Double(index) * 0.31
+            let child = index.isMultiple(of: 2) ? "scout" : "tester"
+            item("burst-\(index)", "commandExecution", thread: child, at: moment, end: moment + 0.05,
+                 fields: ["command": "Resolve export settings", "status": "completed", "exitCode": 0])
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        snapshot("Sessions-Dense")
+
+        let runningTurn = try requireValue(workspace.turns[root + "-turn"], "Missing live root turn")
+        workspace.revealWorkflowTurn(runningTurn, reveal: false)
+        try await Task.sleep(for: .milliseconds(140))
+        snapshot("Selected-Turn-Live")
+        let detail = workspace.workflowTurnDetail(runningTurn, liveEnd: .now)
+        let command = try requireValue(detail.tools.first, "The selected turn has no tool records.")
+        workspace.select(command)
+        try require(workspace.focusedWorkflowTurn == runningTurn.id && workspace.activity?.id == command.id,
+                    "The Inspector selection replaced the focused turn.")
+        workspace.closeWorkflowTurn()
+
+        workspace.showWorkflowAgent("tester")
+        try await Task.sleep(for: .milliseconds(130))
+        let agents = workspace.workflowTimings(in: root)
+        let tester = try requireValue(agents.first { $0.id == "tester" }, "Tester timing is missing.")
+        try require(tester.elapsed != nil && tester.tools.contains { $0.item == "test" } &&
+                    workspace.workflowHandoffs(in: root, involving: ["tester"]).map(\.item) == ["spawn", "wait", "close"],
+                    "Tester timing or explicit handoffs are missing.")
+        snapshot("Agent-Timing")
+        let items = workspace.activities(in: root)
+        let waitItem = try requireValue(items.first { $0.item == "wait" }, "Wait activity missing.")
+        workspace.revealWorkflowActivity(waitItem)
+        try await Task.sleep(for: .milliseconds(130))
+        snapshot("Agent-Handoff")
+        let hookItem = try requireValue(items.first { $0.kind == "hookRun" }, "Hook activity missing.")
+        try require(hookItem.reportedDuration == 7 && hookItem.turn == root + "-turn", "Hook identity did not survive completion.")
+        workspace.revealWorkflowActivity(hookItem)
+        try await Task.sleep(for: .milliseconds(130))
+        snapshot("Hook")
+        let skill = try requireValue(items.first { $0.item == "skill" }, "Skill read missing.")
+        try require(skill.skillReadPaths == ["/skills/export-check/SKILL.md"], "Skill file read was not recognized.")
+        workspace.revealWorkflowActivity(skill)
+        try await Task.sleep(for: .milliseconds(130))
+        snapshot("Skill-Read")
+
+        var insightPoint: CGPoint?
+        InsightsView.findingTarget = ("tester/tester-turn/test", { insightPoint = $0 })
+        defer { InsightsView.findingTarget = nil }
+        let counts = [2, 5, 18, 32, 23, 14, 6]
+        let histogram = MetricHistogram(["count": 100, "explicitBounds": [100, 250, 500, 1000, 2000, 5000],
+                                         "bucketCounts": counts])
+        let captureTime = Date.now
+        var records = [
+            TelemetryRecord(kind: .metric, name: LatencyMetric.turn.rawValue, at: captureTime,
+                            attributes: [:], count: 100, sum: 84_000, unit: "ms", histogram: histogram),
+            TelemetryRecord(kind: .metric, name: "codex.turn.ttft.duration_ms", at: captureTime,
+                            attributes: [:], count: 100, sum: 74_000, unit: "ms"),
+            TelemetryRecord(kind: .metric, name: "codex.api_request", at: captureTime,
+                            attributes: ["success": "false"], count: 2, sum: 2),
+            TelemetryRecord(kind: .metric, name: "codex.tool.call", at: captureTime,
+                            attributes: ["success": "false"], count: 4, sum: 4)
+        ]
+        for (type, value) in [("input", 128_000.0), ("cached_input", 32_000), ("output", 54_000), ("reasoning_output", 18_000)] {
+            records.append(TelemetryRecord(kind: .metric, name: "codex.turn.token_usage", at: captureTime,
+                                           attributes: ["token_type": type], count: 1, sum: value))
+        }
+        workspace.telemetry.append(records)
+        workspace.page = .insights
+        try await Task.sleep(for: .milliseconds(250))
+        snapshot("Insights")
+        let point = try requireValue(insightPoint, "The failed-tool finding did not render.")
+        try press(window, fromTopLeft: CGPoint(x: point.x, y: point.y - inset))
+        let openedEvidence = await wait(.seconds(2)) { workspace.page == .work && workspace.activity?.item == "test" }
+        try require(openedEvidence, "The native Insights finding did not open the exact failed tool.")
+        item("structured", "agentMessage", thread: root, at: 219, end: 220,
+             fields: ["phase": "commentary", "text":
+                #"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"This writes only local preview artifacts.","details":{"build_mode":"Debug","uses_signing":true}}"#])
+        let structured = try requireValue(workspace.activities(in: root).first { $0.item == "structured" },
+                                          "Missing structured Inspector fixture.")
+        workspace.revealWorkflowActivity(structured)
+        try await Task.sleep(for: .milliseconds(150))
+        snapshot("Structured-Inspector")
+
+        let old = try requireValue(workspace.activities(in: root).first { $0.item == "older-read" },
+                                  "Missing historical tool fixture.")
+        var oldBlock: CGPoint?
+        WorkflowView.interactionTarget = ("older-read", { oldBlock = $0 })
+        workspace.select(old)
+        try await Task.sleep(for: .milliseconds(150))
+        let locatePoint = try requireValue(locate, "Missing Inspector locator.")
+        try require(oldBlock == nil, "Historical tool was already visible.")
+        let hit = host.hitTest(CGPoint(x: locatePoint.x, y: host.bounds.height - locatePoint.y + inset))
+        if let button = hit as? NSButton {
+            button.performClick(nil)
+        } else {
+            try press(window, fromTopLeft: CGPoint(x: locatePoint.x, y: locatePoint.y - inset))
+        }
+        let located = await wait(.seconds(2)) { oldBlock != nil }
+        try require(located && workspace.activity?.id == old.id,
+                    "The Inspector locator did not pan to the selected historical tool.")
+        snapshot("Located-Activity")
+
+        item("approval-result", "agentMessage", thread: root, at: 221, end: 222,
+             fields: ["phase": "final_answer", "text":
+                #"{"risk_level":"low","outcome":"allow","rationale":"The export check reads local data."}"#])
+        item("mcp-poll", "mcpToolCall", thread: root, at: 217, end: 222,
+             fields: ["tool": "Wait for session", "status": "completed",
+                      "result": ["content": [["type": "text", "text":
+                        #"{"timedOut":true,"polls":[{"cursor":"{\"turnStatus\":\"inProgress\"}"}]}"#]]]])
+        let poll = try requireValue(workspace.activities(in: root).first { $0.item == "mcp-poll" },
+                                   "Missing nested MCP fixture.")
+        workspace.revealWorkflowTurn(runningTurn, reveal: false)
+        workspace.revealWorkflowActivity(poll)
+        try await Task.sleep(for: .milliseconds(150))
+        snapshot("Nested-Inspector-and-Turn")
+        print("Verified live selection, observed agent timing, explicit handoffs, hook pairing, skill reads and native Insights drill-down.")
+    }
+
+    @MainActor
+    static func renderCachedInsights(directory: URL, path: String, hookItem: String? = nil, turnID: String? = nil) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let telemetry = TelemetryStore(directory: directory)
+        let workspace = Workspace(telemetry: telemetry, cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        await workspace.restoreSavedData()
+        await telemetry.restore()
+        let session = try requireValue(workspace.selectedSession ?? workspace.roots.first?.id,
+                                       "No cached session was found.")
+        await workspace.loadInsightsSession(session)
+        let observed = workspace.workflowTimings(in: session).contains { !$0.turns.isEmpty || !$0.tools.isEmpty }
+        try require(observed, "The cached session has no observed turns or tools.")
+        if let turnID {
+            let turn = try requireValue(workspace.turns[turnID], "Missing archived turn.")
+            let detail = workspace.workflowTurnDetail(turn)
+            let recorded = try requireValue(detail.recordedToolTime, "Missing recorded tool time.")
+            try require(detail.prompt != nil && detail.reply != nil && detail.evidence.count == 2,
+                        "The archived turn is missing request, result or original verification output.")
+            workspace.revealWorkflowTurn(turn)
+            print("Archived turn: \(detail.tools.count) tools, \(detail.hooks.count) hooks, \(recorded) s of recorded tool activity")
+        } else if let hookItem {
+            let hook = try requireValue(workspace.activities(in: session).first { $0.id == hookItem && $0.kind == "hookRun" },
+                                        "Missing archived hook.")
+            let start = try requireValue(hook.started, "Missing hook start.")
+            let finish = try requireValue(hook.finished, "Missing hook end.")
+            let duration = try requireValue(hook.reportedDuration, "Missing hook duration.")
+            try require(abs(finish.timeIntervalSince(start) - duration) < 0.000001,
+                        "The restored hook interval differs from its reported duration.")
+            workspace.revealWorkflowActivity(hook)
+            print("Archived hook span: \(duration * 1_000) ms")
+        } else {
+            workspace.page = .insights
+        }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1600, height: 900), scheme: .dark)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        capture(window, path: path)
     }
 
     @MainActor
@@ -404,16 +711,17 @@ struct Verify {
     }
 
     @MainActor
-    private static func makeRenderWindow<V: View>(_ content: V) -> NSWindow {
+    private static func makeRenderWindow<V: View>(_ content: V, size: CGSize = CGSize(width: 1380, height: 780),
+                                                  scheme: ColorScheme = .light) -> NSWindow {
         let view = content
-            .frame(width: 1380, height: 780)
-            .preferredColorScheme(.light)
-            .environment(\.colorScheme, .light)
+            .frame(width: size.width, height: size.height)
+            .preferredColorScheme(scheme)
+            .environment(\.colorScheme, scheme)
         let hosting = NSHostingView(rootView: view)
-        hosting.frame = NSRect(x: 0, y: 0, width: 1380, height: 780)
+        hosting.frame = NSRect(origin: .zero, size: size)
         let window = ProbeWindow(contentRect: hosting.frame, styleMask: [.titled], backing: .buffered, defer: true)
         window.contentView = hosting
-        window.appearance = NSAppearance(named: .aqua)
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         hosting.layoutSubtreeIfNeeded()
         return window
     }

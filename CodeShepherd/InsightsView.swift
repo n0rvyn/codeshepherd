@@ -2,6 +2,7 @@ import Charts
 import SwiftUI
 
 struct InsightsView: View {
+    @MainActor static var findingTarget: (id: String, locate: (CGPoint) -> Void)?
     @ObservedObject var workspace: Workspace
     @ObservedObject var telemetry: TelemetryStore
     @State private var query = ""
@@ -14,6 +15,40 @@ struct InsightsView: View {
     @State private var showingPropagation = false
     @State private var showingCollector = false
     @State private var showingLatency = false
+    @State private var showingTelemetry = false
+    @State private var sessionID: String?
+    @State private var ranking: Ranking = .elapsed
+    @State private var showingAgentActivity = false
+
+    private enum Ranking: String, CaseIterable, Identifiable {
+        case elapsed = "Turn time", tools = "Tool calls", approval = "Approval wait"
+        var id: Self { self }
+
+        func value(_ timing: WorkflowAgentTiming) -> Double? {
+            switch self {
+            case .elapsed: timing.elapsed
+            case .tools: Double(timing.tools.count)
+            case .approval: timing.approvalTime
+            }
+        }
+
+        func display(_ timing: WorkflowAgentTiming) -> String {
+            if self == .tools { return timing.tools.count.formatted() }
+            return WorkflowAgentTiming.durationLabel(value(timing))
+        }
+    }
+
+    private var codexSessions: [Session] {
+        workspace.sessions.values.filter { $0.parent == nil && !ClaudeCode.contains($0.id) }.sorted {
+            if ($0.status == "active") != ($1.status == "active") { return $0.status == "active" }
+            return ($0.updated ?? .distantPast, $0.id) > ($1.updated ?? .distantPast, $1.id)
+        }
+    }
+
+    private var observedSession: String? {
+        let preferred = sessionID ?? workspace.selectedSession
+        return codexSessions.first { $0.id == preferred }?.id ?? codexSessions.first?.id
+    }
 
     private struct SignalFilter: Hashable {
         let kind: TelemetryRecord.Kind?
@@ -80,41 +115,227 @@ struct InsightsView: View {
     private var overview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("Insights").font(.largeTitle.bold())
-                        Spacer()
-                        Button("Latency…", systemImage: "chart.bar.xaxis") { showingLatency = true }
-                        Button("Local Collector…", systemImage: "tray.and.arrow.down") { showingCollector = true }
-                        Button("Check Propagation…", systemImage: "point.3.connected.trianglepath.dotted") {
-                            showingPropagation = true
-                        }
-                    }
-                    Text(workspace.telemetryStatus).foregroundStyle(.secondary)
-                    if let error = telemetry.error { Text(error).foregroundStyle(.red) }
-                }
-
-                if telemetry.hasRecords { metrics }
-                ActiveTracesView(workspace: workspace, telemetry: telemetry)
-                ManagedProcessUsageView(root: workspace.managedProcessIdentity, mode: workspace.mode)
-                if !telemetry.hasRecords {
-                    ContentUnavailableView {
-                        Label("No telemetry received", systemImage: "chart.bar.xaxis")
-                    } description: {
-                        Text("Insights populate when Codex exports metrics, events, or traces.")
-                    }
-                } else {
-                    TokenUsageView(telemetry: telemetry)
-                    records
-                }
+                sessionOverview
+                Divider()
+                telemetryOverview
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .padding(26)
         }
     }
 
-    private var metrics: some View {
-        let tiles: [Metric] = [
+    private var sessionOverview: some View {
+        let session = observedSession
+        return VStack(alignment: .leading, spacing: 15) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Session Insights").font(.largeTitle.bold())
+                }
+                Spacer()
+                if let session {
+                    Picker("Session", selection: Binding(get: { session }, set: { sessionID = $0 })) {
+                        ForEach(codexSessions) { row in
+                            Text(row.title).tag(row.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .accessibilityLabel("Session")
+                    .frame(maxWidth: 270)
+                }
+            }
+            if let session {
+                if workspace.lanes(session).contains(where: {
+                    workspace.runtimeConnected(for: $0.session.id) && workspace.liveTurns[$0.session.id] != nil
+                }) {
+                    TimelineView(.periodic(from: .now, by: 1)) { clock in
+                        sessionActivity(workspace.workflowTimings(in: session, now: clock.date), root: session, now: clock.date)
+                    }
+                } else {
+                    sessionActivity(workspace.workflowTimings(in: session), root: session, now: .now)
+                }
+            } else {
+                ContentUnavailableView("No Codex sessions", systemImage: "rectangle.split.3x1")
+            }
+        }
+        .task(id: session) {
+            if let session { await workspace.loadInsightsSession(session) }
+        }
+    }
+
+    private func sessionActivity(_ agents: [WorkflowAgentTiming], root: String, now: Date) -> some View {
+        let connected = Set(agents.filter { workspace.runtimeConnected(for: $0.id) }.map(\.id))
+        let pending = workspace.pending.filter { connected.contains($0.thread) }
+        let findings = SessionFinding.summarize(agents: agents, pending: pending,
+            handoffs: workspace.workflowHandoffs(in: root, involving: Set(agents.map(\.id))), now: now)
+        return VStack(alignment: .leading, spacing: 16) {
+            if findings.isEmpty {
+                Label("No findings from the recorded activity yet", systemImage: "magnifyingglass")
+                    .foregroundStyle(.secondary).padding(.vertical, 16)
+            } else {
+                InsightPanel {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(findings) { finding in
+                            if finding.id != findings.first?.id { Divider().padding(.leading, 44) }
+                            findingRow(finding)
+                        }
+                    }
+                }
+            }
+            if !agents.isEmpty {
+                DisclosureGroup("Agent activity", isExpanded: $showingAgentActivity) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("Rank by", selection: $ranking) {
+                            ForEach(Ranking.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        .pickerStyle(.segmented).fixedSize()
+                        agentRanking(agents)
+                        if agents.contains(where: \.hasIncompleteTiming) {
+                            Text("Timing is partial where Codex did not report both endpoints.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.padding(.top, 8)
+                }
+            }
+        }
+    }
+
+    private func findingRow(_ finding: SessionFinding) -> some View {
+        let captureLocation = Self.findingTarget?.id == finding.id
+        return Button {
+            switch finding.evidence {
+            case .activity(let activity): workspace.revealWorkflowActivity(activity)
+            case .turn(let turn): workspace.revealWorkflowTurn(turn)
+            case .request(let request): workspace.revealWorkflowRequest(request)
+            }
+        } label: {
+            HStack(alignment: .center, spacing: 14) {
+                Image(systemName: finding.icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(finding.tint)
+                    .frame(width: 32, height: 32)
+                    .background(finding.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(finding.title).font(.headline)
+                    Text(finding.detail).font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Open evidence in Workflow")
+        .onGeometryChange(for: CGRect.self) { proxy in
+            captureLocation ? proxy.frame(in: .global) : .zero
+        } action: { frame in
+            if !frame.isEmpty { Self.findingTarget?.locate(CGPoint(x: frame.midX, y: frame.midY)) }
+        }
+    }
+
+    private func agentRanking(_ agents: [WorkflowAgentTiming]) -> some View {
+        let ranked = agents.sorted {
+            let lhs = ranking.value($0) ?? -1
+            let rhs = ranking.value($1) ?? -1
+            return lhs == rhs ? $0.title.localizedStandardCompare($1.title) == .orderedAscending : lhs > rhs
+        }
+        let maximum = ranked.first.flatMap(ranking.value) ?? 0
+        return ScrollView {
+            LazyVStack(spacing: 2) {
+                ForEach(ranked) { timing in
+                    Button {
+                        workspace.showWorkflowAgent(timing.id)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text(timing.title)
+                                .frame(width: 116, alignment: .leading).lineLimit(1)
+                            GeometryReader { space in
+                                let fraction = maximum > 0 ? (ranking.value(timing) ?? 0) / maximum : 0
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(.quaternary)
+                                    if fraction > 0 {
+                                        Capsule().fill(.blue)
+                                            .frame(width: max(2, space.size.width * fraction))
+                                    }
+                                }
+                            }
+                            .frame(height: 6).accessibilityHidden(true)
+                            Text(ranking.display(timing)).monospacedDigit()
+                                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                .frame(minWidth: 100, alignment: .trailing)
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        .font(.callout).frame(minHeight: 24).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Open agent in Workflow")
+
+                }
+            }
+        }
+        .frame(height: min(230, CGFloat(agents.count) * 26))
+    }
+
+    private var telemetryOverview: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Exported telemetry").font(.title2.bold())
+                    Text(workspace.telemetryStatus).font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Local Collector…", systemImage: "tray.and.arrow.down") { showingCollector = true }
+                Button("Check Propagation…", systemImage: "point.3.connected.trianglepath.dotted") {
+                    showingPropagation = true
+                }
+            }
+            if let error = telemetry.error { Text(error).foregroundStyle(.red) }
+            if let latest = telemetry.lastArchivedSignal {
+                LabeledContent("Last archived signal", value: latest.formatted(date: .abbreviated, time: .shortened))
+                    .font(.callout)
+            }
+            let measured = telemetryMetrics.count { $0.value != nil }
+            Text(telemetry.hasRecords ? "\(measured) of \(telemetryMetrics.count) summary metrics available" : "No telemetry received")
+                .font(.callout).foregroundStyle(.secondary)
+            DisclosureGroup("Metrics, traces and records", isExpanded: $showingTelemetry) {
+                VStack(alignment: .leading, spacing: 16) {
+                    if telemetry.hasRecords {
+                        metrics
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .top, spacing: 16) {
+                                latencyPanel.frame(minWidth: 330)
+                                tokenPanel.frame(minWidth: 280)
+                            }
+                            VStack(spacing: 16) {
+                                latencyPanel
+                                tokenPanel
+                            }
+                        }
+                    }
+                    ActiveTracesView(workspace: workspace, telemetry: telemetry)
+                    ManagedProcessUsageView(root: workspace.managedProcessIdentity, mode: workspace.mode)
+                    if telemetry.hasRecords { records }
+                }.padding(.top, 12)
+            }
+        }
+    }
+
+    private var latencyPanel: some View {
+        InsightPanel {
+            LatencyOverview(telemetry: telemetry) { showingLatency = true }
+        }
+    }
+
+    private var tokenPanel: some View {
+        InsightPanel {
+            TokenUsageView(telemetry: telemetry)
+        }
+    }
+
+    private var telemetryMetrics: [Metric] {
+        [
             Metric(title: "Average turn", value: telemetry.mean("turn.e2e_duration_ms"), unit: "ms"),
             Metric(title: "First token", value: telemetry.mean("turn.ttft.duration_ms"), unit: "ms"),
             Metric(title: "API errors", outcomes: telemetry.outcomes("api_request")),
@@ -122,102 +343,118 @@ struct InsightsView: View {
             Metric(title: "MCP failures", outcomes: telemetry.outcomes("mcp.call")),
             Metric(title: "Hook failures", outcomes: telemetry.outcomes("hooks.run"))
         ]
-        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 12)], alignment: .leading, spacing: 12) {
-            ForEach(tiles) { tile in
-                VStack(alignment: .leading, spacing: 9) {
-                    Text(tile.title).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                    if let value = tile.value {
-                        Text(value.formatted(.number.precision(.fractionLength(0))) + (tile.unit.isEmpty ? "" : " " + tile.unit))
-                            .font(.title2.monospacedDigit().bold())
-                    } else {
-                        Text("No data").font(.title3.weight(.medium)).foregroundStyle(.secondary)
-                    }
-                    if let outcomes = tile.outcomes {
-                        VStack(alignment: .leading, spacing: 3) {
-                            if let rate = outcomes.failureRate {
-                                Text("\(rate.formatted(.percent.precision(.fractionLength(0...1)))) of \(outcomes.classified.formatted()) classified")
-                            }
-                            if outcomes.other > 0 {
-                                Text("\(outcomes.other.formatted()) unclassified")
-                            }
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
-                .padding(14)
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var metrics: some View {
+        let tiles = telemetryMetrics
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(tiles) { tile in metricTile(tile).frame(minWidth: 126) }
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 12)], spacing: 12) {
+                ForEach(tiles) { metricTile($0) }
             }
         }
     }
 
-    private var records: some View {
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Telemetry").font(.title2.bold())
-                Spacer()
-                Picker("Type", selection: $filter) {
-                    ForEach(["All", "Metrics", "Events", "Traces", "Retrieval", "Failed Spans"], id: \.self) { Text($0) }
-                }.labelsHidden()
-                TextField("Find signals", text: $query)
-                    .textFieldStyle(.roundedBorder).frame(width: 185)
+    private func metricTile(_ tile: Metric) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(tile.title).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            if let value = tile.value {
+                Text(value.formatted(.number.precision(.fractionLength(0))) + (tile.unit.isEmpty ? "" : " " + tile.unit))
+                    .font(.title2.monospacedDigit().bold())
+            } else {
+                Text("No data").font(.title3.weight(.medium)).foregroundStyle(.secondary)
             }
-            Divider()
-            if let pageError { Text(pageError).foregroundStyle(.red) }
-            if rows.isEmpty, loadedFilter == signalFilter, pageError == nil {
-                Text("No matching telemetry").foregroundStyle(.secondary)
-            }
-            LazyVStack(alignment: .leading, spacing: 10) {
-                ForEach(rows) { record in
-                    DisclosureGroup {
-                        VStack(alignment: .leading, spacing: 5) {
-                            if let value = record.sum { LabeledContent("Value", value: value.formatted() + (record.unit.map { " " + $0 } ?? "")) }
-                            if let count = record.count { LabeledContent("Samples", value: count.formatted()) }
-                            if let histogram = record.histogram {
-                                ForEach([50, 95, 99], id: \.self) { percentile in
-                                    if let interval = histogram.interval(forQuantile: Double(percentile) / 100) {
-                                        LabeledContent("p\(percentile) bucket", value: bucketLabel(interval, unit: record.unit))
-                                    }
-                                }
-                            }
-                            ForEach(record.attributes.keys.sorted(), id: \.self) { key in
-                                LabeledContent(key, value: record.attributes[key] ?? "")
-                            }
-                        }.font(.caption).textSelection(.enabled).padding(8)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(record.name).font(.subheadline.weight(.medium)).lineLimit(1)
-                                if signalFilter.spans != nil {
-                                    spanDetails(record)
-                                }
-                            }
-                            Spacer()
-                            if let trace = record.trace {
-                                Button("Open Trace", systemImage: "point.3.connected.trianglepath.dotted") {
-                                    workspace.openTrace(record.spanFocus ?? TraceFocus(traceID: trace.traceID))
-                                }.buttonStyle(.link)
-                            }
-                            if record.session != nil {
-                                Button("Open session", systemImage: "arrow.up.right") {
-                                    Task { await workspace.openTelemetrySession(for: record) }
-                                }.buttonStyle(.link)
-                            }
-                            Text(record.at, format: .dateTime.month().day().hour().minute())
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+            if let outcomes = tile.outcomes {
+                VStack(alignment: .leading, spacing: 3) {
+                    if let rate = outcomes.failureRate {
+                        Text("\(rate.formatted(.percent.precision(.fractionLength(0...1)))) of \(outcomes.classified.formatted()) classified")
                     }
-                    Divider()
+                    if outcomes.other > 0 {
+                        Text("\(outcomes.other.formatted()) unclassified")
+                    }
                 }
-                if let nextPage {
-                    ProgressView().controlSize(.small)
-                        .task(id: nextPage) { await loadPage(filter: signalFilter, before: nextPage) }
-                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
-        .task(id: Refresh(filter: signalFilter, revision: telemetry.revision)) {
-            await loadPage(filter: signalFilter, before: nil)
+        .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
+        .padding(14)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var records: some View {
+        InsightPanel {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Telemetry").font(.title2.bold())
+                    Spacer()
+                    Picker("Type", selection: $filter) {
+                        ForEach(["All", "Metrics", "Events", "Traces", "Retrieval", "Failed Spans"], id: \.self) { Text($0) }
+                    }.labelsHidden().fixedSize()
+                    TextField("Find signals", text: $query)
+                        .textFieldStyle(.roundedBorder).frame(width: 185)
+                }
+                Divider()
+                if let pageError { Text(pageError).foregroundStyle(.red) }
+                if rows.isEmpty, loadedFilter == signalFilter, pageError == nil {
+                    Text("No matching telemetry").foregroundStyle(.secondary)
+                }
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(rows) { record in
+                        DisclosureGroup {
+                            VStack(alignment: .leading, spacing: 5) {
+                                if let value = record.sum { LabeledContent("Value", value: value.formatted() + (record.unit.map { " " + $0 } ?? "")) }
+                                if let count = record.count { LabeledContent("Samples", value: count.formatted()) }
+                                if let histogram = record.histogram {
+                                    ForEach([50, 95, 99], id: \.self) { percentile in
+                                        if let interval = histogram.interval(forQuantile: Double(percentile) / 100) {
+                                            LabeledContent("p\(percentile) bucket", value: bucketLabel(interval, unit: record.unit))
+                                        }
+                                    }
+                                }
+                                ForEach(record.attributes.keys.sorted(), id: \.self) { key in
+                                    LabeledContent(key, value: record.attributes[key] ?? "")
+                                }
+                            }.font(.caption).textSelection(.enabled).padding(8)
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(record.name).font(.subheadline.weight(.medium)).lineLimit(1)
+                                    if signalFilter.spans != nil {
+                                        spanDetails(record)
+                                    }
+                                }
+                                Spacer()
+                                Text(record.kind.rawValue.capitalized)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if let trace = record.trace {
+                                    Button("Open Trace", systemImage: "point.3.connected.trianglepath.dotted") {
+                                        workspace.openTrace(record.spanFocus ?? TraceFocus(traceID: trace.traceID))
+                                    }.buttonStyle(.link)
+                                }
+                                if record.session != nil {
+                                    Button("Open session", systemImage: "arrow.up.right") {
+                                        Task { await workspace.openTelemetrySession(for: record) }
+                                    }.buttonStyle(.link)
+                                }
+                                Text(record.at, format: .dateTime.month().day().hour().minute())
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Divider()
+                    }
+                    if let nextPage {
+                        ProgressView().controlSize(.small)
+                            .task(id: nextPage) { await loadPage(filter: signalFilter, before: nextPage) }
+                    }
+                }
+            }
+            .task(id: Refresh(filter: signalFilter, revision: telemetry.revision)) {
+                await loadPage(filter: signalFilter, before: nil)
+            }
         }
     }
 
@@ -287,6 +524,216 @@ struct InsightsView: View {
         let upper = interval.upperInclusive.map { "≤ " + $0.formatted() }
         let bounds = [lower, upper].compactMap { $0 }.joined(separator: ", ")
         return bounds + (unit.map { " " + $0 } ?? "")
+    }
+}
+
+struct SessionFinding: Identifiable {
+    enum Evidence {
+        case activity(Activity), turn(TurnSpan), request(HumanRequest)
+    }
+
+    let id: String
+    let title: String
+    let detail: String
+    let icon: String
+    let tint: Color
+    let evidence: Evidence
+
+    static func summarize(agents: [WorkflowAgentTiming], pending: [HumanRequest],
+                          handoffs: [Activity], now: Date) -> [Self] {
+        let names = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0.title) })
+        let turns = agents.flatMap(\.turns)
+        let tools = agents.flatMap(\.tools)
+        let failures = (tools + agents.flatMap(\.hooks)).filter { $0.failed || ($0.exitCode ?? 0) != 0 }
+        let time = Date.FormatStyle.dateTime.hour().minute().second()
+        var findings: [Self] = []
+
+        for request in pending.sorted(by: { $0.started < $1.started }) {
+            let duration = WorkflowAgentTiming.durationLabel(max(0, now.timeIntervalSince(request.started)))
+            findings.append(Self(id: request.id, title: request.waitLabel,
+                detail: "\(names[request.thread] ?? "Agent") · \(request.title) · Waiting \(duration)",
+                icon: "hand.raised", tint: .orange, evidence: .request(request)))
+        }
+
+        if let failed = failures.max(by: { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }) {
+            let turnFailures = failures.count { $0.thread == failed.thread && $0.turn == failed.turn }
+            let retry = completedRetry(after: failed, in: tools)
+            let kind = failed.kind == "hookRun" ? "Hook" : failed.kind == "commandExecution" ? "Command" : "Tool call"
+            let outcome: String
+            if let retry, let finished = retry.finished {
+                outcome = "Succeeded at " + finished.formatted(time)
+            } else if let code = failed.exitCode {
+                outcome = "Exit code " + code.formatted()
+            } else {
+                outcome = failed.result?.capitalized ?? "Failed"
+            }
+            let context = [
+                names[failed.thread],
+                failed.title == failed.command ? failed.command.flatMap(WorkflowOverviewLabel.executable) : failed.title,
+                (failed.started ?? failed.finished)?.formatted(time),
+                outcome,
+                turnFailures > 1 ? "\(turnFailures) failures in this turn" : nil
+            ].compactMap { $0 }.joined(separator: " · ")
+            findings.append(Self(id: failed.id, title: retry == nil ? "\(kind) failed" : "Command succeeded on a later attempt",
+                                 detail: context, icon: retry == nil ? "exclamationmark.circle" : "arrow.clockwise",
+                                 tint: retry == nil ? .red : .green, evidence: .activity(failed)))
+        } else if let failed = turns.filter({ $0.status == "failed" }).max(by: {
+            ($0.finished ?? $0.started ?? .distantPast) < ($1.finished ?? $1.started ?? .distantPast)
+        }) {
+            let context = [names[failed.thread], (failed.started ?? failed.finished)?.formatted(time)]
+                .compactMap { $0 }.joined(separator: " · ")
+            findings.append(Self(id: failed.id, title: "A turn failed", detail: context,
+                                 icon: "exclamationmark.circle", tint: .red, evidence: .turn(failed)))
+        }
+
+        if let wait = handoffs.filter({ $0.delegation?.tool == .wait && measuredDuration($0) != nil })
+            .max(by: { (measuredDuration($0) ?? 0, $0.id) < (measuredDuration($1) ?? 0, $1.id) }),
+           let handoff = wait.delegation {
+            let recipients = handoff.recipients.compactMap { names[$0.thread] }
+            let detail = [names[wait.thread], recipients.isEmpty ? nil : recipients.formatted(.list(type: .and)),
+                          wait.started?.formatted(time)].compactMap { $0 }.joined(separator: " · ")
+            findings.append(Self(id: wait.id, title: "Longest subagent wait lasted " + WorkflowAgentTiming.durationLabel(measuredDuration(wait)),
+                                 detail: detail, icon: "arrow.triangle.branch", tint: .blue, evidence: .activity(wait)))
+        }
+
+        let rootTurns = agents.first(where: { $0.session.parent == nil })?.turns ?? []
+        let timedTurns = rootTurns.compactMap { turn -> (TurnSpan, DateInterval)? in
+            guard turn.status == "completed", let start = turn.started, let end = turn.finished, end > start else { return nil }
+            return (turn, DateInterval(start: start, end: end))
+        }
+        if timedTurns.count > 1,
+           let (turn, interval) = timedTurns.max(by: { ($0.1.duration, $0.0.id) < ($1.1.duration, $1.0.id) }),
+           let total = WorkflowAgentTiming.coveredTime(timedTurns.map(\.1)), total > 0 {
+            let share = interval.duration / total
+            let calls = tools.filter { $0.thread == turn.thread && $0.turn == turn.id }
+            let slowest = calls.compactMap { call in measuredDuration(call).map { (call, $0) } }
+                .max { ($0.1, $0.0.id) < ($1.1, $1.0.id) }
+            let toolContext = slowest.map { call, seconds in
+                "Longest call: " + (call.command.flatMap(WorkflowOverviewLabel.executable) ?? call.title) +
+                    " (" + WorkflowAgentTiming.durationLabel(seconds) + ")"
+            }
+            let duration = WorkflowAgentTiming.durationLabel(interval.duration)
+            let title = share >= 0.5
+                ? "One turn took " + share.formatted(.percent.precision(.fractionLength(0))) + " of recorded main-agent turn time"
+                : "The longest completed main-agent turn took " + duration
+            let durationLabel = share >= 0.5 ? " · " + duration : ""
+            findings.append(Self(id: turn.id, title: title,
+                detail: [interval.start.formatted(time) + durationLabel,
+                         toolContext ?? "\(calls.count) recorded tool calls"].joined(separator: " · "),
+                icon: "clock", tint: .blue, evidence: .turn(turn)))
+        }
+        return findings
+    }
+
+    private static func measuredDuration(_ item: Activity) -> TimeInterval? {
+        guard item.finishedWithTurn != true, let finish = item.finished else { return nil }
+        if let duration = item.reportedDuration { return duration }
+        guard let start = item.started, finish >= start else { return nil }
+        return finish.timeIntervalSince(start)
+    }
+
+    private static func completedRetry(after failure: Activity, in tools: [Activity]) -> Activity? {
+        guard failure.kind == "commandExecution", let command = failure.command, !command.isEmpty,
+              failure.finishedWithTurn != true, let end = failure.finished else { return nil }
+        return tools.filter {
+            $0.thread == failure.thread && $0.turn == failure.turn && $0.kind == "commandExecution" &&
+                $0.command == command && $0.result == "completed" && $0.exitCode == 0 &&
+                $0.finishedWithTurn != true && ($0.started ?? .distantPast) >= end &&
+                ($0.finished ?? .distantPast) > end
+        }.min { ($0.finished ?? .distantFuture) < ($1.finished ?? .distantFuture) }
+    }
+}
+
+private struct InsightPanel<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(16)
+            .background(.quaternary.opacity(0.38), in: RoundedRectangle(cornerRadius: 9))
+    }
+}
+
+private struct LatencyOverview: View {
+    @ObservedObject var telemetry: TelemetryStore
+    let showDetails: () -> Void
+    @State private var report: LatencyReport?
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Latency Distributions").font(.title2.bold())
+                Spacer()
+                Button("Details…", action: showDetails)
+            }
+            if let report {
+                if let histogram = MetricHistogram.combine(report.distributions.map(\.histogram)) {
+                    chart(histogram, metric: report.metric)
+                } else if let series = report.distributions.first {
+                    Text(series.title + " · Most recent series").font(.caption).foregroundStyle(.secondary)
+                    chart(series.histogram, metric: report.metric)
+                } else {
+                    Text("No histogram data").foregroundStyle(.secondary)
+                }
+            } else if let problem {
+                Text(problem).foregroundStyle(.secondary)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(minHeight: 166, alignment: .topLeading)
+        .task(id: telemetry.latencyRevision) {
+            do {
+                let updated = try await telemetry.latencyReport(.turn)
+                guard !Task.isCancelled else { return }
+                report = updated
+                problem = nil
+            } catch {
+                if !Task.isCancelled { problem = error.localizedDescription }
+            }
+        }
+    }
+
+    private func chart(_ histogram: MetricHistogram, metric: LatencyMetric) -> some View {
+        let positions = histogram.counts.indices.map(String.init)
+        let spacing = max(1, (positions.count + 5) / 6)
+        let ticks = histogram.counts.indices.filter { $0.isMultiple(of: spacing) }.map(String.init)
+        return Chart(histogram.counts.indices, id: \.self) { index in
+            BarMark(x: .value("Bucket", positions[index]),
+                    y: .value("Observations", Double(histogram.counts[index])))
+                .foregroundStyle(Color.blue)
+                .accessibilityLabel(bucketLabel(index, histogram: histogram, metric: metric))
+                .accessibilityValue("\(histogram.counts[index]) observations")
+        }
+        .chartXScale(domain: positions)
+        .chartXAxisLabel("Latency bucket upper bound")
+        .chartXAxis {
+            AxisMarks(values: ticks) { value in
+                AxisValueLabel {
+                    if let text = value.as(String.self), let index = Int(text) {
+                        Text(label(index, histogram: histogram, metric: metric))
+                    }
+                }
+            }
+        }
+        .frame(height: 132)
+    }
+
+    private func label(_ index: Int, histogram: MetricHistogram, metric: LatencyMetric) -> String {
+        let bound = histogram.bounds[min(index, histogram.bounds.count - 1)] * metric.displayScale
+        let value = bound >= 1000
+            ? (bound / 1000).formatted(.number.precision(.fractionLength(0...2))) + " s"
+            : bound.formatted(.number.precision(.fractionLength(0...2))) + " ms"
+        return index == histogram.bounds.count ? "> " + value : value
+    }
+
+    private func bucketLabel(_ index: Int, histogram: MetricHistogram, metric: LatencyMetric) -> String {
+        let upper = label(index, histogram: histogram, metric: metric)
+        if index == 0 { return "Up to " + upper }
+        if index == histogram.bounds.count { return upper }
+        return "Over " + label(index - 1, histogram: histogram, metric: metric) + " through " + upper
     }
 }
 
