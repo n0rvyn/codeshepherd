@@ -1,0 +1,79 @@
+name: AgentTracter
+options:
+  deploymentTarget:
+    macOS: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+packages:
+  SwiftProtobuf:
+    url: https://github.com/apple/swift-protobuf.git
+    exactVersion: 1.39.0
+  GRPC:
+    url: https://github.com/grpc/grpc-swift-2.git
+    exactVersion: 2.3.0
+  GRPCTransport:
+    url: https://github.com/grpc/grpc-swift-nio-transport.git
+    exactVersion: 2.7.0
+targetTemplates:
+  AgentTracterProbe:
+    type: tool
+    platform: macOS
+    sources:
+      - path: AgentTracter
+        excludes: [AgentTracterApp.swift, Assets.xcassets]
+    dependencies:
+      - package: SwiftProtobuf
+      - package: GRPC
+        product: GRPCCore
+      - package: GRPCTransport
+        product: GRPCNIOTransportHTTP2TransportServices
+targets:
+  AgentTracter:
+    type: application
+    platform: macOS
+    sources: [AgentTracter]
+    dependencies:
+      - package: SwiftProtobuf
+      - package: GRPC
+        product: GRPCCore
+      - package: GRPCTransport
+        product: GRPCNIOTransportHTTP2TransportServices
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.norvyn.AgentTracter
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+  AgentTracterTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies:
+      - target: AgentTracter
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+  AgentTracterPerformance:
+    templates: [AgentTracterProbe]
+    sources: [Tools/Performance.swift, Tools/WorkflowPerformance.swift]
+  AgentTracterVerify:
+    templates: [AgentTracterProbe]
+    sources: [Tools/Verify.swift]
+schemes:
+  AgentTracter:
+    build:
+      targets:
+        AgentTracter: all
+    test:
+      targets: [AgentTracterTests]
+  AgentTracterPerformance:
+    build:
+      targets:
+        AgentTracterPerformance: all
+  AgentTracterVerify:
+    build:
+      targets:
+        AgentTracterVerify: all

@@ -1,0 +1,7 @@
+include: ${AGENTTRACTER_PROJECT_SPEC}
+targets:
+  AgentTracter:
+    sources:
+      - path: ${AGENTTRACTER_CLAUDE_RESOURCES}
+        type: folder
+        buildPhase: resources
