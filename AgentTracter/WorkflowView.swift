@@ -385,8 +385,12 @@ struct WorkflowView: View {
                             let opacity = turn.status == "failed" || turn.status == "inProgress" ? 0.38 : 0.22
                             context.fill(Path(roundedRect: line, cornerRadius: 1.5), with: .color(color.opacity(opacity)))
                         }
+                        let selectedActivity = workspace.selectedActivity
+                        let selectedRequest = workspace.selectedRequest
                         for mark in compact {
-                            appearance(mark.span, colors: colors).draw(in: context, rect: mark.rect, compact: true)
+                            let selected = selectedActivity == mark.id || selectedRequest == mark.id
+                            appearance(mark.span, colors: colors, selected: selected)
+                                .draw(in: context, rect: mark.rect, compact: true)
                         }
                     }
                     .modifier(CompactMarkInteractions(marks: compact, select: select))
@@ -543,17 +547,18 @@ struct WorkflowView: View {
         if let item = span.item { workspace.select(item) }
     }
 
-    private func appearance(_ span: Span, colors: [WorkflowCategory: Color]) -> WorkflowMarkAppearance {
+    private func appearance(_ span: Span, colors: [WorkflowCategory: Color], selected: Bool) -> WorkflowMarkAppearance {
         WorkflowMarkAppearance(
             color: colors[span.category, default: span.category.defaultColor],
             request: span.category == .requests, current: span.current, failed: span.failed,
-            selected: workspace.selectedActivity == span.id || workspace.selectedRequest == span.id
+            selected: selected
         )
     }
 
     private func spanButton(_ span: Span, width: CGFloat, end: Date, live: Bool,
                             colors: [WorkflowCategory: Color]) -> some View {
-        let style = appearance(span, colors: colors)
+        let selected = workspace.selectedActivity == span.id || workspace.selectedRequest == span.id
+        let style = appearance(span, colors: colors, selected: selected)
         return Button { select(span) } label: {
             ZStack(alignment: .leading) {
                 Canvas { context, size in

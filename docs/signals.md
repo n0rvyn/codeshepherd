@@ -415,3 +415,17 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - ClientRequest: CLI 184, daemon 184.
 - ServerNotification: CLI 86, daemon 86.
 - ServerRequest: CLI 11, daemon 11.
+
+## Evaluation Experiments
+
+Experiments use a separate disposable client. Codex opens an isolated stdio App Server process. Claude Code uses the installed CLI's machine-readable JSON stream. Neither adapter requests OpenTelemetry export. The same absolute fixture path, reviewed case input, model and provider are used for both revisions. Each attempt records its native effective configuration and its own session identity.
+
+| Behavior | Evidence used | Unknown conditions |
+| --- | --- | --- |
+| Codex instruction scope | `thread/start.instructionSources` and the exact file staged at the reported workspace | An absent or out-of-scope file |
+| Claude Code instruction scope | Native `InstructionsLoaded` callback input with the reported project file, workspace and session. AGENTS.md additionally requires the exact enclosing CLAUDE.md and `include` reason. | A missing callback or a different scope |
+| Prompt output | Codex's final-answer item or Claude Code's successful result | No unique final response or a changed runtime configuration |
+| Skill activation | Exact catalog match and a completed Skill tool call in Claude Code, or a confirmed successful read of the selected skill file in Codex | Codex does not provide complete negative activation coverage. Neither adapter treats discovery alone as a call. |
+| Hook and tool outcome | Native hook lifecycle evidence joined to a unique matching action and its outcome | A missing or ambiguous join. The installed Codex lifecycle event gives a category without a numeric exit status. |
+
+The reporter stores a redacted copy of selected native event fields with each attempt. The case inspector opens those fields and keeps unknown values distinct from measured zero or a confirmed block. Hook execution follows the runtime's trust policy. For up-to-date field definitions, see the [App Server protocol](https://learn.chatgpt.com/docs/app-server) and [Claude Code streamed hook response](https://code.claude.com/docs/en/agent-sdk/typescript#sdkhookresponsemessage).

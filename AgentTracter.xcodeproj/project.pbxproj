@@ -15,6 +15,7 @@
 		03CD73141B567E90781F777F /* MCPManagement.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDD4F1329C61F2271119914F /* MCPManagement.swift */; };
 		04E799D390A962B2F0FDF626 /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C133E1D2AC95A61D8FFC17 /* Workspace.swift */; };
 		05003B49903B041BB029FB4E /* AgentRuntimeConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 758FB0291F9B5F830B1F8C95 /* AgentRuntimeConfiguration.swift */; };
+		082004BB797731195A46EE56 /* EvaluationExperimentRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5596D2A6A750C57207704716 /* EvaluationExperimentRuntime.swift */; };
 		08886AFF90FCC635E5A60E96 /* FinOpsReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E5C3E062441367712FA6B6C /* FinOpsReport.swift */; };
 		0B1025636171A22CEEFCE783 /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C133E1D2AC95A61D8FFC17 /* Workspace.swift */; };
 		0B95301FE76238C51EEE8116 /* AgentLaunchProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2978838673308DA5BEBB30FD /* AgentLaunchProfile.swift */; };
@@ -28,6 +29,7 @@
 		1B89F840700DBEBD161E4F5B /* common.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60041F29B57DA82763F948B /* common.pb.swift */; };
 		1C42192D3F1F04F87FFF8045 /* TraceExtractorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F5140F16D684677D33EA2A0 /* TraceExtractorView.swift */; };
 		1D2C403A85F23F81645E3507 /* RPC.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6A78539919AB8F885342417 /* RPC.swift */; };
+		1E0539780ADC96712CDA46BA /* EvaluationExperiment.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31AA517E6F6BEBDF4C32613 /* EvaluationExperiment.swift */; };
 		1F9F3E330A4D6C8756F6E82F /* Verify.swift in Sources */ = {isa = PBXBuildFile; fileRef = 792D6EE21F7447950839F659 /* Verify.swift */; };
 		209BB4594455FF6555A4B401 /* AgentModelRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = A45A7C07E6D30A7D3B60B6C6 /* AgentModelRoute.swift */; };
 		20D9482BF759B47DC9AB2493 /* OpenTelemetry-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = A3BC5B855E097760383DB75A /* OpenTelemetry-LICENSE.txt */; };
@@ -49,6 +51,7 @@
 		35AB0C6AB4EA0ABFE21DA5E9 /* LatencyDistribution.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBBCB00C6197E216B0CB6092 /* LatencyDistribution.swift */; };
 		35F3595916C2F1DF52590E1C /* OperationsCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE3823BC13B480C84A329961 /* OperationsCoordinator.swift */; };
 		3617DED22E1E4ACD6C9AC69B /* EvaluationDataset.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE29BCD422852CCC2EB18479 /* EvaluationDataset.swift */; };
+		37C5F1A70F1B31E3AFAE7AC4 /* EvaluationExperimentEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75C2EF57DD7350B365AC849B /* EvaluationExperimentEvidence.swift */; };
 		39D6EA1C11EA1F683DA9B678 /* EvaluationScoresView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 445EBEDD1066769312F31C17 /* EvaluationScoresView.swift */; };
 		3A9792985F47560B595D1C78 /* TelemetryReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E031221579D8A93557715D3 /* TelemetryReceiver.swift */; };
 		3CD746C4074FB58ABC71200B /* TraceExtractorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F5140F16D684677D33EA2A0 /* TraceExtractorView.swift */; };
@@ -78,6 +81,7 @@
 		54F090DF453496A9BDA83CD7 /* AgentHandoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = 028A4FF89272AC02F137D22A /* AgentHandoff.swift */; };
 		556EB06A4E150B274CB64A60 /* common.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60041F29B57DA82763F948B /* common.pb.swift */; };
 		594F7981B0D31BC277C53E7C /* EvaluationCSV.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BF1F0020631DDD6922A1233 /* EvaluationCSV.swift */; };
+		59B4A7F2DC8A5D44DA7F5B1B /* EvaluationExperimentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E25A6FC9DF0B358E35EA030 /* EvaluationExperimentsView.swift */; };
 		5A089D3F190693DC5EF93606 /* resource.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47B6C8BC1250A3B8E7A5F466 /* resource.pb.swift */; };
 		5A5787BB347F1B0A1C16FCDC /* FinOpsReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E5C3E062441367712FA6B6C /* FinOpsReport.swift */; };
 		5A92AE278B7C7A7DD863E584 /* WorkflowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA016F1AF85C2F7304541FDF /* WorkflowView.swift */; };
@@ -95,8 +99,10 @@
 		6DCEE0BB55FAF23ED3E690F4 /* WorkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D1E052B877D99FAF81210E8 /* WorkView.swift */; };
 		7111E149B89A7357B2F9BE8D /* EvaluationJudgePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5256D79B7B9723C5CA4C1495 /* EvaluationJudgePanel.swift */; };
 		723BDDBD939C423D3F8DC76F /* FinOpsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA4CE1ABF28E68EFFC6D627B /* FinOpsView.swift */; };
+		73520D92B3400D9244ED0E29 /* EvaluationExperimentEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75C2EF57DD7350B365AC849B /* EvaluationExperimentEvidence.swift */; };
 		744D98F6705E46CC76B57C04 /* EvaluationCSV.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BF1F0020631DDD6922A1233 /* EvaluationCSV.swift */; };
 		7651A9B7A78FEE18C0EB0D3D /* TraceContinuity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C80B860F84B419E581C7773 /* TraceContinuity.swift */; };
+		76982D15566DDAACC30BB0CE /* EvaluationExperimentEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75C2EF57DD7350B365AC849B /* EvaluationExperimentEvidence.swift */; };
 		77FEF7743DEE6550C228DF85 /* AgentTopologyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35615973CCB0FD2DDE8764B /* AgentTopologyView.swift */; };
 		79784D95FA794BADBE26AD44 /* EvaluationModelJudge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27ED8924170F7EA3A4BC9FAC /* EvaluationModelJudge.swift */; };
 		7AA0183194CD801A5AD627F9 /* WorkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D1E052B877D99FAF81210E8 /* WorkView.swift */; };
@@ -104,6 +110,7 @@
 		7CF94CBFFA70EB5C775E5463 /* FinOps.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93114BD6F1DDE26E8DECD40D /* FinOps.swift */; };
 		7E4527DCC4D8CABEF95239A5 /* MCPIntegrity.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFE30EE33985A0F93FD17030 /* MCPIntegrity.swift */; };
 		7EBB3C980827F099DE1379A5 /* trace_service.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A24EB664F549135E5C45151 /* trace_service.pb.swift */; };
+		7EFC93C1D84E7B76D7160CCC /* EvaluationExperimentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E25A6FC9DF0B358E35EA030 /* EvaluationExperimentsView.swift */; };
 		7F202D5DF73BE66AA4FE6B31 /* WorkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D1E052B877D99FAF81210E8 /* WorkView.swift */; };
 		7FA35B729177F33DF47029E7 /* EvaluationScoresView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 445EBEDD1066769312F31C17 /* EvaluationScoresView.swift */; };
 		809B799233687F088BD4537D /* LatencyDistribution.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBBCB00C6197E216B0CB6092 /* LatencyDistribution.swift */; };
@@ -152,12 +159,15 @@
 		AE317A47F09D033447AA1092 /* FinOpsBillingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2840F25EE6AECE31FD904F5D /* FinOpsBillingView.swift */; };
 		AEAD11ADC45FCFD0ECCF99F2 /* logs.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F71743709B9E531DC07755B /* logs.pb.swift */; };
 		B2A0DF8A5959D1D7265A3467 /* RunsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68D55A13E1BCE566841C12A5 /* RunsView.swift */; };
+		B68038AC9D9DC315E8E6C81C /* EvaluationExperimentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E25A6FC9DF0B358E35EA030 /* EvaluationExperimentsView.swift */; };
 		B85153A74799570977C39C82 /* FinOpsAttributionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8025C1AAC1EBC4A5B1DB3695 /* FinOpsAttributionView.swift */; };
 		B93E56E13A9B0EF0B1927663 /* SwiftProtobuf in Frameworks */ = {isa = PBXBuildFile; productRef = 2814AF2DBA19FDBB7D77E82E /* SwiftProtobuf */; };
 		B9CB41B5D2C43E5524CF041F /* RunsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68D55A13E1BCE566841C12A5 /* RunsView.swift */; };
 		BAF9880C9ACC6FCC70CAEE42 /* FinOpsBilling.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0E84E291A878C720AD50816 /* FinOpsBilling.swift */; };
+		BC5FC7CF4D6B6D0B2271316B /* EvaluationExperimentRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5596D2A6A750C57207704716 /* EvaluationExperimentRuntime.swift */; };
 		BDDE6D694A9FDA1045268DAC /* GRPCNIOTransportHTTP2TransportServices in Frameworks */ = {isa = PBXBuildFile; productRef = 68999D1B473EC9A933727FCA /* GRPCNIOTransportHTTP2TransportServices */; };
 		BE82596894A57407D873F620 /* GRPCTelemetryReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D332B1D923A407D935976EC /* GRPCTelemetryReceiver.swift */; };
+		BF675E18D0CC3CBE473A52BC /* EvaluationExperiment.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31AA517E6F6BEBDF4C32613 /* EvaluationExperiment.swift */; };
 		C0A622DDF63F185E35B29F32 /* ManagedProcessUsage.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAD793B51B3137056599F591 /* ManagedProcessUsage.swift */; };
 		C0FDA88EFF8FD9FCC4FB778E /* AgentModelRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = A45A7C07E6D30A7D3B60B6C6 /* AgentModelRoute.swift */; };
 		C26B4FEA198879AF4B3FFCC1 /* EvaluationCSV.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BF1F0020631DDD6922A1233 /* EvaluationCSV.swift */; };
@@ -187,6 +197,7 @@
 		E04EB9D4F943C1D77E60110F /* CommandPaletteShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7FED3560DB86F55F3C94252 /* CommandPaletteShortcut.swift */; };
 		E06E63453788E13162F916D3 /* OperationsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75ED2592A9FDF4C55053E9AD /* OperationsStore.swift */; };
 		E1FC5D8078AEC1746D5CFFEA /* GRPCCore in Frameworks */ = {isa = PBXBuildFile; productRef = C2C4FEDC6C220772ED8620CB /* GRPCCore */; };
+		E2B1A5A3D78112F581A0A034 /* EvaluationExperiment.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31AA517E6F6BEBDF4C32613 /* EvaluationExperiment.swift */; };
 		E3350F2236448B9260D26F64 /* CommandPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 420D5FA200CC2F012C3C491B /* CommandPalette.swift */; };
 		E382179BB2835C8B043AE80E /* ManagedProcessUsageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC1193186A181E91B8832CE7 /* ManagedProcessUsageView.swift */; };
 		E427FA9460BC2BE41D8DBB67 /* FinOps.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93114BD6F1DDE26E8DECD40D /* FinOps.swift */; };
@@ -195,6 +206,7 @@
 		E7F49AFE9FB0DAED418C344E /* SwiftProtobuf in Frameworks */ = {isa = PBXBuildFile; productRef = A623331CD57C594A44D42FDF /* SwiftProtobuf */; };
 		E84EB20800571D237F278545 /* CommandPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 420D5FA200CC2F012C3C491B /* CommandPalette.swift */; };
 		E99613D4786912F72823A134 /* logs.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F71743709B9E531DC07755B /* logs.pb.swift */; };
+		EC85E810878D8F14D72B556C /* EvaluationExperimentRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5596D2A6A750C57207704716 /* EvaluationExperimentRuntime.swift */; };
 		ED3991668B491390EBFE8C75 /* AgentRuntimeConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 758FB0291F9B5F830B1F8C95 /* AgentRuntimeConfiguration.swift */; };
 		ED5C415C527EEDB57DDAAB59 /* ExecutionRulesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3E4489F2D2D625D9750297A /* ExecutionRulesView.swift */; };
 		EDCC66F39B3D029516B0C058 /* SourceEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D4D9A59E84235DFC99F09F3 /* SourceEvidence.swift */; };
@@ -204,6 +216,7 @@
 		F0CBD9C29A76988CB86AEFBB /* OTLPProtobuf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 322273BF15D90CB764F45FAC /* OTLPProtobuf.swift */; };
 		F10893B37AE1DC928E1C9133 /* MCPManagement.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDD4F1329C61F2271119914F /* MCPManagement.swift */; };
 		F15AFBA0489A759007E18E7A /* TraceContinuity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C80B860F84B419E581C7773 /* TraceContinuity.swift */; };
+		F5A9DB57B132D7179DA96883 /* EvaluationExperimentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E113B334E7BBF7AA72EA9FF /* EvaluationExperimentTests.swift */; };
 		F5B7FD1F3F92A206785D2F88 /* SessionCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCF8219AA2107CAA7E89E960 /* SessionCache.swift */; };
 		F6680FED1F84D5160A35AD2F /* OpenTelemetry-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = A3BC5B855E097760383DB75A /* OpenTelemetry-LICENSE.txt */; };
 		F7133B7080926DFEEDBB11DD /* logs_service.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8F81C0DBD490F47DDDD83BB /* logs_service.pb.swift */; };
@@ -239,6 +252,7 @@
 		33C732A7EF0EF79B9B4012CC /* SecurityAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecurityAudit.swift; sourceTree = "<group>"; };
 		340E6FF4EEBBE14B5E0B29C1 /* AgentTracterPerformance */ = {isa = PBXFileReference; includeInIndex = 0; path = AgentTracterPerformance; sourceTree = BUILT_PRODUCTS_DIR; };
 		3BF1F0020631DDD6922A1233 /* EvaluationCSV.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationCSV.swift; sourceTree = "<group>"; };
+		3E25A6FC9DF0B358E35EA030 /* EvaluationExperimentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationExperimentsView.swift; sourceTree = "<group>"; };
 		420D5FA200CC2F012C3C491B /* CommandPalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandPalette.swift; sourceTree = "<group>"; };
 		445EBEDD1066769312F31C17 /* EvaluationScoresView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationScoresView.swift; sourceTree = "<group>"; };
 		47B6C8BC1250A3B8E7A5F466 /* resource.pb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = resource.pb.swift; sourceTree = "<group>"; };
@@ -247,6 +261,7 @@
 		4EE7D69084E09DC28D15FA8D /* InsightsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsightsView.swift; sourceTree = "<group>"; };
 		5149C72EF10791985D84FA56 /* metrics.pb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = metrics.pb.swift; sourceTree = "<group>"; };
 		5256D79B7B9723C5CA4C1495 /* EvaluationJudgePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationJudgePanel.swift; sourceTree = "<group>"; };
+		5596D2A6A750C57207704716 /* EvaluationExperimentRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationExperimentRuntime.swift; sourceTree = "<group>"; };
 		5A9E8B0090C57BCBF8926A87 /* SecurityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecurityView.swift; sourceTree = "<group>"; };
 		5FB42D236E0093B3D559F4F3 /* TracePropagationProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TracePropagationProbe.swift; sourceTree = "<group>"; };
 		62C6BE5B71B84EA66C11FB45 /* AgentTracterApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentTracterApp.swift; sourceTree = "<group>"; };
@@ -256,11 +271,13 @@
 		7200C2516D134D705B64E6CD /* WorkflowPerformance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkflowPerformance.swift; sourceTree = "<group>"; };
 		72F486758048535631601188 /* TelemetryArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelemetryArchive.swift; sourceTree = "<group>"; };
 		758FB0291F9B5F830B1F8C95 /* AgentRuntimeConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentRuntimeConfiguration.swift; sourceTree = "<group>"; };
+		75C2EF57DD7350B365AC849B /* EvaluationExperimentEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationExperimentEvidence.swift; sourceTree = "<group>"; };
 		75D240F2B5A6BEC83F08D23C /* Telemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Telemetry.swift; sourceTree = "<group>"; };
 		75ED2592A9FDF4C55053E9AD /* OperationsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperationsStore.swift; sourceTree = "<group>"; };
 		792D6EE21F7447950839F659 /* Verify.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Verify.swift; sourceTree = "<group>"; };
 		7A24EB664F549135E5C45151 /* trace_service.pb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = trace_service.pb.swift; sourceTree = "<group>"; };
 		7E031221579D8A93557715D3 /* TelemetryReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelemetryReceiver.swift; sourceTree = "<group>"; };
+		7E113B334E7BBF7AA72EA9FF /* EvaluationExperimentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationExperimentTests.swift; sourceTree = "<group>"; };
 		8025C1AAC1EBC4A5B1DB3695 /* FinOpsAttributionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FinOpsAttributionView.swift; sourceTree = "<group>"; };
 		8D332B1D923A407D935976EC /* GRPCTelemetryReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GRPCTelemetryReceiver.swift; sourceTree = "<group>"; };
 		8F5140F16D684677D33EA2A0 /* TraceExtractorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TraceExtractorView.swift; sourceTree = "<group>"; };
@@ -287,6 +304,7 @@
 		D54D26051BFB44B1ECFCDC67 /* SourceEvidenceGraph.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceEvidenceGraph.swift; sourceTree = "<group>"; };
 		DE021ACFD72B1BCD1E62FD06 /* OperationsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperationsTests.swift; sourceTree = "<group>"; };
 		E19769DB38F30FD6545C15A0 /* WorkspaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceTests.swift; sourceTree = "<group>"; };
+		E31AA517E6F6BEBDF4C32613 /* EvaluationExperiment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationExperiment.swift; sourceTree = "<group>"; };
 		E70B5D3EF3BC84C049C01C46 /* metrics_service.pb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = metrics_service.pb.swift; sourceTree = "<group>"; };
 		E8F81C0DBD490F47DDDD83BB /* logs_service.pb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = logs_service.pb.swift; sourceTree = "<group>"; };
 		EBBCB00C6197E216B0CB6092 /* LatencyDistribution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LatencyDistribution.swift; sourceTree = "<group>"; };
@@ -359,6 +377,7 @@
 		5A8A9253EDFAC3563555AE12 /* Tests */ = {
 			isa = PBXGroup;
 			children = (
+				7E113B334E7BBF7AA72EA9FF /* EvaluationExperimentTests.swift */,
 				DE021ACFD72B1BCD1E62FD06 /* OperationsTests.swift */,
 				E19769DB38F30FD6545C15A0 /* WorkspaceTests.swift */,
 			);
@@ -380,6 +399,10 @@
 				F7FED3560DB86F55F3C94252 /* CommandPaletteShortcut.swift */,
 				3BF1F0020631DDD6922A1233 /* EvaluationCSV.swift */,
 				CE29BCD422852CCC2EB18479 /* EvaluationDataset.swift */,
+				E31AA517E6F6BEBDF4C32613 /* EvaluationExperiment.swift */,
+				75C2EF57DD7350B365AC849B /* EvaluationExperimentEvidence.swift */,
+				5596D2A6A750C57207704716 /* EvaluationExperimentRuntime.swift */,
+				3E25A6FC9DF0B358E35EA030 /* EvaluationExperimentsView.swift */,
 				5256D79B7B9723C5CA4C1495 /* EvaluationJudgePanel.swift */,
 				D4B959E7E018262E62172DE7 /* EvaluationLibraryView.swift */,
 				27ED8924170F7EA3A4BC9FAC /* EvaluationModelJudge.swift */,
@@ -623,6 +646,10 @@
 				DFD27B5BC1430FF904415779 /* CommandPaletteShortcut.swift in Sources */,
 				C26B4FEA198879AF4B3FFCC1 /* EvaluationCSV.swift in Sources */,
 				A29F9D23160E50298BD0F3DC /* EvaluationDataset.swift in Sources */,
+				BF675E18D0CC3CBE473A52BC /* EvaluationExperiment.swift in Sources */,
+				76982D15566DDAACC30BB0CE /* EvaluationExperimentEvidence.swift in Sources */,
+				082004BB797731195A46EE56 /* EvaluationExperimentRuntime.swift in Sources */,
+				59B4A7F2DC8A5D44DA7F5B1B /* EvaluationExperimentsView.swift in Sources */,
 				A8FF48AF5A30D448B5DEA309 /* EvaluationJudgePanel.swift in Sources */,
 				89304D744A6D8D34D042E282 /* EvaluationLibraryView.swift in Sources */,
 				32FE06B8F3971ABD3FD97F51 /* EvaluationModelJudge.swift in Sources */,
@@ -694,6 +721,10 @@
 				E04EB9D4F943C1D77E60110F /* CommandPaletteShortcut.swift in Sources */,
 				744D98F6705E46CC76B57C04 /* EvaluationCSV.swift in Sources */,
 				27D2D1854350AA2210B4DE9D /* EvaluationDataset.swift in Sources */,
+				E2B1A5A3D78112F581A0A034 /* EvaluationExperiment.swift in Sources */,
+				73520D92B3400D9244ED0E29 /* EvaluationExperimentEvidence.swift in Sources */,
+				EC85E810878D8F14D72B556C /* EvaluationExperimentRuntime.swift in Sources */,
+				B68038AC9D9DC315E8E6C81C /* EvaluationExperimentsView.swift in Sources */,
 				7111E149B89A7357B2F9BE8D /* EvaluationJudgePanel.swift in Sources */,
 				CC8D00A0329051CA4A7BE7FD /* EvaluationLibraryView.swift in Sources */,
 				79784D95FA794BADBE26AD44 /* EvaluationModelJudge.swift in Sources */,
@@ -765,6 +796,10 @@
 				698F3511BEF065390368A816 /* CommandPaletteShortcut.swift in Sources */,
 				594F7981B0D31BC277C53E7C /* EvaluationCSV.swift in Sources */,
 				3617DED22E1E4ACD6C9AC69B /* EvaluationDataset.swift in Sources */,
+				1E0539780ADC96712CDA46BA /* EvaluationExperiment.swift in Sources */,
+				37C5F1A70F1B31E3AFAE7AC4 /* EvaluationExperimentEvidence.swift in Sources */,
+				BC5FC7CF4D6B6D0B2271316B /* EvaluationExperimentRuntime.swift in Sources */,
+				7EFC93C1D84E7B76D7160CCC /* EvaluationExperimentsView.swift in Sources */,
 				498BD2682F88B2CE62F775D6 /* EvaluationJudgePanel.swift in Sources */,
 				AC6D28BDB5A7CD54137DACF8 /* EvaluationLibraryView.swift in Sources */,
 				684466E56EA7FD4E259BB0F6 /* EvaluationModelJudge.swift in Sources */,
@@ -824,6 +859,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F5A9DB57B132D7179DA96883 /* EvaluationExperimentTests.swift in Sources */,
 				3F66890796BCBCF06D9CBC0D /* OperationsTests.swift in Sources */,
 				FB1548A40490882EA3195987 /* WorkspaceTests.swift in Sources */,
 			);

@@ -22,6 +22,13 @@ final class RPC {
         var id: String { rawValue }
     }
 
+    struct ManagedLaunch {
+        let executable: URL
+        let arguments: [String]
+        let environment: [String: String]
+        let directory: URL
+    }
+
     var onMessage: ((JSONObject) -> Void)?
     var onDisconnect: ((String) -> Void)?
     var onRequest: ((String, JSONObject) -> Void)?
@@ -58,7 +65,8 @@ final class RPC {
         return home.appending(path: "app-server-control/app-server-control.sock").path
     }
 
-    func connect(mode: Mode, executable: String, telemetry: TelemetryReceiver.Endpoint?, socketPath: String? = nil) async throws -> JSONObject {
+    func connect(mode: Mode, executable: String, telemetry: TelemetryReceiver.Endpoint?, socketPath: String? = nil,
+                 isolatedLaunch: ManagedLaunch? = nil) async throws -> JSONObject {
         close()
         if mode == .existing {
             let path = Self.existingSocketPath(override: socketPath)
@@ -100,6 +108,12 @@ final class RPC {
                 environment["OTEL_RESOURCE_ATTRIBUTES"] = attributes.isEmpty ? identity : attributes + "," + identity
                 child.environment = environment
             }
+        }
+        if let isolatedLaunch {
+            child.executableURL = isolatedLaunch.executable
+            child.currentDirectoryURL = isolatedLaunch.directory
+            child.environment = isolatedLaunch.environment
+            arguments = isolatedLaunch.arguments
         }
         child.arguments = arguments
         child.standardInput = stdin

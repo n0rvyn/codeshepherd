@@ -21,7 +21,7 @@ struct RunsView: View {
 
     private enum EvaluationSection: String, CaseIterable, Identifiable {
         case checks = "Checks", datasets = "Datasets", graders = "Graders", scores = "Scores"
-        case traceExtractor = "Trace Extractor"
+        case traceExtractor = "Trace Extractor", experiments = "Experiments"
         var id: Self { self }
     }
 
@@ -66,6 +66,8 @@ struct RunsView: View {
                     openedDataset = dataset.revisionKey
                     evaluationSection = .datasets
                 }
+            } else if evaluationOnly, evaluationSection == .experiments {
+                EvaluationExperimentsView(operations: operations)
             } else if evaluationOnly, evaluationSection != .checks {
                 EvaluationLibraryView(operations: operations, gradersOnly: evaluationSection == .graders,
                                       promotedCase: $promotedCase, initialDataset: openedDataset)
