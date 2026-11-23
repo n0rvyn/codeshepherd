@@ -7,7 +7,11 @@ struct WorkView: View {
     private static let inspectorSplitPreferredWidth = WorkbenchSidebarLayout.inspectorPreferred * 2
 
     @ObservedObject var workspace: Workspace
-    @State private var dialog: Compose?
+    @State private var showingNewSession = false
+    @State private var chatSession: String?
+    @State private var chatDrafts: [String: String] = [:]
+    @State private var chatSending: Set<String> = []
+    @State private var chatErrors: [String: String] = [:]
     @State private var prompt = ""
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var sessionInput: Workspace.SessionInput = .task
@@ -67,11 +71,9 @@ struct WorkView: View {
         }
     }
 
-    private enum Compose: String, Identifiable {
-        case newSession = "New Session"
-        case resume = "Resume session"
-        case steer = "Steer session"
-        var id: String { rawValue }
+    private var inspectorSelection: [String] {
+        [workspace.selectedRequest, workspace.selectedActivity, workspace.selectedTurn,
+         workspace.selectedRuleHit?.id.uuidString, workspace.selectedWorkflowAgent].compactMap { $0 }
     }
 
     var body: some View {
@@ -93,7 +95,13 @@ struct WorkView: View {
             .background(Color(nsColor: .textBackgroundColor))
         }
         .tint(Theme.accent)
-        .sheet(item: $dialog) { mode in compose(mode) }
+        .sheet(isPresented: $showingNewSession) { composeNewSession }
+        .onChange(of: inspectorSelection) { _, selection in
+            if !selection.isEmpty { chatSession = nil }
+        }
+        .onChange(of: workspace.selectedSession) { _, session in
+            if chatSession != session { chatSession = nil }
+        }
         .sheet(isPresented: $showReviewSheet) { reviewSheet }
         .sheet(item: $sessionTraces) { traces in
             VStack(alignment: .leading, spacing: 12) {
@@ -231,8 +239,8 @@ struct WorkView: View {
                     sessionInput = .task
                     startWithClaude = false
                     sharedEvidence.removeAll()
-                    dialog = .newSession
-                }.labelStyle(.iconOnly).help("New Session").disabled(workspace.startingSession)
+                    showingNewSession = true
+                }.labelStyle(.iconOnly).help("New Session").sessionControlHover().disabled(workspace.startingSession)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
@@ -351,6 +359,7 @@ struct WorkView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .sessionControlHover()
         .help(title)
     }
 
@@ -387,11 +396,11 @@ struct WorkView: View {
             let showsTranscript = ClaudeCode.contains(session.id) && workspace.liveTurns[session.id] == nil
                 && (session.claudeManaged != true || !workspace.hasActivities(in: session.id))
                 && workspace.claudeHistory[session.id]?.isEmpty == false
-            let showsInspector = workspace.pane == .workflow && !showsTranscript &&
-                (workspace.selectedRequest != nil || workspace.selectedActivity != nil ||
-                 workspace.selectedTurn != nil || workspace.selectedRuleHit != nil || workspace.selectedWorkflowAgent != nil)
-            let detailLayout = showsInspector ? AnyLayout(WorkbenchSidebarLayout(
-                sidebar: .inspector, minimumFillPaneWidth: WorkbenchSidebarLayout.inspectorPreferred))
+            let showsChat = workspace.pane == .workflow && chatSession == session.id
+            let showsInspector = workspace.pane == .workflow && !showsTranscript && !showsChat && !inspectorSelection.isEmpty
+            let detailLayout = showsInspector || showsChat ? AnyLayout(WorkbenchSidebarLayout(
+                sidebar: .inspector,
+                minimumFillPaneWidth: WorkbenchSidebarLayout.inspectorPreferred))
                 : AnyLayout(HStackLayout(spacing: 0))
             detailLayout {
                 VStack(alignment: .leading, spacing: 0) {
@@ -401,21 +410,34 @@ struct WorkView: View {
                     switch workspace.pane {
                     case .workflow:
                         if showsTranscript, let history = workspace.claudeHistory[session.id] {
+                            HStack {
+                                Text("Your messages").font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Button("Message this session", systemImage: "plus") { openChat(session.id) }
+                                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                                    .help("Message this session")
+                                    .sessionControlHover()
+                            }.padding(12)
+                            Divider()
                             claudeTranscript(history)
                         } else {
-                            WorkflowView(workspace: workspace, root: session.id)
+                            WorkflowView(workspace: workspace, root: session.id, chatOpen: showsChat,
+                                         openChat: { openChat(session.id) })
                         }
                     case .changes: changes(session.id)
                     case .review: review(session.id)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                if showsInspector {
+                if showsChat || showsInspector {
                     Divider()
-                    InspectorView(workspace: workspace, close: workspace.clearInspectorSelection)
-                        .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
-                               idealWidth: WorkbenchSidebarLayout.inspectorPreferred,
-                               maxWidth: WorkbenchSidebarLayout.inspectorPreferred)
+                    Group {
+                        if showsChat { chat(session) }
+                        else { InspectorView(workspace: workspace, close: workspace.clearInspectorSelection) }
+                    }
+                    .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
+                           idealWidth: WorkbenchSidebarLayout.inspectorPreferred,
+                           maxWidth: WorkbenchSidebarLayout.inspectorPreferred)
                 }
             }
         } else {
@@ -477,25 +499,87 @@ struct WorkView: View {
         HStack(spacing: 8) {
             if workspace.liveTurns[session.id] != nil {
                 if !isClaude {
-                    Button("Steer", systemImage: "slider.horizontal.3") { prompt = ""; dialog = .steer }
+                    Button("Steer", systemImage: "slider.horizontal.3") { openChat(session.id) }
                         .buttonStyle(.bordered)
+                        .sessionControlHover()
                 }
                 Button("Stop", systemImage: "stop.fill") { confirmStop = true }
                     .buttonStyle(PrimaryButtonStyle())
+                    .sessionControlHover()
             } else {
                 if !isClaude || session.claudeManaged == true {
-                    Button("Resume", systemImage: "play") { prompt = ""; dialog = .resume }
+                    Button("Resume", systemImage: "play") { openChat(session.id) }
                         .buttonStyle(.bordered)
+                        .sessionControlHover()
                 }
                 if !isClaude {
                     Button("Fork", systemImage: "arrow.branch") { Task { await workspace.fork(session.id) } }
                         .buttonStyle(.bordered)
+                        .sessionControlHover()
                 }
             }
         }
         .fixedSize()
         .padding(.top, 2)
         .disabled(isClaude ? !ClaudeCode.available : !workspace.connected)
+    }
+
+    private func openChat(_ thread: String) {
+        workspace.clearInspectorSelection()
+        workspace.pane = .workflow
+        chatSession = thread
+    }
+
+    private func chat(_ session: Session) -> some View {
+        let thread = session.id
+        let draft = Binding(get: { chatDrafts[thread] ?? "" }, set: { value in
+            chatDrafts[thread] = value.isEmpty ? nil : value
+            chatErrors[thread] = nil
+        })
+        let action = workspace.sessionChatAction(for: thread)
+        return SessionChatPanel(
+            title: session.title, messages: chatMessages(thread), action: action, draft: draft,
+            sending: chatSending.contains(thread), error: chatErrors[thread],
+            close: { chatSession = nil },
+            reveal: { item in workspace.revealWorkflowActivity(item); chatSession = nil }
+        ) {
+            guard chatSending.insert(thread).inserted else { return }
+            let input = draft.wrappedValue
+            chatErrors[thread] = nil
+            Task {
+                defer { chatSending.remove(thread) }
+                do {
+                    try await workspace.sendSessionChat(input, thread: thread, action: action)
+                    if chatDrafts[thread] == input { chatDrafts.removeValue(forKey: thread) }
+                } catch {
+                    chatErrors[thread] = error.localizedDescription
+                }
+            }
+        }
+        .id(thread)
+    }
+
+    private func chatMessages(_ thread: String) -> [SessionChatMessage] {
+        let live = workspace.activities(in: thread).compactMap { item -> SessionChatMessage? in
+            guard item.kind == "userMessage" || item.kind == "agentMessage",
+                  let text = item.detail, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return SessionChatMessage(id: item.id, fromUser: item.kind == "userMessage", text: text, activity: item)
+        }
+        if !live.isEmpty {
+            return live.sorted {
+                ($0.activity?.timelineDate ?? .distantPast, $0.id) < ($1.activity?.timelineDate ?? .distantPast, $1.id)
+            }
+        }
+        return (workspace.claudeHistory[thread] ?? []).enumerated().compactMap { index, entry in
+            let type = entry.string("type")
+            guard type == "user" || type == "assistant",
+                  let message = entry.object("message") else { return nil }
+            let text = message.string("content") ?? message.objects("content").compactMap { $0.string("text") }
+                .joined(separator: "\n\n")
+            guard !text.isEmpty else { return nil }
+            return SessionChatMessage(id: "transcript/\(index)", fromUser: type == "user",
+                                      text: EvaluationPrivacy.redact(text), activity: nil)
+        }
     }
 
     private func claudeTranscript(_ history: [JSONObject]) -> some View {
@@ -533,6 +617,7 @@ struct WorkView: View {
                     }.fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.plain)
+                .sessionControlHover()
                 .accessibilityAddTraits(workspace.pane == pane ? .isSelected : [])
             }
             Spacer(minLength: 0)
@@ -547,7 +632,7 @@ struct WorkView: View {
                 Button("Source Evidence") {
                     evidenceThreads = Set(workspace.lanes(session.id).map { $0.session.id })
                 }
-            }.labelStyle(.iconOnly).fixedSize().help("Session evidence")
+            }.labelStyle(.iconOnly).fixedSize().help("Session evidence").sessionControlHover()
         }
         .padding(.horizontal, 16)
     }
@@ -629,86 +714,294 @@ struct WorkView: View {
         }.padding(23).frame(width: 390)
     }
 
-    private func compose(_ mode: Compose) -> some View {
+    private var composeNewSession: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(mode.rawValue).font(.title2.bold())
-            if mode == .newSession {
-                Picker("Runtime", selection: $startWithClaude) {
-                    Text("Codex").tag(false)
-                    Text("Claude Code").tag(true)
-                }
-                HStack {
-                    TextField("Project folder", text: $directory).textFieldStyle(.roundedBorder)
-                    Button("Choose Folder…") { choosingDirectory = true }
-                }
-                if !startWithClaude {
-                    Picker("Start with", selection: $sessionInput) {
-                        ForEach(Workspace.SessionInput.allCases, id: \.self) { input in
-                            Text(input.rawValue).tag(input)
-                        }
-                    }.pickerStyle(.segmented)
-                }
-                if !startWithClaude && !availableEvidence.isEmpty {
-                    Menu {
-                        ForEach(availableEvidence) { snapshot in
-                            Toggle(snapshot.label, isOn: Binding(
-                                get: { sharedEvidence.contains(snapshot.id) },
-                                set: { enabled in
-                                    if enabled { sharedEvidence.insert(snapshot.id) }
-                                    else { sharedEvidence.remove(snapshot.id) }
-                                }
-                            ))
-                        }
-                    } label: {
-                        Label(sharedEvidence.isEmpty ? "Share source excerpts…" : "\(sharedEvidence.count) source excerpts shared",
-                              systemImage: "doc.text")
-                    }.help("Selected excerpts are available to Codex in this session while connected.")
-                }
+            Text("New Session").font(.title2.bold())
+            Picker("Runtime", selection: $startWithClaude) {
+                Text("Codex").tag(false)
+                Text("Claude Code").tag(true)
             }
-            Text(mode == .newSession && !startWithClaude ? sessionInput.rawValue : "Message")
+            HStack {
+                TextField("Project folder", text: $directory).textFieldStyle(.roundedBorder)
+                Button("Choose Folder…") { choosingDirectory = true }
+            }
+            if !startWithClaude {
+                Picker("Start with", selection: $sessionInput) {
+                    ForEach(Workspace.SessionInput.allCases, id: \.self) { input in
+                        Text(input.rawValue).tag(input)
+                    }
+                }.pickerStyle(.segmented)
+            }
+            if !startWithClaude && !availableEvidence.isEmpty {
+                Menu {
+                    ForEach(availableEvidence) { snapshot in
+                        Toggle(snapshot.label, isOn: Binding(
+                            get: { sharedEvidence.contains(snapshot.id) },
+                            set: { enabled in
+                                if enabled { sharedEvidence.insert(snapshot.id) }
+                                else { sharedEvidence.remove(snapshot.id) }
+                            }
+                        ))
+                    }
+                } label: {
+                    Label(sharedEvidence.isEmpty ? "Share source excerpts…" : "\(sharedEvidence.count) source excerpts shared",
+                          systemImage: "doc.text")
+                }.help("Selected excerpts are available to Codex in this session while connected.")
+            }
+            Text(startWithClaude ? "Message" : sessionInput.rawValue)
                 .font(.subheadline).foregroundStyle(.secondary)
             TextEditor(text: $prompt).font(.body).frame(minHeight: 105)
                 .padding(5).background(.background, in: RoundedRectangle(cornerRadius: 7))
                 .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.quaternary))
             HStack {
                 Spacer()
-                Button("Cancel") { dialog = nil }.keyboardShortcut(.cancelAction)
-                    .disabled(mode == .newSession && workspace.startingSession)
-                Button(mode == .newSession ? "Start" : "Send") {
+                Button("Cancel") { showingNewSession = false }.keyboardShortcut(.cancelAction)
+                    .disabled(workspace.startingSession)
+                Button("Start") {
                     let input = prompt
                     let cwd = (directory as NSString).expandingTildeInPath
                     let submission = sessionInput
                     let useClaude = startWithClaude
                     let evidence = sharedEvidence
-                    let id = workspace.selectedSession
-                    let active = id.flatMap { workspace.liveTurns[$0] }
-                    if mode != .newSession { dialog = nil }
                     Task {
-                        if mode == .newSession {
-                            let started = useClaude
-                                ? await workspace.newClaudeSession(cwd: cwd, prompt: input)
-                                : await workspace.newSession(cwd: cwd, prompt: input, input: submission, evidence: evidence)
-                            if started { dialog = nil }
-                        } else if let id {
-                            if mode == .steer && active == nil { workspace.error = "This turn has already ended."; return }
-                            do { try await workspace.send(input, thread: id, active: mode == .steer ? active : nil) }
-                            catch { workspace.error = error.localizedDescription }
-                        }
+                        let started = useClaude
+                            ? await workspace.newClaudeSession(cwd: cwd, prompt: input)
+                            : await workspace.newSession(cwd: cwd, prompt: input, input: submission, evidence: evidence)
+                        if started { showingNewSession = false }
                     }
                 }.keyboardShortcut(.defaultAction)
                     .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                              (mode == .newSession && (directory.isEmpty || workspace.startingSession)))
-                if mode == .newSession && workspace.startingSession { ProgressView().controlSize(.small) }
+                              directory.isEmpty || workspace.startingSession)
+                if workspace.startingSession { ProgressView().controlSize(.small) }
             }
         }.padding(24).frame(width: 500)
             .task {
-                guard mode == .newSession else { return }
                 do { availableEvidence = try await workspace.operations.evidenceSnapshots().filter(\.excerptIsIntact) }
                 catch { availableEvidence = [] }
             }
             .fileImporter(isPresented: $choosingDirectory, allowedContentTypes: [.folder]) { result in
                 if case .success(let folder) = result { directory = folder.path }
             }
+    }
+}
+
+struct SessionChatMessage: Identifiable {
+    let id: String
+    let fromUser: Bool
+    let text: String
+    let activity: Activity?
+}
+
+struct SessionChatPanel: View {
+    private enum ScrollAnchor { case latest }
+
+    private struct ScrollMetrics: Equatable {
+        let contentHeight: CGFloat
+        let viewportHeight: CGFloat
+        let isNearLatest: Bool
+
+        init(_ geometry: ScrollGeometry) {
+            contentHeight = geometry.contentSize.height
+            viewportHeight = geometry.containerSize.height
+            isNearLatest = contentHeight + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= 24
+        }
+
+        func hasSameSize(as other: Self) -> Bool {
+            contentHeight == other.contentHeight && viewportHeight == other.viewportHeight
+        }
+    }
+
+    let title: String
+    let messages: [SessionChatMessage]
+    let action: Workspace.SessionChatAction
+    @Binding var draft: String
+    let sending: Bool
+    let error: String?
+    let close: () -> Void
+    let reveal: (Activity) -> Void
+    let send: () -> Void
+    @FocusState private var editing: Bool
+    @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
+    @State private var followsLatest = true
+
+    private var canSend: Bool {
+        !sending && limitation == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var limitation: String? {
+        if case .unavailable(let reason) = action { return reason }
+        return nil
+    }
+
+    private var isSteering: Bool {
+        if case .steer = action { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Conversation").font(.headline)
+                    Text(title).font(.callout).foregroundStyle(.secondary).lineLimit(2).help(title)
+                }
+                Spacer(minLength: 4)
+                Button("Close conversation", systemImage: "xmark", action: close)
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                    .sessionControlHover()
+            }
+            .padding(14)
+            Divider()
+            if messages.isEmpty {
+                ContentUnavailableView("No messages yet", systemImage: "bubble.left.and.bubble.right")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 14) {
+                            ForEach(messages) { message in bubble(message) }
+                            Color.clear.frame(height: 0).id(ScrollAnchor.latest).accessibilityHidden(true)
+                        }
+                        .padding(12)
+                    }
+                    .defaultScrollAnchor(.bottom, for: .initialOffset)
+                    .onScrollGeometryChange(for: ScrollMetrics.self, of: ScrollMetrics.init) { old, new in
+                        if new.hasSameSize(as: old) {
+                            followsLatest = new.isNearLatest
+                        } else if followsLatest && !new.isNearLatest {
+                            proxy.scrollTo(ScrollAnchor.latest, anchor: .bottom)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if !followsLatest {
+                            Button("Jump to latest message", systemImage: "arrow.down") {
+                                followsLatest = true
+                                proxy.scrollTo(ScrollAnchor.latest, anchor: .bottom)
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.circle)
+                            .controlSize(.large)
+                            .sessionControlHover()
+                            .help("Jump to latest message")
+                            .padding(.bottom, 10)
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                if let error {
+                    Label(error, systemImage: "exclamationmark.circle").font(.caption)
+                        .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                }
+                if let limitation {
+                    Text(limitation).font(.caption).foregroundStyle(.secondary)
+                }
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $draft).font(.body)
+                        .scrollContentBackground(.hidden)
+                        .focused($editing)
+                        .accessibilityLabel("Message")
+                        .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                            guard enterSends, press.modifiers.isEmpty,
+                                  (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
+                                return .ignored
+                            }
+                            if press.phase == .down, canSend { send() }
+                            return .handled
+                        }
+                    if draft.isEmpty {
+                        Text("Message this session")
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 1).padding(.leading, 5)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+                .frame(height: 72)
+                .padding(7)
+                .background(.background, in: RoundedRectangle(cornerRadius: 8))
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
+                HStack(spacing: 10) {
+                    if sending { ProgressView().controlSize(.small).accessibilityLabel("Sending") }
+                    else if limitation == nil {
+                        Text(isSteering ? "Current turn" : "New turn").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(isSteering ? "Steer turn" : "Send", systemImage: "arrow.up", action: send)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.return, modifiers: [.command])
+                        .sessionControlHover()
+                        .disabled(!canSend)
+                }
+            }
+            .padding(12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear { editing = true }
+    }
+
+    private func bubble(_ message: SessionChatMessage) -> some View {
+        let body = message.fromUser ? AttributedString(message.text)
+            : (try? AttributedString(markdown: message.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+                ?? AttributedString(message.text)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(message.fromUser ? "You" : "Agent").font(.caption.weight(.semibold))
+                if message.activity?.isSteeredUserMessage == true {
+                    Label("Steered", systemImage: "arrow.turn.down.right")
+                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if let item = message.activity {
+                    Button { reveal(item) } label: {
+                        HStack(spacing: 5) {
+                            if item.timelineDate != .distantPast {
+                                Text(item.timelineDate.formatted(date: .omitted, time: .shortened)).monospacedDigit()
+                            }
+                            Image(systemName: "arrow.up.right")
+                        }
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 5).padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .sessionControlHover()
+                    .help("Locate in timeline").accessibilityLabel("Locate in timeline")
+                }
+            }
+            Text(body).font(.callout).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(10)
+        .background(Color.primary.opacity(message.fromUser ? 0.10 : 0.048),
+                    in: RoundedRectangle(cornerRadius: 9))
+        .padding(message.fromUser ? .leading : .trailing, 22)
+    }
+}
+
+extension View {
+    func sessionControlHover() -> some View { modifier(SessionControlHover()) }
+}
+
+private struct SessionControlHover: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if enabled && hovered {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(.primary.opacity(0.14))
+                        .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.primary.opacity(0.22)) }
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .onHover { hovered = $0 }
     }
 }
 

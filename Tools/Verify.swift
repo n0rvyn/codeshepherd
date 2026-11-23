@@ -38,6 +38,10 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             do { try await renderWaterfall(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
             catch { print(error.localizedDescription); exit(1) }
+        case "session-chat":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
         case "insights-cache-render", "hook-cache-render":
             guard args.count == 3 || (args.count == 4 && args[0] == "hook-cache-render") else { exit(2) }
             do { try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true), path: args[2],
@@ -65,7 +69,7 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             await history(id: args[1], forkSession: args[0] == "history")
         default:
-            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | waterfall-render <fixture-directory> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | waterfall-render <fixture-directory> | session-chat <fixture-directory> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
         }
     }
@@ -140,6 +144,159 @@ struct Verify {
             capture(window, path: directory.appending(path: "Live-Resolved.png").path)
             print("App Server resolved receipt \(request.receipt) on \(approvalTurn ?? "unknown") and completed the original turn.")
         } catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    static func verifySessionChat(directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        guard workspace.executable == ProcessInfo.processInfo.environment["AGENTTRACTER_CODEX"] else {
+            throw RPCError.rejected("The isolated chat test requires the fixture executable.")
+        }
+        defer { rpc.close() }
+        await workspace.connect(.managed)
+        let thread = "chat-fixture"
+        try require(workspace.connected && workspace.sessions[thread] != nil, "The isolated transport did not connect.")
+        await workspace.select(thread)
+        func observed(_ text: String) -> Bool {
+            workspace.activities(in: thread).contains { $0.kind == "userMessage" && $0.detail == text }
+        }
+        let draft = "Start the isolated verification"
+        try require(workspace.sessionChatAction(for: thread) == .send, "The idle session should start a turn.")
+        try await workspace.sendSessionChat(draft, thread: thread, action: .send)
+        let started = await wait(.seconds(3)) {
+            observed(draft) && workspace.sessionChatAction(for: thread) == .steer("chat-live")
+        }
+        try require(started, "Codex did not confirm the new turn and its user message.")
+        let followup = "Keep the verification scoped"
+        try await workspace.sendSessionChat(followup, thread: thread, action: .steer("chat-live"))
+        let steered = await wait(.seconds(3)) { observed(followup) }
+        try require(steered, "Codex did not confirm the message on the expected turn.")
+        let prompts = workspace.activities(in: thread).filter { $0.detail == draft || $0.detail == followup }
+        try require(prompts.count == 2 && prompts.allSatisfy { $0.isSteeredUserMessage == ($0.detail == followup) },
+                    "Only the server-correlated steer message should receive the badge.")
+        try await verifyChatComposer(prompts, directory: directory)
+        try await verifyChatScrolling(directory: directory)
+        workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
+                           "turn": ["id": "chat-live", "status": "completed"]]])
+        do {
+            try await workspace.sendSessionChat("Do not send this", thread: thread, action: .steer("chat-live"))
+            throw RPCError.rejected("A stale steer was incorrectly accepted.")
+        } catch RPCError.rejected(let detail) {
+            try require(detail.contains("session changed"), detail)
+        }
+        print("Session chat transport verified turn/start, exact turn/steer and stale-turn rejection.")
+    }
+
+    @MainActor
+    private final class ChatScrollFixture: ObservableObject {
+        @Published var messages = (1...28).map(ChatScrollFixture.message)
+
+        static func message(_ number: Int) -> SessionChatMessage {
+            SessionChatMessage(id: String(number), fromUser: number.isMultiple(of: 2),
+                               text: "Message \(number)", activity: nil)
+        }
+    }
+
+    private struct ChatScrollProbe: View {
+        @ObservedObject var fixture: ChatScrollFixture
+
+        var body: some View {
+            SessionChatPanel(title: "Live conversation", messages: fixture.messages, action: .send,
+                             draft: .constant(""), sending: false, error: nil,
+                             close: {}, reveal: { _ in }, send: {})
+        }
+    }
+
+    @MainActor
+    private static func verifyChatScrolling(directory: URL) async throws {
+        let fixture = ChatScrollFixture()
+        let window = makeRenderWindow(ChatScrollProbe(fixture: fixture), size: CGSize(width: 304, height: 440), scheme: .dark)
+        func scrollView(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.bounds.height > 200 { return scroll }
+            return view.subviews.lazy.compactMap(scrollView).first
+        }
+        let scroll = try requireValue(window.contentView.flatMap(scrollView), "Could not find the conversation scroll view.")
+        func atBottom() -> Bool {
+            window.contentView?.layoutSubtreeIfNeeded()
+            let clip = scroll.contentView
+            guard let document = scroll.documentView, document.isFlipped,
+                  document.bounds.height > clip.bounds.height else { return false }
+            return document.bounds.maxY - clip.bounds.maxY < 24
+        }
+        let openedAtBottom = await wait(.seconds(2), for: atBottom)
+        try require(openedAtBottom, "Opening the conversation should show the latest message.")
+        let startingHeight = scroll.documentView?.bounds.height ?? 0
+        fixture.messages.append(ChatScrollFixture.message(29))
+        let followed = await wait(.seconds(2)) {
+            atBottom() && (scroll.documentView?.bounds.height ?? 0) > startingHeight
+        }
+        try require(followed, "New messages should stay in view while following the latest.")
+
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let movedAway = await wait(.seconds(2)) { !atBottom() && scroll.contentView.bounds.minY < 24 }
+        try require(movedAway, "Could not scroll up in the conversation.")
+        fixture.messages.append(ChatScrollFixture.message(30))
+        try? await Task.sleep(for: .milliseconds(150))
+        try require(!atBottom() && scroll.contentView.bounds.minY < 24, "New messages should preserve the reader's position.")
+        capture(window, path: directory.appending(path: "Jump-to-latest.png").path)
+
+        let scrollFrame = scroll.convert(scroll.bounds, to: nil)
+        let hit = window.contentView?.hitTest(NSPoint(x: scrollFrame.midX, y: scrollFrame.minY + 26))
+        let jumpButton = try requireValue(hit as? NSButton, "Could not find the native jump-to-latest button.")
+        jumpButton.performClick(nil)
+        let jumped = await wait(.seconds(2), for: atBottom)
+        try require(jumped, "The down arrow should return to the latest message.")
+        print("Conversation scroll verified initial position, live follow, history position, and jump to latest.")
+    }
+
+    @MainActor
+    private static func verifyChatComposer(_ prompts: [Activity], directory: URL) async throws {
+        let defaults = try requireValue(UserDefaults(suiteName: "CodeShepherd.ChatProbe." + UUID().uuidString),
+                                        "Could not isolate chat preferences.")
+        let key = CommandPaletteShortcutSettings.enterSendsChatKey
+        defer { defaults.removeObject(forKey: key) }
+        let messages = prompts.sorted { !$0.isSteeredUserMessage && $1.isSteeredUserMessage }.map {
+            SessionChatMessage(id: $0.id, fromUser: true, text: $0.detail ?? "", activity: $0)
+        }
+        for enterSends in [true, false] {
+            defaults.set(enterSends, forKey: key)
+            var draft = "Draft"
+            var sends = 0
+            let panel = SessionChatPanel(title: "Verify export settings", messages: messages, action: .steer("chat-live"),
+                                         draft: Binding(get: { draft }, set: { draft = $0 }), sending: false, error: nil,
+                                         close: {}, reveal: { _ in }, send: { sends += 1 })
+                .defaultAppStorage(defaults)
+            let window = makeRenderWindow(panel, size: CGSize(width: 304, height: 440), scheme: .dark)
+            await Task.yield()
+            func findEditor(_ view: NSView) -> NSTextView? {
+                if let editor = view as? NSTextView, editor.isEditable { return editor }
+                return view.subviews.lazy.compactMap(findEditor).first
+            }
+            let editor = try requireValue(window.contentView.flatMap(findEditor), "Could not find the editable message view.")
+            try require(window.makeFirstResponder(editor), "The message editor did not receive focus.")
+            if enterSends { capture(window, path: directory.appending(path: "Conversation.png").path) }
+            func returnKey(_ modifiers: NSEvent.ModifierFlags = []) throws {
+                let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+                    "Could not construct Return input.")
+                if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+            }
+            try returnKey()
+            if enterSends {
+                try require(sends == 1 && draft == "Draft", "Enter should submit without inserting a newline. Sends: \(sends).")
+                try returnKey(.shift)
+                try require(sends == 1 && draft.contains("\n"), "Shift+Enter should insert a newline.")
+            } else {
+                try require(sends == 0 && draft.contains("\n"), "Enter should insert a newline by default.")
+                try returnKey(.command)
+                try require(sends == 1, "Command+Enter should submit.")
+            }
+        }
     }
 
     @MainActor

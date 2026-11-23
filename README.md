@@ -20,6 +20,7 @@ Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app 
 - **FinOps → Rules** can trigger at a threshold of tokens observed in the last 60 seconds of each matching active turn. Choose the scope and threshold. New rules default to **Alert only**.
 - In **Workflow**, pinch over the time axis or activity bars to zoom around that point. Swipe left or right with two fingers to move through the zoomed timeline. Pinching out returns to the full timeline. **Your messages** sits above the agent lanes and opens the original prompt in the inspector.
 - The **Workflow** waterfall separates messages, the main agent, and subagents on a shared clock. Select an action to open the Inspector, or expand a group to select its individual actions. **Earlier** opens earlier history, **Follow Live** tracks the newest activity, and **Filters** controls which categories appear. **Settings → Workflow** changes the category colors.
+- In **Workflow**, click **+** beside **Your messages** to open the session’s conversation in the right pane. **Send** starts a new turn. **Steer turn** sends to the running Codex turn. Timeline activity opens the Inspector and keeps the draft for that session. Use a message’s **Locate in timeline** action to return to its recorded activity.
 
 The managed process exports to an authenticated listener bound to loopback using process-specific arguments. The app stores normalized telemetry and indexed totals in `~/Library/Application Support/AgentTracter/telemetry.sqlite3`. It imports the earlier JSONL file incrementally and leaves that file in place. The session snapshots in the adjacent `Sessions` directory exclude pending requests. An existing process keeps its own exporter configuration. See [Signal coverage](docs/signals.md).
 
@@ -54,6 +55,7 @@ verify="$PWD/.build/Verify/Build/Products/Debug/CodeShepherdVerify"
 "$verify" existing
 "$verify" live
 "$verify" sessions /tmp/agenttracter-new-fixture
+AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" session-chat .build/session-chat-fixture
 "$verify" goal
 "$verify" operations /tmp/agenttracter-operations-fixture
 "$verify" runs-render /tmp/agenttracter-runs-render

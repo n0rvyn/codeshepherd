@@ -18,6 +18,7 @@ actor SessionCache {
             let item: String
             let kind: String
             let messagePhase: String?
+            let clientMessageID: String?
             let title: String
             let detail: String?
             let command: String?
@@ -40,6 +41,7 @@ actor SessionCache {
                 item = activity.item
                 kind = activity.kind
                 messagePhase = activity.messagePhase
+                clientMessageID = activity.clientMessageID
                 title = activity.title
                 detail = activity.detail
                 command = activity.command

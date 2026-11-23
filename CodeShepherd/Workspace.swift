@@ -47,6 +47,7 @@ struct Activity: Identifiable {
     let item: String
     let kind: String
     let messagePhase: String?
+    let clientMessageID: String?
     let title: String
     let detail: String?
     let command: String?
@@ -62,6 +63,10 @@ struct Activity: Identifiable {
     let changes: [JSONObject]
     fileprivate(set) var delegation: AgentHandoff?
     var failed: Bool { ["failed", "declined", "errored", "interrupted", "blocked"].contains(result ?? "") }
+    var isSteeredUserMessage: Bool {
+        clientMessageID?.hasPrefix(Self.steeredMessagePrefix) == true
+    }
+    fileprivate static let steeredMessagePrefix = "codeshepherd-steer:"
 
     init?(item value: JSONObject, thread: String, turn: String, started: Date?, finished: Date?) {
         guard let item = value.string("id"), let kind = value.string("type"),
@@ -72,6 +77,7 @@ struct Activity: Identifiable {
         self.item = item
         self.kind = kind
         messagePhase = kind == "agentMessage" ? value.string("phase") : nil
+        clientMessageID = kind == "userMessage" ? value.string("clientId") : nil
         self.started = started
         self.finished = finished
         finishedWithTurn = nil
@@ -1786,7 +1792,7 @@ final class Workspace: ObservableObject {
     @discardableResult
     func send(_ input: String, thread: String, active: String? = nil,
               clientMessageID: String? = nil, effort: String? = nil, workflowContext: String? = nil,
-              requiresCurrentTurn: Bool = false) async throws -> String? {
+              requiresCurrentTurn: Bool = false, requiresIdle: Bool = false) async throws -> String? {
         let cleaned = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
         if ClaudeCode.contains(thread) {
@@ -1803,6 +1809,9 @@ final class Workspace: ObservableObject {
             await subscribe(thread)
             guard subscribed.contains(thread) else { throw RPCError.rejected("Codex could not resume this session.") }
         }
+        if requiresIdle, liveTurns[thread] != nil || sessions[thread]?.status == "active" {
+            throw RPCError.rejected("A turn is already running. Review the draft before steering it.")
+        }
         var texts = [cleaned]
         if let workflowContext, active == nil { texts.append(workflowContext) }
         let items: [JSONObject] = texts.map { ["type": "text", "text": $0, "text_elements": []] }
@@ -1815,6 +1824,39 @@ final class Workspace: ObservableObject {
             if turns[id]?.finished == nil { liveTurns[thread] = id }
         }
         return result.object("turn")?.string("id") ?? result.string("turnId")
+    }
+
+    enum SessionChatAction: Equatable {
+        case send, steer(String), unavailable(String)
+    }
+
+    func sessionChatAction(for thread: String) -> SessionChatAction {
+        guard let session = sessions[thread] else { return .unavailable("This session is unavailable.") }
+        if ClaudeCode.contains(thread) {
+            guard session.claudeManaged == true else { return .unavailable("This Claude Code transcript is read-only.") }
+            guard ClaudeCode.available else { return .unavailable("Claude Code is unavailable.") }
+            return liveTurns[thread] == nil ? .send : .unavailable("Send another message when the Claude Code turn ends.")
+        }
+        guard connected else { return .unavailable("Connect to Codex to send a message.") }
+        if let turn = liveTurns[thread], turns[turn]?.finished == nil { return .steer(turn) }
+        if session.status == "active" { return .unavailable("Waiting for the active turn to become available.") }
+        return .send
+    }
+
+    func sendSessionChat(_ text: String, thread: String, action: SessionChatAction) async throws {
+        guard sessionChatAction(for: thread) == action else {
+            throw RPCError.rejected("The session changed. Review the draft before sending again.")
+        }
+        switch action {
+        case .send:
+            try await send(text, thread: thread, requiresIdle: true)
+        case .steer(let turn):
+            try await send(text, thread: thread, active: turn,
+                           clientMessageID: Activity.steeredMessagePrefix + UUID().uuidString,
+                           requiresCurrentTurn: true)
+        case .unavailable(let reason):
+            throw RPCError.rejected(reason)
+        }
     }
 
     func refreshOperationTurn(thread: String, turn: String?, clientMessageID: String) async throws -> TurnSpan? {
@@ -2940,6 +2982,7 @@ extension Activity {
         item = cached.item
         kind = cached.kind
         messagePhase = cached.messagePhase
+        clientMessageID = cached.clientMessageID
         title = cached.title
         detail = cached.detail
         command = cached.command

@@ -84,10 +84,21 @@ final class CommandPaletteShortcut: ObservableObject {
 }
 
 struct CommandPaletteShortcutSettings: View {
+    static let enterSendsChatKey = "sessionChatEnterSends"
+
     @ObservedObject var shortcut: CommandPaletteShortcut
+    @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSendsChat = false
 
     var body: some View {
         Form {
+            Section("Conversation") {
+                Picker("Enter key", selection: $enterSendsChat) {
+                    Text("New line").tag(false)
+                    Text("Send message").tag(true)
+                }
+                Text(enterSendsChat ? "⇧↩ inserts a new line." : "⌘↩ sends the message.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Toggle("Use ⌘K in other apps", isOn: Binding(get: { shortcut.enabled }, set: shortcut.setEnabled))
                 .help("While CodeShepherd is running, ⌘K brings it forward and opens Command Palette.")
             if let status = shortcut.status {

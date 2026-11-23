@@ -17,6 +17,8 @@ struct WorkflowView: View {
 
     @ObservedObject var workspace: Workspace
     let root: String
+    var chatOpen = false
+    var openChat: (() -> Void)?
     @State private var layoutCache = LayoutCache()
     @State private var zoom: DateInterval?
     @State private var hidden: Set<WorkflowCategory> = []
@@ -34,8 +36,12 @@ struct WorkflowView: View {
     var body: some View {
         let layout = layoutCache.layout(workspace: workspace, root: root, build: buildLayout)
         if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
-            ContentUnavailableView("No activity yet", systemImage: "point.3.connected.trianglepath.dotted")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ContentUnavailableView {
+                Label("No activity yet", systemImage: "point.3.connected.trianglepath.dotted")
+            } actions: {
+                if let openChat { Button("Message this session", action: openChat) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let colors = WorkflowPalette.colors(from: colorData)
             let live = layout.hasLiveActivity && workspace.runtimeConnected(for: root)
@@ -316,7 +322,24 @@ struct WorkflowView: View {
         }
         return VStack(alignment: .leading, spacing: 0) {
             laneHeader(rows.ruler) { Text("Time") }
-            laneHeader(rows.height(0)) { Text("Your messages") }
+            laneHeader(rows.height(0)) {
+                HStack(spacing: 5) {
+                    Text("Your messages").lineLimit(1)
+                    if let openChat {
+                        Spacer(minLength: 0)
+                        Button(action: openChat) {
+                            Image(systemName: "plus").font(.caption.weight(.semibold))
+                                .frame(width: 22, height: 22).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(chatOpen ? Color.primary : Color.secondary)
+                        .sessionControlHover()
+                        .help("Message this session")
+                        .accessibilityLabel("Message this session")
+                        .accessibilityAddTraits(chatOpen ? .isSelected : [])
+                    }
+                }
+            }
             laneHeader(rows.height(1)) {
                 Button {
                     workspace.showWorkflowAgent(root, reveal: false)
@@ -324,6 +347,7 @@ struct WorkflowView: View {
                     Label("Main agent", systemImage: "sidebar.right").lineLimit(1)
                 }
                 .buttonStyle(.plain)
+                .sessionControlHover()
                 .accessibilityHint("Show agent timing")
             }
             if !agents.isEmpty {
