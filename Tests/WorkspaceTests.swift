@@ -1419,7 +1419,92 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
-    func testSessionFindingsRequireSameTurnAndSequentialCommandForRecovery() throws {
+    func testUserInsightsGroupSavedEvidenceAcrossDistinctSessionsAndOpenTheOriginalRecord() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let first = Session(id: "first", title: "First build", cwd: "/src/A")
+        let helper = Session(id: "helper", title: "Builder", cwd: "/tmp/helper", parent: first.id)
+        let second = Session(id: "second", title: "Second build", cwd: "/src/B")
+        let now = Date(timeIntervalSince1970: 1_800_015_000)
+        func history(_ thread: String, ended: Date) throws -> SessionCache.History {
+            let failure = try XCTUnwrap(Activity(item: ["id": "build", "type": "commandExecution",
+                "command": "swift build", "exitCode": 1, "status": "failed"], thread: thread,
+                turn: thread + "-turn", started: ended.addingTimeInterval(-15), finished: ended))
+            var request = try XCTUnwrap(HumanRequest(message: ["id": 77,
+                "method": "item/permissions/requestApproval", "params": ["threadId": thread]],
+                received: ended.addingTimeInterval(-20)))
+            request.finished = ended
+            return .init(activities: [try .init(failure)], turns: [],
+                         requests: [try XCTUnwrap(.init(request))], diffs: [:], usage: nil,
+                         reviewTurns: [], version: nil, complete: true, includesPrompts: true)
+        }
+        try await cache.save(index: .init(sessions: [first, helper, second], selected: nil, lastRefreshed: nil),
+            histories: [first.id: try history(first.id, ended: now.addingTimeInterval(-7_200)),
+                        helper.id: try history(helper.id, ended: now.addingTimeInterval(-3_600)),
+                        second.id: try history(second.id, ended: now.addingTimeInterval(-60))], removing: [])
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        let saved = await workspace.savedInsightSignals(for: [first.id, helper.id, second.id])
+        XCTAssertFalse(saved.incomplete)
+        XCTAssertFalse(workspace.hasActivities(in: second.id))
+        func report(project: String? = nil, since: Date? = nil) -> SessionInsightReport {
+            .init(signals: workspace.insightSignals(merging: saved.signals), sessions: workspace.sessions,
+                  root: workspace.root(for:), project: project, since: since, now: now)
+        }
+        let reportAll = report()
+        let failure = try XCTUnwrap(reportAll.failures.first)
+        XCTAssertEqual(failure.sessionCount, 2)
+        XCTAssertEqual(failure.representatives.map(\.root), [second.id, first.id])
+        XCTAssertEqual(reportAll.observedSessions, [first.id, second.id])
+        XCTAssertEqual(failure.entries.map(\.root), [second.id, first.id, first.id])
+        XCTAssertTrue(report(project: first.cwd).failures.isEmpty)
+        XCTAssertTrue(report(since: now.addingTimeInterval(-120)).failures.isEmpty)
+        XCTAssertEqual(reportAll.waits.map(\.seconds).reduce(0, +), 60)
+        XCTAssertTrue(reportAll.approvals.isEmpty)
+        workspace.page = .insights
+        await workspace.openInsightEvidence(failure.entries[0].signal)
+        XCTAssertEqual(workspace.page, .work)
+        XCTAssertEqual(workspace.selectedSession, second.id)
+        XCTAssertEqual(workspace.activity?.id, failure.entries[0].id)
+        XCTAssertEqual(report().failures.first?.entries.count, 3)
+    }
+
+    @MainActor
+    func testInsightPendingApprovalIgnoresHistoryDatesAndRecordedClosuresKeepTheirReason() throws {
+        let first = Session(id: "first", title: "First", cwd: "/src/A")
+        let second = Session(id: "second", title: "Second", cwd: "/src/B")
+        let now = Date(timeIntervalSince1970: 1_800_015_000)
+        let old = now.addingTimeInterval(-172_800)
+        func approval(_ id: Int, thread: String, start: Date) throws -> HumanRequest {
+            try XCTUnwrap(HumanRequest(message: ["id": id, "method": "item/commandExecution/requestApproval",
+                                                 "params": ["threadId": thread]], received: start))
+        }
+        let open = try approval(1, thread: first.id, start: old)
+        let outOfProject = try approval(2, thread: second.id, start: old)
+        var closedWithTurn = try approval(3, thread: first.id, start: now.addingTimeInterval(-90))
+        closedWithTurn.finished = now.addingTimeInterval(-30)
+        closedWithTurn.endedWithTurn = true
+        var confirmed = try approval(4, thread: first.id, start: now.addingTimeInterval(-20))
+        confirmed.finished = now
+        confirmed.resolvedByServer = true
+        var legacy = try approval(5, thread: first.id, start: now)
+        legacy.finished = now
+        let saved = try XCTUnwrap(SessionCache.History.ResolvedRequest(closedWithTurn))
+        let restored = try XCTUnwrap(saved.restore())
+        let report = SessionInsightReport(
+            signals: [open, outOfProject, restored, confirmed, legacy].compactMap(SessionInsightSignal.request),
+            sessions: [first.id: first, second.id: second], root: { $0 }, project: first.cwd,
+            since: now.addingTimeInterval(-3_600), now: now)
+        XCTAssertEqual(report.approvals.map(\.id), [open.id])
+        XCTAssertEqual(report.observedSessions, [first.id])
+        let wait = try XCTUnwrap(report.waits.first)
+        XCTAssertEqual(wait.seconds, 80)
+        XCTAssertEqual(wait.entries.map(\.signal.approvalClosure), [.turnEnded, .confirmed, .unknown])
+    }
+
+    @MainActor
+    func testWorkflowRecoveryRequiresSameTurnAndSequentialCommand() throws {
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
         let start = Date(timeIntervalSince1970: 100)
         func emit(_ id: String, turn: String, status: String, code: Int, command: String, end: Double) {
@@ -1434,16 +1519,29 @@ final class WorkspaceTests: XCTestCase {
         emit("overlap", turn: "first", status: "completed", code: 0, command: "build", end: 6)
         emit("different", turn: "first", status: "completed", code: 0, command: "test", end: 9)
         emit("other-turn", turn: "second", status: "completed", code: 0, command: "build", end: 12)
-        func finding() throws -> SessionFinding {
-            try XCTUnwrap(SessionFinding.summarize(agents: workspace.workflowTimings(in: "root"),
-                                                   pending: [], handoffs: [], now: start).first)
-        }
-        XCTAssertEqual(try finding().title, "Command failed")
+        let before = workspace.activities(in: "root")
+        let item = try XCTUnwrap(before.first { $0.item == "failure" })
+        XCTAssertNil(WorkflowCommandRecovery.matching(item, in: before))
         emit("verified-retry", turn: "first", status: "completed", code: 0, command: "build", end: 14)
-        let recovered = try finding()
-        XCTAssertEqual(recovered.title, "Command succeeded on a later attempt")
-        guard case .activity(let item) = recovered.evidence else { return XCTFail("Missing exact evidence") }
-        XCTAssertEqual(item.item, "failure")
+        let commands = workspace.activities(in: "root")
+        let success = try XCTUnwrap(commands.first { $0.item == "verified-retry" })
+        XCTAssertEqual(WorkflowCommandRecovery.matching(item, in: commands)?.success.id, success.id)
+        XCTAssertEqual(WorkflowCommandRecovery.matching(success, in: commands)?.failure.id, item.id)
+    }
+
+    func testLongestWorkflowTurnUsesTheRecordedCompletedCoverage() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func turn(_ id: String, _ status: String, _ from: Double, _ to: Double) -> TurnSpan {
+            TurnSpan(id: id, thread: "root", started: start.addingTimeInterval(from),
+                     finished: start.addingTimeInterval(to), status: status)
+        }
+        let long = turn("long", "completed", 0, 40)
+        let short = turn("short", "completed", 35, 50)
+        let failed = turn("failure", "failed", 50, 150)
+        let longest = try XCTUnwrap(WorkflowLongestTurn.longest(in: [long, short, failed]))
+        XCTAssertEqual(longest.turn, long)
+        XCTAssertEqual(try XCTUnwrap(longest.share), 0.8, accuracy: 0.001)
+        XCTAssertNil(WorkflowLongestTurn.longest(in: [long, failed])?.share)
     }
 
     func testInspectorDecodesStructuredApprovalAndLeavesPlainTextReadable() throws {
@@ -1478,6 +1576,49 @@ final class WorkspaceTests: XCTestCase {
                        "Allow · Local preview")
         XCTAssertEqual(InspectorDocument.preview(#"<send_user_message_question_reply>[{"answer":"Proceed"}]</send_user_message_question_reply>"#),
                        "Proceed")
+    }
+
+    func testFullSessionMarksRequestsAndFailuresAtTheirRecordedTime() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let failed = try XCTUnwrap(Activity(
+            item: ["type": "commandExecution", "id": "check", "exitCode": 1, "command": "validate"],
+            thread: "root", turn: "turn", started: start, finished: start.addingTimeInterval(40)))
+        let request = try XCTUnwrap(HumanRequest(message: [
+            "id": 1, "method": "item/commandExecution/requestApproval",
+            "params": ["threadId": "root", "turnId": "turn"]
+        ], received: start.addingTimeInterval(41)))
+        let turn = TurnSpan(id: "turn", thread: "root", started: start,
+                            finished: start.addingTimeInterval(50), status: "failed")
+        let alerts = WorkflowAlert.collect(activities: [(failed, .tools)], requests: [request], turns: [turn])
+        XCTAssertEqual(alerts.map(\.failure), [true, false])
+        XCTAssertEqual(alerts.map(\.date), [failed.finished, Optional(request.started)].compactMap { $0 })
+        let range = DateInterval(start: start, duration: 100)
+        let markers = WorkflowAlert.markers(alerts, in: range, width: 500, hiding: [])
+        XCTAssertEqual(markers.map(\.x), [200])
+        XCTAssertEqual(markers.map(\.failure), [true])
+        let visible = WorkflowAlert.markers(alerts, in: range, width: 500, hiding: [.tools])
+        XCTAssertEqual(visible.map(\.x), [205])
+        XCTAssertEqual(visible.map(\.failure), [false])
+    }
+
+    func testWorkflowRangeUsesHorizontalBrushAndIncludesOnlyOverlappingRecords() throws {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        func date(_ seconds: Double) -> Date { base.addingTimeInterval(seconds) }
+        let viewport = DateInterval(start: base, duration: 100)
+        let range = try XCTUnwrap(WorkflowZoom.brush(from: 70, to: 50, width: 100, in: viewport))
+        XCTAssertEqual(range, DateInterval(start: date(40), end: date(60)))
+        XCTAssertNil(WorkflowZoom.brush(from: -4, to: 9, width: 100, in: viewport))
+        func tool(_ id: String, _ turn: String, _ start: Double, _ end: Double?) throws -> Activity {
+            try XCTUnwrap(Activity(item: ["id": id, "type": "commandExecution", "command": "check"],
+                                   thread: "root", turn: turn, started: date(start), finished: end.map(date)))
+        }
+        let overlap = try tool("overlap", "first", 35, 45)
+        let outside = try tool("outside", "first", 5, 17)
+        let running = try tool("running", "active", 37, nil)
+        let stale = try tool("stale", "first", 32, nil)
+        let detail = WorkflowRangeDetail(interval: range, activities: [overlap, outside, running, stale],
+                                         requests: [], liveTurns: ["root": "active"])
+        XCTAssertEqual(detail.tools.map(\.item), ["overlap", "running"])
     }
 
     func testWorkflowLocatePreservesZoomUntilActivityNeedsMoreRoom() {

@@ -183,6 +183,7 @@ struct HumanRequest: Identifiable {
     let started: Date
     var finished: Date?
     var resolvedByServer = false
+    var endedWithTurn: Bool?
 
     init?(message: JSONObject, received: Date = .now) {
         guard let method = message.string("method"), let data = message.object("params"),
@@ -367,7 +368,9 @@ final class Workspace: ObservableObject {
     private var activityIDsByThread: [String: Set<String>] = [:]
     private var changedActivityIDsByThread: [String: Set<String>] = [:]
     private var activityRefreshScheduled = false
-    private var insightsSession: String?
+    private var activityInsightSignals: [String: [SessionInsightSignal]] = [:]
+    private var insightActivityDates: [String: Date] = [:]
+    private var insightEvidenceTask: UUID?
     private(set) var workflowHandoffRevision: UInt64 = 0
     private(set) var workflowStructureRevision: UInt64 = 0
     private var activityRevisionsByThread: [String: UInt64] = [:]
@@ -629,7 +632,8 @@ final class Workspace: ObservableObject {
         defer {
             if inserted {
                 activityRevisionsByThread[thread, default: 0] &+= 1
-                if let selected = page == .insights ? insightsSession : selectedSession,
+                if page == .insights { scheduleActivityRefresh() }
+                if let selected = selectedSession,
                    reviewThreads[thread] == selected || isInSession(thread, selected) {
                     scheduleActivityRefresh()
                 }
@@ -1331,10 +1335,57 @@ final class Workspace: ObservableObject {
         workflowReveal = UUID()
     }
 
-    func loadInsightsSession(_ root: String) async {
-        if page == .insights { insightsSession = root }
-        await restoreCachedHistory(root)
-        if !Task.isCancelled { await history(root) }
+    func savedInsightSignals(for threads: [String]) async -> (signals: [SessionInsightSignal], incomplete: Bool) {
+        guard let cache else { return ([], false) }
+        var signals: [SessionInsightSignal] = []
+        var incomplete = false
+        for thread in threads {
+            guard !Task.isCancelled else { break }
+            do { signals += try await cache.insightSignals(for: thread) }
+            catch { incomplete = true }
+        }
+        return (signals, incomplete)
+    }
+
+    func insightSignals(merging saved: [SessionInsightSignal]) -> [SessionInsightSignal] {
+        var signals = saved.filter { !hasInsightEvidence($0) }
+        signals.append(contentsOf: activityInsightSignals.values.joined())
+        signals.append(contentsOf: turns.values.lazy.compactMap(SessionInsightSignal.turn))
+        signals.append(contentsOf: insightActivityDates.map { SessionInsightSignal.observation(thread: $0.key, at: $0.value) })
+        signals.append(contentsOf: turns.values.lazy.compactMap { turn in
+            (turn.finished ?? turn.started).map { SessionInsightSignal.observation(thread: turn.thread, at: $0) }
+        })
+        for request in requests.values where request.finished != nil || runtimeConnected(for: request.thread) {
+            if let signal = SessionInsightSignal.request(request) { signals.append(signal) }
+        }
+        return signals
+    }
+
+    func openInsightEvidence(_ signal: SessionInsightSignal) async {
+        guard signal.kind != .observed else { return }
+        let action = UUID()
+        insightEvidenceTask = action
+        let root = root(for: signal.thread)
+        guard sessions[root] != nil else { return }
+        if !hasInsightEvidence(signal) { await restoreCachedHistory(root) }
+        guard insightEvidenceTask == action, page == .insights else { return }
+        switch signal.evidence {
+        case .activity:
+            if let activity = activities[signal.id] { revealWorkflowActivity(activity); return }
+        case .request:
+            if let request = requests[signal.id] { revealWorkflowRequest(request); return }
+        case .turn:
+            if let turn = turns[signal.id] { revealWorkflowTurn(turn); return }
+        }
+        error = "This record is no longer available."
+    }
+
+    private func hasInsightEvidence(_ signal: SessionInsightSignal) -> Bool {
+        switch signal.evidence {
+        case .activity: activities[signal.id] != nil
+        case .request: requests[signal.id] != nil
+        case .turn: turns[signal.id] != nil
+        }
     }
 
     func workflowHandoffs(in root: String, involving agents: Set<String>) -> [Activity] {
@@ -2256,7 +2307,7 @@ final class Workspace: ObservableObject {
         sessions[thread]?.updated = .now
         recordTurn(["id": turn, "status": status, "error": ["message": message ?? "Claude Code ended before returning a result."]],
                    thread: thread, ended: .now)
-        settleClaudeRequest(thread: thread, turn: turn, toolID: nil, resolved: false)
+        settleClaudeRequest(thread: thread, turn: turn, toolID: nil, resolved: false, endedWithTurn: true)
         for value in activities(in: thread) where value.turn == turn && value.finished == nil && value.delegation == nil {
             claudeFileEdits.removeValue(forKey: value.id)
             updateActivity(value.ending(at: .now))
@@ -2264,10 +2315,11 @@ final class Workspace: ObservableObject {
         claudeHistory[thread] = nil
     }
 
-    private func settleClaudeRequest(thread: String, turn: String, toolID: String?, resolved: Bool) {
+    private func settleClaudeRequest(thread: String, turn: String, toolID: String?, resolved: Bool, endedWithTurn: Bool = false) {
         for request in pending where request.thread == thread && request.turn == turn && (toolID == nil || request.item == toolID) {
             requests[request.id]?.finished = .now
             requests[request.id]?.resolvedByServer = resolved
+            if endedWithTurn { requests[request.id]?.endedWithTurn = true }
             awaitingAcknowledgement.remove(request.id)
             approvalReminders?.clear(request.receipt)
             operationsObserver?.recordSecurityEvent(SecurityAuditEvent(request, phase: resolved ? .resolved : .turnEnded, time: .now))
@@ -2598,6 +2650,7 @@ final class Workspace: ObservableObject {
                 sessions[thread]?.status = turn.string("status") == "failed" ? "systemError" : "idle"
                 for request in pending where request.thread == thread && request.turn == id {
                     requests[request.id]?.finished = received
+                    requests[request.id]?.endedWithTurn = true
                     awaitingAcknowledgement.remove(request.id)
                     approvalReminders?.clear(request.receipt)
                     operationsObserver?.recordSecurityEvent(SecurityAuditEvent(request, phase: .turnEnded, time: received))
@@ -2809,23 +2862,39 @@ final class Workspace: ObservableObject {
     private func updateActivity(_ activity: Activity, save: Bool = true) {
         let previous = activities[activity.id]
         activityRevisionsByThread[activity.thread, default: 0] &+= 1
-        recordActivity(activity)
+        let insightChanged = recordActivity(activity)
         if save { scheduleCacheWrite(history: activity.thread, checkpoint: false) }
         let summaryChanged = page == .work && (
             activity.changes.count != (previous?.changes.count ?? 0) ||
             (activity.delegation != nil) != (previous?.delegation != nil) ||
             (previous == nil && sessions[activity.thread]?.parent == nil && turnPlanProgress[activity.turn] == nil)
         ) && turns[activity.turn].map { $0.thread == root(for: activity.thread) } == true
-        let visibleSession = page == .insights ? insightsSession : selectedSession
-        if summaryChanged || visibleSession.map({ selected in
+        if page == .insights ? insightChanged : (summaryChanged || selectedSession.map({ selected in
             activity.id == selectedActivity || reviewThreads[activity.thread] == selected || isInSession(activity.thread, selected)
-        }) == true {
+        }) == true) {
             scheduleActivityRefresh()
         }
     }
 
-    private func recordActivity(_ activity: Activity) {
+    @discardableResult
+    private func recordActivity(_ activity: Activity) -> Bool {
         let previous = activities.updateValue(activity, forKey: activity.id)
+        let observation = activity.finished ?? activity.started
+        let lastObservation = insightActivityDates[activity.thread] ?? .distantPast
+        let newerObservation = observation.map { $0 > lastObservation } ?? false
+        if newerObservation { insightActivityDates[activity.thread] = observation }
+        let insightChanged: Bool
+        if SessionInsightSignal.ActivityFields.isFailure(activity.result, exitCode: activity.exitCode) ||
+            activity.delegation?.tool == .wait {
+            let signals = SessionInsightSignal.ActivityFields(activity).signals
+            let current = signals.isEmpty ? nil : signals
+            insightChanged = activityInsightSignals[activity.id] != current
+            activityInsightSignals[activity.id] = current
+        } else if previous != nil {
+            insightChanged = activityInsightSignals.removeValue(forKey: activity.id) != nil
+        } else {
+            insightChanged = false
+        }
         if previous?.delegation != activity.delegation { workflowHandoffRevision &+= 1 }
         if previous == nil {
             activityIDsByThread[activity.thread, default: []].insert(activity.id)
@@ -2835,6 +2904,8 @@ final class Workspace: ObservableObject {
         } else if let previous, !previous.changes.isEmpty {
             changedActivityIDsByThread[activity.thread]?.remove(activity.id)
         }
+        let changedCoverage = observation.map { $0.timeIntervalSince(lastObservation) >= 60 } ?? false
+        return insightChanged || (page == .insights && changedCoverage)
     }
 
     private func scheduleActivityRefresh() {
@@ -3021,6 +3092,57 @@ extension Activity {
               let start = reportedDuration.map({ end.addingTimeInterval(-$0) }) ?? started,
               end >= start else { return nil }
         return DateInterval(start: start, end: end)
+    }
+}
+
+struct WorkflowLongestTurn {
+    let turn: TurnSpan
+    let interval: DateInterval
+    let share: Double?
+
+    static func longest(in turns: [TurnSpan]) -> Self? {
+        let timed = turns.compactMap { turn -> (TurnSpan, DateInterval)? in
+            guard turn.status == "completed", let start = turn.started, let end = turn.finished, end > start else { return nil }
+            return (turn, DateInterval(start: start, end: end))
+        }
+        guard let (turn, interval) = timed.max(by: { ($0.1.duration, $0.0.id) < ($1.1.duration, $1.0.id) }) else { return nil }
+        let total = timed.count > 1 ? WorkflowAgentTiming.coveredTime(timed.map(\.1)) : nil
+        return Self(turn: turn, interval: interval, share: total.map { interval.duration / $0 })
+    }
+}
+
+struct WorkflowCommandRecovery {
+    let failure: Activity
+    let success: Activity
+
+    static func matching(_ item: Activity, in activities: [Activity]) -> Self? {
+        guard item.kind == "commandExecution", let command = item.command, !command.isEmpty,
+              item.finishedWithTurn != true, item.finished != nil else { return nil }
+        let candidates = activities.filter {
+            $0.thread == item.thread && $0.turn == item.turn && $0.kind == "commandExecution"
+                && $0.command == command && $0.finishedWithTurn != true
+        }
+        let failures = candidates.filter { $0.failed || ($0.exitCode ?? 0) != 0 }
+        let successes = candidates.filter {
+            $0.result == "completed" && $0.exitCode == 0 && $0.started != nil && $0.finished != nil
+        }
+        func follows(_ success: Activity, _ failure: Activity) -> Bool {
+            guard let end = failure.finished, let start = success.started, let finish = success.finished else { return false }
+            return start >= end && finish >= start && finish > end
+        }
+        func nextSuccess(after failure: Activity) -> Activity? {
+            successes.filter { follows($0, failure) }.min {
+                ($0.finished ?? .distantFuture, $0.id) < ($1.finished ?? .distantFuture, $1.id)
+            }
+        }
+        if item.failed || (item.exitCode ?? 0) != 0 {
+            return nextSuccess(after: item).map { Self(failure: item, success: $0) }
+        }
+        guard item.result == "completed", item.exitCode == 0,
+              let precedingFailure = failures.filter({ follows(item, $0) })
+                .max(by: { ($0.finished ?? .distantPast, $0.id) < ($1.finished ?? .distantPast, $1.id) }),
+              nextSuccess(after: precedingFailure)?.id == item.id else { return nil }
+        return Self(failure: precedingFailure, success: item)
     }
 }
 

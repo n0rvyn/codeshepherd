@@ -11,6 +11,8 @@ struct WorkflowView: View {
         case layout(Duration, detailIDs: [String])
         case filter(Set<WorkflowCategory>)
         case zoom(DateInterval?)
+        case range(DateInterval)
+        case rangeDetail
     }
 
     @ObservedObject var workspace: Workspace
@@ -23,6 +25,8 @@ struct WorkflowView: View {
     @State private var frozen: DateInterval?
     @State private var agent: String?
     @State private var related: Set<String> = []
+    @State private var rangeBrush = WorkflowRangeBrush()
+    @State private var inspectedRange: DateInterval?
     @AppStorage(WorkflowPalette.key) private var colorData = Data()
     @GestureState private var pinch: MagnifyGesture.Value?
     private let recentDuration: TimeInterval = 240
@@ -64,6 +68,8 @@ struct WorkflowView: View {
                         .toggleStyle(.switch)
                         .fixedSize()
                         .disabled(!live)
+                        // Bound AppKit's transparency layer while leaving room for the native focus ring.
+                        .padding(3).clipped().padding(-3)
                         .accessibilityIdentifier("workflow-follow")
                 }
                 .controlSize(.small)
@@ -80,6 +86,13 @@ struct WorkflowView: View {
                 frozen = defaultRange(in: full)
                 agent = nil
                 following = false
+                inspectedRange = nil
+                rangeBrush.clear()
+            }
+            .onChange(of: workspace.focusedWorkflowTurn) {
+                if workspace.focusedWorkflowTurn != nil {
+                    inspectedRange = nil
+                }
             }
             .onChange(of: workspace.selectedWorkflowAgent, initial: true) {
                 if let thread = workspace.selectedWorkflowAgent {
@@ -198,18 +211,29 @@ struct WorkflowView: View {
                 WorkflowLiveActivity(workspace: workspace, root: root, colors: colors)
                     .padding(.horizontal, 12).padding(.bottom, 8)
             }
-            if let id = workspace.focusedWorkflowTurn, let turn = workspace.turns[id] {
+            if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 ScrollView {
-                    if live, turn.finished == nil, workspace.liveTurns[turn.thread] == turn.id {
-                        TimelineView(.periodic(from: .now, by: 1)) { clock in
-                            WorkflowTurnPanel(workspace: workspace, detail: workspace.workflowTurnDetail(turn, liveEnd: clock.date), colors: colors)
+                    if let interval = inspectedRange {
+                        let detail = layout.rangeDetail(interval, liveTurns: workspace.liveTurns.filter {
+                            layout.threads.contains($0.key) && workspace.runtimeConnected(for: $0.key)
+                        })
+                        WorkflowTurnPanel(workspace: workspace, scope: .range(detail), colors: colors) { inspectedRange = nil }
+                            .id(interval)
+                    } else if let id = workspace.focusedWorkflowTurn, let turn = workspace.turns[id] {
+                        if live, turn.finished == nil, workspace.liveTurns[turn.thread] == turn.id {
+                            TimelineView(.periodic(from: .now, by: 1)) { clock in
+                                WorkflowTurnPanel(workspace: workspace, scope: .turn(workspace.workflowTurnDetail(turn, liveEnd: clock.date)),
+                                                  colors: colors, close: workspace.closeWorkflowTurn)
+                            }
+                            .id(id)
+                        } else {
+                            WorkflowTurnPanel(workspace: workspace, scope: .turn(workspace.workflowTurnDetail(turn)),
+                                              colors: colors, close: workspace.closeWorkflowTurn)
+                                .id(id)
                         }
-                    } else {
-                        WorkflowTurnPanel(workspace: workspace, detail: workspace.workflowTurnDetail(turn), colors: colors)
                     }
                 }
                 .padding(.horizontal, 12)
-                .id(id)
             } else {
                 Spacer(minLength: 0)
             }
@@ -225,7 +249,6 @@ struct WorkflowView: View {
 
     private func sessionNavigator(_ layout: Layout, full: DateInterval, live: Bool) -> some View {
         let viewport = visibleRange(full, live: live)
-        let focused = workspace.focusedWorkflowTurn.flatMap { workspace.turns[$0] }
         func move(to fraction: Double) {
             let center = full.start.addingTimeInterval(full.duration * min(1, max(0, fraction)))
             let start = min(max(full.start, center.addingTimeInterval(-viewport.duration / 2)),
@@ -244,23 +267,31 @@ struct WorkflowView: View {
                         for turn in lane.turns {
                             guard let start = turn.started else { continue }
                             let end = turn.finished ?? (workspace.liveTurns[turn.thread] == turn.id && live ? full.end : start)
-                            let rect = CGRect(x: x(start), y: lane.depth == 0 ? 5 : 12,
+                            let rect = CGRect(x: x(start), y: lane.depth == 0 ? 10 : 14,
                                               width: max(2, x(end) - x(start)), height: 3)
                             context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(.indigo.opacity(0.65)))
                         }
-                    }
-                    if let focused, let start = focused.started {
-                        let rect = CGRect(x: x(start), y: 2, width: max(3, x(focused.finished ?? full.end) - x(start)), height: 16)
-                        context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(.indigo.opacity(0.9)))
                     }
                     let rect = CGRect(x: x(viewport.start), y: 1, width: max(5, x(viewport.end) - x(viewport.start)), height: 18)
                     let outline = Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 3)
                     context.fill(outline, with: .color(.primary.opacity(0.08)))
                     context.stroke(outline, with: .color(.secondary), lineWidth: 1)
+                    let markers = WorkflowAlert.markers(layout.alerts, in: full, width: width, hiding: hidden)
+                    for marker in markers {
+                        let center = marker.x
+                        let triangle = Path { path in
+                            path.move(to: CGPoint(x: center - 3.5, y: 2))
+                            path.addLine(to: CGPoint(x: center + 3.5, y: 2))
+                            path.addLine(to: CGPoint(x: center, y: 8))
+                            path.closeSubpath()
+                        }
+                        context.fill(triangle, with: .color(marker.failure ? .red : .orange))
+                    }
                 }
                 .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 4))
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onChanged { move(to: $0.location.x / width) })
+                .gesture(DragGesture(minimumDistance: 3).onChanged { move(to: $0.location.x / width) })
+                .simultaneousGesture(SpatialTapGesture().onEnded { move(to: $0.location.x / width) })
             }
             .frame(height: 20)
             .accessibilityLabel("Full session time range")
@@ -384,9 +415,19 @@ struct WorkflowView: View {
             let untimed = layout.untimed.filter {
                 !hidden.contains($0.category) && (agent == nil || $0.source == nil || $0.thread == agent)
             }
-            plotContent(tracks, untimed: untimed, rows: rows, range: range,
+            let selectionFrame = inspectedRange?.intersection(with: range).map { marked in
+                CGRect(x: 10 + width * marked.start.timeIntervalSince(range.start) / range.duration,
+                       y: 0, width: width * marked.duration / range.duration, height: rows.total)
+            }
+            plotContent(tracks, layout: layout, untimed: untimed, rows: rows, range: range,
                         width: width, now: now, colors: colors)
             .contentShape(Rectangle())
+            .overlay(alignment: .topLeading) {
+                WorkflowBrushSurface(brush: rangeBrush, selectionFrame: selectionFrame)
+                    .frame(height: rows.total)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             .background {
                 WorkflowPanSurface { delta, _ in
                     guard pinch == nil, following || range.duration < domain.duration else { return false }
@@ -396,6 +437,18 @@ struct WorkflowView: View {
                 }
                 .allowsHitTesting(false)
             }
+            .highPriorityGesture(DragGesture(minimumDistance: 4)
+                .onChanged { value in
+                    guard value.startLocation.y >= rows.ruler, value.startLocation.y < rows.total else { return }
+                    rangeBrush.update(from: value.startLocation.x, to: value.location.x, width: width, viewport: range)
+                }
+                .onEnded { value in
+                    defer { rangeBrush.clear() }
+                    guard let viewport = rangeBrush.viewport,
+                          let selection = WorkflowZoom.brush(from: value.startLocation.x, to: value.location.x,
+                                                             width: width, in: viewport) else { return }
+                    inspect(selection, viewport: viewport, in: domain, live: now != nil)
+                })
             .simultaneousGesture(MagnifyGesture()
                 .updating($pinch) { value, state, _ in state = value }
                 .onEnded { value in
@@ -406,6 +459,7 @@ struct WorkflowView: View {
                     Self.measurement?(.zoom(zoom))
                 })
             .contextMenu {
+                Button("Inspect visible range") { inspect(range, viewport: range, in: domain, live: now != nil) }
                 Button("Zoom In") {
                     setRange(WorkflowZoom.magnify(range, within: domain, by: 2, anchor: 0.5),
                              in: domain, live: now != nil)
@@ -434,21 +488,38 @@ struct WorkflowView: View {
         }
     }
 
-    private func plotContent(_ tracks: [Projection], untimed: [Span], rows: Rows, range: DateInterval,
+    private func inspect(_ selection: DateInterval, viewport: DateInterval, in domain: DateInterval, live: Bool) {
+        workspace.closeWorkflowTurn()
+        inspectedRange = selection
+        setRange(viewport, in: domain, live: live)
+        Self.measurement?(.range(selection))
+    }
+
+    private func plotContent(_ tracks: [Projection], layout: Layout, untimed: [Span], rows: Rows, range: DateInterval,
                              width: CGFloat, now: Date?, colors: [WorkflowCategory: Color]) -> some View {
         let hasVisible = tracks.contains { !$0.spans.isEmpty || !$0.turns.isEmpty }
+        let activityBlocks = tracks.map { blocks(for: $0, rows: rows, width: width) }
+        let selected = workspace.activity
+        let recovery = selected.flatMap { item in
+            WorkflowCommandRecovery.matching(item, in: layout.commandsByTurn[item.turn] ?? [])
+        }
+        let connectionColor = colors[.agents, default: WorkflowCategory.agents.defaultColor]
         return ZStack(alignment: .topLeading) {
             Canvas { context, _ in
                 drawAxis(in: context, rows: rows, range: range, width: width, now: now)
                 for track in tracks {
                     draw(track, in: context, rows: rows)
                 }
+                if let selected {
+                    drawRelations(for: selected, recovery: recovery, blocks: activityBlocks, agentTitles: layout.agentTitles,
+                                  rows: rows, width: width, waitColor: connectionColor, context: context)
+                }
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             ForEach(tracks) { track in
-                ForEach(blocks(for: track, rows: rows, width: width)) { block in
-                    blockControl(block, colors: colors)
+                ForEach(activityBlocks[track.id]) { block in
+                    blockControl(block, recovery: recovery, colors: colors)
                         .frame(width: block.rect.width, height: block.rect.height)
                         .offset(x: block.rect.minX, y: block.rect.minY)
                 }
@@ -462,9 +533,9 @@ struct WorkflowView: View {
                         .buttonStyle(.plain)
                         .frame(width: max(8, turn.trailing - turn.leading), height: 18)
                         .offset(x: turn.leading, y: rows.turnRail(track.id) - 5)
-                        .help(turn.label + " · " + duration(turn.elapsed))
+                        .help(turn.label + " · " + turnDurationLabel(turn))
                         .accessibilityLabel(turn.label + " turn")
-                        .accessibilityValue(duration(turn.elapsed))
+                        .accessibilityValue(turnDurationLabel(turn))
                     }
                 }
             }
@@ -534,6 +605,8 @@ struct WorkflowView: View {
         let elapsed: TimeInterval
         let label: String
         let running: Bool
+        let longest: Bool
+        let share: Double?
     }
 
     private struct ActivityGroup {
@@ -561,8 +634,11 @@ struct WorkflowView: View {
                     let running = now != nil && workspace.liveTurns[lane.id] == turn.id
                     guard let start = turn.started, let end = turn.finished ?? (running ? now : nil),
                           end >= start, start <= range.end, end >= range.start else { return nil }
+                    let longest = layout.longestMainTurn
+                    let emphasized = longest?.turn.id == turn.id
                     return TurnMark(id: turn.id, leading: x(start), trailing: x(end), elapsed: end.timeIntervalSince(start),
-                                    label: layout.agentTitles[lane.id] ?? lane.title, running: running)
+                                    label: layout.agentTitles[lane.id] ?? lane.title, running: running,
+                                    longest: emphasized, share: emphasized ? longest?.share : nil)
                 }
             }
             var groups: [ActivityGroup] = []
@@ -631,14 +707,67 @@ struct WorkflowView: View {
         let y = rows.turnRail(track.id)
         for turn in track.turns {
             let length = max(3, turn.trailing - turn.leading)
-            let bar = CGRect(x: turn.leading, y: y, width: length, height: 4)
-            let tint = workspace.focusedWorkflowTurn == turn.id ? Color.blue : Color.indigo.opacity(turn.running ? 0.94 : 0.72)
+            let bar = CGRect(x: turn.leading, y: y, width: length, height: turn.longest ? 5 : 4)
+            let tint = workspace.focusedWorkflowTurn == turn.id ? Color.blue
+                : turn.longest ? Color.indigo : Color.indigo.opacity(turn.running ? 0.94 : 0.62)
             context.fill(Path(roundedRect: bar, cornerRadius: 2), with: .color(tint))
-            let label = context.resolve(Text(duration(turn.elapsed)).font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary))
+            let label = context.resolve(Text(turnDurationLabel(turn))
+                .font(.caption2.weight(turn.longest ? .semibold : .regular).monospacedDigit())
+                .foregroundStyle(turn.longest ? Color.primary : Color.secondary))
             if label.measure(in: CGSize(width: 128, height: 16)).width + 10 < length {
                 context.draw(label, at: CGPoint(x: turn.trailing - 4, y: y + 10), anchor: .trailing)
             }
+        }
+    }
+
+    private func turnDurationLabel(_ turn: TurnMark) -> String {
+        let elapsed = duration(turn.elapsed)
+        guard let share = turn.share else { return elapsed }
+        return elapsed + " · " + share.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    private func drawRelations(for item: Activity, recovery: WorkflowCommandRecovery?, blocks: [[PlotBlock]],
+                               agentTitles: [String: String], rows: Rows, width: CGFloat, waitColor: Color,
+                               context: GraphicsContext) {
+        func rect(for id: String) -> CGRect? {
+            blocks.lazy.flatMap { $0 }.first { $0.marks.contains { $0.span.id == id } }?.rect
+        }
+        if let handoff = item.delegation, handoff.tool == .wait, !handoff.recipients.isEmpty,
+           rows.showsAgents, let source = rect(for: item.id) {
+            let names = handoff.recipients.map { agentTitles[$0.thread] ?? $0.path ?? $0.thread }
+            let y = rows.turnRail(2) - 14
+            let label = "Waiting on " + names.formatted(.list(type: .and))
+            let fallback = "Waiting on \(names.count) " + (names.count == 1 ? "agent" : "agents")
+            let text = context.resolve(Text(label).font(.caption2.weight(.semibold)).foregroundStyle(Color.primary))
+            let constraint = CGSize(width: width, height: 16)
+            let resolved = text.measure(in: constraint).width < width - 20 ? text
+                : context.resolve(Text(fallback).font(.caption2.weight(.semibold)).foregroundStyle(Color.primary))
+            let labelWidth = resolved.measure(in: constraint).width + 14
+            let left = min(max(10, source.midX - labelWidth / 2), max(10, width + 10 - labelWidth))
+            let tag = CGRect(x: left, y: y, width: labelWidth, height: 16)
+            let path = Path { line in
+                line.move(to: CGPoint(x: source.midX, y: source.maxY))
+                line.addLine(to: CGPoint(x: tag.midX, y: tag.minY))
+            }
+            context.stroke(path, with: .color(waitColor.opacity(0.80)), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+            let shape = Path(roundedRect: tag, cornerRadius: 4)
+            context.fill(shape, with: .color(Color(nsColor: .windowBackgroundColor)))
+            context.fill(shape, with: .color(waitColor.opacity(0.15)))
+            context.draw(resolved, at: CGPoint(x: tag.midX, y: tag.midY), anchor: .center)
+        }
+        if let recovery, let failed = rect(for: recovery.failure.id), let success = rect(for: recovery.success.id),
+           failed != success {
+            let start = CGPoint(x: failed.midX, y: failed.maxY)
+            let end = CGPoint(x: success.midX, y: success.maxY)
+            let curve = Path { line in
+                line.move(to: start)
+                line.addCurve(to: end, control1: CGPoint(x: start.x, y: start.y + 18),
+                              control2: CGPoint(x: end.x, y: end.y + 18))
+                line.move(to: CGPoint(x: end.x - 3, y: end.y + 4))
+                line.addLine(to: end)
+                line.addLine(to: CGPoint(x: end.x + 3, y: end.y + 4))
+            }
+            context.stroke(curve, with: .color(.green.opacity(0.84)), style: StrokeStyle(lineWidth: 1.2, dash: [4, 2]))
         }
     }
 
@@ -691,11 +820,15 @@ struct WorkflowView: View {
         return merged
     }
 
-    private func blockControl(_ block: PlotBlock, colors: [WorkflowCategory: Color]) -> some View {
+    private func blockControl(_ block: PlotBlock, recovery: WorkflowCommandRecovery?, colors: [WorkflowCategory: Color]) -> some View {
         let span = block.primary.span
         let selected = block.marks.contains { $0.span.id == workspace.selectedActivity || $0.span.id == workspace.selectedRequest }
         let linked = block.marks.contains { related.contains($0.span.id) }
-        let tint = span.failed ? Color.red : colors[span.category, default: span.category.defaultColor]
+        let recovered = block.marks.contains { $0.span.id == recovery?.success.id }
+        let retryFailure = block.marks.contains { $0.span.id == recovery?.failure.id }
+        let waitingOn = span.item?.delegation.flatMap { $0.tool == .wait ? $0.recipients.count : nil }
+        let tint = span.failed ? Color.red : span.id == recovery?.success.id ? .green
+            : colors[span.category, default: span.category.defaultColor]
         let title = block.marks.count == 1 ? span.overviewName
             : WorkflowOverviewLabel.summarize(block.marks.map { $0.span.groupLabel })
         let sustained = !block.message && block.rect.width >= 24
@@ -710,17 +843,20 @@ struct WorkflowView: View {
                         Spacer(minLength: 0)
                     }
                 }
-                if selected || linked {
-                    RoundedRectangle(cornerRadius: 3).strokeBorder(selected ? Color.primary : Color.blue, lineWidth: 1.5)
+                if selected || linked || recovered || retryFailure {
+                    let outline = selected ? Color.primary : retryFailure ? .red : recovered ? .green : .blue
+                    RoundedRectangle(cornerRadius: 3).strokeBorder(outline, lineWidth: 1.5)
                 }
                 if block.message {
                     Text(title).font(.caption).lineLimit(1)
                         .padding(.horizontal, 7).frame(maxWidth: .infinity, alignment: .leading)
                 } else if sustained {
                     HStack(spacing: 4) {
-                        Image(systemName: span.failed ? "exclamationmark.circle" : span.category.icon)
+                        Image(systemName: span.failed ? "exclamationmark.circle" : waitingOn != nil ? "hourglass" : span.category.icon)
                         if block.marks.count == 1, block.rect.width >= 51, let elapsed = block.primary.elapsed {
-                            Text(duration(elapsed)).monospacedDigit().lineLimit(1)
+                            Text((waitingOn ?? 0) > 1 && block.rect.width >= 104
+                                 ? "\(waitingOn ?? 0) agents · \(duration(elapsed))" : duration(elapsed))
+                                .monospacedDigit().lineLimit(1)
                         }
                     }
                     .font(.caption2.weight(.semibold))
@@ -783,6 +919,7 @@ struct WorkflowView: View {
             }
         }
         var userMessages: [Activity] = []
+        var failedActivities: [(item: Activity, category: WorkflowCategory)] = []
         var lanes = workspace.lanes(root).map { lane in
             let id = lane.session.id
             let activities = workspace.activities(in: id)
@@ -794,7 +931,11 @@ struct WorkflowView: View {
                     guard id == root else { continue }
                     userMessages.append(item)
                 } else {
-                    items.append(Entry(item: item, isGuardian: isGuardian))
+                    let entry = Entry(item: item, isGuardian: isGuardian)
+                    items.append(entry)
+                    if WorkflowAlert.isFailure(item) {
+                        failedActivities.append((item, entry.category))
+                    }
                 }
                 include(start: item.started, finish: item.finished)
             }
@@ -814,11 +955,14 @@ struct WorkflowView: View {
                               spans: layout, isUser: true), at: 0)
         }
         let waits = lanes.flatMap(\.requests).sorted { $0.started > $1.started }
-        return Layout(lanes: lanes, waits: waits, earliest: firstStart ?? firstFinish, last: last)
+        let alerts = WorkflowAlert.collect(activities: failedActivities, requests: waits, turns: lanes.flatMap(\.turns))
+        return Layout(lanes: lanes, waits: waits, earliest: firstStart ?? firstFinish, last: last, alerts: alerts)
     }
 
     @MainActor private final class Layout {
         lazy var agentTitles = WorkflowAgentTiming.agentTitles(lanes.filter { !$0.isUser }.map(\.session))
+        lazy var longestMainTurn = WorkflowLongestTurn.longest(in: lanes.first { !$0.isUser && $0.depth == 0 }?.turns ?? [])
+        lazy var commandsByTurn = Dictionary(grouping: lanes.flatMap { $0.items.map(\.item).filter { $0.kind == "commandExecution" } }, by: \.turn)
         let lanes: [Lane]
         let waits: [HumanRequest]
         let earliest: Date?
@@ -830,13 +974,28 @@ struct WorkflowView: View {
         let main: [Span]
         let agents: [Span]
         let untimed: [Span]
+        let alerts: [WorkflowAlert]
+        lazy var threads = Set(lanes.filter { !$0.isUser }.map(\.id))
         lazy var detailItems = WorkflowView.orderByTime(lanes.flatMap(\.items), date: { $0.item.timelineDate }, by: >)
+        private var cachedRange: WorkflowRangeDetail?
 
-        init(lanes: [Lane], waits: [HumanRequest], earliest: Date?, last: Date?) {
+        func rangeDetail(_ interval: DateInterval, liveTurns: [String: String]) -> WorkflowRangeDetail {
+            if let cachedRange, cachedRange.interval == interval, cachedRange.liveTurns == liveTurns {
+                return cachedRange
+            }
+            let result = WorkflowRangeDetail(interval: interval, activities: lanes.lazy.flatMap { $0.items.lazy.map(\.item) },
+                                             requests: waits, liveTurns: liveTurns)
+            cachedRange = result
+            WorkflowView.measurement?(.rangeDetail)
+            return result
+        }
+
+        init(lanes: [Lane], waits: [HumanRequest], earliest: Date?, last: Date?, alerts: [WorkflowAlert]) {
             self.lanes = lanes
             self.waits = waits
             self.earliest = earliest
             self.last = last
+            self.alerts = alerts
             messages = lanes.first(where: \.isUser)?.spans.filter { $0.start != .distantPast } ?? []
             main = lanes.first { !$0.isUser && $0.depth == 0 }?.spans.filter { $0.start != .distantPast } ?? []
             let childSpans = lanes.filter { $0.depth > 0 }.flatMap(\.spans)
@@ -1356,7 +1515,71 @@ struct WorkflowSettingsView: View {
     }
 }
 
+struct WorkflowAlert {
+    let date: Date
+    let failure: Bool
+    let category: WorkflowCategory
+
+    struct Marker {
+        let x: CGFloat
+        var failure: Bool
+    }
+
+    static func isFailure(_ item: Activity) -> Bool {
+        item.failed || (item.exitCode ?? 0) != 0
+    }
+
+    static func collect(activities: [(item: Activity, category: WorkflowCategory)],
+                        requests: [HumanRequest], turns: [TurnSpan]) -> [Self] {
+        var reportedTurns: Set<String> = []
+        var alerts: [Self] = activities.compactMap { item, category in
+            guard isFailure(item) else { return nil }
+            let end = item.finishedWithTurn == true ? nil : item.finished
+            guard let date = end ?? item.started else { return nil }
+            reportedTurns.insert(item.turn)
+            return Self(date: date, failure: true, category: category)
+        }
+        alerts += turns.compactMap { turn in
+            guard turn.status == "failed", !reportedTurns.contains(turn.id),
+                  let date = turn.finished ?? turn.started else { return nil }
+            return Self(date: date, failure: true, category: .other)
+        }
+        alerts += requests.map { request in
+            Self(date: request.started, failure: false, category: .requests)
+        }
+        return alerts.sorted { $0.date < $1.date }
+    }
+
+    static func markers(_ alerts: [Self], in range: DateInterval, width: CGFloat,
+                        hiding hidden: Set<WorkflowCategory>) -> [Marker] {
+        guard range.duration > 0 else { return [] }
+        let half = min(width / 2, 3.5)
+        var markers: [Marker] = []
+        for alert in alerts.lazy.drop(while: { $0.date < range.start }).prefix(while: { $0.date <= range.end }) {
+            guard !hidden.contains(alert.category) else { continue }
+            let fraction = alert.date.timeIntervalSince(range.start) / range.duration
+            let x = min(max(half, width * fraction), width - half)
+            if let last = markers.indices.last, x - markers[last].x < 8 {
+                if alert.failure { markers[last].failure = true }
+            } else {
+                markers.append(Marker(x: x, failure: alert.failure))
+            }
+        }
+        return markers
+    }
+}
+
 enum WorkflowZoom {
+    static func brush(from first: CGFloat, to last: CGFloat, width: CGFloat, in viewport: DateInterval) -> DateInterval? {
+        guard width > 0 else { return nil }
+        func date(at x: CGFloat) -> Date {
+            viewport.start.addingTimeInterval(viewport.duration * min(1, max(0, (x - 10) / width)))
+        }
+        let start = date(at: min(first, last))
+        let end = date(at: max(first, last))
+        return end > start ? DateInterval(start: start, end: end) : nil
+    }
+
     static func reveal(_ target: DateInterval, in current: DateInterval, within domain: DateInterval) -> DateInterval {
         if current.start <= target.start, current.end >= target.end { return current }
         let span = min(domain.duration, max(current.duration, target.duration))
@@ -1390,6 +1613,67 @@ enum WorkflowZoom {
     private static func clamped(start: Date, duration: TimeInterval, within domain: DateInterval) -> DateInterval {
         let start = min(max(start, domain.start), domain.end.addingTimeInterval(-duration))
         return DateInterval(start: start, duration: duration)
+    }
+}
+
+private final class WorkflowRangeBrush {
+    weak var layer: CALayer?
+    weak var selectionLayer: CALayer?
+    private(set) var viewport: DateInterval?
+
+    func update(from first: CGFloat, to last: CGFloat, width: CGFloat, viewport: DateInterval) {
+        if self.viewport == nil { self.viewport = viewport }
+        guard let layer, let parent = layer.superlayer else { return }
+        let x1 = min(max(10, first), width + 10)
+        let x2 = min(max(10, last), width + 10)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.frame = CGRect(x: min(x1, x2), y: 0, width: abs(x2 - x1), height: parent.bounds.height)
+        layer.isHidden = false
+        selectionLayer?.isHidden = true
+        CATransaction.commit()
+    }
+
+    func clear() {
+        viewport = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.isHidden = true
+        selectionLayer?.isHidden = selectionLayer?.frame.isEmpty ?? true
+        CATransaction.commit()
+    }
+}
+
+private struct WorkflowBrushSurface: NSViewRepresentable {
+    let brush: WorkflowRangeBrush
+    let selectionFrame: CGRect?
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        func makeBand(opacity: CGFloat) -> CALayer {
+            let layer = CALayer()
+            layer.backgroundColor = NSColor.systemBlue.withAlphaComponent(opacity).cgColor
+            layer.borderColor = NSColor.systemBlue.withAlphaComponent(0.8).cgColor
+            layer.borderWidth = 1
+            layer.isHidden = true
+            view.layer?.addSublayer(layer)
+            return layer
+        }
+        brush.selectionLayer = makeBand(opacity: 0.10)
+        brush.layer = makeBand(opacity: 0.16)
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        guard let layer = brush.selectionLayer else { return }
+        let frame = selectionFrame ?? .zero
+        guard layer.frame != frame else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.frame = frame
+        layer.isHidden = frame.isEmpty || brush.viewport != nil
+        CATransaction.commit()
     }
 }
 
@@ -1847,6 +2131,13 @@ struct InspectorView: View {
             if let handoff = item.delegation, !handoff.recipients.isEmpty {
                 handoffDetails(handoff, item: item)
             }
+            if close != nil, item.kind == "commandExecution",
+               let recovery = WorkflowCommandRecovery.matching(item, in: workspace.activities(in: item.thread)) {
+                let isFailure = recovery.failure.id == item.id
+                Button(isFailure ? "Show successful attempt" : "Show earlier failure", systemImage: "arrow.turn.up.right") {
+                    workspace.locateWorkflowEntry(.activity(isFailure ? recovery.success.id : recovery.failure.id))
+                }
+            }
             let requests = workspace.requests.values.filter {
                 $0.thread == item.thread && $0.turn == item.turn && $0.item == item.item
             }.sorted { $0.started < $1.started }
@@ -2206,10 +2497,77 @@ struct WorkflowOverviewLabel: Hashable {
     }
 }
 
+struct WorkflowRangeDetail {
+    let interval: DateInterval
+    let tools: [Activity]
+    let hooks: [Activity]
+    let handoffs: [Activity]
+    let requests: [HumanRequest]
+    let liveTurns: [String: String]
+
+    init(interval: DateInterval, activities: some Sequence<Activity>, requests: [HumanRequest], liveTurns: [String: String]) {
+        self.interval = interval
+        self.liveTurns = liveTurns
+        let overlapping = activities.filter { item in
+            guard item.isToolCall || item.kind == "hookRun" || item.delegation != nil else { return false }
+            let liveEnd = liveTurns[item.thread] == item.turn ? interval.end : nil
+            if let measured = item.workflowToolInterval(liveEnd: liveEnd) {
+                return measured.intersects(interval)
+            }
+            guard let start = item.started ?? item.finished else { return false }
+            let end = item.finishedWithTurn == true ? start : item.finished ?? (item.isRunning ? liveEnd : nil) ?? start
+            return start <= interval.end && max(start, end) >= interval.start
+        }
+        tools = overlapping.filter(\.isToolCall)
+        hooks = overlapping.filter { $0.kind == "hookRun" }
+        handoffs = overlapping.filter { $0.delegation != nil }
+        self.requests = requests.filter { request in
+            let live = request.turn.map { liveTurns[request.thread] == $0 } ?? false
+            let end = request.finished ?? (live ? interval.end : request.started)
+            return request.started <= interval.end && end >= interval.start
+        }
+    }
+}
+
+private enum WorkflowDetailScope {
+    case turn(WorkflowTurnDetail)
+    case range(WorkflowRangeDetail)
+
+    var interval: DateInterval? {
+        switch self { case .turn(let detail): detail.interval; case .range(let detail): detail.interval }
+    }
+    var title: String {
+        switch self { case .turn: "Selected turn"; case .range: "Selected range" }
+    }
+    var tools: [Activity] {
+        switch self { case .turn(let detail): detail.tools; case .range(let detail): detail.tools }
+    }
+    var handoffs: [Activity] {
+        switch self { case .turn(let detail): detail.handoffs; case .range(let detail): detail.handoffs }
+    }
+    var hooks: [Activity] {
+        switch self { case .turn(let detail): detail.hooks; case .range(let detail): detail.hooks }
+    }
+    var requests: [HumanRequest] {
+        switch self { case .turn(let detail): detail.requests; case .range(let detail): detail.requests }
+    }
+
+    func liveEnd(thread: String, turn: String?) -> Date? {
+        guard let turn else { return nil }
+        switch self {
+        case .turn(let detail):
+            return detail.turn.finished == nil ? detail.interval?.end : nil
+        case .range(let detail):
+            return detail.liveTurns[thread] == turn ? detail.interval.end : nil
+        }
+    }
+}
+
 private struct WorkflowTurnPanel: View {
     @ObservedObject var workspace: Workspace
-    let detail: WorkflowTurnDetail
+    let scope: WorkflowDetailScope
     let colors: [WorkflowCategory: Color]
+    let close: () -> Void
     @State private var selectedHooks: Date?
     @State private var hookWindow: Date?
     @State private var graphWidth: CGFloat = 520
@@ -2231,53 +2589,67 @@ private struct WorkflowTurnPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Selected turn").font(.headline)
-                    if let interval = detail.interval {
+                    Text(scope.title).font(.headline)
+                    if let interval = scope.interval {
                         Text(interval.start.formatted(format) + " – " + interval.end.formatted(format))
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
                 if hookWindow != nil {
-                    Button("Show whole turn") { hookWindow = nil }
+                    Button("Reset detail zoom") { hookWindow = nil }
                 }
-                Button("Close selected turn", systemImage: "xmark") { workspace.closeWorkflowTurn() }
+                Button("Close " + scope.title.lowercased(), systemImage: "xmark", action: close)
                     .labelStyle(.iconOnly).buttonStyle(.borderless)
             }
             .padding(12)
             Divider()
-            if let interval = detail.interval, interval.duration > 0 {
+            if let interval = scope.interval, interval.duration > 0 {
                 let viewport = hookWindow.map { DateInterval(start: $0, duration: 1) } ?? interval
                 VStack(spacing: 0) {
                     HStack {
                         Spacer().frame(width: 103)
                         ruler(viewport)
                     }.padding(.trailing, 10)
-                    if !detail.tools.isEmpty {
-                        lane("Tool calls", marks: detail.tools.compactMap { mark($0) }, viewport: viewport)
+                    if !scope.tools.isEmpty {
+                        lane("Tool calls", marks: scope.tools.compactMap { mark($0) }, viewport: viewport)
                     }
-                    if !detail.handoffs.isEmpty {
-                        lane("Handoffs", marks: detail.handoffs.compactMap { mark($0) }, viewport: viewport)
+                    let handoffs = scope.handoffs.filter { $0.delegation?.tool != .wait }
+                    let waits = scope.handoffs.filter { $0.delegation?.tool == .wait }
+                    if !handoffs.isEmpty {
+                        lane("Handoffs", marks: handoffs.compactMap { mark($0) }, viewport: viewport)
                     }
-                    if !detail.requests.isEmpty {
-                        lane("Requests", marks: detail.requests.map { request in
-                            Mark(id: request.id, start: request.started, end: request.finished ?? request.started,
+                    if !waits.isEmpty {
+                        lane("Agent waits", marks: waits.compactMap { mark($0) }, viewport: viewport)
+                    }
+                    if !scope.requests.isEmpty {
+                        lane("Requests", marks: scope.requests.map { request in
+                            let end = request.finished ?? scope.liveEnd(thread: request.thread, turn: request.turn) ?? request.started
+                            return Mark(id: request.id, start: request.started, end: max(request.started, end),
                                 tint: colors[.requests, default: .orange], label: request.title) {
-                                workspace.selectWorkflowRequest(request)
+                                workspace.locateWorkflowEntry(.request(request.id))
                             }
                         }, viewport: viewport)
                     }
-                    if !detail.hooks.isEmpty {
+                    if !scope.hooks.isEmpty {
                         lane("Hooks", marks: hookMarks, viewport: viewport)
+                    }
+                    if scope.tools.isEmpty, scope.handoffs.isEmpty, scope.requests.isEmpty, scope.hooks.isEmpty,
+                       case .range = scope {
+                        Text("No recorded tool calls, hooks, handoffs or requests in this range")
+                            .font(.callout).foregroundStyle(.secondary).padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 if let selectedHooks { hookDetails(selectedHooks) }
             } else {
                 Text("Turn timing unavailable").font(.callout).foregroundStyle(.secondary).padding(12)
             }
-            untimedEvents
-            Divider()
-            turnSummary.padding(12)
+            if case .turn(let detail) = scope {
+                untimedEvents
+                Divider()
+                turnSummary(detail).padding(12)
+            }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { graphWidth = max(1, $0 - 113) }
         .background(.quaternary.opacity(0.22), in: RoundedRectangle(cornerRadius: 7))
@@ -2286,34 +2658,31 @@ private struct WorkflowTurnPanel: View {
     }
 
     private func mark(_ activity: Activity) -> Mark? {
-        let interval = activity.workflowToolInterval(liveEnd: detail.turn.finished == nil ? detail.interval?.end : nil)
+        let liveEnd = scope.liveEnd(thread: activity.thread, turn: activity.turn)
+        let interval = activity.workflowToolInterval(liveEnd: liveEnd)
         guard let start = interval?.start ?? activity.started ?? activity.finished else { return nil }
-        let end = interval?.end ?? (activity.finishedWithTurn == true ? start : activity.finished ?? start)
+        let end = interval?.end ?? (activity.finishedWithTurn == true ? start : activity.finished ?? (activity.isRunning ? liveEnd : nil) ?? start)
         let category = WorkflowCategory(kind: activity.kind, isGuardian: false)
         return Mark(id: activity.id, start: start, end: max(start, end),
                     tint: activity.failed || (activity.exitCode ?? 0) != 0 ? .red : colors[category, default: category.defaultColor],
-                    label: eventTitle(activity)) { workspace.select(activity) }
+                    label: eventTitle(activity)) { workspace.locateWorkflowEntry(.activity(activity.id)) }
     }
 
     private var hookGroups: [(key: Date, value: [Activity])] {
-        Dictionary(grouping: detail.hooks.filter { $0.started != nil }) {
-            Date(timeIntervalSince1970: floor($0.started?.timeIntervalSince1970 ?? 0))
+        Dictionary(grouping: scope.hooks.filter { $0.started != nil || $0.finished != nil }) {
+            Date(timeIntervalSince1970: floor(($0.started ?? $0.finished ?? .distantPast).timeIntervalSince1970))
         }.sorted { $0.key < $1.key }
     }
 
     private var hookMarks: [Mark] {
-        hookGroups.map { group in
-            let label = group.value.count == 1 ? eventTitle(group.value[0]) : "\(group.value.count) hooks"
-            return Mark(id: group.value[0].id, start: group.key, end: group.key,
-                        tint: group.value.contains(where: \.failed) ? .red : colors[.hooks, default: .orange], label: label,
-                        badge: group.value.count == 1 ? nil : group.value.count.formatted(),
+        hookGroups.compactMap { group in
+            if group.value.count == 1 { return mark(group.value[0]) }
+            let anchor = max(group.key, scope.interval?.start ?? group.key)
+            return Mark(id: group.value[0].id, start: anchor, end: anchor,
+                        tint: group.value.contains(where: \.failed) ? .red : colors[.hooks, default: .orange],
+                        label: "\(group.value.count) hooks", badge: group.value.count.formatted(),
                         members: Set(group.value.map(\.id))) {
-                if group.value.count == 1 {
-                    workspace.select(group.value[0])
-                    selectedHooks = nil
-                } else {
-                    selectedHooks = group.key
-                }
+                selectedHooks = group.key
             }
         }
     }
@@ -2419,7 +2788,7 @@ private struct WorkflowTurnPanel: View {
 
     @ViewBuilder
     private var untimedEvents: some View {
-        let items = (detail.tools + detail.handoffs + detail.hooks).filter { $0.started == nil && $0.finished == nil }
+        let items = (scope.tools + scope.handoffs + scope.hooks).filter { $0.started == nil && $0.finished == nil }
         if !items.isEmpty {
             DisclosureGroup("Time not recorded (\(items.count))") {
                 ForEach(items) { evidenceLink($0, title: eventTitle($0), icon: "clock.badge.questionmark") }
@@ -2427,7 +2796,7 @@ private struct WorkflowTurnPanel: View {
         }
     }
 
-    private var timeBreakdown: some View {
+    private func timeBreakdown(_ detail: WorkflowTurnDetail) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             Text("Time breakdown").font(.subheadline.weight(.semibold))
             if let elapsed = detail.interval?.duration, elapsed > 0, let recorded = detail.recordedToolTime {
@@ -2462,23 +2831,23 @@ private struct WorkflowTurnPanel: View {
     }
 
     @ViewBuilder
-    private var turnSummary: some View {
+    private func turnSummary(_ detail: WorkflowTurnDetail) -> some View {
         if graphWidth >= 400 {
             HStack(alignment: .top, spacing: 14) {
-                timeBreakdown.frame(maxWidth: .infinity, alignment: .leading)
+                timeBreakdown(detail).frame(maxWidth: .infinity, alignment: .leading)
                 Divider()
-                requestToResult.frame(maxWidth: .infinity, alignment: .leading)
+                requestToResult(detail).frame(maxWidth: .infinity, alignment: .leading)
             }.fixedSize(horizontal: false, vertical: true)
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                timeBreakdown
+                timeBreakdown(detail)
                 Divider()
-                requestToResult
+                requestToResult(detail)
             }
         }
     }
 
-    private var requestToResult: some View {
+    private func requestToResult(_ detail: WorkflowTurnDetail) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             Text("Request to result").font(.subheadline.weight(.semibold))
             message(detail.prompt, label: "Request")

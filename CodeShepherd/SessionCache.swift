@@ -62,6 +62,7 @@ actor SessionCache {
             let started: Date
             let finished: Date
             let resolvedByServer: Bool?
+            let endedWithTurn: Bool?
 
             init?(_ request: HumanRequest) {
                 guard let finished = request.finished,
@@ -70,6 +71,7 @@ actor SessionCache {
                       ]) else { return nil }
                 self.finished = finished
                 resolvedByServer = request.resolvedByServer
+                endedWithTurn = request.endedWithTurn
                 started = request.started
                 message = data
             }
@@ -79,6 +81,7 @@ actor SessionCache {
                       var request = HumanRequest(message: wire, received: started) else { return nil }
                 request.finished = finished
                 request.resolvedByServer = resolvedByServer ?? false
+                request.endedWithTurn = endedWithTurn
                 return request
             }
         }
@@ -101,10 +104,36 @@ actor SessionCache {
     private let directory: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private var insightCache: [String: (Date, [SessionInsightSignal])] = [:]
+
+    private struct InsightHistory: Decodable {
+        let activities: [SessionInsightSignal.ActivityFields]
+        let turns: [TurnSpan]
+        let requests: [History.ResolvedRequest]
+    }
 
     init(directory: URL) { self.directory = directory }
 
     func index() throws -> Index? { try read(Index.self, from: directory.appending(path: "index.json")) }
+
+    func insightSignals(for id: String) throws -> [SessionInsightSignal] {
+        let file = file(for: id)
+        let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        if let modified, let cached = insightCache[id], cached.0 == modified { return cached.1 }
+        guard let history = try read(InsightHistory.self, from: file) else {
+            insightCache.removeValue(forKey: id)
+            return []
+        }
+        let requests = try history.requests.compactMap { try $0.restore().flatMap(SessionInsightSignal.request) }
+        let activityDate = history.activities.lazy.compactMap { $0.finished ?? $0.started }.max()
+        let turnDate = history.turns.lazy.compactMap { $0.finished ?? $0.started }.max()
+        var signals = history.activities.flatMap(\.signals) + history.turns.compactMap(SessionInsightSignal.turn) + requests
+        if let latest = [activityDate, turnDate].compactMap({ $0 }).max() {
+            signals.append(.observation(thread: id, at: latest))
+        }
+        if let modified { insightCache[id] = (modified, signals) }
+        return signals
+    }
 
     func histories(_ ids: [String]) throws -> [String: History] {
         let decoded = Mutex(Array<Result<History?, Error>?>(repeating: nil, count: ids.count))
@@ -254,11 +283,13 @@ actor SessionCache {
                                                 attributes: [.posixPermissions: 0o700])
         for (id, history) in histories {
             try encoder.encode(history).write(to: file(for: id), options: .atomic)
+            insightCache.removeValue(forKey: id)
         }
         try encoder.encode(index).write(to: directory.appending(path: "index.json"), options: .atomic)
         for id in removed {
             let file = file(for: id)
             if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+            insightCache.removeValue(forKey: id)
         }
     }
 

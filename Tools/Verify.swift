@@ -177,6 +177,12 @@ struct Verify {
             emit("item/started", params, at: seconds)
             if let end { emit("item/completed", params, at: end) }
         }
+        for (id, began, ended) in [("prior-short", -150.0, -130.0), ("prior-long", -120.0, -30.0)] {
+            emit("turn/completed", ["threadId": root, "turn": [
+                "id": id, "status": "completed", "startedAt": start.timeIntervalSince1970 + began,
+                "completedAt": start.timeIntervalSince1970 + ended
+            ]], at: ended)
+        }
         thread(root, title: "Review export settings", at: 0)
         thread("tester", title: "Tester", at: 64, child: true)
         thread("scout", title: "Scout", at: 72, child: true)
@@ -197,7 +203,7 @@ struct Verify {
              fields: ["commandActions": [["type": "read", "name": "ExportSettings.swift"]],
                       "command": "sed -n '1,40p' ExportSettings.swift", "exitCode": 0, "status": "completed"])
         item("test", "commandExecution", thread: "tester", at: 117, end: 171,
-             fields: ["command": "Run export tests", "status": "failed", "exitCode": 1,
+             fields: ["command": "swift test --filter ExportSettingsTests", "status": "failed", "exitCode": 1,
                       "aggregatedOutput": "12 tests passed, 1 failed", "durationMs": 54_000])
         item("search", "commandExecution", thread: "scout", at: 78, end: 102,
              fields: ["commandActions": [["type": "search"]], "exitCode": 0, "status": "completed"])
@@ -324,6 +330,16 @@ struct Verify {
         snapshot("Skill-Read")
 
         var insightPoint: CGPoint?
+        thread("earlier-export", title: "Earlier export test run", at: -86_520)
+        emit("item/commandExecution/requestApproval", [
+            "threadId": "earlier-export", "turnId": "earlier-export-turn", "itemId": "older-approval"
+        ], at: -86_519, request: 42)
+        emit("serverRequest/resolved", ["threadId": "earlier-export", "requestId": 42], at: -86_504)
+        item("failed-earlier", "commandExecution", thread: "earlier-export", at: -86_500, end: -86_490,
+             fields: ["command": "swift test --filter ExportSettingsTests", "status": "failed", "exitCode": 1])
+        emit("turn/completed", ["threadId": "earlier-export", "turn": [
+            "id": "earlier-export-turn", "status": "completed"
+        ]], at: -86_488)
         InsightsView.findingTarget = ("tester/tester-turn/test", { insightPoint = $0 })
         defer { InsightsView.findingTarget = nil }
         let counts = [2, 5, 18, 32, 23, 14, 6]
@@ -352,6 +368,28 @@ struct Verify {
         try press(window, fromTopLeft: CGPoint(x: point.x, y: point.y - inset))
         let openedEvidence = await wait(.seconds(2)) { workspace.page == .work && workspace.activity?.item == "test" }
         try require(openedEvidence, "The native Insights finding did not open the exact failed tool.")
+        var waitPoint: CGPoint?
+        var waitRecords: [String] = []
+        let waitDay = Calendar.current.startOfDay(for: start.addingTimeInterval(-86_504))
+        let middleOfDay = try requireValue(Calendar.current.date(byAdding: .hour, value: 12, to: waitDay),
+                                           "The wait fixture has no local date midpoint.")
+        InsightsView.waitTarget = (middleOfDay, { waitPoint = $0 })
+        InsightsView.evidenceReadback = { waitRecords = $0 }
+        defer { InsightsView.waitTarget = nil; InsightsView.evidenceReadback = nil }
+        workspace.page = .insights
+        let chartReady = await wait(.seconds(2)) { waitPoint != nil }
+        try require(chartReady, "The dated wait chart did not render.")
+        let waitClick = try requireValue(waitPoint, "Missing wait chart target.")
+        try press(window, fromTopLeft: CGPoint(x: waitClick.x, y: waitClick.y - inset))
+        let expectedWait = try requireValue(workspace.requests.values.first { $0.item == "older-approval" },
+                                            "The recorded approval fixture is missing.")
+        let openedWait = await wait(.seconds(2)) { waitRecords == [expectedWait.id] }
+        try require(openedWait, "Clicking the dated wait bar did not open the exact approved-day evidence.")
+        if let sheet = window.attachedSheet {
+            capture(sheet, path: directory.appending(path: "Insights-Wait-Evidence.png").path)
+            window.endSheet(sheet)
+        }
+        workspace.revealWorkflowActivity(try requireValue(workspace.activity, "Missing the failure selected in Insights."))
         item("structured", "agentMessage", thread: root, at: 219, end: 220,
              fields: ["phase": "commentary", "text":
                 #"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"This writes only local preview artifacts.","details":{"build_mode":"Debug","uses_signing":true}}"#])
@@ -393,6 +431,18 @@ struct Verify {
         workspace.revealWorkflowActivity(poll)
         try await Task.sleep(for: .milliseconds(150))
         snapshot("Nested-Inspector-and-Turn")
+        item("test-retry", "commandExecution", thread: "tester", at: 189, end: 205,
+             fields: ["command": "swift test --filter ExportSettingsTests", "status": "completed", "exitCode": 0,
+                      "aggregatedOutput": "13 tests passed", "durationMs": 16_000])
+        let failed = try requireValue(workspace.activities(in: "tester").first { $0.item == "test" },
+                                      "Missing earlier failure.")
+        workspace.revealWorkflowActivity(failed)
+        try await Task.sleep(for: .milliseconds(150))
+        snapshot("Later-Success")
+        let longestTurn = try requireValue(workspace.turns["prior-long"], "Missing completed turn.")
+        workspace.revealWorkflowTurn(longestTurn)
+        try await Task.sleep(for: .milliseconds(150))
+        snapshot("Longest-Turn")
         print("Verified live selection, observed agent timing, explicit handoffs, hook pairing, skill reads and native Insights drill-down.")
     }
 
@@ -405,7 +455,7 @@ struct Verify {
         await telemetry.restore()
         let session = try requireValue(workspace.selectedSession ?? workspace.roots.first?.id,
                                        "No cached session was found.")
-        await workspace.loadInsightsSession(session)
+        await workspace.restoreCachedHistory(session)
         let observed = workspace.workflowTimings(in: session).contains { !$0.turns.isEmpty || !$0.tools.isEmpty }
         try require(observed, "The cached session has no observed turns or tools.")
         if let turnID {

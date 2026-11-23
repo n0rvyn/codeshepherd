@@ -5,7 +5,7 @@ import SwiftUI
 @MainActor
 enum WorkflowPerformance {
     enum Failure: Error {
-        case render, eventTarget, eventConstruction, selection, filter, zoom, unrelatedLayout
+        case render, eventTarget, eventConstruction, selection, filter, zoom, rangeSelection, unrelatedLayout
         case relatedLayout(String)
         case layoutBudget, interactionBudget, incompleteActivityDetails
         case unrelatedActivityRefresh
@@ -18,6 +18,8 @@ enum WorkflowPerformance {
         var detailIDs: [String] = []
         var filter: Set<WorkflowCategory> = []
         var zoom: DateInterval?
+        var selectedRange: DateInterval?
+        var rangeDetailBuilds = 0
         WorkflowView.measurement = { measurement in
             switch measurement {
             case .layout(let duration, let ids):
@@ -25,6 +27,8 @@ enum WorkflowPerformance {
                 detailIDs = ids
             case .filter(let hidden): filter = hidden
             case .zoom(let range): zoom = range
+            case .range(let range): selectedRange = range
+            case .rangeDetail: rangeDetailBuilds += 1
             }
         }
         defer { WorkflowView.measurement = nil }
@@ -188,8 +192,44 @@ enum WorkflowPerformance {
             guard longHistory.activity?.id == item.id else { throw Failure.selection }
         }
         print("Workflow activity history: all \(originalActivities.count) fixture items resolved by selection")
+        try checkRangeDrag(fixture, from: CGPoint(x: plotHit.x, y: plotHit.y + 40),
+                           range: { selectedRange }, detailBuilds: { rangeDetailBuilds }, directory: directory)
         guard layoutP95 <= 16 else { throw Failure.layoutBudget }
         guard !exceedsInteractionBudget else { throw Failure.interactionBudget }
+    }
+
+    private static func checkRangeDrag(_ window: NSWindow, from start: CGPoint,
+                                       range: () -> DateInterval?, detailBuilds: () -> Int, directory: URL) throws {
+        guard let host = window.contentView else { throw Failure.eventTarget }
+        let anchor = CGPoint(x: start.x, y: host.bounds.height - start.y)
+        guard let target = host.hitTest(anchor), !(target is NSButton) else { throw Failure.eventTarget }
+        func event(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            guard let value = NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: anchor.y), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure.eventConstruction }
+            return value
+        }
+        let before = detailBuilds()
+        target.mouseDown(with: try event(.leftMouseDown, x: anchor.x))
+        let length: CGFloat = 220
+        var readings: [Double] = []
+        for index in 1...16 {
+            let signal = try event(.leftMouseDragged, x: anchor.x + length * CGFloat(index) / 16)
+            let start = ContinuousClock.now
+            target.mouseDragged(with: signal)
+            RunLoop.main.run(until: Date.now.addingTimeInterval(0.001))
+            readings.append(Benchmark.milliseconds(start.duration(to: .now)))
+        }
+        guard range() == nil, detailBuilds() == before else { throw Failure.rangeSelection }
+        let selected = try measure(window, perform: {
+            target.mouseUp(with: try event(.leftMouseUp, x: anchor.x + length))
+        }, check: {
+            range().map { $0.duration > 0 && $0.duration < 235 } == true && detailBuilds() == before + 1
+        }, failure: .rangeSelection)
+        print("Workflow range pointer handling p95: \(Benchmark.percentile95(readings)) ms")
+        print("Workflow range release to bitmap: \(selected.ms) ms")
+        print("Workflow range detail rebuilds: 0 while dragging, 1 after release")
+        try save(selected.image, to: directory.appending(path: "workflow-selected-range.png"))
     }
 
     private static func makeInteractionWorkspace() -> Workspace {

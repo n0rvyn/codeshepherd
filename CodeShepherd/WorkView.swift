@@ -29,14 +29,18 @@ struct WorkView: View {
     }
     @State private var availableEvidence: [SourceEvidence] = []
     @State private var sharedEvidence: Set<UUID> = []
+    @State private var insightSection: InsightSection = .overview
+    @State private var insightPeriod: InsightPeriod = .week
+    @State private var insightProject: String?
 
     enum Module: String, CaseIterable {
-        case observability = "Observability", finops = "FinOps", security = "Security"
+        case sessions = "Sessions", insights = "Insights", finops = "FinOps", security = "Security"
         case evaluation = "Evaluation", multiAgent = "Multi-Agent", configuration = "Agent Configuration"
 
         var destination: Workspace.Page {
             switch self {
-            case .observability: .work
+            case .sessions: .work
+            case .insights: .insights
             case .finops: .finops
             case .security: .security
             case .evaluation: .evals
@@ -47,7 +51,8 @@ struct WorkView: View {
 
         var icon: String {
             switch self {
-            case .observability: "chart.bar.xaxis"
+            case .sessions: "chart.bar.xaxis"
+            case .insights: "chart.line.uptrend.xyaxis"
             case .finops: "chart.pie"
             case .security: "shield"
             case .evaluation: "checkmark.seal"
@@ -57,7 +62,7 @@ struct WorkView: View {
         }
 
         func contains(_ page: Workspace.Page) -> Bool {
-            page == destination || (self == .observability && page == .insights) ||
+            page == destination ||
                 (self == .multiAgent && [.approvals, .topology, .workflows].contains(page))
         }
     }
@@ -137,7 +142,9 @@ struct WorkView: View {
 
     private var secondaryPage: AnyView {
         switch workspace.page {
-        case .insights: AnyView(observability)
+        case .insights:
+            AnyView(InsightsView(workspace: workspace, telemetry: workspace.telemetry,
+                                 section: $insightSection, period: $insightPeriod, project: $insightProject))
         case .runs, .approvals, .topology, .workflows: AnyView(multiAgent)
         case .evals:
             AnyView(RunsView(operations: workspace.operations, workspace: workspace,
@@ -214,32 +221,10 @@ struct WorkView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private var observability: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Observability").font(.title3.bold())
-                Spacer()
-                observabilityControls
-            }.padding(.horizontal, 16).padding(.vertical, 9)
-            Divider()
-            InsightsView(workspace: workspace, telemetry: workspace.telemetry)
-        }
-    }
-
-    private var observabilityControls: some View {
-        HStack {
-            Picker("Observability section", selection: $workspace.page) {
-                Text("Sessions").tag(Workspace.Page.work)
-                Text("Insights").tag(Workspace.Page.insights)
-            }.labelsHidden().pickerStyle(.segmented).fixedSize()
-        }
-    }
-
     private var sessionList: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Text("Sessions").font(.headline)
-                Spacer()
+            HStack(spacing: 8) {
+                TextField("Find sessions", text: $workspace.query).textFieldStyle(.roundedBorder)
                 Button("New Session", systemImage: "plus") {
                     if let selected = workspace.selected, !selected.cwd.isEmpty { directory = selected.cwd }
                     prompt = ""
@@ -249,7 +234,6 @@ struct WorkView: View {
                     dialog = .newSession
                 }.labelStyle(.iconOnly).help("New Session").disabled(workspace.startingSession)
             }
-            TextField("Find sessions", text: $workspace.query).textFieldStyle(.roundedBorder)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
                     ForEach(workspace.workbenchTasks, id: \.session.id) { task in
@@ -387,7 +371,6 @@ struct WorkView: View {
                 Spacer()
             }
             .font(.callout).padding()
-            .overlay(alignment: .trailing) { observabilityControls.padding(.trailing, 16) }
             Divider()
             WorkbenchSidebarLayout(sidebar: .leading(Self.sessionListWidth),
                                    minimumFillPaneWidth: Self.inspectorSplitPreferredWidth) {
@@ -448,23 +431,50 @@ struct WorkView: View {
 
     private func header(_ session: Session) -> some View {
         let isClaude = ClaudeCode.contains(session.id)
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(session.title).font(.system(size: 28, weight: .bold)).lineLimit(2)
-                if !session.cwd.isEmpty {
-                    Text(URL(fileURLWithPath: session.cwd).lastPathComponent)
-                        .font(.subheadline).foregroundStyle(.secondary)
-                        .help(session.cwd)
+        let status = workspace.workbenchStatus(session)
+        let count = workspace.usage[session.id]?.object("total")?.number("totalTokens")
+        let tint: Color = status == "Running" ? .green
+            : status == "Needs you" || status.hasPrefix("Awaiting") ? .orange : .gray
+        let badge = StatusBadge(title: status, tint: tint)
+        return HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(session.title)
+                    .font(.system(size: 24, weight: .semibold))
+                    .lineLimit(2)
+                    .help(session.title)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        badge
+                        sessionMetadata(session, count: count)
+                    }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 6) {
+                        badge
+                        sessionMetadata(session, count: count)
+                    }
                 }
-                let count = workspace.usage[session.id]?.object("total")?.number("totalTokens")
-                Text(count.map { $0.formatted(.number.precision(.fractionLength(0))) + " tokens" }
-                     ?? "Token usage unknown")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            let status = workspace.workbenchStatus(session)
-            StatusBadge(title: status, tint: status == "Running" ? .green
-                        : status == "Needs you" || status.hasPrefix("Awaiting") ? .orange : .gray)
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            sessionActions(session, isClaude: isClaude)
+        }
+        .padding(16)
+    }
+
+    private func sessionMetadata(_ session: Session, count: Double?) -> some View {
+        HStack(spacing: 8) {
+            if !session.cwd.isEmpty {
+                Label(URL(fileURLWithPath: session.cwd).lastPathComponent, systemImage: "folder")
+                    .lineLimit(1).truncationMode(.middle).help(session.cwd)
+                Text("·").accessibilityHidden(true)
+            }
+            Text(count.map { $0.formatted(.number.precision(.fractionLength(0))) + " tokens" }
+                 ?? "Token usage unknown")
+                .monospacedDigit().fixedSize()
+        }
+        .font(.caption).foregroundStyle(.secondary)
+    }
+
+    private func sessionActions(_ session: Session, isClaude: Bool) -> some View {
+        HStack(spacing: 8) {
             if workspace.liveTurns[session.id] != nil {
                 if !isClaude {
                     Button("Steer", systemImage: "slider.horizontal.3") { prompt = ""; dialog = .steer }
@@ -482,7 +492,9 @@ struct WorkView: View {
                         .buttonStyle(.bordered)
                 }
             }
-        }.padding(16)
+        }
+        .fixedSize()
+        .padding(.top, 2)
         .disabled(isClaude ? !ClaudeCode.available : !workspace.connected)
     }
 

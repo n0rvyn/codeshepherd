@@ -3,6 +3,8 @@ import SwiftUI
 
 struct InsightsView: View {
     @MainActor static var findingTarget: (id: String, locate: (CGPoint) -> Void)?
+    @MainActor static var waitTarget: (date: Date, locate: (CGPoint) -> Void)?
+    @MainActor static var evidenceReadback: (([String]) -> Void)?
     @ObservedObject var workspace: Workspace
     @ObservedObject var telemetry: TelemetryStore
     @State private var query = ""
@@ -16,39 +18,14 @@ struct InsightsView: View {
     @State private var showingCollector = false
     @State private var showingLatency = false
     @State private var showingTelemetry = false
-    @State private var sessionID: String?
-    @State private var ranking: Ranking = .elapsed
-    @State private var showingAgentActivity = false
-
-    private enum Ranking: String, CaseIterable, Identifiable {
-        case elapsed = "Turn time", tools = "Tool calls", approval = "Approval wait"
-        var id: Self { self }
-
-        func value(_ timing: WorkflowAgentTiming) -> Double? {
-            switch self {
-            case .elapsed: timing.elapsed
-            case .tools: Double(timing.tools.count)
-            case .approval: timing.approvalTime
-            }
-        }
-
-        func display(_ timing: WorkflowAgentTiming) -> String {
-            if self == .tools { return timing.tools.count.formatted() }
-            return WorkflowAgentTiming.durationLabel(value(timing))
-        }
-    }
-
-    private var codexSessions: [Session] {
-        workspace.sessions.values.filter { $0.parent == nil && !ClaudeCode.contains($0.id) }.sorted {
-            if ($0.status == "active") != ($1.status == "active") { return $0.status == "active" }
-            return ($0.updated ?? .distantPast, $0.id) > ($1.updated ?? .distantPast, $1.id)
-        }
-    }
-
-    private var observedSession: String? {
-        let preferred = sessionID ?? workspace.selectedSession
-        return codexSessions.first { $0.id == preferred }?.id ?? codexSessions.first?.id
-    }
+    @Binding var section: InsightSection
+    @Binding var period: InsightPeriod
+    @Binding var project: String?
+    @State private var saved = [SessionInsightSignal]()
+    @State private var readingHistory = true
+    @State private var incompleteHistory = false
+    @State private var showingCoverage = false
+    @State private var evidence: FindingEvidence?
 
     private struct SignalFilter: Hashable {
         let kind: TelemetryRecord.Kind?
@@ -115,119 +92,211 @@ struct InsightsView: View {
     private var overview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                sessionOverview
-                Divider()
-                telemetryOverview
+                sessionInsights
+                if section == .explore {
+                    Divider()
+                    telemetryOverview
+                }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .padding(26)
         }
     }
 
-    private var sessionOverview: some View {
-        let session = observedSession
-        return VStack(alignment: .leading, spacing: 15) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Session Insights").font(.largeTitle.bold())
+    private var sessionInsights: some View {
+        let sessions = workspace.sessions
+        let roots = sessions.values.filter { session in
+            session.parent.map { sessions[$0] == nil || $0 == session.id } ?? true
+        }
+        let projects = Set(roots.lazy.map(\.cwd).filter { !$0.isEmpty }).sorted {
+            let comparison = ($0 as NSString).lastPathComponent.localizedStandardCompare(($1 as NSString).lastPathComponent)
+            return comparison == .orderedSame ? $0 < $1 : comparison == .orderedAscending
+        }
+        let threads = sessions.keys.sorted()
+        let now = Date.now
+        let report = SessionInsightReport(
+            signals: workspace.insightSignals(merging: saved),
+            sessions: sessions, root: workspace.root(for:), project: project,
+            since: period.start(at: now), now: now)
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Insights").font(.largeTitle.bold())
+                Spacer(minLength: 12)
+                InsightProjectPicker(projects: projects, selected: $project)
+                Picker("Time range", selection: $period) {
+                    ForEach(InsightPeriod.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden().accessibilityLabel("Time range")
+                .frame(width: 124)
+            }
+            HStack(spacing: 16) {
+                ForEach(InsightSection.allCases, id: \.self) { view in
+                    Button { section = view } label: {
+                        Text(view.rawValue)
+                            .font(.callout.weight(section == view ? .semibold : .regular))
+                            .padding(.bottom, 9)
+                            .overlay(alignment: .bottom) {
+                                if section == view { Rectangle().fill(Color.accentColor).frame(height: 2) }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(section == view ? .primary : .secondary)
+                    .accessibilityAddTraits(section == view ? .isSelected : [])
                 }
                 Spacer()
-                if let session {
-                    Picker("Session", selection: Binding(get: { session }, set: { sessionID = $0 })) {
-                        ForEach(codexSessions) { row in
-                            Text(row.title).tag(row.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .accessibilityLabel("Session")
-                    .frame(maxWidth: 270)
-                }
             }
-            if let session {
-                if workspace.lanes(session).contains(where: {
-                    workspace.runtimeConnected(for: $0.session.id) && workspace.liveTurns[$0.session.id] != nil
-                }) {
-                    TimelineView(.periodic(from: .now, by: 1)) { clock in
-                        sessionActivity(workspace.workflowTimings(in: session, now: clock.date), root: session, now: clock.date)
-                    }
+            .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
+            HStack {
+                if readingHistory {
+                    ProgressView().controlSize(.small)
+                    Text("Reading saved activity…")
                 } else {
-                    sessionActivity(workspace.workflowTimings(in: session), root: session, now: .now)
+                    Text(report.observedSessions.count == 1 ? "1 observed session" : "\(report.observedSessions.count) observed sessions")
+                    if incompleteHistory { Label("Partial history", systemImage: "exclamationmark.circle") }
+                }
+                Spacer()
+                Button("Data coverage", systemImage: "info.circle") { showingCoverage = true }
+                    .buttonStyle(.borderless)
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            if section == .overview {
+                InsightPanel { approvals(report.approvals, sessions: sessions) }
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 16) {
+                        InsightPanel { repeatedFailures(report, sessions: sessions) }.frame(minWidth: 320)
+                        InsightPanel { waits(report.waits, sessions: sessions) }.frame(minWidth: 320)
+                    }
+                    VStack(spacing: 16) {
+                        InsightPanel { repeatedFailures(report, sessions: sessions) }
+                        InsightPanel { waits(report.waits, sessions: sessions) }
+                    }
                 }
             } else {
-                ContentUnavailableView("No Codex sessions", systemImage: "rectangle.split.3x1")
+                explore(report)
             }
         }
-        .task(id: session) {
-            if let session { await workspace.loadInsightsSession(session) }
+        .sheet(isPresented: $showingCoverage) {
+            coverage(report)
+        }
+        .sheet(item: $evidence) { finding in
+            evidenceSheet(finding, sessions: sessions)
+        }
+        .task(id: threads) {
+            if let project, !projects.contains(project) { self.project = nil }
+            let result = await workspace.savedInsightSignals(for: threads)
+            guard !Task.isCancelled else { return }
+            saved = result.signals
+            incompleteHistory = result.incomplete
+            readingHistory = false
         }
     }
 
-    private func sessionActivity(_ agents: [WorkflowAgentTiming], root: String, now: Date) -> some View {
-        let connected = Set(agents.filter { workspace.runtimeConnected(for: $0.id) }.map(\.id))
-        let pending = workspace.pending.filter { connected.contains($0.thread) }
-        let findings = SessionFinding.summarize(agents: agents, pending: pending,
-            handoffs: workspace.workflowHandoffs(in: root, involving: Set(agents.map(\.id))), now: now)
-        return VStack(alignment: .leading, spacing: 16) {
-            if findings.isEmpty {
-                Label("No findings from the recorded activity yet", systemImage: "magnifyingglass")
-                    .foregroundStyle(.secondary).padding(.vertical, 16)
+    private struct FindingEvidence: Identifiable {
+        let id = UUID()
+        let title: String
+        let entries: [SessionInsightReport.Entry]
+    }
+
+    private func approvals(_ records: [SessionInsightReport.Entry], sessions: [String: Session]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Pending approvals", systemImage: "hand.raised").font(.headline)
+                Spacer()
+                Text("Live · all dates").font(.caption).foregroundStyle(.secondary)
+            }
+            if records.isEmpty {
+                Text("No pending approvals in this project scope.").font(.callout).foregroundStyle(.secondary)
             } else {
-                InsightPanel {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(findings) { finding in
-                            if finding.id != findings.first?.id { Divider().padding(.leading, 44) }
-                            findingRow(finding)
+                TimelineView(.periodic(from: .now, by: 30)) { clock in
+                    let longest = max(1, records.first.map { clock.date.timeIntervalSince($0.signal.date) } ?? 0)
+                    ForEach(records) { entry in
+                        let age = max(0, clock.date.timeIntervalSince(entry.signal.date))
+                        Divider()
+                        Button {
+                            Task { await workspace.openInsightEvidence(entry.signal) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(entry.signal.label).font(.callout.weight(.semibold))
+                                    Text(sessions[entry.root]?.title ?? "Session").font(.caption)
+                                        .foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                .frame(idealWidth: 230, maxWidth: 230, alignment: .leading)
+                                GeometryReader { space in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(.quaternary)
+                                        Capsule().fill(.orange)
+                                            .frame(width: space.size.width * min(1, age / longest))
+                                    }
+                                }
+                                .frame(height: 5).accessibilityHidden(true)
+                                Text(WorkflowAgentTiming.durationLabel(age)).font(.callout.monospacedDigit())
+                                    .foregroundStyle(.orange).fixedSize()
+                                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary).accessibilityHidden(true)
+                            }
+                            .padding(.vertical, 2).contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain).accessibilityHint("Open original approval")
                     }
                 }
             }
-            if !agents.isEmpty {
-                DisclosureGroup("Agent activity", isExpanded: $showingAgentActivity) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Picker("Rank by", selection: $ranking) {
-                            ForEach(Ranking.allCases) { Text($0.rawValue).tag($0) }
+        }
+    }
+
+    private func repeatedFailures(_ report: SessionInsightReport, sessions: [String: Session]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Repeated failures", systemImage: "arrow.clockwise").font(.headline)
+                Spacer()
+                Text("One dot per session").font(.caption).foregroundStyle(.secondary)
+            }
+            if let top = report.failures.first {
+                Text("\(top.sessionCount) of \(report.observedSessions.count) sessions affected by the top failure")
+                    .font(.callout.weight(.semibold))
+            } else if !readingHistory {
+                Text("No matching failure across multiple observed sessions.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(report.failures) { group in
+                Divider()
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(group.entries[0].signal.label).font(.callout.weight(.semibold)).lineLimit(1)
+                        Text("\(group.sessionCount) sessions").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 3) {
+                            ForEach(group.representatives) { entry in
+                                failureDot(entry, title: sessions[entry.root]?.title ?? "Session")
+                            }
                         }
-                        .pickerStyle(.segmented).fixedSize()
-                        agentRanking(agents)
-                        if agents.contains(where: \.hasIncompleteTiming) {
-                            Text("Timing is partial where Codex did not report both endpoints.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }.padding(.top, 8)
+                    }
+                    .frame(width: 106, height: 23)
+                    Text("\(group.entries.count) failures").font(.caption).foregroundStyle(.secondary).fixedSize()
+                    Button("Show failure occurrences", systemImage: "arrow.up.right") {
+                        evidence = FindingEvidence(title: group.entries[0].signal.label, entries: group.entries)
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                    .help("Show failure occurrences")
                 }
             }
         }
     }
 
-    private func findingRow(_ finding: SessionFinding) -> some View {
-        let captureLocation = Self.findingTarget?.id == finding.id
+    private func failureDot(_ entry: SessionInsightReport.Entry, title: String) -> some View {
+        let captureLocation = Self.findingTarget?.id == entry.id
         return Button {
-            switch finding.evidence {
-            case .activity(let activity): workspace.revealWorkflowActivity(activity)
-            case .turn(let turn): workspace.revealWorkflowTurn(turn)
-            case .request(let request): workspace.revealWorkflowRequest(request)
-            }
+            Task { await workspace.openInsightEvidence(entry.signal) }
         } label: {
-            HStack(alignment: .center, spacing: 14) {
-                Image(systemName: finding.icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(finding.tint)
-                    .frame(width: 32, height: 32)
-                    .background(finding.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(finding.title).font(.headline)
-                    Text(finding.detail).font(.callout).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            }
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+            Circle().fill(.red).frame(width: 8, height: 8)
+                .frame(width: 21, height: 22).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityHint("Open evidence in Workflow")
+        .help(title)
+        .accessibilityLabel("Open failure in " + title)
         .onGeometryChange(for: CGRect.self) { proxy in
             captureLocation ? proxy.frame(in: .global) : .zero
         } action: { frame in
@@ -235,47 +304,193 @@ struct InsightsView: View {
         }
     }
 
-    private func agentRanking(_ agents: [WorkflowAgentTiming]) -> some View {
-        let ranked = agents.sorted {
-            let lhs = ranking.value($0) ?? -1
-            let rhs = ranking.value($1) ?? -1
-            return lhs == rhs ? $0.title.localizedStandardCompare($1.title) == .orderedAscending : lhs > rhs
-        }
-        let maximum = ranked.first.flatMap(ranking.value) ?? 0
-        return ScrollView {
-            LazyVStack(spacing: 2) {
-                ForEach(ranked) { timing in
-                    Button {
-                        workspace.showWorkflowAgent(timing.id)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Text(timing.title)
-                                .frame(width: 116, alignment: .leading).lineLimit(1)
-                            GeometryReader { space in
-                                let fraction = maximum > 0 ? (ranking.value(timing) ?? 0) / maximum : 0
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(.quaternary)
-                                    if fraction > 0 {
-                                        Capsule().fill(.blue)
-                                            .frame(width: max(2, space.size.width * fraction))
-                                    }
-                                }
+    private func waits(_ buckets: [SessionInsightReport.WaitDay], sessions: [String: Session]) -> some View {
+        let byDay = Dictionary(grouping: buckets, by: \.day)
+        let dates = byDay.keys.sorted()
+        let peak = dates.map { date in (date, byDay[date, default: []].reduce(0) { $0 + $1.seconds }) }
+            .max { ($0.1, $0.0) < ($1.1, $1.0) }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Recorded waits", systemImage: "clock").font(.headline)
+                Spacer()
+                if !buckets.isEmpty {
+                    Menu("Wait evidence", systemImage: "list.bullet") {
+                        ForEach(dates.reversed(), id: \.self) { date in
+                            Button(date.formatted(.dateTime.month(.abbreviated).day().year())) {
+                                showWaitEvidence(date, buckets: byDay[date, default: []])
                             }
-                            .frame(height: 6).accessibilityHidden(true)
-                            Text(ranking.display(timing)).monospacedDigit()
-                                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                                .frame(minWidth: 100, alignment: .trailing)
-                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
                         }
-                        .font(.callout).frame(minHeight: 24).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("Open agent in Workflow")
+                    .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize()
+                    .help("Browse recorded days")
+                }
+            }
+            if let peak {
+                Text(peak.0.formatted(.dateTime.month(.abbreviated).day()) + " · " +
+                     WorkflowAgentTiming.durationLabel(peak.1) + " total")
+                    .font(.callout.weight(.semibold))
+                waitChart(buckets, byDay: byDay, maxSeconds: peak.1)
+            } else if !readingHistory {
+                Text("No closed waits with recorded timing.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
 
+    private func waitChart(_ buckets: [SessionInsightReport.WaitDay],
+                           byDay: [Date: [SessionInsightReport.WaitDay]], maxSeconds: TimeInterval) -> some View {
+        let daySpan = daysInChart(buckets)
+        let showMinutes = maxSeconds >= 60
+        let unit = showMinutes ? "Minutes" : "Seconds"
+        return Chart(buckets) { bucket in
+            BarMark(x: .value("Completion day", bucket.day, unit: .day),
+                    y: .value(unit, showMinutes ? bucket.seconds / 60 : bucket.seconds),
+                    width: daySpan <= 12 ? .fixed(16) : .automatic)
+                .foregroundStyle(by: .value("Wait", bucket.kind.rawValue))
+        }
+        .chartForegroundStyleScale(["Approval": Color.orange, "Subagent": Color.teal])
+        .chartYAxisLabel(unit)
+        .chartXAxis {
+            AxisMarks(values: .stride(by: .day, count: max(1, daySpan / 4))) {
+                AxisGridLine()
+                AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+            }
+        }
+        .chartOverlay { proxy in
+            GeometryReader { geometry in
+                if let plot = proxy.plotFrame {
+                    let frame = geometry[plot]
+                    ForEach(byDay.keys.sorted(), id: \.self) { day in
+                        if let next = Calendar.current.date(byAdding: .day, value: 1, to: day),
+                           let x = proxy.position(forX: day.addingTimeInterval(next.timeIntervalSince(day) / 2)) {
+                            let dayBuckets = byDay[day, default: []]
+                            let total = dayBuckets.reduce(0) { $0 + $1.seconds }
+                            let title = day.formatted(.dateTime.month(.abbreviated).day())
+                            let capture = Self.waitTarget.map { Calendar.current.isDate($0.date, inSameDayAs: day) } ?? false
+                            Button { showWaitEvidence(day, buckets: dayBuckets) } label: {
+                                Rectangle().fill(.clear).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .frame(width: frame.width / CGFloat(max(1, daySpan)), height: frame.height)
+                            .accessibilityLabel(title + " recorded waits")
+                            .accessibilityValue(WorkflowAgentTiming.durationLabel(total))
+                            .help(title + " · " + WorkflowAgentTiming.durationLabel(total))
+                            .onGeometryChange(for: CGRect.self) { proxy in
+                                capture ? proxy.frame(in: .global) : .zero
+                            } action: { rect in
+                                if !rect.isEmpty { Self.waitTarget?.locate(CGPoint(x: rect.midX, y: rect.midY)) }
+                            }
+                            .position(x: frame.minX + x, y: frame.midY)
+                        }
+                    }
                 }
             }
         }
-        .frame(height: min(230, CGFloat(agents.count) * 26))
+        .frame(height: 160)
+    }
+
+    private func showWaitEvidence(_ date: Date, buckets: [SessionInsightReport.WaitDay]) {
+        let entries = buckets.flatMap(\.entries).sorted {
+            ($0.signal.seconds, $0.id) > ($1.signal.seconds, $1.id)
+        }
+        evidence = FindingEvidence(title: "Recorded waits · " + date.formatted(.dateTime.month(.abbreviated).day()), entries: entries)
+    }
+
+    private func daysInChart(_ buckets: [SessionInsightReport.WaitDay]) -> Int {
+        guard let start = buckets.first?.day, let end = buckets.last?.day else { return 1 }
+        return (Calendar.current.dateComponents([.day], from: start, to: end).day ?? 0) + 1
+    }
+
+    private func evidenceSheet(_ finding: FindingEvidence, sessions: [String: Session]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(finding.title).font(.headline).lineLimit(2)
+                Spacer()
+                Button("Done") { evidence = nil }.keyboardShortcut(.cancelAction)
+            }
+            if finding.entries.contains(where: { $0.signal.approvalClosure != nil }) {
+                Text("Approval time measures how long the request was open.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 7) {
+                    ForEach(finding.entries) { entry in
+                        evidenceRow(entry, sessions: sessions)
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 490, height: 335)
+        .onAppear { Self.evidenceReadback?(finding.entries.map(\.id)) }
+    }
+
+    private func evidenceRow(_ entry: SessionInsightReport.Entry, sessions: [String: Session]) -> some View {
+        let wait: String? = if case .wait = entry.signal.kind {
+            WorkflowAgentTiming.durationLabel(entry.signal.seconds)
+        } else { nil }
+        let details = [wait, entry.signal.approvalClosure?.rawValue, sessions[entry.root]?.title,
+                       entry.signal.date.formatted(date: .abbreviated, time: .shortened)]
+            .compactMap { $0 }.joined(separator: " · ")
+        return Button {
+            evidence = nil
+            Task { await workspace.openInsightEvidence(entry.signal) }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(entry.signal.label).font(.callout.weight(.semibold)).lineLimit(2)
+                    Text(details).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 5).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityHint("Open original record in Sessions")
+    }
+
+    private func coverage(_ report: SessionInsightReport) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Data coverage").font(.headline)
+                Spacer()
+                Button("Done") { showingCoverage = false }.keyboardShortcut(.cancelAction)
+            }
+            LabeledContent("Observed root sessions", value: report.observedSessions.count.formatted())
+            LabeledContent("Recorded approval lifetimes", value: report.waits.lazy.filter { $0.kind == .approval }
+                .reduce(0) { $0 + $1.entries.count }.formatted())
+            LabeledContent("Recorded subagent waits", value: report.waits.lazy.filter { $0.kind == .agent }
+                .reduce(0) { $0 + $1.entries.count }.formatted())
+            if readingHistory { Text("Saved activity is still loading.") }
+            if incompleteHistory { Text("Some saved activity could not be read.") }
+            Text("Recorded waits add measured intervals, including overlaps. Active approvals include all dates for the selected project. Exported telemetry has its own source scope.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(20).frame(width: 460)
+    }
+
+    private func explore(_ report: SessionInsightReport) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 235), spacing: 14)], alignment: .leading, spacing: 14) {
+            exploreCard("Attention", detail: "\(report.approvals.count) open approvals", link: "Approvals", page: .approvals)
+            exploreCard("Reliability", detail: "\(report.failures.count) repeated failure signatures", link: "Sessions", page: .work)
+            exploreCard("Time", detail: "\(report.waits.reduce(0) { $0 + $1.entries.count }) recorded waits",
+                        link: "Sessions", page: .work)
+            exploreCard("Usage", detail: "Tokens, cache and cost estimates", link: "FinOps", page: .finops)
+            exploreCard("Outcomes", detail: "Scores and verification evidence", link: "Evaluation", page: .evals)
+            exploreCard("Risk", detail: "Approval receipts and tool integrity", link: "Security", page: .security)
+        }
+    }
+
+    private func exploreCard(_ title: String, detail: String, link: String, page: Workspace.Page) -> some View {
+        InsightPanel {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title).font(.headline)
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+                Button(link, systemImage: "arrow.up.right") { workspace.page = page }
+                    .buttonStyle(.borderless)
+            }
+        }
     }
 
     private var telemetryOverview: some View {
@@ -284,6 +499,7 @@ struct InsightsView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Exported telemetry").font(.title2.bold())
                     Text(workspace.telemetryStatus).font(.callout).foregroundStyle(.secondary)
+                    Text("All archived exporters").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Local Collector…", systemImage: "tray.and.arrow.down") { showingCollector = true }
@@ -527,120 +743,300 @@ struct InsightsView: View {
     }
 }
 
-struct SessionFinding: Identifiable {
-    enum Evidence {
-        case activity(Activity), turn(TurnSpan), request(HumanRequest)
+enum InsightSection: String, CaseIterable { case overview = "Overview", explore = "Explore" }
+
+enum InsightPeriod: String, CaseIterable, Identifiable {
+    case all = "All time", day = "Last 24 hours", week = "Last 7 days", month = "Last 30 days"
+    var id: Self { self }
+
+    func start(at now: Date) -> Date? {
+        switch self {
+        case .all: nil
+        case .day: now.addingTimeInterval(-86_400)
+        case .week: Calendar.current.date(byAdding: .day, value: -7, to: now)
+        case .month: Calendar.current.date(byAdding: .day, value: -30, to: now)
+        }
+    }
+}
+
+private struct InsightProjectPicker: View {
+    let projects: [String]
+    @Binding var selected: String?
+    @State private var showing = false
+    @State private var query = ""
+
+    var body: some View {
+        Button {
+            showing.toggle()
+        } label: {
+            HStack(spacing: 9) {
+                Text(selected.map(name) ?? "All projects").lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+            }
+            .frame(maxWidth: 200)
+        }
+        .accessibilityLabel("Project")
+        .accessibilityValue(selected.map(name) ?? "All projects")
+        .popover(isPresented: $showing, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Find projects", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .padding(.horizontal, 10)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if query.isEmpty { option(nil) }
+                        ForEach(projects.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) {
+                            option($0)
+                        }
+                    }.padding(.horizontal, 8)
+                }
+            }
+            .padding(.vertical, 10)
+            .frame(width: 300, height: 300)
+            .onDisappear { query = "" }
+        }
+    }
+
+    private func name(_ path: String) -> String { (path as NSString).lastPathComponent }
+
+    private func option(_ path: String?) -> some View {
+        Button {
+            selected = path
+            showing = false
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark").opacity(path == selected ? 1 : 0)
+                    .font(.caption.weight(.semibold)).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(path.map(name) ?? "All projects").lineLimit(1)
+                    if let path, projects.contains(where: { $0 != path && name($0) == name(path) }) {
+                        Text((path as NSString).deletingLastPathComponent)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(path == selected ? .isSelected : [])
+        .help(path ?? "All projects")
+    }
+}
+
+struct SessionInsightSignal: Sendable, Equatable {
+    enum Evidence: String, Sendable { case activity, request, turn }
+    enum WaitKind: String, CaseIterable, Sendable { case approval = "Approval", agent = "Subagent" }
+    enum Kind: Sendable, Equatable {
+        case failure([String]), pending, wait(WaitKind), observed
+    }
+    enum ApprovalClosure: String, Sendable {
+        case confirmed = "Runtime confirmed closure"
+        case turnEnded = "Closed when the turn ended"
+        case unknown = "Closure reason unavailable"
     }
 
     let id: String
-    let title: String
-    let detail: String
-    let icon: String
-    let tint: Color
+    let thread: String
+    let date: Date
+    let label: String
     let evidence: Evidence
+    let kind: Kind
+    var seconds: TimeInterval = 0
+    var approvalClosure: ApprovalClosure?
 
-    static func summarize(agents: [WorkflowAgentTiming], pending: [HumanRequest],
-                          handoffs: [Activity], now: Date) -> [Self] {
-        let names = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0.title) })
-        let turns = agents.flatMap(\.turns)
-        let tools = agents.flatMap(\.tools)
-        let failures = (tools + agents.flatMap(\.hooks)).filter { $0.failed || ($0.exitCode ?? 0) != 0 }
-        let time = Date.FormatStyle.dateTime.hour().minute().second()
-        var findings: [Self] = []
-
-        for request in pending.sorted(by: { $0.started < $1.started }) {
-            let duration = WorkflowAgentTiming.durationLabel(max(0, now.timeIntervalSince(request.started)))
-            findings.append(Self(id: request.id, title: request.waitLabel,
-                detail: "\(names[request.thread] ?? "Agent") · \(request.title) · Waiting \(duration)",
-                icon: "hand.raised", tint: .orange, evidence: .request(request)))
-        }
-
-        if let failed = failures.max(by: { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }) {
-            let turnFailures = failures.count { $0.thread == failed.thread && $0.turn == failed.turn }
-            let retry = completedRetry(after: failed, in: tools)
-            let kind = failed.kind == "hookRun" ? "Hook" : failed.kind == "commandExecution" ? "Command" : "Tool call"
-            let outcome: String
-            if let retry, let finished = retry.finished {
-                outcome = "Succeeded at " + finished.formatted(time)
-            } else if let code = failed.exitCode {
-                outcome = "Exit code " + code.formatted()
-            } else {
-                outcome = failed.result?.capitalized ?? "Failed"
-            }
-            let context = [
-                names[failed.thread],
-                failed.title == failed.command ? failed.command.flatMap(WorkflowOverviewLabel.executable) : failed.title,
-                (failed.started ?? failed.finished)?.formatted(time),
-                outcome,
-                turnFailures > 1 ? "\(turnFailures) failures in this turn" : nil
-            ].compactMap { $0 }.joined(separator: " · ")
-            findings.append(Self(id: failed.id, title: retry == nil ? "\(kind) failed" : "Command succeeded on a later attempt",
-                                 detail: context, icon: retry == nil ? "exclamationmark.circle" : "arrow.clockwise",
-                                 tint: retry == nil ? .red : .green, evidence: .activity(failed)))
-        } else if let failed = turns.filter({ $0.status == "failed" }).max(by: {
-            ($0.finished ?? $0.started ?? .distantPast) < ($1.finished ?? $1.started ?? .distantPast)
-        }) {
-            let context = [names[failed.thread], (failed.started ?? failed.finished)?.formatted(time)]
-                .compactMap { $0 }.joined(separator: " · ")
-            findings.append(Self(id: failed.id, title: "A turn failed", detail: context,
-                                 icon: "exclamationmark.circle", tint: .red, evidence: .turn(failed)))
-        }
-
-        if let wait = handoffs.filter({ $0.delegation?.tool == .wait && measuredDuration($0) != nil })
-            .max(by: { (measuredDuration($0) ?? 0, $0.id) < (measuredDuration($1) ?? 0, $1.id) }),
-           let handoff = wait.delegation {
-            let recipients = handoff.recipients.compactMap { names[$0.thread] }
-            let detail = [names[wait.thread], recipients.isEmpty ? nil : recipients.formatted(.list(type: .and)),
-                          wait.started?.formatted(time)].compactMap { $0 }.joined(separator: " · ")
-            findings.append(Self(id: wait.id, title: "Longest subagent wait lasted " + WorkflowAgentTiming.durationLabel(measuredDuration(wait)),
-                                 detail: detail, icon: "arrow.triangle.branch", tint: .blue, evidence: .activity(wait)))
-        }
-
-        let rootTurns = agents.first(where: { $0.session.parent == nil })?.turns ?? []
-        let timedTurns = rootTurns.compactMap { turn -> (TurnSpan, DateInterval)? in
-            guard turn.status == "completed", let start = turn.started, let end = turn.finished, end > start else { return nil }
-            return (turn, DateInterval(start: start, end: end))
-        }
-        if timedTurns.count > 1,
-           let (turn, interval) = timedTurns.max(by: { ($0.1.duration, $0.0.id) < ($1.1.duration, $1.0.id) }),
-           let total = WorkflowAgentTiming.coveredTime(timedTurns.map(\.1)), total > 0 {
-            let share = interval.duration / total
-            let calls = tools.filter { $0.thread == turn.thread && $0.turn == turn.id }
-            let slowest = calls.compactMap { call in measuredDuration(call).map { (call, $0) } }
-                .max { ($0.1, $0.0.id) < ($1.1, $1.0.id) }
-            let toolContext = slowest.map { call, seconds in
-                "Longest call: " + (call.command.flatMap(WorkflowOverviewLabel.executable) ?? call.title) +
-                    " (" + WorkflowAgentTiming.durationLabel(seconds) + ")"
-            }
-            let duration = WorkflowAgentTiming.durationLabel(interval.duration)
-            let title = share >= 0.5
-                ? "One turn took " + share.formatted(.percent.precision(.fractionLength(0))) + " of recorded main-agent turn time"
-                : "The longest completed main-agent turn took " + duration
-            let durationLabel = share >= 0.5 ? " · " + duration : ""
-            findings.append(Self(id: turn.id, title: title,
-                detail: [interval.start.formatted(time) + durationLabel,
-                         toolContext ?? "\(calls.count) recorded tool calls"].joined(separator: " · "),
-                icon: "clock", tint: .blue, evidence: .turn(turn)))
-        }
-        return findings
+    static func observation(thread: String, at date: Date) -> Self {
+        .init(id: thread, thread: thread, date: date, label: "", evidence: .activity, kind: .observed)
     }
 
-    private static func measuredDuration(_ item: Activity) -> TimeInterval? {
-        guard item.finishedWithTurn != true, let finish = item.finished else { return nil }
-        if let duration = item.reportedDuration { return duration }
-        guard let start = item.started, finish >= start else { return nil }
-        return finish.timeIntervalSince(start)
+    static func turn(_ turn: TurnSpan) -> Self? {
+        guard turn.status == "failed", let date = turn.finished ?? turn.started,
+              let error = turn.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty else { return nil }
+        let title = error.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Turn failed"
+        return .init(id: turn.id, thread: turn.thread, date: date, label: title,
+                     evidence: .turn, kind: .failure(["turn", error]))
     }
 
-    private static func completedRetry(after failure: Activity, in tools: [Activity]) -> Activity? {
-        guard failure.kind == "commandExecution", let command = failure.command, !command.isEmpty,
-              failure.finishedWithTurn != true, let end = failure.finished else { return nil }
-        return tools.filter {
-            $0.thread == failure.thread && $0.turn == failure.turn && $0.kind == "commandExecution" &&
-                $0.command == command && $0.result == "completed" && $0.exitCode == 0 &&
-                $0.finishedWithTurn != true && ($0.started ?? .distantPast) >= end &&
-                ($0.finished ?? .distantPast) > end
-        }.min { ($0.finished ?? .distantFuture) < ($1.finished ?? .distantFuture) }
+    static func request(_ request: HumanRequest) -> Self? {
+        switch request.method {
+        case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval": break
+        default: return nil
+        }
+        if let end = request.finished {
+            guard end >= request.started else { return nil }
+            return .init(id: request.id, thread: request.thread, date: end, label: request.title, evidence: .request,
+                         kind: .wait(.approval), seconds: end.timeIntervalSince(request.started),
+                         approvalClosure: request.resolvedByServer ? .confirmed : request.endedWithTurn == true ? .turnEnded : .unknown)
+        }
+        return .init(id: request.id, thread: request.thread, date: request.started, label: request.title,
+                     evidence: .request, kind: .pending)
+    }
+
+    struct ActivityFields: Decodable {
+        let id: String
+        let thread: String
+        let kind: String
+        let title: String
+        let detail: String?
+        let command: String?
+        let exitCode: Int?
+        let reportedDuration: TimeInterval?
+        let toolServer: String?
+        let started: Date?
+        let finished: Date?
+        let finishedWithTurn: Bool?
+        let result: String?
+        let delegation: AgentHandoff?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, thread, kind, title, detail, command, exitCode, reportedDuration, toolServer
+            case started, finished, finishedWithTurn, result, delegation
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            id = try values.decode(String.self, forKey: .id)
+            thread = try values.decode(String.self, forKey: .thread)
+            kind = try values.decode(String.self, forKey: .kind)
+            title = try values.decode(String.self, forKey: .title)
+            detail = kind == "hookRun" ? try values.decodeIfPresent(String.self, forKey: .detail) : nil
+            command = try values.decodeIfPresent(String.self, forKey: .command)
+            exitCode = try values.decodeIfPresent(Int.self, forKey: .exitCode)
+            reportedDuration = try values.decodeIfPresent(TimeInterval.self, forKey: .reportedDuration)
+            toolServer = try values.decodeIfPresent(String.self, forKey: .toolServer)
+            started = try values.decodeIfPresent(Date.self, forKey: .started)
+            finished = try values.decodeIfPresent(Date.self, forKey: .finished)
+            finishedWithTurn = try values.decodeIfPresent(Bool.self, forKey: .finishedWithTurn)
+            result = try values.decodeIfPresent(String.self, forKey: .result)
+            delegation = try values.decodeIfPresent(AgentHandoff.self, forKey: .delegation)
+        }
+
+        init(_ item: Activity) {
+            id = item.id
+            thread = item.thread
+            kind = item.kind
+            title = item.title
+            detail = kind == "hookRun" ? item.detail : nil
+            command = item.command
+            exitCode = item.exitCode
+            reportedDuration = item.reportedDuration
+            toolServer = item.toolServer
+            started = item.started
+            finished = item.finished
+            finishedWithTurn = item.finishedWithTurn
+            result = item.result
+            delegation = item.delegation
+        }
+
+        static func isFailure(_ result: String?, exitCode: Int?) -> Bool {
+            (exitCode ?? 0) != 0 || result == "failed" || result == "errored" || result == "blocked"
+        }
+
+        var signals: [SessionInsightSignal] {
+            var signals: [SessionInsightSignal] = []
+            if let end = finished, finishedWithTurn != true, delegation?.tool == .wait,
+               let duration = reportedDuration ?? started.map({ end.timeIntervalSince($0) }),
+               duration.isFinite, duration >= 0 {
+                signals.append(.init(id: id, thread: thread, date: end, label: title, evidence: .activity,
+                                     kind: .wait(.agent), seconds: duration))
+            }
+            guard Self.isFailure(result, exitCode: exitCode),
+                  let date = (finishedWithTurn == true ? nil : finished) ?? started else { return signals }
+            let outcome = exitCode.map { "Exit \($0)" } ?? (result?.capitalized ?? "Failed")
+            let operation: String
+            let label: String
+            switch kind {
+            case "commandExecution":
+                guard let command, !command.isEmpty else { return signals }
+                operation = command
+                label = WorkflowOverviewLabel.executable(in: command).map { "Run " + $0 } ?? "Command failed"
+            case "hookRun":
+                operation = detail ?? ""
+                label = title
+            case "mcpToolCall", "dynamicToolCall", "webSearch", "imageView", "imageGeneration":
+                operation = toolServer ?? ""
+                label = [toolServer, title].compactMap { $0 }.joined(separator: " / ")
+            default: return signals
+            }
+            let key = [kind, kind == "commandExecution" ? "" : title, operation, outcome]
+            signals.append(.init(id: id, thread: thread, date: date, label: label + " · " + outcome,
+                                 evidence: .activity, kind: .failure(key)))
+            return signals
+        }
+    }
+}
+
+struct SessionInsightReport {
+    struct Entry: Identifiable {
+        let root: String
+        let signal: SessionInsightSignal
+        var id: String { signal.id }
+    }
+
+    struct Failure: Identifiable {
+        let id: [String]
+        let entries: [Entry]
+        let representatives: [Entry]
+        var sessionCount: Int { representatives.count }
+    }
+
+    struct WaitDay: Identifiable {
+        struct Key: Hashable { let day: Date; let kind: SessionInsightSignal.WaitKind }
+        let id: Key
+        var day: Date { id.day }
+        var kind: SessionInsightSignal.WaitKind { id.kind }
+        var seconds: TimeInterval = 0
+        var entries: [Entry] = []
+    }
+
+    var approvals: [Entry] = []
+    var failures: [Failure] = []
+    var waits: [WaitDay] = []
+    private(set) var observedSessions: Set<String> = []
+
+    init(signals: [SessionInsightSignal], sessions: [String: Session], root: (String) -> String,
+         project: String?, since: Date?, now: Date) {
+        var groupedFailures: [[String]: [Entry]] = [:]
+        var days: [WaitDay.Key: WaitDay] = [:]
+        var roots: [String: String] = [:]
+        let calendar = Calendar.current
+        for signal in signals {
+            guard signal.date <= now else { continue }
+            let inWindow = since.map { signal.date >= $0 } ?? true
+            guard inWindow || signal.kind == .pending else { continue }
+            let parent = roots[signal.thread] ?? root(signal.thread)
+            roots[signal.thread] = parent
+            guard let session = sessions[parent], project.map({ session.cwd == $0 }) ?? true else { continue }
+            if inWindow { observedSessions.insert(parent) }
+            let entry = Entry(root: parent, signal: signal)
+            switch signal.kind {
+            case .failure(let key): groupedFailures[key, default: []].append(entry)
+            case .pending: approvals.append(entry)
+            case .observed: break
+            case .wait(let kind):
+                let key = WaitDay.Key(day: calendar.startOfDay(for: signal.date), kind: kind)
+                var day = days[key] ?? WaitDay(id: key)
+                day.seconds += signal.seconds
+                day.entries.append(entry)
+                days[key] = day
+            }
+        }
+        approvals.sort { ($0.signal.date, $0.id) < ($1.signal.date, $1.id) }
+        failures = groupedFailures.compactMap { key, entries in
+            let ordered = entries.sorted {
+                ($0.signal.date, $0.id) > ($1.signal.date, $1.id)
+            }
+            var seen = Set<String>()
+            let representatives = ordered.filter { seen.insert($0.root).inserted }
+            guard representatives.count > 1 else { return nil }
+            return Failure(id: key, entries: ordered, representatives: representatives)
+        }.sorted {
+            ($0.sessionCount, $0.entries.count, $0.entries[0].signal.date, $0.entries[0].id) >
+            ($1.sessionCount, $1.entries.count, $1.entries[0].signal.date, $1.entries[0].id)
+        }
+        waits = days.values.sorted { ($0.day, $0.kind.rawValue) < ($1.day, $1.kind.rawValue) }
     }
 }
 
