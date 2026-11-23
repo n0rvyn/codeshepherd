@@ -2,13 +2,13 @@ import AppKit
 import SwiftUI
 
 @main
-struct AgentTracterApp: App {
+struct CodeShepherdApp: App {
     @Environment(\.openWindow) private var openWindow
     @StateObject private var workspace = Workspace()
     @NSApplicationDelegateAdaptor private var lifecycle: AppLifecycle
 
     var body: some Scene {
-        WindowGroup("AgentTracter", id: "workspace") {
+        WindowGroup("CodeShepherd", id: "workspace") {
             WorkView(workspace: workspace)
                 .frame(minWidth: 1050, minHeight: 660)
                 .task {
@@ -29,10 +29,10 @@ struct AgentTracterApp: App {
                 }.keyboardShortcut("k", modifiers: .command)
             }
             CommandGroup(replacing: .help) {
-                Button("AgentTracter Help") { workspace.page = .setup }
+                Button("CodeShepherd Help") { workspace.page = .setup }
             }
         }
-        MenuBarExtra("AgentTracter", systemImage: "square.3.layers.3d") {
+        MenuBarExtra("CodeShepherd", systemImage: "square.3.layers.3d") {
             StatusPanel(workspace: workspace, showWorkspace: showWorkspace)
         }.menuBarExtraStyle(.window)
         Settings {
@@ -57,7 +57,7 @@ struct AgentTracterApp: App {
 
     private func showWorkspace() {
         NSApp.activate()
-        if let window = NSApp.windows.first(where: { $0.title == "AgentTracter" && $0.canBecomeKey && $0.isVisible }) {
+        if let window = NSApp.windows.first(where: { $0.title == "CodeShepherd" && $0.canBecomeKey && $0.isVisible }) {
             window.makeKeyAndOrderFront(nil)
         } else {
             openWindow(id: "workspace")

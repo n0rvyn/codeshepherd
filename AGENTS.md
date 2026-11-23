@@ -1,17 +1,17 @@
-# AgentTracter
+# CodeShepherd
 
 For session continuation, read the [latest handoff](docs/06-plans/HANDOFF-2026-11-20-1405.md) first.
 
-AgentTracter is a native SwiftUI app for macOS 15 and later. It observes local Codex sessions, lets the user answer pending requests, and displays exported telemetry.
+CodeShepherd is a native SwiftUI app for macOS 15 and later. It observes local Codex sessions, lets the user answer pending requests, and displays exported telemetry.
 
 ## Build and verify
 
-- Open `AgentTracter.xcodeproj` and use the shared `AgentTracter` scheme. Update `project.yml` and regenerate the project with `xcodegen generate` when target settings or source membership change.
+- Open `CodeShepherd.xcodeproj` and use the shared `CodeShepherd` scheme. Update `project.yml` and regenerate the project with `xcodegen generate` when target settings or source membership change.
 - Build and test on macOS with output under `.build/`. The live probes and offscreen render commands are in [README.md](README.md).
 - Produce delivery builds with `bash Tools/Release.sh` on the reference Mac. Deliver the app only after the performance gate passes and keep its evidence with the build. Use [Performance baseline](docs/performance.md) for the reference environment and budgets.
 
 ```sh
-xcodebuild -project AgentTracter.xcodeproj -scheme AgentTracter \
+xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherd \
   -destination 'platform=macOS' -derivedDataPath .build/Xcode test
 ```
 
@@ -19,12 +19,12 @@ xcodebuild -project AgentTracter.xcodeproj -scheme AgentTracter \
 
 ## Code map and behavior
 
-- `AgentTracter/RPC.swift` and `UnixWebSocket.swift` handle the managed stdio connection and the existing daemon’s Unix socket. `Workspace.swift` projects App Server events into sessions, activity, and pending requests. Verify protocol changes against the installed server schema and update [docs/signals.md](docs/signals.md).
+- `CodeShepherd/RPC.swift` and `UnixWebSocket.swift` handle the managed stdio connection and the existing daemon’s Unix socket. `Workspace.swift` projects App Server events into sessions, activity, and pending requests. Verify protocol changes against the installed server schema and update [docs/signals.md](docs/signals.md).
 - `WorkView.swift` and `WorkflowView.swift` show sessions, timeline activity, and the request inspector. Match replies to the original request and clear pending state when Codex resolves it.
 - `Telemetry.swift` normalizes and stores telemetry for `InsightsView.swift`. Managed sessions use an authenticated loopback receiver. Respect the exporter configuration of an existing daemon. Preserve the telemetry field allowlist and distinguish missing data from measured zero.
 - For performance changes, compare the same workload before and after using [docs/performance.md](docs/performance.md). Preserve complete, selectable history and keep historical timeline layout out of periodic clock updates.
 
 ## Visual communication
 
-- Prefer a diagram, flow, chart, or other visual when it makes relationships, dependencies, sequences, or comparisons easier to understand. Apply this across AgentTracter’s interface and project documentation. Show the actual direction and state of connections so people can follow them at a glance.
+- Prefer a diagram, flow, chart, or other visual when it makes relationships, dependencies, sequences, or comparisons easier to understand. Apply this across CodeShepherd’s interface and project documentation. Show the actual direction and state of connections so people can follow them at a glance.
 - Keep concise labels, precise values, and accessible descriptions where people need them. Use text or tables for details that are easier to read, search, or copy in that form.

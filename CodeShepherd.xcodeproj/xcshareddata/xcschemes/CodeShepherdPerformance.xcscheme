@@ -15,10 +15,10 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "54240EE79FC15C56520B5AFA"
-               BuildableName = "AgentTracterVerify"
-               BlueprintName = "AgentTracterVerify"
-               ReferencedContainer = "container:AgentTracter.xcodeproj">
+               BlueprintIdentifier = "2A79328CC9EB2D98F4E90893"
+               BuildableName = "CodeShepherdPerformance"
+               BlueprintName = "CodeShepherdPerformance"
+               ReferencedContainer = "container:CodeShepherd.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -32,10 +32,10 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "54240EE79FC15C56520B5AFA"
-            BuildableName = "AgentTracterVerify"
-            BlueprintName = "AgentTracterVerify"
-            ReferencedContainer = "container:AgentTracter.xcodeproj">
+            BlueprintIdentifier = "2A79328CC9EB2D98F4E90893"
+            BuildableName = "CodeShepherdPerformance"
+            BlueprintName = "CodeShepherdPerformance"
+            ReferencedContainer = "container:CodeShepherd.xcodeproj">
          </BuildableReference>
       </MacroExpansion>
       <Testables>
@@ -55,10 +55,10 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "54240EE79FC15C56520B5AFA"
-            BuildableName = "AgentTracterVerify"
-            BlueprintName = "AgentTracterVerify"
-            ReferencedContainer = "container:AgentTracter.xcodeproj">
+            BlueprintIdentifier = "2A79328CC9EB2D98F4E90893"
+            BuildableName = "CodeShepherdPerformance"
+            BlueprintName = "CodeShepherdPerformance"
+            ReferencedContainer = "container:CodeShepherd.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
@@ -72,10 +72,10 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "54240EE79FC15C56520B5AFA"
-            BuildableName = "AgentTracterVerify"
-            BlueprintName = "AgentTracterVerify"
-            ReferencedContainer = "container:AgentTracter.xcodeproj">
+            BlueprintIdentifier = "2A79328CC9EB2D98F4E90893"
+            BuildableName = "CodeShepherdPerformance"
+            BlueprintName = "CodeShepherdPerformance"
+            ReferencedContainer = "container:CodeShepherd.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>

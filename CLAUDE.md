@@ -1,4 +1,4 @@
-# AgentTracter
+# CodeShepherd
 
 **新会话第一件事：读 [最新交接](docs/06-plans/HANDOFF-2026-11-20-1405.md)。**
 

@@ -145,7 +145,7 @@ struct StatusPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("AgentTracter").font(.headline)
+                Text("CodeShepherd").font(.headline)
                 Spacer()
                 StatusBadge(title: workspace.connected ? "Connected" : "Offline",
                             tint: workspace.connected ? .green : .gray)
@@ -163,7 +163,7 @@ struct StatusPanel: View {
                     showWorkspace()
                 }
             }
-            Button("Open AgentTracter", action: showWorkspace)
+            Button("Open CodeShepherd", action: showWorkspace)
         }
         .padding(16)
         .frame(width: 286)

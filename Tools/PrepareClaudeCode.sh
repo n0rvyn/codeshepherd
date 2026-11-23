@@ -28,6 +28,6 @@ project="$runtime/Project"
 mkdir -p "$project"
 AGENTTRACTER_PROJECT_SPEC="$PWD/project.yml" AGENTTRACTER_CLAUDE_RESOURCES="$runtime/ClaudeCode" xcodegen generate \
   --spec "$source/project.yml" --project-root "$project" --project "$project"
-workspace="$project/AgentTracter.xcodeproj/project.xcworkspace/xcshareddata/swiftpm"
+workspace="$project/CodeShepherd.xcodeproj/project.xcworkspace/xcshareddata/swiftpm"
 mkdir -p "$workspace"
-cp AgentTracter.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$workspace/"
+cp CodeShepherd.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$workspace/"

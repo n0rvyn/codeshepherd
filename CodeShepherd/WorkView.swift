@@ -126,7 +126,7 @@ struct WorkView: View {
                 Button("Stop turn", role: .destructive) { Task { await workspace.stop(id) } }
             }
         }
-        .alert("AgentTracter", isPresented: Binding(
+        .alert("CodeShepherd", isPresented: Binding(
             get: { workspace.error != nil }, set: { if !$0 { workspace.error = nil } }
         )) {
             Button("OK") { workspace.error = nil }
@@ -158,7 +158,7 @@ struct WorkView: View {
                     .foregroundStyle(.white)
                     .frame(width: 33, height: 33)
                     .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 9))
-                Text("AgentTracter").font(.title3.bold())
+                Text("CodeShepherd").font(.title3.bold())
                 Spacer(minLength: 0)
             }
             .padding([.horizontal, .top], 17)

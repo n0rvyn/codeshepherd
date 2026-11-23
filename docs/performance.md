@@ -157,9 +157,9 @@ Foundation reported **Fair** at all nine idle samples and during the five cold r
 
 ```sh
 mkdir -p .build/performance
-xcodebuild -project AgentTracter.xcodeproj -scheme AgentTracterPerformance \
+xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherdPerformance \
   -configuration Release -destination 'platform=macOS' -derivedDataPath .build/performance/Xcode ARCHS=x86_64 build
-benchmark="$PWD/.build/performance/Xcode/Build/Products/Release/AgentTracterPerformance"
+benchmark="$PWD/.build/performance/Xcode/Build/Products/Release/CodeShepherdPerformance"
 "$benchmark"
 /usr/bin/time -l "$benchmark" render .build/performance/workflow.png
 "$benchmark" check .build/performance/manual-check

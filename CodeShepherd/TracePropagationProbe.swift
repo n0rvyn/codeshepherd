@@ -57,7 +57,7 @@ struct TracePropagationProbe {
             method = "server/discover"
             parameters = ["_meta": [
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientInfo": ["name": "AgentTracter", "version": "1"],
+                "io.modelcontextprotocol/clientInfo": ["name": "CodeShepherd", "version": "1"],
                 "traceparent": context
             ]]
             request.setValue("2026-07-28", forHTTPHeaderField: "Mcp-Protocol-Version")
@@ -102,7 +102,7 @@ struct TracePropagationProbe {
             "endTimeUnixNano": String(Int64(end.timeIntervalSince1970 * 1_000_000_000)),
             "status": ["code": successful ? 1 : 2],
             "attributes": attributes + [
-                ["key": "service.name", "value": ["stringValue": "AgentTracter"]],
+                ["key": "service.name", "value": ["stringValue": "CodeShepherd"]],
                 ["key": "result", "value": ["stringValue": outcome]]
             ]
         ]

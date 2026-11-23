@@ -227,7 +227,7 @@ enum WorkflowPerformance {
 
     private static func makeWindow(_ workspace: Workspace) -> NSWindow {
         // The fixture reads defaults from its own domain for reproducible legend and palette.
-        let defaults = UserDefaults(suiteName: "AgentTracter.WorkflowPerformance." + UUID().uuidString)!
+        let defaults = UserDefaults(suiteName: "CodeShepherd.WorkflowPerformance." + UUID().uuidString)!
         let frame = NSRect(x: 0, y: 0, width: 1420, height: 850)
         let host = NSHostingView(rootView: WorkView(workspace: workspace)
             .frame(width: frame.width, height: frame.height)

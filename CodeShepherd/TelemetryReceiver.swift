@@ -61,7 +61,7 @@ final class TelemetryReceiver {
     private static let maxHeaderBytes = 64 * 1024
     private static let headerTerminator = Data([13, 10, 13, 10])
     private let listener: NWListener
-    private let queue = DispatchQueue(label: "AgentTracter.OTLP")
+    private let queue = DispatchQueue(label: "CodeShepherd.OTLP")
     private let token = UUID().uuidString
     private let receiveRecords: @Sendable ([TelemetryRecord]) async throws -> Void
     private var readyCallback: ((Result<Endpoint, Error>) -> Void)?

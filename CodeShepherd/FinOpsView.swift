@@ -144,7 +144,7 @@ struct FinOpsView: View {
         }
         .sheet(isPresented: $showingBilling) { FinOpsBillingView(operations: operations) }
         .fileExporter(isPresented: $exporting, document: document, contentType: .commaSeparatedText,
-                      defaultFilename: source == .codex ? "AgentTracter-FinOps.csv" : "AgentTracter-FinOps-OpenTelemetry.csv") { result in
+                      defaultFilename: source == .codex ? "CodeShepherd-FinOps.csv" : "CodeShepherd-FinOps-OpenTelemetry.csv") { result in
             if case .failure(let error) = result { self.error = error.localizedDescription }
         }
     }

@@ -1,7 +1,7 @@
 import XCTest
 import Combine
 import UserNotifications
-@testable import AgentTracter
+@testable import CodeShepherd
 
 final class OperationsTests: XCTestCase {
     func testLaunchProfileRestorePreservesPinnedTemplatesAndRejectsStaleApproval() async throws {

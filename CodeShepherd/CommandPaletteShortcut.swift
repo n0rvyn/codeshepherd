@@ -89,7 +89,7 @@ struct CommandPaletteShortcutSettings: View {
     var body: some View {
         Form {
             Toggle("Use ⌘K in other apps", isOn: Binding(get: { shortcut.enabled }, set: shortcut.setEnabled))
-                .help("While AgentTracter is running, ⌘K brings it forward and opens Command Palette.")
+                .help("While CodeShepherd is running, ⌘K brings it forward and opens Command Palette.")
             if let status = shortcut.status {
                 LabeledContent("Global Shortcut",
                                value: status == eventHotKeyExistsErr ? "⌘K is already registered" : "Unavailable (\(status))")

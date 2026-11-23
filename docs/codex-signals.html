@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Codex signals | AgentTracter reference</title>
+<title>Codex signals | CodeShepherd reference</title>
 <style>
 :root { color-scheme: light dark; --paper:#f2f5f0; --panel:#fff; --ink:#172923; --muted:#465d54; --line:#d6e1d9; --accent:#11644e; --wash:#e6f1e9; }
 @media (prefers-color-scheme: dark) { :root { --paper:#111b17; --panel:#18241e; --ink:#eaf5ed; --muted:#b7c9bd; --line:#37483e; --accent:#96dfbd; --wash:#20382c; } }
@@ -53,9 +53,9 @@ li { margin:.35em 0; }
 <main>
 <header>
 <h1>Codex signals</h1>
-<p class="lead"><strong>App Server</strong> gives AgentTracter live session state, history, and controls. <strong>OpenTelemetry</strong> supplies the metrics, events, and spans used to measure performance and investigate failures across runs.</p>
-<p><small>Installed Codex CLI 0.169.1 · AgentTracter source and local archive checked November 19, 2026</small></p>
-<nav aria-label="Sections"><a href="#app-server">App Server</a><a href="#telemetry">OpenTelemetry</a><a href="#applications">What we can build</a><a href="#coverage">AgentTracter today</a><a href="#schema">Full App Server list</a></nav>
+<p class="lead"><strong>App Server</strong> gives CodeShepherd live session state, history, and controls. <strong>OpenTelemetry</strong> supplies the metrics, events, and spans used to measure performance and investigate failures across runs.</p>
+<p><small>Installed Codex CLI 0.169.1 · Source and local archive checked November 19, 2026, under the previous name AgentTracter</small></p>
+<nav aria-label="Sections"><a href="#app-server">App Server</a><a href="#telemetry">OpenTelemetry</a><a href="#applications">What we can build</a><a href="#coverage">CodeShepherd today</a><a href="#schema">Full App Server list</a></nav>
 </header>
 
 <section id="app-server">
@@ -83,7 +83,7 @@ li { margin:.35em 0; }
 <div class="card"><strong>Logs and events</strong> Discrete records, such as request retries, tool decisions and results. Investigate what happened at a particular time.</div>
 <div class="card"><strong>Traces</strong> Spans describe timed operations. Trace and parent IDs support a waterfall when the collector retains them.</div>
 </div>
-<p>Codex controls which signals it emits. Its logging, metrics and trace exporters are configured separately. Codex supports OTLP over HTTP and gRPC. AgentTracter’s managed process uses authenticated HTTP JSON export to loopback. An existing daemon uses its own exporter settings.</p>
+<p>Codex controls which signals it emits. Its logging, metrics and trace exporters are configured separately. Codex supports OTLP over HTTP and gRPC. CodeShepherd’s managed process uses authenticated HTTP JSON export to loopback. An existing daemon uses its own exporter settings.</p>
 <div class="scroll"><table class="responsive">
 <thead><tr><th scope="col">Metric family</th><th scope="col">Representative Codex metric names</th><th scope="col">What we can do</th></tr></thead>
 <tbody>
@@ -115,7 +115,7 @@ li { margin:.35em 0; }
 </section>
 
 <section id="coverage">
-<h2>What AgentTracter has today</h2>
+<h2>What CodeShepherd has today</h2>
 <ul>
 <li><strong>Sessions, Workflow and Needs you.</strong> Session history, turn controls, subagent and tool activity, changes, and live human requests. Project verification recorded a daemon reconnect, approval and option replies, and continuation of the original turns.</li>
 <li><strong>Insights.</strong> Average turn and first-token times, failure counts for API, tools, MCP and hooks, plus four token categories. Searchable <strong>Telemetry</strong> records include metric values and sample counts, event names, span durations and selected attributes. <strong>Open session</strong> appears when a record supplies a recognized thread or conversation ID.</li>
@@ -142,7 +142,7 @@ li { margin:.35em 0; }
 <li><code>codex.sqlite.logs.write.entries</code></li>
 <li><code>codex.sqlite.logs.write.max_entry_bytes</code></li>
 </ul></details>
-<p class="muted">Project evidence <a href="../README.md">verification notes</a>, <a href="signals.md">signal coverage</a>, <a href="../AgentTracter/Telemetry.swift">telemetry decoder</a>, and <a href="../AgentTracter/InsightsView.swift">Insights source</a>.</p>
+<p class="muted">Project evidence <a href="../README.md">verification notes</a>, <a href="signals.md">signal coverage</a>, <a href="../CodeShepherd/Telemetry.swift">telemetry decoder</a>, and <a href="../CodeShepherd/InsightsView.swift">Insights source</a>.</p>
 </section>
 
 <section id="schema">

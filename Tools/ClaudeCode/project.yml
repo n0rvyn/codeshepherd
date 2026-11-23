@@ -1,6 +1,6 @@
 include: ${AGENTTRACTER_PROJECT_SPEC}
 targets:
-  AgentTracter:
+  CodeShepherd:
     sources:
       - path: ${AGENTTRACTER_CLAUDE_RESOURCES}
         type: folder

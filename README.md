@@ -1,13 +1,15 @@
-# AgentTracter
+# CodeShepherd
 
-AgentTracter is a native SwiftUI macOS app for following Codex and Claude Code sessions, handling pending requests, and looking up run telemetry.
+CodeShepherd is a native SwiftUI macOS app for following Codex and Claude Code sessions, handling pending requests, and looking up run telemetry.
+
+This project was previously named AgentTracter. The App keeps its existing bundle identifier and Application Support paths so it can reopen saved sessions, telemetry and preferences. Existing `AGENTTRACTER_*` overrides and telemetry field names continue to work. Earlier plans and verification records use the names of the artifacts they describe.
 
 ## Run
 
-Open `AgentTracter.xcodeproj` in Xcode and run the AgentTracter scheme. The app requires macOS 15 or later. Codex uses the local Codex executable. If the executable is in a nonstandard location, set its path in Project Setup.
+Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app requires macOS 15 or later. Codex uses the local Codex executable. If the executable is in a nonstandard location, set its path in Project Setup.
 
 - **Observability → Sessions** opens by default and reconnects to the local Codex App Server in the background. The session list keeps saved history and puts tasks waiting on you and recent failures first. Use **New Session** to start a task. Select a session to see its Workflow, Changes, Review, and available usage. **Session evidence** opens traces or source excerpts scoped to that session and its subagents. Live activity from external sessions requires a reachable control socket.
-- **New Session** takes a runtime, project folder, and task. Codex also supports a goal and starts a local App Server if needed. Claude Code uses the installed Claude Code CLI. Saved Claude Code sessions appear in **Sessions**, and their transcripts and reported usage load when opened. **Needs you** handles requests from Claude Code runs that AgentTracter starts.
+- **New Session** takes a runtime, project folder, and task. Codex also supports a goal and starts a local App Server if needed. Claude Code uses the installed Claude Code CLI. Saved Claude Code sessions appear in **Sessions**, and their transcripts and reported usage load when opened. **Needs you** handles requests from Claude Code runs that CodeShepherd starts.
 - **Multi-Agent → Runs** keeps versioned templates, one-time and daily schedules, and run history. Schedules run while the app is open and the Mac is awake. Missed occurrences are skipped. On a daylight-saving transition, a daily schedule keeps only the first instance of a repeated local time and skips a nonexistent time. A schedule retains the template version it was created with.
 - Open a run’s **Session** to follow the live activity and answer requests in **Needs you**. Run History distinguishes App Server session token counts, turn-linked telemetry, and exporter-wide averages. Select a final response to save an eval, then rerun the exact-match or contains check offline.
 - **Needs you** shows requests from connected sessions and rules triggered since launch. Select a request to answer the original question, permission request, or command in **Multi-Agent → Approvals** and see the server-confirmed outcome. Select a rule to inspect the exact turn. Dismissing a rule from **Needs you** leaves its entry in the FinOps journal.
@@ -32,22 +34,22 @@ The run confirmation shows the selected provider and the test content. A local e
 ## Build
 
 ```sh
-xcodebuild -project AgentTracter.xcodeproj -scheme AgentTracter \
+xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherd \
   -configuration Debug -destination 'platform=macOS' -derivedDataPath .build/Xcode build
 ```
 
-The resulting bundle is at `.build/Xcode/Build/Products/Debug/AgentTracter.app`. The Xcode project can be regenerated from `project.yml` with XcodeGen when its file list changes. The app target builds directly in Xcode.
+The resulting bundle is at `.build/Xcode/Build/Products/Debug/CodeShepherd.app`. The Xcode project can be regenerated from `project.yml` with XcodeGen when its file list changes. The app target builds directly in Xcode.
 
-For Claude Code support in a development build, run `bash Tools/PrepareClaudeCode.sh`, then open `.build/ClaudeCodeRuntime/Project/AgentTracter.xcodeproj`. Preparation uses Node.js, npm and XcodeGen to restore the pinned SDK. Xcode copies the prepared dependency into the app. At runtime, Claude Code requires its CLI and Node.js on the local Mac. `AGENTTRACTER_CLAUDE` and `AGENTTRACTER_CLAUDE_NODE` can specify their executable paths.
+For Claude Code support in a development build, run `bash Tools/PrepareClaudeCode.sh`, then open `.build/ClaudeCodeRuntime/Project/CodeShepherd.xcodeproj`. Preparation uses Node.js, npm and XcodeGen to restore the pinned SDK. Xcode copies the prepared dependency into the app. At runtime, Claude Code requires its CLI and Node.js on the local Mac. `AGENTTRACTER_CLAUDE` and `AGENTTRACTER_CLAUDE_NODE` can specify their executable paths.
 
 Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`.
 
 For the acceptance probes, compile the native views and client into the offscreen verification tool.
 
 ```sh
-xcodebuild -project AgentTracter.xcodeproj -scheme AgentTracterVerify \
+xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherdVerify \
   -configuration Debug -destination 'platform=macOS' -derivedDataPath .build/Verify build
-verify="$PWD/.build/Verify/Build/Products/Debug/AgentTracterVerify"
+verify="$PWD/.build/Verify/Build/Products/Debug/CodeShepherdVerify"
 "$verify" existing
 "$verify" live
 "$verify" sessions /tmp/agenttracter-new-fixture
@@ -59,10 +61,10 @@ verify="$PWD/.build/Verify/Build/Products/Debug/AgentTracterVerify"
 "$verify" prompt approval
 "$verify" prompt option
 "$verify" parallel
-CODEX_HOME="$(mktemp -d)" "$verify" render .build/AgentTracter-preview.png
+CODEX_HOME="$(mktemp -d)" "$verify" render .build/CodeShepherd-preview.png
 ```
 
-`live` runs one short model turn. `sessions` runs two short turns and verifies offline restore and incremental refresh in a new fixture directory. The prompt and parallel checks use isolated test sessions with a harmless printf command, a sample choice, and simple arithmetic across two agents. `operations` exercises a due schedule, a real approval and subagent, local eval, recovery and a second manual run. The offscreen renders open no visible window and use example data. Run the AgentTracter scheme’s tests for event routing, schedule and eval persistence, and telemetry aggregation.
+`live` runs one short model turn. `sessions` runs two short turns and verifies offline restore and incremental refresh in a new fixture directory. The prompt and parallel checks use isolated test sessions with a harmless printf command, a sample choice, and simple arithmetic across two agents. `operations` exercises a due schedule, a real approval and subagent, local eval, recovery and a second manual run. The offscreen renders open no visible window and use example data. Run the CodeShepherd scheme’s tests for event routing, schedule and eval persistence, and telemetry aggregation.
 
 ## Verification on the development Mac
 
@@ -74,7 +76,7 @@ CODEX_HOME="$(mktemp -d)" "$verify" render .build/AgentTracter-preview.png
 
 ## Workflow schedules
 
-In **Multi-Agent → Workflows**, select a saved workflow and choose **Schedule → Run Once** or **Run Daily**. Each occurrence uses the definition revision shown when you save the schedule. Review occurrences in **Runs → Schedules** and open the matching workflow run from there. Schedules skip occurrences due while AgentTracter is closed or the Mac is asleep.
+In **Multi-Agent → Workflows**, select a saved workflow and choose **Schedule → Run Once** or **Run Daily**. Each occurrence uses the definition revision shown when you save the schedule. Review occurrences in **Runs → Schedules** and open the matching workflow run from there. Schedules skip occurrences due while CodeShepherd is closed or the Mac is asleep.
 
 ## Evaluation in CI
 
@@ -90,7 +92,7 @@ The command writes case IDs and verdicts as JSON. It returns 0 when all candidat
 
 ### Model judge repeatability
 
-In **Evaluation → Graders**, save a **Model Judge** with the exact provider, model revision, and rubric. Select a reviewed case and a saved output version, then choose **Export Judge Input**. Run that unchanged request twice through your evaluator after approving any provider charges. Import one JSON array containing both measurements. Each object uses `id` (a distinct UUID per attempt), `inputDigest` (copied from the request), `provider`, `model`, `score` (finite JSON number), `label`, and optional `explanation`. The provider and model must match the saved definition. AgentTracter records both measurements and shows the score difference and label agreement.
+In **Evaluation → Graders**, save a **Model Judge** with the exact provider, model revision, and rubric. Select a reviewed case and a saved output version, then choose **Export Judge Input**. Run that unchanged request twice through your evaluator after approving any provider charges. Import one JSON array containing both measurements. Each object uses `id` (a distinct UUID per attempt), `inputDigest` (copied from the request), `provider`, `model`, `score` (finite JSON number), `label`, and optional `explanation`. The provider and model must match the saved definition. CodeShepherd records both measurements and shows the score difference and label agreement.
 
 ## Performance
 
