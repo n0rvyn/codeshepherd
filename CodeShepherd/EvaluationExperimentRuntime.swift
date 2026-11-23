@@ -173,7 +173,7 @@ struct EvaluationExperimentRuntime {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw RuntimeError.configuration("The runtime executable is unavailable at \(executable.path).")
         }
-        let output = FileManager.default.temporaryDirectory.appending(path: "AgentTracter-Version-\(UUID().uuidString)")
+        let output = FileManager.default.temporaryDirectory.appending(path: "CodeShepherd-Version-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: output) }
         let result = try await process(executable, ["--version"], environment: ["PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"],
                                        directory: FileManager.default.temporaryDirectory, output: output)
@@ -337,7 +337,7 @@ struct EvaluationExperimentRuntime {
                     [agents]
                     enabled = false
                     [model_providers.experiment]
-                    name = "AgentTracter Experiment"
+                    name = "CodeShepherd Experiment"
                     base_url = \(try Self.jsonString(endpoint.url.absoluteString))
                     wire_api = "responses"
                     requires_openai_auth = false

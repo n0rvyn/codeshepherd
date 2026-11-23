@@ -6,7 +6,7 @@ import Network
 @MainActor
 final class UnixWebSocket {
     private let connection: NWConnection
-    private let queue = DispatchQueue(label: "AgentTracter.CodexSocket")
+    private let queue = DispatchQueue(label: "CodeShepherd.CodexSocket")
     private let nonce: String = {
         var value = UUID().uuid
         return withUnsafeBytes(of: &value) { Data($0).base64EncodedString() }

@@ -729,5 +729,5 @@ final class Database {
 }
 
 private func failure(_ message: String) -> NSError {
-    NSError(domain: "AgentTracter.TelemetryArchive", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    NSError(domain: "CodeShepherd.TelemetryArchive", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }

@@ -1,5 +1,5 @@
 import XCTest
-@testable import AgentTracter
+@testable import CodeShepherd
 
 final class EvaluationExperimentTests: XCTestCase {
     private typealias Experiment = EvaluationExperiment

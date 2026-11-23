@@ -37,7 +37,7 @@ final class ClaudeCode {
         guard let bridge = Self.bridgeURL,
               let node = Self.executable("node", override: "AGENTTRACTER_CLAUDE_NODE"),
               let claude = Self.executable("claude", override: "AGENTTRACTER_CLAUDE") else {
-            throw RPCError.launch("Claude Code needs its installed CLI, Node.js and the AgentTracter Claude Code bridge.")
+            throw RPCError.launch("Claude Code needs its installed CLI, Node.js and the CodeShepherd Claude Code bridge.")
         }
         let process = Process()
         let inputPipe = Pipe()

@@ -118,7 +118,7 @@ final class ApprovalReminders: NSObject, ObservableObject, UNUserNotificationCen
     static func payload(receipt: UUID, input: Bool) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
         content.title = input ? "Codex needs an answer" : "Codex approval needed"
-        content.body = "Open AgentTracter to review the request."
+        content.body = "Open CodeShepherd to review the request."
         content.userInfo = ["approvalReceipt": receipt.uuidString]
         return UNNotificationRequest(identifier: receipt.uuidString, content: content, trigger: nil)
     }
@@ -163,7 +163,7 @@ struct ApprovalReminderSettings: View {
                     Button("Enable Approval Reminders") { Task { await reminders.enable() } }
                 }
                 if reminders.authorization == .denied {
-                    Text("Allow AgentTracter notifications in System Settings.")
+                    Text("Allow CodeShepherd notifications in System Settings.")
                         .foregroundStyle(.secondary)
                 }
                 if let error = reminders.error {

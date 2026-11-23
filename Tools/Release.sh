@@ -9,13 +9,13 @@ printf 'Release build and performance evidence: %s\n' "$release_directory"
 evidence="$release_directory/performance"
 mkdir -p "$evidence"
 derived_data="${AGENTTRACTER_RELEASE_DERIVED_DATA:-$release_directory/Xcode}"
-xcodebuild -project AgentTracter.xcodeproj -scheme AgentTracterPerformance \
+xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherdPerformance \
   -configuration Release -destination 'platform=macOS' \
   -derivedDataPath "$derived_data" ARCHS=x86_64 build 2>&1 | tee "$evidence/build.log"
-benchmark="$derived_data/Build/Products/Release/AgentTracterPerformance"
+benchmark="$derived_data/Build/Products/Release/CodeShepherdPerformance"
 if [[ "$derived_data" != "$release_directory/Xcode" ]]; then
-  cp -p "$benchmark" "$evidence/AgentTracterPerformance"
-  benchmark="$evidence/AgentTracterPerformance"
+  cp -p "$benchmark" "$evidence/CodeShepherdPerformance"
+  benchmark="$evidence/CodeShepherdPerformance"
 fi
 failed=0
 "$benchmark" check "$evidence" 2>&1 | tee "$evidence/cold-render.log" || failed=1
@@ -27,17 +27,17 @@ if (( failed )); then
 fi
 
 bash Tools/PrepareClaudeCode.sh
-xcodebuild -project .build/ClaudeCodeRuntime/Project/AgentTracter.xcodeproj -scheme AgentTracter \
+xcodebuild -project .build/ClaudeCodeRuntime/Project/CodeShepherd.xcodeproj -scheme CodeShepherd \
   -configuration Release -destination 'platform=macOS' \
   -derivedDataPath "$derived_data" ARCHS="x86_64 arm64" ONLY_ACTIVE_ARCH=NO build
 
-app="$derived_data/Build/Products/Release/AgentTracter.app"
+app="$derived_data/Build/Products/Release/CodeShepherd.app"
 test -f "$app/Contents/Resources/ClaudeCode/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs"
 cmp "$app/Contents/Resources/ClaudeCode/bridge.mjs" Tools/ClaudeCode/bridge.mjs
 codesign --verify --strict "$app"
 if [[ "$derived_data" != "$release_directory/Xcode" ]]; then
-  ditto "$app" "$release_directory/AgentTracter.app"
-  app="$release_directory/AgentTracter.app"
+  ditto "$app" "$release_directory/CodeShepherd.app"
+  app="$release_directory/CodeShepherd.app"
   codesign --verify --strict "$app"
 fi
 printf 'Verified release bundle: %s\n' "$app"

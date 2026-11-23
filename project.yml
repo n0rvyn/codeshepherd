@@ -1,4 +1,4 @@
-name: AgentTracter
+name: CodeShepherd
 options:
   deploymentTarget:
     macOS: "15.0"
@@ -17,12 +17,12 @@ packages:
     url: https://github.com/grpc/grpc-swift-nio-transport.git
     exactVersion: 2.7.0
 targetTemplates:
-  AgentTracterProbe:
+  CodeShepherdProbe:
     type: tool
     platform: macOS
     sources:
-      - path: AgentTracter
-        excludes: [AgentTracterApp.swift, Assets.xcassets]
+      - path: CodeShepherd
+        excludes: [CodeShepherdApp.swift, Assets.xcassets]
     dependencies:
       - package: SwiftProtobuf
       - package: GRPC
@@ -30,10 +30,10 @@ targetTemplates:
       - package: GRPCTransport
         product: GRPCNIOTransportHTTP2TransportServices
 targets:
-  AgentTracter:
+  CodeShepherd:
     type: application
     platform: macOS
-    sources: [AgentTracter]
+    sources: [CodeShepherd]
     dependencies:
       - package: SwiftProtobuf
       - package: GRPC
@@ -47,33 +47,33 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
-  AgentTracterTests:
+  CodeShepherdTests:
     type: bundle.unit-test
     platform: macOS
     sources: [Tests]
     dependencies:
-      - target: AgentTracter
+      - target: CodeShepherd
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-  AgentTracterPerformance:
-    templates: [AgentTracterProbe]
+  CodeShepherdPerformance:
+    templates: [CodeShepherdProbe]
     sources: [Tools/Performance.swift, Tools/WorkflowPerformance.swift]
-  AgentTracterVerify:
-    templates: [AgentTracterProbe]
+  CodeShepherdVerify:
+    templates: [CodeShepherdProbe]
     sources: [Tools/Verify.swift]
 schemes:
-  AgentTracter:
+  CodeShepherd:
     build:
       targets:
-        AgentTracter: all
+        CodeShepherd: all
     test:
-      targets: [AgentTracterTests]
-  AgentTracterPerformance:
+      targets: [CodeShepherdTests]
+  CodeShepherdPerformance:
     build:
       targets:
-        AgentTracterPerformance: all
-  AgentTracterVerify:
+        CodeShepherdPerformance: all
+  CodeShepherdVerify:
     build:
       targets:
-        AgentTracterVerify: all
+        CodeShepherdVerify: all

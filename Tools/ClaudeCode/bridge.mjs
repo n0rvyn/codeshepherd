@@ -98,7 +98,7 @@ async function request(method, params) {
         const pending = session.requests.get(params.requestId);
         if (!pending) throw new Error('The original Claude Code request is no longer pending.');
         if (params.decision === 'deny') {
-            pending.finish({ behavior: 'deny', message: 'Declined in AgentTracter.' });
+            pending.finish({ behavior: 'deny', message: 'Declined in CodeShepherd.' });
         } else if (params.decision === 'allow') {
             if (pending.name === 'AskUserQuestion') {
                 const questions = pending.toolInput.questions;

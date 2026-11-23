@@ -362,7 +362,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var setup: [String: ProjectInventory] = [:]
     @Published private(set) var mcpSetupScope = "Server configuration"
     @Published private(set) var historyCursor: String?
-    @Published private(set) var telemetryStatus = "Connect an AgentTracter server to collect local telemetry."
+    @Published private(set) var telemetryStatus = "Connect a CodeShepherd server to collect local telemetry."
     @Published private(set) var httpCollector: TelemetryReceiver.Endpoint?
     @Published private(set) var grpcCollector: GRPCTelemetryReceiver.Endpoint?
     private(set) var observedMethods: Set<String> = []

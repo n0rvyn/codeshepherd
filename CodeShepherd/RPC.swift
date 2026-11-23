@@ -18,7 +18,7 @@ enum RPCError: LocalizedError {
 final class RPC {
     enum Mode: String, CaseIterable, Identifiable {
         case existing = "Existing Codex server"
-        case managed = "AgentTracter server"
+        case managed = "CodeShepherd server"
         var id: String { rawValue }
     }
 
@@ -160,7 +160,7 @@ final class RPC {
 
     private func initialize() async throws -> JSONObject {
         let result = try await request("initialize", [
-            "clientInfo": ["name": "agenttracter", "title": "AgentTracter", "version": "0.1.0"],
+            "clientInfo": ["name": "agenttracter", "title": "CodeShepherd", "version": "0.1.0"],
             "capabilities": ["experimentalApi": true, "requiredHumanApproval": true]
         ], timeout: .seconds(10))
         try send(["method": "initialized"])

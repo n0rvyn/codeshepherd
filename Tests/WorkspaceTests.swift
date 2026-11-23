@@ -1,6 +1,6 @@
 import XCTest
 import SQLite3
-@testable import AgentTracter
+@testable import CodeShepherd
 
 final class WorkspaceTests: XCTestCase {
     @MainActor

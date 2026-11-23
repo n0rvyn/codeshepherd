@@ -176,7 +176,7 @@ struct ExecutionRulesView: View {
                 TextField("Alert or act at", text: input.threshold, prompt: Text("Enter a threshold"))
                     .monospacedDigit()
                 if value.metric == .inferenceStall {
-                    Text("Requires response notifications. AgentTracter requests them when opening a matching new session.")
+                    Text("Requires response notifications. CodeShepherd requests them when opening a matching new session.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Picker("On trigger", selection: input.action) {
