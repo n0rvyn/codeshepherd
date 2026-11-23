@@ -79,6 +79,30 @@ final class OperationsCoordinator: ObservableObject {
 
     func evaluationLibrary() async throws -> EvaluationLibrary { try await store.evaluationLibrary() }
 
+    func evaluationExperiments() async throws -> [EvaluationExperiment] { try await store.evaluationExperiments() }
+
+    func evaluationExperiment(_ id: UUID) async throws -> EvaluationExperiment.Saved {
+        try await store.evaluationExperiment(id)
+    }
+
+    func saveEvaluationExperiment(_ value: EvaluationExperiment) async throws {
+        try await store.saveEvaluationExperiment(value)
+    }
+
+    @discardableResult
+    func runEvaluationAttempt(_ id: UUID, example: UUID, arm: EvaluationExperiment.Attempt.Arm) async throws -> EvaluationExperiment.Attempt {
+        let prior = try await store.evaluationExperiment(id)
+        guard let value = prior.experiment.dataset.cases.first(where: { $0.id == example }) else {
+            throw EvaluationExperimentError.attemptUnavailable
+        }
+        try Task.checkCancellation()
+        let claim = try await store.claimEvaluationAttempt(id, example: example, arm: arm)
+        let attempt = await EvaluationExperimentRuntime.run(prior.experiment, example: value, arm: arm, id: claim)
+        try await store.finishEvaluationAttempt(attempt, experiment: id)
+        return attempt
+    }
+
+
     func promotionDraft(check id: UUID, version: Int) async throws -> EvaluationDataset.Example {
         try await store.promotionDraft(check: id, version: version)
     }

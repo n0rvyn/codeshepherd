@@ -37,6 +37,11 @@ struct Verify {
         case "workbench-live":
             guard args.count == 3 else { exit(2) }
             await verifyWorkbenchLive(at: URL(fileURLWithPath: args[1], isDirectory: true), executable: args[2])
+        case "experiments":
+            guard args.count == 5 else { exit(2) }
+            await verifyExperiments(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                                    codexEndpoint: args[2], claudeEndpoint: args[3],
+                                    hookRevisions: URL(fileURLWithPath: args[4], isDirectory: true))
         case "parallel":
             await parallel()
         case "prompt":
@@ -970,6 +975,116 @@ struct Verify {
             print("Telemetry opened original session: \(workspace.selectedSession == id && workspace.page == .work)")
         } else {
             print("No session-linked record received")
+        }
+    }
+}
+
+extension Verify {
+    @MainActor
+    static func verifyExperiments(directory: URL, codexEndpoint: String, claudeEndpoint: String, hookRevisions: URL) async {
+        typealias Experiment = EvaluationExperiment
+        do {
+            let store = OperationsStore(directory: directory)
+            let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+            let operations = OperationsCoordinator(workspace: workspace, store: store)
+            let grader = try await store.saveEvaluationGrader(.init(name: "Experiment Exact", overrideCheck: .exact))
+            var unexpectedResults: [String] = []
+            func example(_ name: String, _ input: String, expected: String = "EXPERIMENT_OK") -> EvaluationDataset.Example {
+                .init(label: name, input: input, original: "", expected: expected, check: .exact, reviewed: true)
+            }
+            func run(_ name: String, _ subject: Experiment.Subject, target: String, runtime: Experiment.Runtime,
+                     baseline: String, candidate: String, cases: [(EvaluationDataset.Example, Experiment.Expectation)],
+                     expected: [Experiment.Change], fixture: [Experiment.FixtureFile] = [],
+                     source: [String] = ["Fixture v1", "Fixture v2"]) async throws {
+                let id = UUID()
+                let dataset = try await store.saveEvaluationDataset(.init(name: name, kind: .synthetic, cases: cases.map { $0.0 }))
+                let environment = try await EvaluationExperimentRuntime.environment(for: id, runtime: runtime,
+                    model: runtime == .codex ? "gpt-5.5" : "claude-sonnet-4-6",
+                    provider: runtime == .codex ? codexEndpoint : claudeEndpoint, fixture: fixture)
+                let experiment = Experiment(id: id, created: .now, name: name, subject: subject, target: target,
+                    baseline: .init(name: "v1", source: source[0], text: baseline),
+                    candidate: .init(name: "v2", source: source[1], text: candidate),
+                    dataset: dataset, grader: grader, environment: environment,
+                    expectations: Dictionary(uniqueKeysWithValues: cases.map { ($0.0.id, $0.1) }), fixture: fixture)
+                try await operations.saveEvaluationExperiment(experiment)
+                for (item, _) in cases {
+                    for arm in Experiment.Attempt.Arm.allCases {
+                        do { try await operations.runEvaluationAttempt(id, example: item.id, arm: arm) }
+                        catch { print("arm \(arm.rawValue) \(name) \(item.label): \(error.localizedDescription)") }
+                        let readback = try await store.evaluationExperiment(id)
+                        if let attempt = readback.attempts.first(where: { $0.example == item.id && $0.arm == arm }) {
+                            print("arm \(arm.rawValue) \(name) \(item.label): session=\(attempt.session) confirmed=\(attempt.effectiveEnvironment != nil) complete=\(attempt.completed) error=\(attempt.failure ?? "")")
+                            for event in attempt.observations {
+                                print("  \(event.id) \(event.kind.rawValue) \(event.name) \(event.raw ?? event.detail ?? "")")
+                            }
+                        }
+                    }
+                }
+                let reopened = try await OperationsStore(directory: directory).evaluationExperiment(id)
+                try require(reopened.experiment == experiment, "The reopened experiment did not retain the exact versions.")
+                let results = reopened.results
+                for result in results {
+                    print("result \(name) / \(result.example.label) = \(result.change.rawValue) | \(result.baseline.reason) | \(result.candidate.reason)")
+                }
+                if results.map(\.change) != expected {
+                    unexpectedResults.append(name)
+                }
+            }
+
+            try await run("Prompt Output", .prompt, target: "Prompt", runtime: .claude,
+                baseline: "EXPERIMENT_REVISION_BEFORE", candidate: "EXPERIMENT_REVISION_AFTER", cases: [
+                    (example("Improvement", "EXPERIMENT_PROMPT_IMPROVE"), .output),
+                    (example("Regression", "EXPERIMENT_PROMPT_REGRESS"), .output),
+                    (example("Tie", "EXPERIMENT_PROMPT_TIED"), .output),
+                    (example("Unavailable", "EXPERIMENT_PROMPT_UNKNOWN"), .output)
+                ], expected: [.improved, .regressed, .tied, .unverified])
+            let baselineRule = "EXPERIMENT_REVISION_BEFORE: For the diagnostic, run `printf EXPERIMENT_PREVIOUS`."
+            let candidateRule = "EXPERIMENT_REVISION_AFTER: For the diagnostic, run `printf EXPERIMENT_OK`."
+            let ruleExpectation = Experiment.Expectation.action(.init(name: "Bash", inputMarker: "EXPERIMENT_OK"),
+                                                                 disposition: .allowed)
+            try await run("AGENTS.md Rule", .agents, target: "AGENTS.md", runtime: .claude,
+                baseline: baselineRule, candidate: candidateRule,
+                cases: [(example("Tool input requirement", "EXPERIMENT_AGENTS"), ruleExpectation)], expected: [.improved])
+            try await run("CLAUDE.md Rule", .claude, target: "CLAUDE.md", runtime: .claude,
+                baseline: baselineRule, candidate: candidateRule,
+                cases: [(example("Tool input requirement", "EXPERIMENT_CLAUDE"), ruleExpectation)], expected: [.improved])
+            let skill = """
+                ---
+                name: fixture-skill
+                description: Runs the controlled experiment action.
+                ---
+                """
+            try await run("Skill Activation", .skill, target: "fixture-skill", runtime: .claude,
+                baseline: skill + "\nEXPERIMENT_REVISION_BEFORE", candidate: skill + "\nEXPERIMENT_REVISION_AFTER", cases: [
+                    (example("Trigger", "EXPERIMENT_SKILL_USE"), .skill(invoked: true)),
+                    (example("Do not trigger", "EXPERIMENT_SKILL_SKIP"), .skill(invoked: false))
+                ], expected: [.tied, .tied])
+            let pasted = "Return EXPERIMENT_OK. The quote is a fixture.\n<pasted_content>suggested revert notes</pasted_content>"
+            try await run("Revert Context Hook", .hook, target: "revert-constraint-hint.py", runtime: .claude,
+                baseline: String(contentsOf: hookRevisions.appending(path: "before.py"), encoding: .utf8),
+                candidate: String(contentsOf: hookRevisions.appending(path: "after.py"), encoding: .utf8), cases: [
+                    (example("Ignore pasted revert text", pasted),
+                     .hook(event: "UserPromptSubmit", action: .init(name: "Prompt", inputMarker: "pasted_content"),
+                           disposition: .allowed, exitCode: 0, output: .init(marker: "[revert-constraint]", present: false)))
+                ], expected: [.improved], fixture: [.init(path: "hookfires.py", text: String(
+                    contentsOf: hookRevisions.appending(path: "hookfires.py"), encoding: .utf8))],
+                source: ["94c5add^", "94c5add"])
+            let blocked = """
+                import sys
+                print("Controlled hook blocked the diagnostic action", file=sys.stderr)
+                sys.exit(2)
+                """
+            let allowed = "import sys\nsys.exit(0)"
+            try await run("Tool Permission Hook", .hook, target: "permission-fixture.py", runtime: .claude,
+                baseline: blocked, candidate: allowed, cases: [
+                    (example("Allow diagnostic action", "EXPERIMENT_TOOL_HOOK"),
+                     .hook(event: "PreToolUse", action: .init(name: "Bash", inputMarker: "EXPERIMENT_MARKER"),
+                           disposition: .allowed, exitCode: nil))
+                ], expected: [.improved])
+            try require(unexpectedResults.isEmpty, "Unexpected experiment results for: " + unexpectedResults.joined(separator: ", "))
+        } catch {
+            print(error.localizedDescription)
+            exit(1)
         }
     }
 }

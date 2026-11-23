@@ -757,6 +757,86 @@ actor OperationsStore {
         )
     }
 
+    func evaluationExperiments() throws -> [EvaluationExperiment] {
+        try rows(open(), "SELECT payload FROM evaluation_experiments ORDER BY rowid DESC")
+    }
+
+    func evaluationExperiment(_ id: UUID) throws -> EvaluationExperiment.Saved {
+        try evaluationExperiment(id, in: open())
+    }
+
+    private func evaluationExperiment(_ id: UUID, in db: Database) throws -> EvaluationExperiment.Saved {
+        let key: [Database.Value] = [.text(id.uuidString)]
+        let definitions: [EvaluationExperiment] = try rows(db, "SELECT payload FROM evaluation_experiments WHERE id = ?", key)
+        guard let experiment = definitions.first else { throw EvaluationExperimentError.attemptUnavailable }
+        let attempts: [EvaluationExperiment.Attempt] = try rows(db, """
+            SELECT payload FROM evaluation_experiment_attempts
+            WHERE experiment = ? AND payload IS NOT NULL ORDER BY rowid
+            """, key)
+        var unfinished = false
+        try db.query("""
+            SELECT 1 FROM evaluation_experiment_attempts WHERE experiment = ? AND payload IS NULL LIMIT 1
+            """, key) { _ in unfinished = true }
+        return .init(experiment: experiment, attempts: attempts, hasUnfinishedAttempt: unfinished)
+    }
+
+    func saveEvaluationExperiment(_ experiment: EvaluationExperiment) throws {
+        try experiment.validate()
+        let db = try open()
+        try db.transaction {
+            let dataset: EvaluationDataset = try evaluationRevision(db, table: "evaluation_datasets",
+                id: experiment.dataset.id, version: experiment.dataset.version)
+            let grader: EvaluationGrader = try evaluationRevision(db, table: "evaluation_graders",
+                id: experiment.grader.id, version: experiment.grader.version)
+            guard dataset == experiment.dataset, grader == experiment.grader else { throw OperationsError.staleEdit }
+            let written = try db.query("INSERT OR IGNORE INTO evaluation_experiments VALUES (?, ?)",
+                                       [.text(experiment.id.uuidString), try encode(experiment)])
+            guard written == 1 else { throw EvaluationExperimentError.attemptUnavailable }
+        }
+    }
+
+    func claimEvaluationAttempt(_ id: UUID, example: UUID, arm: EvaluationExperiment.Attempt.Arm) throws -> UUID {
+        let db = try open()
+        return try db.transaction {
+            let saved = try evaluationExperiment(id, in: db)
+            guard !saved.hasUnfinishedAttempt, let definition = saved.experiment.dataset.cases.first(where: { $0.id == example })
+            else { throw EvaluationExperimentError.attemptUnavailable }
+            let byArm = Dictionary(uniqueKeysWithValues: saved.attempts.filter { $0.example == example }.map { ($0.arm, $0) })
+            guard byArm[arm] == nil else { throw EvaluationExperimentError.attemptUnavailable }
+            switch arm {
+            case .baseline:
+                break
+            case .repeatBaseline:
+                guard byArm[.baseline] != nil else { throw EvaluationExperimentError.attemptUnavailable }
+            case .candidate:
+                let before = saved.experiment.judge(byArm[.baseline], example: definition).verdict
+                let repeatBefore = saved.experiment.judge(byArm[.repeatBaseline], example: definition).verdict
+                guard before != .unverified, repeatBefore == before,
+                      byArm[.baseline]?.effectiveConfigurationDigest == byArm[.repeatBaseline]?.effectiveConfigurationDigest
+                else { throw EvaluationExperimentError.baselineUnstable }
+            }
+            let attempt = UUID()
+            try db.query("""
+                INSERT INTO evaluation_experiment_attempts (id, experiment, example, arm) VALUES (?, ?, ?, ?)
+                """, [.text(attempt.uuidString), .text(id.uuidString), .text(example.uuidString), .text(arm.rawValue)])
+            return attempt
+        }
+    }
+
+    func finishEvaluationAttempt(_ attempt: EvaluationExperiment.Attempt, experiment id: UUID) throws {
+        let db = try open()
+        try db.transaction {
+            let saved = try evaluationExperiment(id, in: db)
+            guard saved.experiment.accepts(attempt) else { throw EvaluationExperimentError.attemptUnavailable }
+            let changed = try db.query("""
+                UPDATE evaluation_experiment_attempts SET payload = ?
+                WHERE id = ? AND experiment = ? AND example = ? AND arm = ? AND payload IS NULL
+                """, [try encode(attempt), .text(attempt.id.uuidString), .text(id.uuidString),
+                      .text(attempt.example.uuidString), .text(attempt.arm.rawValue)])
+            guard changed == 1 else { throw EvaluationExperimentError.attemptUnavailable }
+        }
+    }
+
     func promotionDraft(check id: UUID, version: Int) throws -> EvaluationDataset.Example {
         let db = try open()
         let saved: [RunEval] = try rows(db, "SELECT payload FROM evals WHERE id = ? AND version = ?",
@@ -1241,6 +1321,11 @@ actor OperationsStore {
             CREATE TABLE IF NOT EXISTS evaluation_graders (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS evaluation_candidates (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS evaluation_comparisons (id TEXT PRIMARY KEY, payload BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS evaluation_experiments (id TEXT PRIMARY KEY, payload BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS evaluation_experiment_attempts (
+                id TEXT PRIMARY KEY, experiment TEXT NOT NULL REFERENCES evaluation_experiments(id),
+                example TEXT NOT NULL, arm TEXT NOT NULL, payload BLOB, UNIQUE(experiment, example, arm));
+
             CREATE TABLE IF NOT EXISTS evaluation_judge_reports (
                 id TEXT PRIMARY KEY, grader_id TEXT NOT NULL, grader_version INTEGER NOT NULL,
                 first_attempt TEXT NOT NULL, second_attempt TEXT NOT NULL, payload BLOB NOT NULL,
