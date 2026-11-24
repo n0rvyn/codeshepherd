@@ -2923,6 +2923,8 @@ private struct WorkflowLiveActivity: View {
     let root: String
     let colors: [WorkflowCategory: Color]
     @State private var started = Date.now
+    @ScaledMetric(relativeTo: .caption) private var rowHeight: CGFloat = 16
+    private let rowSpacing: CGFloat = 4
 
     private struct Entry: Identifiable {
         let id: String
@@ -2969,9 +2971,10 @@ private struct WorkflowLiveActivity: View {
             if entries.isEmpty {
                 Text("Waiting for activity").font(.caption).foregroundStyle(.secondary)
             } else {
+                let visibleRows = CGFloat(min(entries.count, 6))
                 ScrollViewReader { scroll in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
+                        LazyVStack(alignment: .leading, spacing: rowSpacing) {
                             ForEach(entries) { entry in
                                 Button(action: entry.action) {
                                     HStack(spacing: 9) {
@@ -2981,7 +2984,9 @@ private struct WorkflowLiveActivity: View {
                                             .foregroundStyle(entry.failed ? .red : colors[entry.category, default: entry.category.defaultColor])
                                         Text(entry.title).lineLimit(1)
                                         Spacer(minLength: 0)
-                                    }.contentShape(Rectangle())
+                                    }
+                                    .frame(height: rowHeight)
+                                    .contentShape(Rectangle())
                                 }.buttonStyle(.plain).id(entry.id)
                             }
                         }
@@ -2989,7 +2994,7 @@ private struct WorkflowLiveActivity: View {
                     .onChange(of: entries.last?.id, initial: true) {
                         if let id = entries.last?.id { scroll.scrollTo(id, anchor: .bottom) }
                     }
-                    .frame(height: min(92, CGFloat(entries.count) * 20))
+                    .frame(height: visibleRows * rowHeight + (visibleRows - 1) * rowSpacing)
                 }
             }
         }
