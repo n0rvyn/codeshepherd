@@ -100,6 +100,21 @@ struct WorkView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .textBackgroundColor))
         }
+        .overlayPreferenceValue(SessionTitleEditBounds.self) { edit in
+            if let edit {
+                GeometryReader { proxy in
+                    let bounds = proxy[edit.bounds]
+                    let outside = Path { path in
+                        path.addRect(CGRect(origin: .zero, size: proxy.size))
+                        path.addRect(bounds)
+                    }
+                    Color.clear
+                        .contentShape(.interaction, outside, eoFill: true)
+                        .onTapGesture(perform: edit.finish)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
         .tint(Theme.accent)
         .sheet(isPresented: $showingNewSession) { composeNewSession }
         .onChange(of: inspectorSelection) { _, selection in
@@ -478,10 +493,11 @@ struct WorkView: View {
         let badge = StatusBadge(title: status, tint: tint)
         return HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(session.title)
-                    .font(.system(size: 24, weight: .semibold))
-                    .lineLimit(2)
-                    .help(session.title)
+                SessionHeaderTitle(title: session.title, canRename: !isClaude && workspace.connected) { name in
+                    do { _ = try await workspace.renameConfiguredSession(session.id, name: name) }
+                    catch { workspace.error = error.localizedDescription }
+                }
+                .id(session.id)
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) {
                         badge
@@ -1035,6 +1051,92 @@ struct SessionChatPanel: View {
 
 extension View {
     func sessionControlHover() -> some View { modifier(SessionControlHover()) }
+}
+
+private struct SessionTitleEditBounds: PreferenceKey {
+    struct Edit {
+        let bounds: Anchor<CGRect>
+        let finish: () -> Void
+    }
+
+    static let defaultValue: Edit? = nil
+
+    static func reduce(value: inout Edit?, nextValue: () -> Edit?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct SessionHeaderTitle: View {
+    let title: String
+    let canRename: Bool
+    let rename: (String) async -> Void
+    @State private var editing = false
+    @State private var confirming = false
+    @State private var renaming = false
+    @State private var draft = ""
+    @State private var selection: TextSelection?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Group {
+            if editing {
+                TextField("Session name", text: $draft, selection: $selection)
+                    .textFieldStyle(.plain)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .focused($focused)
+                    .onAppear { focused = true }
+                    .onChange(of: focused) { _, focused in
+                        if focused { selection = TextSelection(range: draft.startIndex..<draft.endIndex) }
+                    }
+                    .onSubmit(confirm)
+                    .onExitCommand { editing = false }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                    .anchorPreference(key: SessionTitleEditBounds.self, value: .bounds) {
+                        SessionTitleEditBounds.Edit(bounds: $0, finish: confirm)
+                    }
+                    .padding(.horizontal, -5)
+            } else if canRename && !renaming {
+                titleLabel
+                    .onTapGesture(count: 2, perform: beginEditing)
+                    .accessibilityAction(named: Text("Rename Session"), beginEditing)
+            } else {
+                titleLabel
+            }
+        }
+        .font(.system(size: 24, weight: .semibold))
+        .alert("Rename Session?", isPresented: $confirming) {
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") {
+                let name = draft
+                renaming = true
+                Task {
+                    await rename(name)
+                    renaming = false
+                }
+            }
+        } message: {
+            Text("Rename “\(title)” to “\(draft)”?")
+        }
+    }
+
+    private var titleLabel: some View {
+        Text(title).lineLimit(2).help(title)
+    }
+
+    private func beginEditing() {
+        draft = title
+        selection = nil
+        editing = true
+    }
+
+    private func confirm() {
+        guard editing else { return }
+        editing = false
+        draft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !draft.isEmpty && draft != title { confirming = true }
+    }
 }
 
 private struct SessionTabButton: View {
