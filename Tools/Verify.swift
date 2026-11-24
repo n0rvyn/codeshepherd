@@ -124,10 +124,13 @@ struct Verify {
                 return rows[approval] == "Needs you" && rows[failure] == "Failed" && rows[running] == "Running"
             }
             try require(visible, "The three expected states did not coexist.")
+            var failedRow: CGPoint?
+            WorkView.sessionRowTarget = (failure, { failedRow = $0 })
+            defer { WorkView.sessionRowTarget = nil }
             let window = makeRenderWindow(WorkView(workspace: workspace))
             capture(window, path: directory.appending(path: "Live-Sessions.png").path)
             let turn = try requireValue(failedTurn.flatMap { workspace.turns[$0] }, "The server did not record the failed turn.")
-            try press(window, fromTopLeft: NSPoint(x: 330, y: 215))
+            try pressSessionRow(failedRow, in: window)
             let failureOpened = await wait(.seconds(5)) { workspace.selectedTurn == turn.id }
             try require(failureOpened && workspace.selectedSession == failure, "The failure did not open its exact turn.")
             capture(window, path: directory.appending(path: "Live-Failure.png").path)
@@ -672,6 +675,9 @@ struct Verify {
             let hit = ExecutionRuleHit(rule: rule, thread: "running", turn: "running-turn", at: .now,
                                        measured: 12, lowerBound: false, outcome: .alert)
             workspace.recordRuleAttention(hit, isNew: true)
+            var failedRow: CGPoint?
+            WorkView.sessionRowTarget = ("failed", { failedRow = $0 })
+            defer { WorkView.sessionRowTarget = nil }
             let window = makeRenderWindow(WorkView(workspace: workspace))
             capture(window, path: directory.appending(path: "Sessions.png").path)
             let request = try requireValue(workspace.pending.first, "Expected the exact fixture approval.")
@@ -685,7 +691,7 @@ struct Verify {
             capture(window, path: directory.appending(path: "Approval-Closed.png").path)
             workspace.page = .work
             try await Task.sleep(for: .milliseconds(80))
-            try press(window, fromTopLeft: NSPoint(x: 306, y: 148))
+            try pressSessionRow(failedRow, in: window)
             try await Task.sleep(for: .milliseconds(80))
             try require(workspace.activity?.id == "failed/failed-turn/compile", "Failed turn opened a different item.")
             capture(window, path: directory.appending(path: "Failed.png").path)
@@ -946,6 +952,14 @@ struct Verify {
         }
         do { try data.write(to: URL(fileURLWithPath: path)); print("Rendered \(path)") }
         catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    private static func pressSessionRow(_ point: CGPoint?, in window: NSWindow) throws {
+        let target = try requireValue(point, "The session row did not render.")
+        let host = try requireValue(window.contentView, "Missing native host.")
+        let titleBarHeight = window.frame.height - host.bounds.height
+        try press(window, fromTopLeft: CGPoint(x: target.x, y: target.y - titleBarHeight))
     }
 
     @MainActor

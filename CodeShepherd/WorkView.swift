@@ -2,8 +2,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct WorkView: View {
+    @MainActor static var sessionRowTarget: (id: String, locate: (CGPoint) -> Void)?
+
     private static let moduleSidebarWidth: CGFloat = 231
-    private static let sessionListWidth: CGFloat = 218
     private static let inspectorSplitPreferredWidth = WorkbenchSidebarLayout.inspectorPreferred * 2
 
     @ObservedObject var workspace: Workspace
@@ -79,8 +80,7 @@ struct WorkView: View {
     var body: some View {
         WorkbenchSidebarLayout(
             sidebar: .leading(Self.moduleSidebarWidth),
-            minimumFillPaneWidth: workspace.page == .work ? Self.sessionListWidth + Self.inspectorSplitPreferredWidth : nil,
-            paneHasDivider: true
+            minimumFillPaneWidth: workspace.page == .work ? Self.inspectorSplitPreferredWidth : nil
         ) {
             sidebar
             Divider()
@@ -221,6 +221,10 @@ struct WorkView: View {
                             if !module.contains(workspace.page) { workspace.page = module.destination }
                         }
                     }
+                    if workspace.page == .work {
+                        Divider().padding(.vertical, 12)
+                        sessionList
+                    }
                 }
                 .padding(.horizontal, 11)
             }
@@ -242,27 +246,31 @@ struct WorkView: View {
                     showingNewSession = true
                 }.labelStyle(.iconOnly).help("New Session").sessionControlHover().disabled(workspace.startingSession)
             }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(workspace.workbenchTasks, id: \.session.id) { task in
-                        sideRow(task.session.title, detail: ClaudeCode.contains(task.session.id) ? "Claude Code · " + task.status : task.status,
-                                summary: task.turn.flatMap(workspace.taskProgress),
-                                icon: task.status == "Failed" ? "exclamationmark.circle" :
-                                    task.status == "Running" ? "circle.fill" : "text.alignleft",
-                                selected: workspace.selectedSession == task.session.id,
-                                attention: task.status == "Needs you" || task.status == "Failed",
-                                active: task.status == "Running") {
-                            Task { await workspace.selectTask(task.session.id,
-                                                              failedTurn: task.status == "Failed" ? task.turn : nil) }
-                        }
+            LazyVStack(alignment: .leading, spacing: 3) {
+                ForEach(workspace.workbenchTasks, id: \.session.id) { task in
+                    let measuresRow = Self.sessionRowTarget?.id == task.session.id
+                    sideRow(task.session.title, detail: ClaudeCode.contains(task.session.id) ? "Claude Code · " + task.status : task.status,
+                            summary: task.turn.flatMap(workspace.taskProgress),
+                            icon: task.status == "Failed" ? "exclamationmark.circle" :
+                                task.status == "Running" ? "circle.fill" : "text.alignleft",
+                            selected: workspace.selectedSession == task.session.id,
+                            attention: task.status == "Needs you" || task.status == "Failed",
+                            active: task.status == "Running") {
+                        Task { await workspace.selectTask(task.session.id,
+                                                          failedTurn: task.status == "Failed" ? task.turn : nil) }
                     }
-                    if workspace.connected && workspace.historyCursor != nil {
-                        Button("Load more") { Task { await workspace.loadSessions(more: true) } }
-                            .buttonStyle(.link).padding(8)
+                    .onGeometryChange(for: CGRect.self) { proxy in
+                        measuresRow ? proxy.frame(in: .global) : .zero
+                    } action: { frame in
+                        if !frame.isEmpty { Self.sessionRowTarget?.locate(CGPoint(x: frame.midX, y: frame.midY)) }
                     }
                 }
+                if workspace.connected && workspace.historyCursor != nil {
+                    Button("Load more") { Task { await workspace.loadSessions(more: true) } }
+                        .buttonStyle(.link).padding(8)
+                }
             }
-        }.padding(12).frame(width: Self.sessionListWidth).frame(maxHeight: .infinity)
+        }
     }
 
     private var multiAgent: some View {
@@ -381,12 +389,7 @@ struct WorkView: View {
             }
             .font(.callout).padding()
             Divider()
-            WorkbenchSidebarLayout(sidebar: .leading(Self.sessionListWidth),
-                                   minimumFillPaneWidth: Self.inspectorSplitPreferredWidth) {
-                AnyView(sessionList)
-                Divider()
-                AnyView(sessionDetail)
-            }
+            AnyView(sessionDetail)
         })
     }
 
@@ -1030,7 +1033,6 @@ private struct WorkbenchSidebarLayout: Layout {
     static let inspectorPreferred: CGFloat = 304
     let sidebar: Sidebar
     let minimumFillPaneWidth: CGFloat?
-    var paneHasDivider = false
 
     static var layoutProperties: LayoutProperties {
         var properties = LayoutProperties()
@@ -1046,7 +1048,7 @@ private struct WorkbenchSidebarLayout: Layout {
         let reserved = sidebarWidth + divider
         // The pane fills a finite proposal when it can fit the workbench's preferred columns.
         if let width, let height, let minimumFillPaneWidth, height > 0,
-           width - reserved >= minimumFillPaneWidth + (paneHasDivider ? divider : 0) {
+           width - reserved >= minimumFillPaneWidth {
             return CGSize(width: width, height: height)
         }
         let pane = subviews[2 - sidebar.index].sizeThatFits(
