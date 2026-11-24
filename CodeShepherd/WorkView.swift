@@ -5,11 +5,13 @@ struct WorkView: View {
     @MainActor static var sessionRowTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var sessionIssueTarget: ((CGPoint) -> Void)?
     @MainActor static var sessionInsightTarget: (id: String, locate: (CGPoint) -> Void)?
+    @MainActor static var sessionTabTarget: ((Workspace.Pane, CGRect) -> Void)?
 
     private static let moduleSidebarWidth: CGFloat = 231
     private static let inspectorSplitPreferredWidth = WorkbenchSidebarLayout.inspectorPreferred * 2
 
     @ObservedObject var workspace: Workspace
+    @State private var workflowLayout = WorkflowView.LayoutCache()
     @State private var showingNewSession = false
     @State private var chatSession: String?
     @State private var chatDrafts: [String: String] = [:]
@@ -24,7 +26,6 @@ struct WorkView: View {
     @State private var reviewTarget = "Working tree"
     @State private var reviewReference = ""
     @State private var showReviewSheet = false
-    @State private var hoveredPane: Workspace.Pane?
     @State private var runTab: RunsView.Tab = .templates
     @State private var selectedRunRecord: UUID?
     @State private var selectedEval: UUID?
@@ -430,7 +431,8 @@ struct WorkView: View {
                             Divider()
                             claudeTranscript(history)
                         } else {
-                            WorkflowView(workspace: workspace, root: session.id, chatOpen: showsChat,
+                            WorkflowView(workspace: workspace, root: session.id, layoutCache: workflowLayout,
+                                         chatOpen: showsChat,
                                          openChat: { openChat(session.id) })
                         }
                     case .changes: changes(session.id)
@@ -643,24 +645,17 @@ struct WorkView: View {
         let count = workspace.changeCount(for: session.id)
         return HStack(spacing: 13) {
             ForEach(Workspace.Pane.allCases.filter { !ClaudeCode.contains(session.id) || $0 != .review }, id: \.self) { pane in
-                let selected = workspace.pane == pane
-                Button {
-                    workspace.pane = pane
-                } label: {
-                    VStack(spacing: 9) {
-                        Text(pane == .changes && count > 0 ? "Changes (\(count))" : pane.rawValue)
-                            .font(.system(size: 14, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? Theme.accent : hoveredPane == pane ? Color.primary : Color.secondary)
-                        Rectangle().fill(selected ? Theme.accent : .clear).frame(height: 2)
-                    }.fixedSize(horizontal: true, vertical: false)
+                SessionTabButton(title: pane == .changes && count > 0 ? "Changes (\(count))" : pane.rawValue,
+                                 selected: workspace.pane == pane) {
+                    if workspace.pane != pane { workspace.pane = pane }
                 }
-                .buttonStyle(.plain)
-                .onHover { hovered in
-                    if hovered { hoveredPane = pane }
-                    else if hoveredPane == pane { hoveredPane = nil }
-                }
-                .accessibilityAddTraits(selected ? .isSelected : [])
                 .background {
+                    if Self.sessionTabTarget != nil {
+                        Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                            Self.sessionTabTarget?(pane, frame)
+                        }
+                        .allowsHitTesting(false)
+                    }
                     if pane == .insight { Self.sessionInsightProbe("tab") }
                 }
             }
@@ -1040,6 +1035,29 @@ struct SessionChatPanel: View {
 
 extension View {
     func sessionControlHover() -> some View { modifier(SessionControlHover()) }
+}
+
+private struct SessionTabButton: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 9) {
+                Text(title)
+                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? Theme.accent : hovered ? Color.primary : Color.secondary)
+                Rectangle().fill(selected ? Theme.accent : .clear).frame(height: 2)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
 }
 
 private struct SessionControlHover: ViewModifier {

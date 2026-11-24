@@ -79,7 +79,7 @@ The first run of the release command stopped before app compilation when trial f
 
 ## Release check
 
-Run `bash Tools/Release.sh` from the repository. The script compiles the benchmark with the Xcode Release optimization settings, runs five fresh render processes, verifies native interactions and layout, and verifies storage. A failed render, missing reading, incomplete readback, or exceeded budget aborts the release before Xcode builds the app. Keep the logs, render readings and PNGs next to the release bundle under `.build/releases/`. Build and test development iterations separately.
+Run `bash Tools/Release.sh` from the repository. The script compiles the benchmark with the Xcode Release optimization settings, runs five fresh render processes, verifies native interactions, layout and Sessions tab clicks, and verifies storage. A failed render, missing reading, incomplete readback, or exceeded budget aborts the release before Xcode builds the app. Keep the logs, render readings and PNGs next to the release bundle under `.build/releases/`. Build and test development iterations separately.
 
 Set `AGENTTRACTER_RELEASE_DERIVED_DATA` to an absolute path under `.build/` to reuse a dedicated Xcode cache. Xcode still builds the current source. The script keeps a copy of the measured executable and the verified app in the new release directory.
 
@@ -196,3 +196,22 @@ Run `CodeShepherdPerformance sidebar` to compare the same 30 sessions, 1,200 tur
 The selected-session Insight sample separately showed eager hook label formatting and Workflow verification scans during chart refresh. Chart evidence titles now resolve when shown, and the turn timing chart reads recorded intervals directly. The follow-up profile exercised the same live Session activity panel and still sampled Insight refresh work. It did not encounter either removed path. [Paired sidebar runs](../.build/sidebar-performance/final-paired.log) · [Live Insight follow-up](../.build/sidebar-performance/Session-Activity-After.sample.txt)
 
 The first final-source interaction check measured 135.75 ms zoom p95 against the 120 ms budget. The pre-change control measured 103.38 ms. The unchanged final executable passed the full repeat with a 336.81 ms cold-render median, 100.69 ms zoom p95, 90.70 ms saved-session restore p95, and 3.32 s SQLite ingest and flush. All 3,600 activities remained selectable. [Initial gate](../.build/sidebar-performance/gate/) · [Control](../.build/sidebar-performance/gate-control/interactions.log) · [Passing gate](../.build/sidebar-performance/gate-repeat/)
+
+## Session tab switching
+
+Run `CodeShepherdPerformance session-tabs <artifact-directory>`. The probe sends native mouse events to the Sessions tabs, checks the selected pane, and captures its bitmap. Three alternating pairs measured 36 switches per pane and build on the reference Intel Mac, with a 1,420 × 850 point offscreen window at 2× and the 3,600-activity fixture.
+
+The release script requires all four tabs to select the correct pane. It records click-to-bitmap timings in `performance/session-tabs.log` for comparison alongside the captures in `performance/session-tabs/`. Any failed tab check blocks packaging.
+
+| Pane | Median before | Median after | P95 before | P95 after |
+| --- | ---: | ---: | ---: | ---: |
+| Workflow | 145.44 ms | 130.33 ms | 156.68 ms | 144.79 ms |
+| Changes | 56.36 ms | 57.09 ms | 106.04 ms | 94.66 ms |
+| Review | 46.15 ms | 46.40 ms | 58.92 ms | 61.26 ms |
+| Insight | 998.63 ms | 443.01 ms | 1,054.24 ms | 480.36 ms |
+
+The baseline missed a Changes click between the label and underline. All four tabs accepted clicks at that position after adding a rectangular hit area. The Workflow cache built once per run and served every timed return. The before and after bitmaps matched byte for byte across all three pairs. [Paired timings](../.build/tab-latency/comparison.log) · [Native captures and hit checks](../.build/tab-latency/pair-retina-01/)
+
+Most samples during the baseline probe were in AppKit bitmap capture, including Core Graphics transparency compositing. In an isolated native control, clipping the disabled buttons left the cost intact. Grouping the plain button labels before SwiftUI applied disabled opacity cut capture time from about 2.1 s to 0.73 s and produced identical pixels. The reported times measure mouse event to an offscreen bitmap. [CPU profile](../.build/tab-latency/baseline.sample.txt) · [Control experiment](../.build/tab-latency/composite-styles.log) · [Plain style with grouped labels](../.build/tab-latency/native-group.log)
+
+The first interaction run exceeded the 16 ms Workflow layout budget at 16.76 ms p95. The pre-change control met the layout budget at 15.83 ms and exceeded the zoom budget at 127.68 ms. The unchanged final executable passed all existing performance checks on the repeat, with a 325.41 ms cold-render median, 95.01 MiB peak RSS, 14.59 ms layout p95, and all 3,600 activity selections. All 87 macOS tests passed, and the project-local app opened a window in an isolated smoke launch. [Initial checks](../.build/tab-latency/gate/) · [Pre-change control](../.build/tab-latency/gate-control/) · [Passing repeat](../.build/tab-latency/gate-repeat/) · [Test summary](../.build/tab-latency/test-summary.json) · [Window readback](../.build/tab-latency/window-check.log)

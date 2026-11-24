@@ -342,7 +342,10 @@ struct SessionInsightDashboard: View {
 
     private func metricLink<Content: View>(_ series: SessionInsightStatistics.Series,
                                            @ViewBuilder content: () -> Content) -> some View {
-        Button { inspecting = series } label: { content().contentShape(Rectangle()) }
+        Button { inspecting = series } label: {
+            // Composite the label once before the native style applies disabled opacity.
+            content().contentShape(Rectangle()).compositingGroup()
+        }
             .buttonStyle(.plain)
             .disabled((series.count ?? 0) == 0)
             .accessibilityLabel("\(series.title), \((series.count ?? 0).formatted())")
@@ -382,6 +385,7 @@ struct SessionInsightMetricBars: View {
                             .accessibilityHidden(true)
                     }
                     .contentShape(Rectangle())
+                    .compositingGroup()
                 }
                 .buttonStyle(.plain)
                 .disabled((item.count ?? 0) == 0)

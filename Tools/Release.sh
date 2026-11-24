@@ -20,6 +20,7 @@ fi
 failed=0
 "$benchmark" check "$evidence" 2>&1 | tee "$evidence/cold-render.log" || failed=1
 "$benchmark" interactions "$evidence/interactions" 2>&1 | tee "$evidence/interactions.log" || failed=1
+"$benchmark" session-tabs "$evidence/session-tabs" 2>&1 | tee "$evidence/session-tabs.log" || failed=1
 "$benchmark" storage "$evidence" 2>&1 | tee "$evidence/storage.log" || failed=1
 if (( failed )); then
   printf 'One or more release checks failed. Evidence: %s\n' "$evidence" >&2

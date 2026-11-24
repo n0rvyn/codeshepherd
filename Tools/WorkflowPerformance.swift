@@ -9,6 +9,53 @@ enum WorkflowPerformance {
         case relatedLayout(String)
         case layoutBudget, interactionBudget, incompleteActivityDetails
         case unrelatedActivityRefresh
+        case sessionTabHit(Workspace.Pane)
+    }
+
+    static func sessionTabs(in directory: URL) throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let workspace = Benchmark.makeRenderWorkspace()
+        var targets: [Workspace.Pane: CGRect] = [:]
+        var workflowLayout: [Double] = []
+        WorkView.sessionTabTarget = { targets[$0] = $1 }
+        WorkflowView.measurement = {
+            if case .layout(let duration, _) = $0 { workflowLayout.append(Benchmark.milliseconds(duration)) }
+        }
+        let window = makeWindow(workspace)
+        defer {
+            WorkView.sessionTabTarget = nil
+            WorkflowView.measurement = nil
+            window.close()
+        }
+        _ = try render(window)
+        guard let host = window.contentView else { throw Failure.eventTarget }
+        let inset = window.frame.height - host.bounds.height
+        let order: [Workspace.Pane] = [.changes, .review, .insight, .workflow]
+        var readings: [Workspace.Pane: [Double]] = [:]
+        for trial in 0..<12 {
+            for pane in order {
+                guard let frame = targets[pane], !frame.isEmpty else { throw Failure.eventTarget }
+                let hit = CGPoint(x: frame.midX, y: frame.minY + 8 - inset)
+                let reading = try measure(window, perform: { try mouseClick(window, at: hit) },
+                                          check: { workspace.pane == pane }, failure: .sessionTabHit(pane))
+                readings[pane, default: []].append(reading.ms)
+                if trial == 0 { try save(reading.image, to: directory.appending(path: "\(pane.rawValue).png")) }
+            }
+        }
+        for pane in order {
+            let times = readings[pane, default: []]
+            print("\(pane.rawValue) click to bitmap (ms): \(times)")
+            print("\(pane.rawValue) p95: \(Benchmark.percentile95(times)) ms")
+        }
+        print("Workflow layout builds and durations (ms): \(workflowLayout)")
+        for pane in order {
+            guard let frame = targets[pane], !frame.isEmpty else { throw Failure.eventTarget }
+            let hit = CGPoint(x: frame.midX, y: frame.maxY - 5 - inset)
+            try mouseClick(window, at: hit)
+            _ = try render(window)
+            guard workspace.pane == pane else { throw Failure.sessionTabHit(pane) }
+        }
     }
 
     static func run(in directory: URL) async throws {

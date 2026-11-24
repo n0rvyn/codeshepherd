@@ -18,9 +18,9 @@ struct WorkflowView: View {
 
     @ObservedObject var workspace: Workspace
     let root: String
+    let layoutCache: LayoutCache
     var chatOpen = false
     var openChat: (() -> Void)?
-    @State private var layoutCache = LayoutCache()
     @State private var zoom: DateInterval?
     @State private var hidden: Set<WorkflowCategory> = []
     @State private var showingFilters = false
@@ -35,7 +35,11 @@ struct WorkflowView: View {
     private let recentDuration: TimeInterval = 240
 
     var body: some View {
-        let layout = layoutCache.layout(workspace: workspace, root: root, build: buildLayout)
+        layoutCache.content(for: self)
+    }
+
+    @ViewBuilder
+    private func content(_ layout: Layout) -> some View {
         if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
             ContentUnavailableView {
                 Label("No activity yet", systemImage: "point.3.connected.trianglepath.dotted")
@@ -1036,7 +1040,7 @@ struct WorkflowView: View {
     }
 
     @MainActor
-    private final class LayoutCache {
+    final class LayoutCache {
         private struct Member: Equatable {
             let session: Session
             let depth: Int
@@ -1069,7 +1073,11 @@ struct WorkflowView: View {
         private var activityRevisions: [String: UInt64] = [:]
         private var cached: Layout?
 
-        func layout(workspace: Workspace, root: String, build: () -> Layout) -> Layout {
+        fileprivate func content(for view: WorkflowView) -> some View {
+            view.content(layout(workspace: view.workspace, root: view.root, build: view.buildLayout))
+        }
+
+        private func layout(workspace: Workspace, root: String, build: () -> Layout) -> Layout {
             if self.workspace === workspace, self.root == root,
                let cached, activityRevisions.allSatisfy({ workspace.workflowActivityRevision(for: $0.key) == $0.value }) {
                 if structureRevision == workspace.workflowStructureRevision { return cached }

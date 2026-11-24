@@ -26,6 +26,10 @@ struct Benchmark {
                 alarm(60)
                 do { try await WorkflowPerformance.run(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
                 catch { print("Workflow interaction check failed: \(error)"); exit(1) }
+            case "session-tabs":
+                alarm(60)
+                do { try WorkflowPerformance.sessionTabs(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
+                catch { print("Session tab check failed: \(error)"); exit(1) }
             case "storage":
                 alarm(60)
                 do { try await checkStorage(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
@@ -161,7 +165,7 @@ struct Benchmark {
     }
 
     static func usage() -> Never {
-        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory>]")
+        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory> | session-tabs <artifact-directory>]")
         exit(2)
     }
 
