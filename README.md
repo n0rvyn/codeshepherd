@@ -28,6 +28,8 @@ Open **Insights → Explore → Local Collector** to start an authenticated gRPC
 
 ## Evaluate two versions
 
+See the [roadmap](docs/ROADMAP.md) for the planned Evaluation refactor and its design references.
+
 Open **Evaluation → Experiments** and select a reviewed dataset and grader. Choose the artifact type, add the baseline and candidate, and select a local model provider. Version Changes shows the saved source differences. Check the baseline on a sample, review the repeated result, and run the candidate. The case inspector shows why a result improved, regressed, tied, or could not be verified. Open a native event to see the exact saved fields. Experiment history and evidence reopen from the local operations database.
 
 The run confirmation shows the selected provider and the test content. A local endpoint can be a fixture or a separately configured provider gateway. A gateway that forwards the inference can incur provider costs. Experiments use an isolated project and only the selected configuration. Existing Evaluation checks, datasets, graders, scores and Trace Extractor remain available.
