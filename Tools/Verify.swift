@@ -418,15 +418,33 @@ struct Verify {
         let inset = window.frame.height - host.bounds.height
         let filterPosition = try requireValue(filter, "The Workflow toolbar did not render.")
         let togglePoint = CGPoint(x: size.width - 29, y: host.bounds.height - filterPosition.y + inset)
-        let toggle = try requireValue(host.hitTest(togglePoint), "The Follow Live switch did not render.")
-        if let control = toggle as? NSSwitch {
-            control.state = .on
-            try require(control.sendAction(control.action, to: control.target), "The Follow Live switch did not send its action.")
-        } else if let button = toggle as? NSButton {
-            button.performClick(nil)
-        } else {
-            try press(window, fromTopLeft: CGPoint(x: togglePoint.x, y: filterPosition.y - inset))
+        func setFollowing(_ enabled: Bool) throws {
+            let toggle = try requireValue(host.hitTest(togglePoint), "The Follow Live switch did not render.")
+            if let control = toggle as? NSSwitch {
+                control.state = enabled ? .on : .off
+                try require(control.sendAction(control.action, to: control.target), "The Follow Live switch did not send its action.")
+            } else if let button = toggle as? NSButton {
+                button.performClick(nil)
+            } else {
+                try press(window, fromTopLeft: CGPoint(x: togglePoint.x, y: filterPosition.y - inset))
+            }
         }
+        func liveScroll(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.bounds.width > size.width / 2 { return scroll }
+            return view.subviews.lazy.compactMap(liveScroll).first
+        }
+        try setFollowing(true)
+        let historyVisible = await wait(.seconds(2)) { (liveScroll(in: host)?.bounds.height ?? 0) > 116 }
+        try require(historyVisible, "Follow Live did not show pre-existing rows beyond the old six-row height.")
+        let shortHeight = try requireValue(liveScroll(in: host)?.bounds.height, "The live activity viewport is missing.")
+        try require(shortHeight < 300, "A short activity list did not fit its content.")
+        try setFollowing(false)
+        let closed = await wait(.seconds(2)) { liveScroll(in: host) == nil }
+        try require(closed, "Turning off Follow Live did not hide the activity list.")
+        try setFollowing(true)
+        let historyReopened = await wait(.seconds(2)) { (liveScroll(in: host)?.bounds.height ?? 0) > 116 }
+        try require(historyReopened, "Reopening Follow Live did not restore existing activity.")
+        snapshot("Follow-Live-Reopened")
         try await Task.sleep(for: .milliseconds(100))
         let failurePosition = try requireValue(failure, "The failed activity is missing from the waterfall.")
         try press(window, fromTopLeft: CGPoint(x: failurePosition.x, y: failurePosition.y - inset))
@@ -451,7 +469,12 @@ struct Verify {
             item("burst-\(index)", "commandExecution", thread: child, at: moment, end: moment + 0.05,
                  fields: ["command": "Resolve export settings", "status": "completed", "exitCode": 0])
         }
-        try await Task.sleep(for: .milliseconds(100))
+        let historyExpanded = await wait(.seconds(2)) {
+            guard let scroll = liveScroll(in: host), let document = scroll.documentView else { return false }
+            return scroll.bounds.height > shortHeight && document.bounds.height > scroll.bounds.height &&
+                document.isFlipped && document.bounds.maxY - scroll.contentView.bounds.maxY < 2
+        }
+        try require(historyExpanded, "A long activity list did not expand and keep the latest row visible.")
         snapshot("Sessions-Dense")
 
         let runningTurn = try requireValue(workspace.turns[root + "-turn"], "Missing live root turn")

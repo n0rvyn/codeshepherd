@@ -242,6 +242,7 @@ struct WorkflowView: View {
                 .padding(.horizontal, 12)
             } else {
                 Spacer(minLength: 0)
+                    .layoutPriority(-1)
             }
             if live {
                 TimelineView(.periodic(from: .now, by: 1)) { clock in
@@ -2922,7 +2923,6 @@ private struct WorkflowLiveActivity: View {
     @ObservedObject var workspace: Workspace
     let root: String
     let colors: [WorkflowCategory: Color]
-    @State private var started = Date.now
     @ScaledMetric(relativeTo: .caption) private var rowHeight: CGFloat = 16
     private let rowSpacing: CGFloat = 4
 
@@ -2940,7 +2940,7 @@ private struct WorkflowLiveActivity: View {
         let byThread = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
         let activities = sessions.flatMap { session in
             workspace.activities(in: session.id).compactMap { item -> Entry? in
-                guard let date = item.finished ?? item.started, date >= started,
+                guard let date = item.finished ?? item.started,
                       item.kind != "hookRun" || item.failed else { return nil }
                 let category = WorkflowCategory(item: item, session: session)
                 let text = item.command.flatMap(WorkflowOverviewLabel.executable).map { "Run " + $0 }
@@ -2956,7 +2956,7 @@ private struct WorkflowLiveActivity: View {
         }
         let requests = workspace.requests.values.compactMap { request -> Entry? in
             let date = request.finished ?? request.started
-            guard let session = byThread[request.thread], date >= started else { return nil }
+            guard let session = byThread[request.thread] else { return nil }
             let state = request.finished == nil ? request.waitLabel : request.resolvedByServer ? "Resolved" : "Closed"
             return Entry(id: request.id, date: date, title: session.titleForLane + " · " + state + " · " + request.title,
                          category: .requests, failed: false) { workspace.selectWorkflowRequest(request) }
@@ -2971,7 +2971,8 @@ private struct WorkflowLiveActivity: View {
             if entries.isEmpty {
                 Text("Waiting for activity").font(.caption).foregroundStyle(.secondary)
             } else {
-                let visibleRows = CGFloat(min(entries.count, 6))
+                let rowCount = CGFloat(entries.count)
+                let contentHeight = rowCount * rowHeight + (rowCount - 1) * rowSpacing
                 ScrollViewReader { scroll in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: rowSpacing) {
@@ -2991,10 +2992,11 @@ private struct WorkflowLiveActivity: View {
                             }
                         }
                     }
+                    .defaultScrollAnchor(.bottom)
                     .onChange(of: entries.last?.id, initial: true) {
                         if let id = entries.last?.id { scroll.scrollTo(id, anchor: .bottom) }
                     }
-                    .frame(height: visibleRows * rowHeight + (visibleRows - 1) * rowSpacing)
+                    .frame(maxHeight: contentHeight)
                 }
             }
         }
