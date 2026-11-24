@@ -2929,7 +2929,7 @@ private struct WorkflowLiveActivity: View {
     private struct Entry: Identifiable {
         let id: String
         let date: Date
-        let title: String
+        let title: () -> String
         let category: WorkflowCategory
         let failed: Bool
         let action: () -> Void
@@ -2939,18 +2939,21 @@ private struct WorkflowLiveActivity: View {
         let sessions = workspace.lanes(root).map(\.session)
         let byThread = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
         let activities = sessions.flatMap { session in
-            workspace.activities(in: session.id).compactMap { item -> Entry? in
+            let laneTitle = session.titleForLane
+            return workspace.activities(in: session.id).compactMap { item -> Entry? in
                 guard let date = item.finished ?? item.started,
                       item.kind != "hookRun" || item.failed else { return nil }
                 let category = WorkflowCategory(item: item, session: session)
-                let text = item.command.flatMap(WorkflowOverviewLabel.executable).map { "Run " + $0 }
-                    ?? item.detail.flatMap { detail in
-                        item.kind == "agentMessage" || item.kind == "userMessage"
-                            ? detail.split(whereSeparator: \.isNewline).first.map(String.init) : nil
-                    } ?? item.title
                 let failed = item.failed || (item.exitCode ?? 0) != 0
-                let state = failed ? " · Failed" : item.isRunning ? " · Running" : ""
-                return Entry(id: item.id, date: date, title: session.titleForLane + " · " + text + state,
+                return Entry(id: item.id, date: date, title: {
+                    let text = item.command.flatMap(WorkflowOverviewLabel.executable).map { "Run " + $0 }
+                        ?? item.detail.flatMap { detail in
+                            item.kind == "agentMessage" || item.kind == "userMessage"
+                                ? detail.split(whereSeparator: \.isNewline).first.map(String.init) : nil
+                        } ?? item.title
+                    let state = failed ? " · Failed" : item.isRunning ? " · Running" : ""
+                    return laneTitle + " · " + text + state
+                },
                              category: category, failed: failed) { workspace.select(item) }
             }
         }
@@ -2958,7 +2961,7 @@ private struct WorkflowLiveActivity: View {
             let date = request.finished ?? request.started
             guard let session = byThread[request.thread] else { return nil }
             let state = request.finished == nil ? request.waitLabel : request.resolvedByServer ? "Resolved" : "Closed"
-            return Entry(id: request.id, date: date, title: session.titleForLane + " · " + state + " · " + request.title,
+            return Entry(id: request.id, date: date, title: { session.titleForLane + " · " + state + " · " + request.title },
                          category: .requests, failed: false) { workspace.selectWorkflowRequest(request) }
         }
         return (activities + requests).sorted { ($0.date, $0.id) < ($1.date, $1.id) }
@@ -2983,7 +2986,7 @@ private struct WorkflowLiveActivity: View {
                                             .monospacedDigit().foregroundStyle(.secondary)
                                         Image(systemName: entry.category.icon)
                                             .foregroundStyle(entry.failed ? .red : colors[entry.category, default: entry.category.defaultColor])
-                                        Text(entry.title).lineLimit(1)
+                                        Text(entry.title()).lineLimit(1)
                                         Spacer(minLength: 0)
                                     }
                                     .frame(height: rowHeight)
