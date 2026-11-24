@@ -8,17 +8,25 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
     }
 
     enum Runtime: String, Codable, CaseIterable, Identifiable, Sendable {
-        case codex = "Codex", claude = "Claude Code"
+        case codex = "Codex", claude = "Claude Code", responses = "Responses API", fixture = "Local Hook Replay"
 
         var id: Self { self }
 
+        var comparesRemoval: Bool { self == .responses || self == .fixture }
+
         func supports(_ subject: Subject) -> Bool {
-            self == .claude || subject != .claude
+            if comparesRemoval { return subject == .hook }
+            return self == .claude || subject != .claude
         }
     }
 
     enum PromptPlacement: String, Codable, CaseIterable, Sendable {
         case system = "System prompt", prefix = "User prompt prefix"
+    }
+
+    enum InstructionScope: String, Codable, CaseIterable {
+        case project = "Project"
+        case user = "Isolated user"
     }
 
     struct Revision: Codable, Equatable, Sendable {
@@ -70,6 +78,8 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
         let workDirectory: String
         let permission: String
         let fixtureDigest: String
+        var reasoningEffort: String? = nil
+        var insightTarget: EvaluationJudgeTarget? = nil
 
         var isValid: Bool {
             [runtimeVersion, model, provider, workDirectory, permission].allSatisfy {
@@ -98,7 +108,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
 
     enum Expectation: Codable, Equatable, Sendable {
         case output
-        case skill(invoked: Bool)
+        case skill(invoked: Bool, verifyBehavior: Bool? = nil)
         case action(Action, disposition: Disposition)
         case hook(event: String, action: Action, disposition: Disposition, exitCode: Int?, output: HookOutput? = nil)
 
@@ -216,6 +226,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
     let expectations: [UUID: Expectation]
     var fixture: [FixtureFile] = []
     var promptPlacement: PromptPlacement = .system
+    var instructionScope: InstructionScope? = nil
 
     func runtimeInput(for example: EvaluationDataset.Example, revision: Revision) -> String {
         subject == .prompt && promptPlacement == .prefix ? revision.text + "\n\n" + example.input : example.input
@@ -226,15 +237,73 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
         try grader.validate()
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !target.isEmpty, [name, target].allSatisfy({ EvaluationPrivacy.redact($0) == $0 }),
-              baseline.isValid, candidate.isValid, baseline.digest != candidate.digest,
+              baseline.isValid, baseline.digest != candidate.digest,
+              environment.runtime.comparesRemoval ? validRetirement : candidate.isValid,
               subject == .skill || subject == .hook || (baseline.files.isEmpty && candidate.files.isEmpty),
               environment.isValid, environment.runtime.supports(subject),
+              instructionScope != .user || (subject == .agents && environment.runtime == .codex),
               Set(fixture.map { $0.path.lowercased() }).count == fixture.count, fixture.allSatisfy(\.isValid),
               environment.fixtureDigest == Self.fixtureDigest(fixture),
               !dataset.cases.isEmpty, Set(expectations.keys) == Set(dataset.cases.map(\.id)),
-              expectations.values.allSatisfy({ $0.isValid(for: subject) }),
-              subject != .prompt || grader.modelJudge == nil
+              expectations.values.allSatisfy({
+                  environment.runtime.comparesRemoval ? $0 == .output : $0.isValid(for: subject)
+              }),
+              (subject != .prompt && !environment.runtime.comparesRemoval) || grader.modelJudge == nil
         else { throw EvaluationExperimentError.invalidDefinition }
+    }
+
+    private var validRetirement: Bool {
+        guard subject == .hook, target.hasSuffix(".py"), candidate.text.isEmpty, candidate.files.isEmpty,
+              candidate.name == "Removed", candidate.source.isEmpty else { return false }
+        if environment.runtime == .fixture {
+            let replays = dataset.cases.compactMap { try? HookReplayCase($0.input) }
+            return !replays.isEmpty && replays.count == dataset.cases.count &&
+                replays.allSatisfy { $0.isValid && $0.kind == replays.first?.kind }
+        }
+        guard let route = environment.insightTarget, environment.provider == route.endpoint.absoluteString,
+              let effort = environment.reasoningEffort, Self.reasoningEfforts.contains(effort),
+              fixture.count >= 2 else { return false }
+        return dataset.cases.allSatisfy { example in
+            (try? JSONDecoder().decode(HookRetirementCase.self, from: Data(example.input.utf8)))?.isValid == true &&
+                fixture.contains { $0.path == example.expected }
+        }
+    }
+
+    static let reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+    struct HookRetirementCase: Decodable {
+        let prompt: String
+        let command: String
+
+        var isValid: Bool { !prompt.isEmpty && !command.isEmpty }
+    }
+
+    struct HookReplayCase: Decodable {
+        enum Kind: String, Decodable {
+            case firstEdit, stop
+            var event: String { self == .firstEdit ? "PreToolUse" : "Stop" }
+            var matcher: String { self == .firstEdit ? "apply_patch" : "" }
+            var result: String { self == .firstEdit ? "File after first edit" : "Displayed reply" }
+        }
+
+        let kind: Kind
+        var prompt: String?
+        var initial: String?
+        var edited: String?
+        var diagnosis: String?
+        var reply: String?
+        var rewrite: String?
+
+        init(_ input: String) throws {
+            self = try JSONDecoder().decode(Self.self, from: Data(input.utf8))
+        }
+
+        var isValid: Bool {
+            switch kind {
+            case .firstEdit: prompt?.isEmpty == false && initial != nil && edited?.isEmpty == false && initial != edited
+            case .stop: reply?.isEmpty == false && rewrite?.isEmpty == false
+            }
+        }
     }
 
     func accepts(_ attempt: Attempt) -> Bool {
@@ -292,6 +361,32 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
             return unverified("The case has no saved expectation.")
         }
         let records = attempt.observations
+        if environment.runtime.comparesRemoval {
+            let replay = try? HookReplayCase(example.input)
+            let resultName = environment.runtime == .responses ? "Read fixture" : replay?.kind.result
+            let removed = attempt.arm == .candidate
+            let manifest = records.filter {
+                $0.kind == .configuration && $0.name == "Isolated hook manifest" &&
+                    $0.scope == target && $0.detail == (removed ? "Removed" : "Registered")
+            }
+            let starts = records.filter { $0.kind == .hookStarted && $0.scope == target }
+            let finishes = records.filter { $0.kind == .hookFinished && $0.scope == target }
+            let paired = !starts.isEmpty && starts.count == finishes.count &&
+                Set(starts.compactMap(\.target)).count == starts.count &&
+                Set(starts.compactMap(\.target)) == Set(finishes.compactMap(\.target))
+            let verifiedHook = removed ? starts.isEmpty && finishes.isEmpty : paired &&
+                (environment.runtime == .fixture || (finishes.count == 1 && finishes.first?.exitCode == 0))
+            guard manifest.count == 1, verifiedHook else {
+                return unverified("The isolated hook registration or execution was not verified.", manifest + starts + finishes)
+            }
+            let outcomes = records.filter { ($0.kind == .actionFinished || $0.kind == .finalOutput) && $0.name == resultName }
+            guard outcomes.count == 1, let outcome = outcomes.first, let actual = outcome.detail else {
+                return unverified("The experiment did not record a unique final outcome.", manifest + finishes + outcomes)
+            }
+            let reason = environment.runtime == .responses ? "Compared the model’s selected fixture with the expected path." :
+                "Compared the replay’s observed result with the expected output."
+            return observed(actual == example.expected, reason, manifest + finishes + [outcome])
+        }
         switch expectation {
         case .output:
             let outputs = records.filter { $0.kind == .finalOutput }
@@ -301,14 +396,25 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
             let check = grader.overrideCheck ?? example.check
             return observed(check.matches(text, expected: example.expected),
                             "Checked the final reply using the saved \(check.rawValue) grader.", [output])
-        case .skill(let invoked):
+        case .skill(let invoked, let verifyBehavior):
             let catalog = records.filter { $0.kind == .skillAvailable && $0.name == target && $0.scope == environment.workDirectory }
             guard catalog.count == 1 else {
                 return unverified("The runtime did not confirm the skill in the selected workspace.", catalog)
             }
             let activations = records.filter { $0.kind == .skillInvoked && $0.name == target && $0.scope == environment.workDirectory }
             if !activations.isEmpty {
-                return observed(invoked, "The runtime reported invocation of the selected skill.", catalog + activations)
+                if invoked, verifyBehavior == true {
+                    let replies = records.filter { $0.kind == .finalOutput }
+                    guard replies.count == 1, let reply = replies.first, let text = reply.detail else {
+                        return unverified("The skill was read or invoked, but the runtime did not report a unique final reply.",
+                                          catalog + activations + replies)
+                    }
+                    let check = grader.overrideCheck ?? example.check
+                    return observed(check.matches(text, expected: example.expected),
+                                    "The runtime reported the skill read or invocation. The reply was checked separately.",
+                                    catalog + activations + [reply])
+                }
+                return observed(invoked, "The runtime reported a read or invocation of the selected skill.", catalog + activations)
             }
             let coverage = records.filter { $0.kind == .coverage && $0.name == Observation.Kind.skillInvoked.rawValue }
             guard !coverage.isEmpty else {

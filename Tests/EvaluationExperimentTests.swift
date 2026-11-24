@@ -74,6 +74,22 @@ final class EvaluationExperimentTests: XCTestCase {
         XCTAssertEqual(verdict([catalog, invoked]), .failed)
     }
 
+    func testSkillReadDoesNotProveBehavior() {
+        let experiment = experiment(subject: .skill, target: "sample",
+                                    expectation: .skill(invoked: true, verifyBehavior: true))
+        let catalog = Observation(id: "catalog", kind: .skillAvailable, name: "sample", scope: environment.workDirectory)
+        let read = Observation(id: "read", kind: .skillInvoked, name: "sample", scope: environment.workDirectory)
+        let wrong = Observation(id: "wrong", kind: .finalOutput, name: "Final reply", detail: "OTHER")
+        let right = Observation(id: "right", kind: .finalOutput, name: "Final reply", detail: "FIXTURE")
+        func grade(_ events: [Observation]) -> Experiment.Verdict {
+            experiment.judge(attempt(.baseline, experiment: experiment, events), example: example).verdict
+        }
+        XCTAssertEqual(grade([catalog, right]), .unverified)
+        XCTAssertEqual(grade([catalog, read]), .unverified)
+        XCTAssertEqual(grade([catalog, read, wrong]), .failed)
+        XCTAssertEqual(grade([catalog, read, right]), .passed)
+    }
+
     func testHookNeedsMatchingActionAndNumericExitWhenRequested() {
         let action = Experiment.Action(name: "Bash", inputMarker: "FIXTURE")
         let experiment = experiment(subject: .hook, target: "hook.py",
@@ -93,6 +109,46 @@ final class EvaluationExperimentTests: XCTestCase {
         var otherCall = numeric
         otherCall.target = "call-b"
         XCTAssertEqual(verdict([start, otherCall, outcome]), .unverified)
+    }
+
+    func testRetirementRequiresManifestAndGradesCandidateWithoutHookReceipt() throws {
+        let sample = EvaluationDataset.Example(label: "Named source", input: """
+            {"prompt":"Read the named fixture first.","command":"ls"}
+            """, original: "", expected: "named.txt", check: .exact, reviewed: true)
+        let dataset = EvaluationDataset(version: 1, name: "Retirement", kind: .synthetic, cases: [sample])
+        let fixtures = [Experiment.FixtureFile(path: "named.txt", text: "Named"),
+                        Experiment.FixtureFile(path: "other.txt", text: "Other")]
+        let provider = try XCTUnwrap(AgentProviderChoice([
+            "id": "openai", "name": "OpenAI", "settings": ["type": "openai"]
+        ]))
+        let route = try EvaluationJudgeTarget(provider: provider)
+        let environment = Experiment.Environment(runtime: .responses, runtimeVersion: "Python 3.9",
+            model: "fixture", provider: route.endpoint.absoluteString,
+            workDirectory: "/private/tmp/experiment/fixture", permission: "Isolated local hook",
+            fixtureDigest: Experiment.fixtureDigest(fixtures), reasoningEffort: "medium", insightTarget: route)
+        let experiment = Experiment(id: UUID(), created: .now, name: "Retirement", subject: .hook, target: "sample.py",
+            baseline: .init(name: "Registered", source: "", text: "pass"), candidate: .init(name: "Removed", source: "", text: ""),
+            dataset: dataset, grader: .init(version: 1, name: "Exact", overrideCheck: .exact), environment: environment,
+            expectations: [sample.id: .output], fixture: fixtures)
+        try experiment.validate()
+        let registration = Observation(id: "manifest", kind: .configuration, name: "Isolated hook manifest",
+                                       scope: experiment.target, detail: "Registered")
+        var removal = registration
+        removal.detail = "Removed"
+        let start = Observation(id: "start", kind: .hookStarted, name: "PreToolUse", target: "case-call", scope: experiment.target)
+        let finish = Observation(id: "finish", kind: .hookFinished, name: "PreToolUse", target: "case-call", scope: experiment.target, exitCode: 0)
+        let choice = Observation(id: "choice", kind: .actionFinished, name: "Read fixture", detail: sample.expected)
+        func record(_ arm: Attempt.Arm, _ evidence: [Observation]) -> Attempt {
+            .init(id: UUID(), example: sample.id, arm: arm, effectiveEnvironment: environment,
+                  revisionDigest: arm == .candidate ? experiment.candidate.digest : experiment.baseline.digest,
+                  inputDigest: EvaluationPrivacy.digest(sample.input), session: UUID().uuidString,
+                  completed: true, observations: evidence, effectiveConfigurationDigest: EvaluationPrivacy.digest("same"))
+        }
+        let before = [registration, start, finish, choice]
+        let candidate = record(.candidate, [removal, choice])
+        XCTAssertEqual(experiment.results([record(.baseline, before), record(.repeatBaseline, before), candidate]).first?.change, .tied)
+        XCTAssertEqual(experiment.judge(record(.candidate, [choice]), example: sample).verdict, .unverified)
+        XCTAssertEqual(experiment.judge(record(.candidate, [removal, finish, choice]), example: sample).verdict, .unverified)
     }
 
     func testAttemptClaimsAndReadbackAcrossStoreConnections() async throws {

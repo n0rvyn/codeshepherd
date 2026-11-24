@@ -13,12 +13,22 @@ struct EvaluationExperimentsView: View {
     @State private var saved: Experiment.Saved?
     @State private var selectedCase: UUID?
     @State private var draft: Draft?
+    @State private var draftStep = DraftStep.define
+    @State private var shownVersion = VersionSlot.baseline
+
+    private enum DraftStep: String, CaseIterable, Hashable {
+        case define = "Define", versions = "Versions", setup = "Run setup"
+    }
+
+    private enum VersionSlot: String, CaseIterable, Hashable {
+        case baseline = "Baseline", candidate = "Candidate"
+    }
     @State private var importing: ImportTarget?
     @State private var showingImport = false
     @State private var confirmation: PendingRun?
     @State private var task: Task<Void, Never>?
     @State private var error: String?
-    @State private var showingChanges = true
+    @State private var showingChanges = false
     @State private var openedEvidence: EvidenceSelection?
 
     private struct Draft {
@@ -27,6 +37,7 @@ struct EvaluationExperimentsView: View {
         var runtime = Experiment.Runtime.codex
         var target = ""
         var promptPlacement = Experiment.PromptPlacement.system
+        var instructionScope = Experiment.InstructionScope.project
         var baseline = ""
         var candidate = ""
         var baselineName = "Baseline"
@@ -39,12 +50,14 @@ struct EvaluationExperimentsView: View {
         var grader: EvaluationRevisionKey?
         var model = ""
         var endpoint = ""
+        var effort = "medium"
         var fixture: [Experiment.FixtureFile] = []
         var expectations: [UUID: CaseCheck] = [:]
     }
 
     private struct CaseCheck {
         var invoking = true
+        var verifySkillBehavior = false
         var action = ""
         var marker = ""
         var event = "PreToolUse"
@@ -57,7 +70,7 @@ struct EvaluationExperimentsView: View {
             let action = Experiment.Action(name: action, inputMarker: marker)
             switch subject {
             case .prompt: return .output
-            case .skill: return .skill(invoked: invoking)
+            case .skill: return .skill(invoked: invoking, verifyBehavior: verifySkillBehavior ? true : nil)
             case .agents, .claude: return .action(action, disposition: disposition)
             case .hook: return .hook(event: event, action: action, disposition: disposition,
                                      exitCode: Int(exit), output: hookOutput.isEmpty ? nil : .init(marker: hookOutput, present: outputExpected))
@@ -100,9 +113,11 @@ struct EvaluationExperimentsView: View {
                 }
             }
             .frame(minWidth: 330, maxWidth: .infinity, maxHeight: .infinity)
-            ScrollView { inspector.padding(16).frame(maxWidth: .infinity, alignment: .topLeading) }
-                .background(.thinMaterial)
-                .frame(minWidth: 260, idealWidth: 310, maxWidth: 405, maxHeight: .infinity)
+            if draft == nil {
+                ScrollView { inspector.padding(16).frame(maxWidth: .infinity, alignment: .topLeading) }
+                    .background(.thinMaterial)
+                    .frame(minWidth: 260, idealWidth: 310, maxWidth: 405, maxHeight: .infinity)
+            }
         }
         .task { await load() }
         .onChange(of: selectedID) { _, id in
@@ -145,6 +160,8 @@ struct EvaluationExperimentsView: View {
                 selectedID = nil
                 selectedCase = nil
                 saved = nil
+                draftStep = .define
+                shownVersion = .baseline
                 draft = Draft()
             }
             .padding(9)
@@ -153,71 +170,159 @@ struct EvaluationExperimentsView: View {
     }
 
     private var editor: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 20) {
             Text("New Experiment").font(.title2.bold())
-            TextField("Experiment name", text: binding(\.name)).textFieldStyle(.roundedBorder)
-            GroupBox("Test setup") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("Type", selection: binding(\.subject)) {
-                        ForEach(Experiment.Subject.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .onChange(of: draft?.subject) {
-                        guard let subject = draft?.subject else { return }
-                        if subject == .agents { draft?.runtime = .codex }
-                        if subject == .claude { draft?.runtime = .claude }
-                        draft?.expectations = [:]
-                        if subject != .skill && subject != .hook {
-                            draft?.baselineFiles = []
-                            draft?.candidateFiles = []
-                        }
-                    }
-                    if draft?.subject == .prompt {
-                        Picker("Prompt placement", selection: binding(\.promptPlacement)) {
-                            ForEach(Experiment.PromptPlacement.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                        }
-                    }
-                    if draft?.subject == .skill || draft?.subject == .hook {
-                        TextField(draft?.subject == .skill ? "Skill name" : "Hook filename (.py or .sh)", text: binding(\.target))
-                    }
-                    Picker("Runtime", selection: binding(\.runtime)) {
-                        ForEach(Experiment.Runtime.allCases.filter { $0.supports(draft?.subject ?? .prompt) }) {
-                            Text($0.rawValue).tag($0)
-                        }
-                    }
-                    TextField("Exact model ID", text: binding(\.model))
-                    TextField("Local provider URL", text: binding(\.endpoint))
-                        .help("Enter the HTTP address of a local Responses or Messages provider, including its port.")
-                    Picker("Dataset", selection: binding(\.dataset)) {
-                        Text("Choose a reviewed dataset").tag(EvaluationRevisionKey?.none)
-                        ForEach((library?.datasets ?? []).filter { !$0.cases.isEmpty && $0.cases.allSatisfy(\.reviewed) }, id: \.revisionKey) {
-                            Text("\($0.name) · v\($0.version)").tag(Optional($0.revisionKey))
-                        }
-                    }
-                    Picker("Grader", selection: binding(\.grader)) {
-                        Text("Choose a grader").tag(EvaluationRevisionKey?.none)
-                        ForEach((library?.graders ?? []).filter { $0.modelJudge == nil }, id: \.revisionKey) {
-                            Text("\($0.name) · v\($0.version)").tag(Optional($0.revisionKey))
-                        }
-                    }
-                }
-                .textFieldStyle(.roundedBorder)
+            Picker("Experiment step", selection: $draftStep) {
+                ForEach(DraftStep.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            revisionEditor(title: "Baseline", name: binding(\.baselineName), content: binding(\.baseline), target: .baseline)
-            revisionEditor(title: "Candidate", name: binding(\.candidateName), content: binding(\.candidate), target: .candidate)
-            GroupBox("Shared Fixture Files") { filesEditor(binding(\.fixture), target: .fixture) }
-            if let dataset = draftDataset, draft?.subject != .prompt {
-                GroupBox("Case Expectations") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(dataset.cases) { example in expectationEditor(example) }
-                    }
-                }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+
+            Divider()
+            switch draftStep {
+            case .define: definitionStep
+            case .versions: versionsStep
+            case .setup: runSetupStep
             }
+            Divider()
             HStack {
-                Button("Save Experiment", action: saveDraft).buttonStyle(.borderedProminent)
-                    .disabled(task != nil || draftDataset == nil || draftGrader == nil)
+                if draftStep == .define {
+                    Button("Cancel") { draft = nil }
+                } else {
+                    Button("Back") { draftStep = draftStep == .setup ? .versions : .define }
+                }
+                Spacer()
+                if draftStep == .setup {
+                    Button("Save Experiment", action: saveDraft)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(task != nil || draftDataset == nil || draftGrader == nil)
+                } else {
+                    Button("Continue") { draftStep = draftStep == .define ? .versions : .setup }
+                        .buttonStyle(.borderedProminent)
+                }
             }
         }
-        .padding(18)
+        .frame(maxWidth: 680, alignment: .leading)
+        .padding(24)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var retirement: Bool { draft?.runtime.comparesRemoval == true }
+
+    private var definitionStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("What are you testing?").font(.headline)
+            TextField("Experiment name", text: binding(\.name))
+            Picker("Type", selection: binding(\.subject)) {
+                ForEach(Experiment.Subject.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .onChange(of: draft?.subject) {
+                guard let subject = draft?.subject else { return }
+                if subject == .claude { draft?.runtime = .claude }
+                else if subject == .agents || draft?.runtime.supports(subject) == false { draft?.runtime = .codex }
+                draft?.expectations = [:]
+                if subject != .skill && subject != .hook {
+                    draft?.baselineFiles = []
+                    draft?.candidateFiles = []
+                }
+            }
+            if draft?.subject == .hook { runtimePicker }
+            if draft?.subject == .skill || draft?.subject == .hook {
+                TextField(draft?.subject == .skill ? "Skill name" : retirement ? "Hook filename (.py)" : "Hook filename (.py or .sh)",
+                          text: binding(\.target))
+            }
+            if draft?.subject == .agents, draft?.runtime == .codex {
+                Picker("Instruction scope", selection: binding(\.instructionScope)) {
+                    ForEach(Experiment.InstructionScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+            }
+            if draft?.subject == .prompt {
+                Picker("Prompt placement", selection: binding(\.promptPlacement)) {
+                    ForEach(Experiment.PromptPlacement.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+            }
+            Picker("Dataset", selection: binding(\.dataset)) {
+                Text("Choose a reviewed dataset").tag(EvaluationRevisionKey?.none)
+                ForEach((library?.datasets ?? []).filter { !$0.cases.isEmpty && $0.cases.allSatisfy(\.reviewed) }, id: \.revisionKey) {
+                    Text("\($0.name) · v\($0.version)").tag(Optional($0.revisionKey))
+                }
+            }
+            Picker("Grader", selection: binding(\.grader)) {
+                Text("Choose a grader").tag(EvaluationRevisionKey?.none)
+                ForEach((library?.graders ?? []).filter { $0.modelJudge == nil }, id: \.revisionKey) {
+                    Text("\($0.name) · v\($0.version)").tag(Optional($0.revisionKey))
+                }
+            }
+            if draft?.runtime == .fixture {
+                Text("Use a reviewed first-edit or Stop replay case. The expected output is the file readback or displayed reply.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if retirement {
+                Text("Use case input with prompt and command fields in JSON. Set the expected output to the fixture’s relative path.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if let dataset = draftDataset, draft?.subject != .prompt {
+                Text("Case Expectations").font(.headline).padding(.top, 8)
+                ForEach(dataset.cases) { example in expectationEditor(example) }
+            }
+        }.textFieldStyle(.roundedBorder)
+    }
+
+    private var runtimePicker: some View {
+        Picker("Runtime", selection: binding(\.runtime)) {
+            ForEach(Experiment.Runtime.allCases.filter { $0.supports(draft?.subject ?? .prompt) }) {
+                Text($0.rawValue).tag($0)
+            }
+        }
+        .onChange(of: draft?.runtime) {
+            if draft?.runtime == .responses, let route = SessionTurnJudgeRoute.selected { draft?.model = route.model }
+        }
+    }
+
+    private var versionsStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if retirement {
+                revisionEditor(title: "Registered baseline", name: binding(\.baselineName),
+                               content: binding(\.baseline), target: .baseline)
+                Label("Candidate · Hook removed", systemImage: "minus.circle")
+            } else {
+                Picker("Version", selection: $shownVersion) {
+                    ForEach(VersionSlot.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                if shownVersion == .baseline {
+                    revisionEditor(title: "Baseline", name: binding(\.baselineName),
+                                   content: binding(\.baseline), target: .baseline)
+                } else {
+                    revisionEditor(title: "Candidate", name: binding(\.candidateName),
+                                   content: binding(\.candidate), target: .candidate)
+                }
+            }
+            DisclosureGroup("Shared Fixture Files (\(draft?.fixture.count ?? 0))") {
+                filesEditor(binding(\.fixture), target: .fixture)
+            }
+        }
+    }
+
+    private var runSetupStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Run configuration").font(.headline)
+            if draft?.subject != .hook { runtimePicker }
+            if draft?.runtime == .fixture {
+                LabeledContent("Execution", value: "Local · Disposable workspace")
+            } else if retirement {
+                LabeledContent("Model", value: draft?.model.isEmpty == false ? draft?.model ?? "" : "Choose in Settings → Insight")
+                Picker("Reasoning effort", selection: binding(\.effort)) {
+                    ForEach(Experiment.reasoningEfforts, id: \.self) { Text($0).tag($0) }
+                }
+                LabeledContent("Provider", value: SessionTurnJudgeRoute.selected?.provider ?? "Choose in Settings → Insight")
+                Text("Uses the API key saved in Settings → Insight. Sends the case prompt, fixture paths, and any hook reminder.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                TextField("Exact model ID", text: binding(\.model))
+                TextField("Local provider URL", text: binding(\.endpoint))
+                    .help("Enter the HTTP address of a local Responses or Messages provider, including its port.")
+            }
+        }.textFieldStyle(.roundedBorder)
     }
 
     private func revisionEditor(title: String, name: Binding<String>, content: Binding<String>, target: ImportTarget) -> some View {
@@ -238,7 +343,7 @@ struct EvaluationExperimentsView: View {
                     Button("Import…") { startImport(target) }
                 }
                 TextEditor(text: content).font(.system(.caption, design: .monospaced))
-                    .frame(minHeight: 64, idealHeight: 72)
+                    .frame(minHeight: 150, idealHeight: 180)
                     .accessibilityLabel("\(title) source")
                     .border(Color(nsColor: .separatorColor).opacity(0.5))
                 if draft?.subject == .skill || draft?.subject == .hook {
@@ -276,7 +381,10 @@ struct EvaluationExperimentsView: View {
             set: { draft?.expectations[example.id] = $0 })
         return DisclosureGroup(example.label) {
             if draft?.subject == .skill {
-                Toggle("Skill should be invoked", isOn: check.invoking)
+                Toggle("Skill should be read or invoked", isOn: check.invoking)
+                if check.invoking.wrappedValue {
+                    Toggle("Check the final reply too", isOn: check.verifySkillBehavior)
+                }
             } else {
                 TextField("Action or tool name", text: check.action)
                 TextField("Expected text within the action input", text: check.marker)
@@ -307,10 +415,12 @@ struct EvaluationExperimentsView: View {
             Text(experiment.name).font(.title2.bold())
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
                 summary("Type", experiment.subject.rawValue)
-                summary("Runtime", experiment.environment.runtimeVersion)
+                summary("Runtime", "\(experiment.environment.runtime.rawValue) · \(experiment.environment.runtimeVersion)")
+                if let effort = experiment.environment.reasoningEffort { summary("Reasoning effort", effort) }
                 summary("Model", experiment.environment.model)
                 summary("Provider", experiment.environment.provider)
                 summary("Permission", experiment.environment.permission)
+                if let scope = experiment.instructionScope { summary("Instruction scope", scope.rawValue) }
                 summary("Workspace", experiment.environment.workDirectory)
                 summary("Dataset", "\(experiment.dataset.name) · v\(experiment.dataset.version)")
                 summary("Grader", "\(experiment.grader.name) · v\(experiment.grader.version)")
@@ -429,7 +539,8 @@ struct EvaluationExperimentsView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(result.example.label).font(.headline)
                 evidenceText("Input", result.example.input, tint: .secondary)
-                if saved.experiment.subject == .prompt {
+                if saved.experiment.subject == .prompt || saved.experiment.subject == .skill ||
+                    saved.experiment.environment.runtime.comparesRemoval {
                     evidenceText("Expected Output", result.example.expected, tint: .secondary)
                 }
                 ForEach(Experiment.Attempt.Arm.allCases, id: \.self) { arm in
@@ -499,8 +610,14 @@ struct EvaluationExperimentsView: View {
             Text(run.isBatch ? "Run Remaining Cases" : run.arms == [.candidate] ? "Run Candidate" : "Check Baseline").font(.title2.bold())
             Text(run.experiment.environment.provider).textSelection(.enabled)
             Text("\(run.experiment.environment.model) · \(run.experiment.environment.permission)").foregroundStyle(.secondary)
+            if run.experiment.environment.runtime == .responses {
+                let count = run.arms.count * run.examples.count
+                let effort = run.experiment.environment.reasoningEffort ?? "—"
+                Text("\(count) Responses API \(count == 1 ? "request" : "requests") at \(effort) effort.")
+                    .font(.callout)
+            }
             if run.isBatch {
-                Text("\(run.examples.count) cases. A local provider that forwards requests can incur costs.")
+                Text("\(run.examples.count) cases. Model provider charges apply when configured.")
                     .font(.callout)
                 if let cost = run.trialCost {
                     Text("Projected runtime estimate: " + (cost * Double(run.examples.count * run.arms.count))
@@ -514,9 +631,19 @@ struct EvaluationExperimentsView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(run.examples) { example in evidenceText(example.label, example.input, tint: .primary) }
                     if run.arms.contains(.baseline) || run.arms.contains(.repeatBaseline) {
-                        reviewRevision(run.experiment.baseline)
+                        if run.experiment.environment.runtime.comparesRemoval {
+                            DisclosureGroup("Review baseline script and files") { reviewRevision(run.experiment.baseline) }
+                        } else {
+                            reviewRevision(run.experiment.baseline)
+                        }
                     }
-                    if run.arms.contains(.candidate) { reviewRevision(run.experiment.candidate) }
+                    if run.arms.contains(.candidate) {
+                        if run.experiment.environment.runtime.comparesRemoval {
+                            Label("Candidate · Hook removed", systemImage: "minus.circle")
+                        } else {
+                            reviewRevision(run.experiment.candidate)
+                        }
+                    }
                     ForEach(run.experiment.fixture) { evidenceText($0.path, $0.text, tint: .primary) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -613,17 +740,32 @@ struct EvaluationExperimentsView: View {
             defer { task = nil }
             do {
                 let id = UUID()
-                let environment = try await EvaluationExperimentRuntime.environment(
-                    for: id, runtime: draft.runtime, model: draft.model, provider: draft.endpoint, fixture: draft.fixture)
+                let removal = draft.runtime.comparesRemoval
+                let environment: Experiment.Environment
+                if draft.runtime == .responses {
+                    guard let route = SessionTurnJudgeRoute.selected, route.model == draft.model else {
+                        throw SessionTurnJudgeError.unconfigured
+                    }
+                    let target = try await operations.experimentInsightTarget(for: route)
+                    environment = try await EvaluationExperimentRuntime.retirementEnvironment(
+                        for: id, model: draft.model, effort: draft.effort, target: target, fixture: draft.fixture)
+                } else {
+                    environment = try await EvaluationExperimentRuntime.environment(
+                        for: id, runtime: draft.runtime, model: draft.model, provider: draft.endpoint,
+                        fixture: draft.fixture)
+                }
                 let target = [Experiment.Subject.skill, .hook].contains(draft.subject) ? draft.target : draft.subject.rawValue
                 let cases = dataset.cases.map { example in
-                    (example.id, (draft.expectations[example.id] ?? CaseCheck()).expectation(for: draft.subject))
+                    (example.id, removal ? Experiment.Expectation.output :
+                        (draft.expectations[example.id] ?? CaseCheck()).expectation(for: draft.subject))
                 }
                 let experiment = Experiment(id: id, created: .now, name: draft.name, subject: draft.subject, target: target,
                     baseline: .init(name: draft.baselineName, source: draft.baselineSource, text: draft.baseline, files: draft.baselineFiles),
-                    candidate: .init(name: draft.candidateName, source: draft.candidateSource, text: draft.candidate, files: draft.candidateFiles),
+                    candidate: removal ? .init(name: "Removed", source: "", text: "") :
+                        .init(name: draft.candidateName, source: draft.candidateSource, text: draft.candidate, files: draft.candidateFiles),
                     dataset: dataset, grader: grader, environment: environment, expectations: Dictionary(uniqueKeysWithValues: cases),
-                    fixture: draft.fixture, promptPlacement: draft.promptPlacement)
+                    fixture: draft.fixture, promptPlacement: draft.promptPlacement,
+                    instructionScope: draft.subject == .agents && draft.runtime == .codex ? draft.instructionScope : nil)
                 try await operations.saveEvaluationExperiment(experiment)
                 experiments = try await operations.evaluationExperiments()
                 selectedID = id

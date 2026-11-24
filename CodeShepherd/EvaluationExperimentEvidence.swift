@@ -15,7 +15,7 @@ struct ExperimentWireEvidence {
 
     private var expected: Experiment.Environment { experiment.environment }
 
-    mutating func startCodex(handshake: JSONObject, config reply: JSONObject, thread: JSONObject) {
+    mutating func startCodex(handshake: JSONObject, config reply: JSONObject, thread: JSONObject, ruleFile: String? = nil) {
         let config = reply.object("config") ?? [:]
         let paths = thread["instructionSources"] as? [String] ?? []
         session = thread.object("thread")?.string("id") ?? ""
@@ -35,12 +35,15 @@ struct ExperimentWireEvidence {
            thread.string("model") == expected.model, thread.string("modelProvider") == "experiment",
            config.string("model_provider") == "experiment", thread.string("approvalPolicy") == "never",
            thread.object("sandbox")?.string("type") == "readOnly",
-           paths.allSatisfy({ standardized($0)?.hasPrefix(expected.workDirectory + "/") == true }) {
+           paths.allSatisfy({
+               guard let path = standardized($0) else { return false }
+               return path.hasPrefix(expected.workDirectory + "/") || (ruleFile != nil && path == ruleFile)
+           }) {
             effectiveEnvironment = expected
             effectiveConfigurationDigest = configurationDigest(evidence)
         }
         if experiment.subject == .agents,
-           paths.map({ standardized($0) }).contains(expected.workDirectory + "/" + experiment.target) {
+           paths.map({ standardized($0) }).contains(ruleFile ?? expected.workDirectory + "/" + experiment.target) {
             append(.instructionSource, experiment.target, scope: expected.workDirectory, raw: evidence)
         }
     }
@@ -295,7 +298,7 @@ struct ExperimentWireEvidence {
         }
     }
 
-    private mutating func append(_ kind: Observation.Kind, _ name: String, target: String? = nil, scope: String? = nil,
+    mutating func append(_ kind: Observation.Kind, _ name: String, target: String? = nil, scope: String? = nil,
                                  detail: String? = nil, disposition: Experiment.Disposition? = nil, exitCode: Int? = nil,
                                  raw: JSONObject? = nil) {
         let safe: (String?) -> String? = { $0.map(EvaluationPrivacy.redact) }

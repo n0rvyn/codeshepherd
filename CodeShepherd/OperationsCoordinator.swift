@@ -79,6 +79,11 @@ final class OperationsCoordinator: ObservableObject {
 
     func evaluationLibrary() async throws -> EvaluationLibrary { try await store.evaluationLibrary() }
 
+    func experimentInsightTarget(for route: SessionTurnJudgeRoute) async throws -> EvaluationJudgeTarget {
+        guard let workspace else { throw SessionTurnJudgeError.unconfigured }
+        return try await route.target(in: workspace)
+    }
+
     func evaluationExperiments() async throws -> [EvaluationExperiment] { try await store.evaluationExperiments() }
 
     func evaluationExperiment(_ id: UUID) async throws -> EvaluationExperiment.Saved {

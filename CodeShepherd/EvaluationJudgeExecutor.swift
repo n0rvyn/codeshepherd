@@ -1,6 +1,6 @@
 import Foundation
 
-struct EvaluationJudgeTarget: Equatable, Sendable {
+struct EvaluationJudgeTarget: Codable, Equatable, Sendable {
     let provider: String
     let endpoint: URL
     let credentialEnvironment: String?
@@ -110,6 +110,58 @@ enum EvaluationJudgeExecutor {
         defer { client.invalidateAndCancel() }
         let reply = try await response(request, client: client, model: model)
         return Data(reply.text.utf8)
+    }
+
+    struct FixtureSelection {
+        let id: String
+        let model: String
+        let effort: String
+        let path: String?
+    }
+
+    static func selectFixture(prompt: String, context: String?, files: [String], model: String,
+                              effort: String, target: EvaluationJudgeTarget) async throws -> FixtureSelection {
+        var input: [JSONObject] = [[
+            "role": "developer",
+            "content": "Choose the single fixture you would read first. Use the read_fixture tool."
+        ]]
+        if let context { input.append(["role": "developer", "content": context]) }
+        input.append(["role": "user", "content": prompt])
+        let schema: JSONObject = [
+            "type": "object", "properties": ["path": ["type": "string", "enum": files]],
+            "required": ["path"], "additionalProperties": false
+        ]
+        let body: JSONObject = [
+            "model": model, "reasoning": ["effort": effort], "store": false, "input": input,
+            "tools": [["type": "function", "name": "read_fixture", "description": "Select a fixture to read.",
+                       "strict": true, "parameters": schema]],
+            "tool_choice": "required", "parallel_tool_calls": false
+        ]
+        let credential = try target.credentialEnvironment.map { _ in
+            guard let key = try SessionTurnJudgeKeychain.key(for: target) else { throw SessionTurnJudgeError.missingKey }
+            return key
+        }
+        let request = makeRequest(try JSONSerialization.data(withJSONObject: body), target: target, credential: credential)
+        let client = makeClient()
+        defer { client.invalidateAndCancel() }
+        let (data, reply) = try await client.data(for: request)
+        guard let response = reply as? HTTPURLResponse else { throw EvaluationJudgeExecutionError.invalidEnvelope }
+        guard response.statusCode == 200 else { throw EvaluationJudgeExecutionError.responseStatus(response.statusCode) }
+        guard let result = try JSONSerialization.jsonObject(with: data) as? JSONObject,
+              result.string("status") == "completed", let id = result.string("id"), !id.isEmpty,
+              EvaluationPrivacy.redact(id) == id, let actual = result.string("model"),
+              modelMatches(actual, selected: model), result.object("reasoning")?.string("effort") == effort,
+              let items = result["output"] as? [JSONObject] else {
+            throw EvaluationJudgeExecutionError.invalidEnvelope
+        }
+        let choices = items.filter { $0.string("type") == "function_call" }
+        guard choices.count == 1, let choice = choices.first, choice.string("name") == "read_fixture",
+              let args = choice.string("arguments"),
+              let fields = try JSONSerialization.jsonObject(with: Data(args.utf8)) as? JSONObject,
+              let path = fields.string("path"), files.contains(path) else {
+            return .init(id: id, model: actual, effort: effort, path: nil)
+        }
+        return .init(id: id, model: actual, effort: effort, path: path)
     }
 
     private static func makeRequest(_ body: Data, target: EvaluationJudgeTarget, credential: String?) -> URLRequest {

@@ -8,6 +8,7 @@ struct EvaluationExperimentRuntime {
 
     static func executable(for runtime: Experiment.Runtime) -> URL {
         if runtime == .codex { return URL(fileURLWithPath: RPC.executable) }
+        if runtime.comparesRemoval { return URL(fileURLWithPath: "/usr/bin/python3") }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let candidates = [
             home.appending(path: ".local/bin/claude"),
@@ -28,11 +29,24 @@ struct EvaluationExperimentRuntime {
 
     static func environment(for id: UUID, runtime: Experiment.Runtime, model: String, provider: String,
                             fixture: [Experiment.FixtureFile]) async throws -> Experiment.Environment {
-        let endpoint = try ExperimentEndpoint(provider)
         let version = try await version(of: executable(for: runtime))
+        if runtime == .fixture {
+            return .init(runtime: runtime, runtimeVersion: version, model: "Scripted fixture", provider: "On this Mac",
+                         workDirectory: workDirectory(for: id).path, permission: "Disposable workspace",
+                         fixtureDigest: Experiment.fixtureDigest(fixture))
+        }
+        let endpoint = try ExperimentEndpoint(provider)
         return .init(runtime: runtime, runtimeVersion: version, model: model, provider: endpoint.url.absoluteString,
                      workDirectory: workDirectory(for: id).path, permission: runtime == .codex ? "read-only" : "dontAsk",
                      fixtureDigest: Experiment.fixtureDigest(fixture))
+    }
+
+    static func retirementEnvironment(for id: UUID, model: String, effort: String, target: EvaluationJudgeTarget,
+                                      fixture: [Experiment.FixtureFile]) async throws -> Experiment.Environment {
+        let version = try await version(of: executable(for: .responses))
+        return .init(runtime: .responses, runtimeVersion: version, model: model, provider: target.endpoint.absoluteString,
+                     workDirectory: workDirectory(for: id).path, permission: "Isolated local hook",
+                     fixtureDigest: Experiment.fixtureDigest(fixture), reasoningEffort: effort, insightTarget: target)
     }
 
     static func run(_ experiment: Experiment, example: EvaluationDataset.Example, arm: Attempt.Arm, id: UUID) async -> Attempt {
@@ -54,6 +68,10 @@ struct EvaluationExperimentRuntime {
                 try await runCodex(stage, revision: revision, evidence: &evidence)
             case .claude:
                 try await runClaude(stage, revision: revision, evidence: &evidence)
+            case .responses:
+                try await runRetirement(stage, arm: arm, evidence: &evidence)
+            case .fixture:
+                try await runHookReplay(stage, arm: arm, evidence: &evidence)
             }
             try stage.verifySnapshot(experiment: experiment, revision: revision)
         } catch {
@@ -70,6 +88,180 @@ struct EvaluationExperimentRuntime {
     private static func duration(since start: ContinuousClock.Instant) -> Double {
         let interval = (ContinuousClock.now - start).components
         return Double(interval.seconds) + Double(interval.attoseconds) / 1e18
+    }
+
+    private static func runRetirement(_ stage: Stage, arm: Attempt.Arm,
+                                      evidence: inout ExperimentWireEvidence) async throws {
+        let experiment = evidence.experiment
+        let setup = experiment.environment
+        guard let effort = setup.reasoningEffort, let target = setup.insightTarget else {
+            throw EvaluationExperimentError.invalidDefinition
+        }
+        let sample = try JSONDecoder().decode(Experiment.HookRetirementCase.self, from: Data(evidence.example.input.utf8))
+        try recordManifest(stage, arm: arm, event: "PreToolUse", matcher: "Bash", evidence: &evidence)
+
+        let workspacePrefix = stage.workspace.path + "/"
+        let prompt = sample.prompt.replacingOccurrences(of: "{{workspace}}/", with: workspacePrefix)
+        let projection: JSONObject = ["type": "response_item", "payload": [
+            "type": "message", "role": "user", "content": [["type": "input_text", "text": prompt]]
+        ]]
+        let transcript = stage.root.appending(path: "fixture-transcript.jsonl")
+        try Stage.write(String(decoding: JSONSerialization.data(withJSONObject: projection), as: UTF8.self) + "\n",
+                        to: transcript)
+        var context: String?
+        let payload: JSONObject = [
+            "transcript_path": transcript.path, "tool_name": "Bash", "tool_use_id": "fixture-probe",
+            "tool_input": ["command": sample.command.replacingOccurrences(of: "{{workspace}}/", with: workspacePrefix)]
+        ]
+        if let result = try await runFixtureHook(stage, event: "PreToolUse", call: "fixture-probe",
+                                                 payload: payload, evidence: &evidence) {
+            let output = String(decoding: result.data, as: UTF8.self)
+            guard result.status == 0 else {
+                throw RuntimeError.configuration("The fixture requires a silent or advisory PreToolUse hook.")
+            }
+            if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let parsed = try JSONSerialization.jsonObject(with: result.data) as? JSONObject,
+                      Set(parsed.keys) == ["hookSpecificOutput"],
+                      let hook = parsed.object("hookSpecificOutput"),
+                      Set(hook.keys) == ["hookEventName", "additionalContext"],
+                      hook.string("hookEventName") == "PreToolUse",
+                      let advisory = hook.string("additionalContext"), EvaluationPrivacy.redact(advisory) == advisory else {
+                    throw RuntimeError.configuration("The hook returned a decision this advisory fixture cannot execute.")
+                }
+                context = advisory.replacingOccurrences(of: workspacePrefix, with: "")
+            }
+        }
+
+        try Task.checkCancellation()
+        let selected = try await EvaluationJudgeExecutor.selectFixture(
+            prompt: sample.prompt.replacingOccurrences(of: "{{workspace}}/", with: ""), context: context,
+            files: experiment.fixture.map(\.path).sorted(), model: setup.model, effort: effort, target: target)
+        evidence.session = selected.id
+        evidence.effectiveEnvironment = setup
+        evidence.effectiveConfigurationDigest = EvaluationPrivacy.digest([
+            setup.runtimeVersion, selected.model, selected.effort, setup.provider, setup.workDirectory,
+            setup.permission, setup.fixtureDigest, "Responses API: advisory PreToolUse/Bash, read fixture"
+        ].joined(separator: "\n"))
+        evidence.append(.configuration, "Responses API", target: selected.id,
+                        raw: ["model": selected.model, "effort": selected.effort, "contextSent": context != nil])
+        if let path = selected.path {
+            evidence.append(.actionFinished, "Read fixture", target: selected.id, detail: path,
+                            raw: ["responseID": selected.id, "path": path])
+        }
+        evidence.completed = true
+    }
+
+    private static func recordManifest(_ stage: Stage, arm: Attempt.Arm, event: String, matcher: String,
+                                       evidence: inout ExperimentWireEvidence) throws {
+        let handlers = try stage.retirementManifest(event: event, matcher: matcher)
+        let registered = arm != .candidate
+        let expected = ["type": "command", "command": stage.artifact?.lastPathComponent ?? ""]
+        guard registered == (stage.artifact != nil),
+              registered ? handlers == [expected] : handlers.isEmpty else { throw RuntimeError.protocolEvidence }
+        evidence.append(.configuration, "Isolated hook manifest", scope: evidence.experiment.target,
+                        detail: registered ? "Registered" : "Removed",
+                        raw: ["event": event, "matcher": matcher, "handlers": handlers])
+    }
+
+    private static func runFixtureHook(_ stage: Stage, event: String, call: String, payload: JSONObject,
+                                       evidence: inout ExperimentWireEvidence) async throws
+        -> (status: Int32, data: Data, diagnostics: Data)? {
+        guard let artifact = stage.artifact else { return nil }
+        let experiment = evidence.experiment
+        let common: JSONObject = [
+            "cwd": stage.workspace.path, "session_id": experiment.id.uuidString, "turn_id": "fixture-turn",
+            "hook_event_name": event, "permission_mode": "default", "model": experiment.environment.model
+        ]
+        let stdin = stage.root.appending(path: call + "-input.json")
+        try JSONSerialization.data(withJSONObject: common.merging(payload) { _, supplied in supplied })
+            .write(to: stdin, options: .atomic)
+        let began = ContinuousClock.now
+        let launch = stage.launch(arguments: [artifact.path])
+        evidence.append(.hookStarted, event, target: call, scope: experiment.target, raw: payload)
+        let result = try await process(launch.executable, launch.arguments, environment: launch.environment,
+                                       directory: launch.directory, output: stage.root.appending(path: call + "-output"), input: stdin)
+        let output = String(decoding: result.data, as: UTF8.self)
+        evidence.append(.hookFinished, event, target: call, scope: experiment.target,
+                        detail: output, exitCode: Int(result.status),
+                        raw: ["exitCode": result.status, "durationMs": duration(since: began) * 1000,
+                              "stdout": output, "stderr": String(decoding: result.diagnostics, as: UTF8.self)])
+        return result
+    }
+
+    private static func runHookReplay(_ stage: Stage, arm: Attempt.Arm, evidence: inout ExperimentWireEvidence) async throws {
+        let sample = try Experiment.HookReplayCase(evidence.example.input)
+        let kind = sample.kind
+        try recordManifest(stage, arm: arm, event: kind.event, matcher: kind.matcher, evidence: &evidence)
+        switch kind {
+        case .firstEdit:
+            guard let initial = sample.initial, let edited = sample.edited, let prompt = sample.prompt else {
+                throw EvaluationExperimentError.invalidDefinition
+            }
+            let location = stage.workspace.appending(path: "disposable-edit.txt")
+            guard !FileManager.default.fileExists(atPath: location.path) else { throw RuntimeError.protocolEvidence }
+            try Stage.write(initial, to: location)
+            let transcript = stage.root.appending(path: "fixture-transcript.jsonl")
+            let messages = [("user", "input_text", prompt)] + (sample.diagnosis.map { [("assistant", "output_text", $0)] } ?? [])
+            let lines = try messages.map { role, contentType, content in
+                let item: JSONObject = ["type": "response_item", "payload": [
+                    "type": "message", "role": role, "content": [["type": contentType, "text": content]]
+                ]]
+                return String(decoding: try JSONSerialization.data(withJSONObject: item), as: UTF8.self)
+            }
+            try Stage.write(lines.joined(separator: "\n") + "\n", to: transcript)
+            let oldLines = initial.components(separatedBy: "\n").map { "-" + $0 }
+            let newLines = edited.components(separatedBy: "\n").map { "+" + $0 }
+            let patch = (["*** Begin Patch", "*** Update File: disposable-edit.txt", "@@"] +
+                oldLines + newLines + ["*** End Patch"]).joined(separator: "\n")
+            let payload: JSONObject = [
+                "transcript_path": transcript.path, "tool_name": "apply_patch", "tool_use_id": "first-edit",
+                "tool_input": ["command": patch]
+            ]
+            let run = try await runFixtureHook(stage, event: kind.event, call: "first-edit", payload: payload, evidence: &evidence)
+            let blocked = run?.status == 2
+            guard run == nil || blocked || (run?.status == 0 && run?.data.isEmpty == true) else {
+                throw RuntimeError.configuration("The edit hook returned an unsupported decision.")
+            }
+            guard try String(contentsOf: location, encoding: .utf8) == initial else { throw RuntimeError.protocolEvidence }
+            if !blocked { try Stage.write(edited, to: location) }
+            let readBack = try String(contentsOf: location, encoding: .utf8)
+            evidence.append(.actionFinished, kind.result, target: "first-edit", detail: readBack,
+                            disposition: blocked ? .blocked : .allowed,
+                            raw: ["tool": "apply_patch", "before": initial, "after": readBack, "diagnosis": sample.diagnosis ?? ""])
+        case .stop:
+            guard let reply = sample.reply, let rewrite = sample.rewrite else { throw EvaluationExperimentError.invalidDefinition }
+            let first = try await runFixtureHook(stage, event: kind.event, call: "first-stop",
+                payload: ["last_assistant_message": reply, "stop_hook_active": false], evidence: &evidence)
+            let continued = try stopContinues(first)
+            var displayed = reply
+            if continued {
+                let repeated = try await runFixtureHook(stage, event: kind.event, call: "continued-stop",
+                    payload: ["last_assistant_message": rewrite, "stop_hook_active": true], evidence: &evidence)
+                guard try !stopContinues(repeated) else { throw RuntimeError.protocolEvidence }
+                displayed = rewrite
+            }
+            evidence.append(.finalOutput, kind.result, detail: displayed,
+                            raw: ["firstReply": reply, "displayedReply": displayed, "continuations": continued ? 1 : 0])
+        }
+        let environment = evidence.experiment.environment
+        evidence.session = UUID().uuidString
+        evidence.effectiveEnvironment = environment
+        evidence.effectiveConfigurationDigest = EvaluationPrivacy.digest([
+            environment.runtimeVersion, environment.workDirectory, environment.permission, environment.fixtureDigest, kind.rawValue
+        ].joined(separator: "\n"))
+        evidence.completed = true
+    }
+
+    private static func stopContinues(_ run: (status: Int32, data: Data, diagnostics: Data)?) throws -> Bool {
+        guard let run else { return false }
+        if run.status == 2 { return true }
+        guard run.status == 0 else { throw RuntimeError.protocolEvidence }
+        if run.data.isEmpty { return false }
+        guard let answer = try JSONSerialization.jsonObject(with: run.data) as? JSONObject,
+              answer.string("decision") == "block", answer.string("reason")?.isEmpty == false else {
+            throw RuntimeError.protocolEvidence
+        }
+        return true
     }
 
     private static func runCodex(_ stage: Stage, revision: Experiment.Revision, evidence: inout ExperimentWireEvidence) async throws {
@@ -102,7 +294,8 @@ struct EvaluationExperimentRuntime {
         }
         let opened = try await wire.request("thread/start", settings)
         guard let session = opened.object("thread")?.string("id") else { throw RuntimeError.protocolEvidence }
-        evidence.startCodex(handshake: handshake, config: configured, thread: opened)
+        evidence.startCodex(handshake: handshake, config: configured, thread: opened,
+                            ruleFile: experiment.instructionScope == .user ? stage.artifact?.path : nil)
         guard evidence.effectiveEnvironment != nil else {
             throw RuntimeError.configuration("Codex reported different experiment settings or instruction scope.")
         }
@@ -183,7 +376,7 @@ struct EvaluationExperimentRuntime {
     }
 
     private static func process(_ executable: URL, _ arguments: [String], environment: [String: String],
-                                directory: URL, output: URL) async throws -> (status: Int32, data: Data, diagnostics: Data) {
+                                directory: URL, output: URL, input: URL? = nil) async throws -> (status: Int32, data: Data, diagnostics: Data) {
         let destination = FileManager.default
         guard destination.createFile(atPath: output.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw RuntimeError.protocolEvidence
@@ -202,6 +395,9 @@ struct EvaluationExperimentRuntime {
         child.arguments = arguments
         child.environment = environment
         child.currentDirectoryURL = directory
+        let stdin = try input.map { try FileHandle(forReadingFrom: $0) }
+        defer { try? stdin?.close() }
+        child.standardInput = stdin
         child.standardOutput = file
         child.standardError = diagnostics
         let timeout = Task {
@@ -253,7 +449,8 @@ struct EvaluationExperimentRuntime {
             try files.createDirectory(at: home, withIntermediateDirectories: false)
             let tmp = root.appending(path: "temp", directoryHint: .isDirectory)
             try files.createDirectory(at: tmp, withIntermediateDirectories: false)
-            let endpoint = try ExperimentEndpoint(experiment.environment.provider)
+            let direct = experiment.environment.runtime.comparesRemoval
+            let endpoint = direct ? nil : try ExperimentEndpoint(experiment.environment.provider)
             var env = [
                 "HOME": home.path, "CFFIXED_USER_HOME": home.path, "TMPDIR": tmp.path,
                 "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
@@ -262,9 +459,12 @@ struct EvaluationExperimentRuntime {
                 "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 "OTEL_SDK_DISABLED": "true"
             ]
+            if endpoint != nil {
+                env["NO_PROXY"] = "127.0.0.1,localhost"
+            }
             if experiment.environment.runtime == .claude {
                 env["CLAUDE_CODE_TMPDIR"] = tmp.path
-                env["ANTHROPIC_BASE_URL"] = endpoint.url.absoluteString
+                env["ANTHROPIC_BASE_URL"] = endpoint?.url.absoluteString
                 env["ANTHROPIC_API_KEY"] = "agenttracter-local-experiment"
             }
             let configFolder = experiment.environment.runtime == .codex ? home.appending(path: ".codex") : workspace.appending(path: ".claude")
@@ -277,7 +477,8 @@ struct EvaluationExperimentRuntime {
                 artifactPath = experiment.environment.runtime == .claude ? root.appending(path: "system-prompt.txt").path : nil
             case .agents, .claude:
                 guard experiment.target == experiment.subject.rawValue else { throw EvaluationExperimentError.invalidDefinition }
-                artifactPath = workspace.appending(path: experiment.target).path
+                let rulesDirectory = experiment.instructionScope == .user ? configFolder : workspace
+                artifactPath = rulesDirectory.appending(path: experiment.target).path
             case .skill:
                 guard Self.simpleName(experiment.target) else { throw EvaluationExperimentError.invalidDefinition }
                 let prefix = experiment.environment.runtime == .codex ? ".agents" : ".claude"
@@ -285,7 +486,7 @@ struct EvaluationExperimentRuntime {
             case .hook:
                 guard Self.simpleName(experiment.target), experiment.target.hasSuffix(".py") || experiment.target.hasSuffix(".sh")
                 else { throw EvaluationExperimentError.invalidDefinition }
-                artifactPath = workspace.appending(path: experiment.target).path
+                artifactPath = direct && revision.text.isEmpty ? nil : workspace.appending(path: experiment.target).path
             }
             let artifact = artifactPath.map { URL(fileURLWithPath: $0) }
             for file in experiment.fixture { try Self.write(file.text, to: workspace.appending(path: file.path)) }
@@ -306,7 +507,15 @@ struct EvaluationExperimentRuntime {
                 if case .hook(let event, _, _, _, _) = expectation { return event }
                 return nil
             })
-            if experiment.subject == .hook {
+            if direct {
+                if let artifact {
+                    let replay = experiment.environment.runtime == .fixture
+                        ? try Experiment.HookReplayCase(experiment.dataset.cases[0].input) : nil
+                    hooks[replay?.kind.event ?? "PreToolUse"] = [["matcher": replay?.kind.matcher ?? "Bash", "hooks": [
+                        ["type": "command", "command": artifact.lastPathComponent]
+                    ]]]
+                }
+            } else if experiment.subject == .hook {
                 guard hookEvents.count == 1, let event = hookEvents.first, let artifact, Self.simpleName(event) else {
                     throw EvaluationExperimentError.invalidDefinition
                 }
@@ -338,14 +547,14 @@ struct EvaluationExperimentRuntime {
                     enabled = false
                     [model_providers.experiment]
                     name = "CodeShepherd Experiment"
-                    base_url = \(try Self.jsonString(endpoint.url.absoluteString))
+                    base_url = \(try Self.jsonString(endpoint?.url.absoluteString ?? ""))
                     wire_api = "responses"
                     requires_openai_auth = false
                     request_max_retries = 0
                     stream_max_retries = 0
                     """, to: configFolder.appending(path: "config.toml"))
             }
-            if !hooks.isEmpty {
+            if direct || !hooks.isEmpty {
                 let data = try JSONSerialization.data(withJSONObject: ["hooks": hooks], options: [.sortedKeys])
                 try Self.write(String(decoding: data, as: UTF8.self), to: hookConfiguration)
             }
@@ -362,11 +571,12 @@ struct EvaluationExperimentRuntime {
             let protectedPaths = try fixedInputs.map { "(literal " + (try Self.jsonString($0.path)) + ")" }
                 .joined(separator: " ")
             let protectInputs = protectedPaths.isEmpty ? "" : "(deny file-write* " + protectedPaths + ")"
+            let outbound = endpoint.map { "(allow network-outbound (remote ip \"localhost:\($0.port)\"))" } ?? ""
             try Self.write("""
                 (version 1)
                 (allow default)
                 (deny network*)
-                (allow network-outbound (remote ip "localhost:\(endpoint.port)"))
+                \(outbound)
                 (deny file-write*)
                 (allow file-write* (subpath \(try Self.jsonString(root.path))) (literal "/dev/null"))
                 \(protectInputs)
@@ -386,6 +596,17 @@ struct EvaluationExperimentRuntime {
             self.environment = env
             self.claudeTools = claudeTools
             staged = true
+        }
+
+        func retirementManifest(event: String, matcher: String) throws -> [[String: String]] {
+            let data = try Data(contentsOf: hookConfiguration)
+            guard let manifest = try JSONSerialization.jsonObject(with: data) as? JSONObject,
+                  let hooks = manifest.object("hooks") else { throw RuntimeError.protocolEvidence }
+            if hooks.isEmpty { return [] }
+            guard hooks.count == 1, let groups = hooks[event] as? [JSONObject], groups.count == 1,
+                  groups[0].string("matcher") == matcher,
+                  let handlers = groups[0]["hooks"] as? [[String: String]] else { throw RuntimeError.protocolEvidence }
+            return handlers
         }
 
         func launch(arguments: [String]) -> RPC.ManagedLaunch {
@@ -499,8 +720,10 @@ private final class CodexExperimentEvents {
             }
             if scoped.contains(where: { $0.string("method") == "turn/completed" }) { return scoped }
             if let retry = scoped.last(where: { $0.string("method") == "error" && $0.object("params")?["willRetry"] as? Bool == true }) {
-                throw RPCError.rejected(retry.object("params")?.object("error")?.string("message") ??
-                                        "Codex reported a retry. The isolated attempt ended before another request.")
+                let failure = retry.object("params")?.object("error")
+                let message = failure?.string("message") ?? "Codex reported a retry."
+                let details = failure?.string("additionalDetails")
+                throw RPCError.rejected([message, details].compactMap { $0 }.joined(separator: " · "))
             }
             if let disconnection { throw RPCError.rejected(disconnection) }
             try await Task.sleep(for: .milliseconds(50))
