@@ -6,6 +6,7 @@ struct WorkflowView: View {
     @MainActor static var measurement: ((Measurement) -> Void)?
     @MainActor static var filterTarget: ((CGPoint) -> Void)?
     @MainActor static var interactionTarget: (item: String, locate: (CGPoint) -> Void)?
+    @MainActor static var liveActivityTarget: (id: String, locate: (CGPoint) -> Void)?
 
     enum Measurement {
         case layout(Duration, detailIDs: [String])
@@ -1293,7 +1294,7 @@ enum WorkflowCategory: String, CaseIterable, Identifiable {
     }
 
     init(item: Activity, isGuardian: Bool) {
-        if item.skillReadPaths != nil { self = .skills }
+        if item.skillReadPaths != nil || item.kind == "skillRequest" { self = .skills }
         else { self.init(kind: item.kind, isGuardian: isGuardian) }
     }
 
@@ -1793,7 +1794,13 @@ struct InspectorView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 17) {
-                if let request = workspace.request {
+                if let thread = workspace.selectedSessionIssue, let issue = workspace.sessionIssue(for: thread) {
+                    Label(issue.title, systemImage: "exclamationmark.triangle.fill").font(.title2.bold())
+                    Text(issue.message).textSelection(.enabled)
+                    if let id = issue.turn, let turn = workspace.turns[id] {
+                        Button("View turn") { workspace.revealWorkflowTurn(turn) }
+                    }
+                } else if let request = workspace.request {
                     if close != nil { locateButton(.request(request.id)) }
                     RequestDetails(workspace: workspace, request: request)
                         .id(request.receipt)
@@ -1843,6 +1850,9 @@ struct InspectorView: View {
                     if let message = turn.errorMessage, !message.isEmpty {
                         Text(message).font(.callout).textSelection(.enabled)
                     }
+                    if let message = turn.retryMessage, !message.isEmpty {
+                        contentSection("Retry reported", value: message)
+                    }
                 } else {
                     ContentUnavailableView {
                         Label("Inspector", systemImage: "sidebar.right")
@@ -1857,7 +1867,8 @@ struct InspectorView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(20)
         }
-        .id(workspace.selectedActivity ?? workspace.selectedRequest ?? workspace.selectedTurn ?? workspace.selectedWorkflowAgent)
+        .id(workspace.selectedActivity ?? workspace.selectedRequest ?? workspace.selectedTurn
+            ?? workspace.selectedWorkflowAgent ?? workspace.selectedSessionIssue)
         .safeAreaInset(edge: .top, spacing: 0) {
             if let close {
                 HStack {
@@ -2095,95 +2106,163 @@ struct InspectorView: View {
     }
 
     private func activityDetails(_ item: Activity) -> some View {
-        let endpointFormat: Date.FormatStyle = item.kind == "hookRun" && (item.reportedDuration ?? 1) < 1
-            ? .dateTime.hour().minute().second().secondFraction(.fractional(3))
-            : .dateTime.hour().minute().second()
-        return VStack(alignment: .leading, spacing: 17) {
+        VStack(alignment: .leading, spacing: 17) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(item.kind == "commandExecution" && item.skillReadPaths == nil ? "Shell command" : item.title)
+                Text(item.kind == "commandExecution" && item.skillReadPaths == nil ? "Shell command" : item.diagnosticTitle)
                     .font(.title2.bold()).textSelection(.enabled)
                 if item.kind != "userMessage" {
                     Text(workspace.sessions[item.thread]?.titleForLane ?? "Codex agent")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
-            if item.kind == "userMessage" {
-                if let sent = item.started ?? item.finished ?? workspace.turns[item.turn]?.started {
-                    LabeledContent("Sent", value: sent.formatted(date: .omitted, time: .standard))
+            outcomeDetails(item)
+            activityTiming(item)
+            activityContent(item)
+            relatedActivities(item)
+        }
+    }
+
+    @ViewBuilder
+    private func outcomeDetails(_ item: Activity) -> some View {
+        let observedDuration = item.started.flatMap { start -> TimeInterval? in
+            guard item.finishedWithTurn != true else { return nil }
+            return item.finished.map { max(0, $0.timeIntervalSince(start)) }
+        }
+        if let status = item.statusLabel, item.kind != "userMessage" {
+            LabeledContent("Status", value: status)
+        }
+        if let seconds = item.reportedDuration ?? observedDuration, item.kind != "userMessage" {
+            LabeledContent("Duration", value: seconds < 1
+                ? "\(Int((seconds * 1000).rounded())) ms"
+                : seconds.formatted(.number.precision(.fractionLength(0...3))) + " s")
+        }
+        if let messages = item.diagnostics?.messages, !messages.isEmpty {
+            ForEach(Array(messages.enumerated()), id: \.offset) { _, message in
+                contentSection(LocalizedStringKey(message.kind.capitalized), value: message.text)
+            }
+        } else if item.failed, item.kind == "hookRun" ||
+                    (item.isToolCall && [item.diagnostics?.output, item.commandOutput, item.detail]
+                        .allSatisfy { $0?.isEmpty != false }) {
+            Text("No diagnostic was saved.").foregroundStyle(.secondary)
+        }
+        if item.failed, let output = item.commandOutput ?? item.diagnostics?.output, !output.isEmpty {
+            contentSection("Output", value: output)
+        }
+    }
+
+    @ViewBuilder
+    private func activityTiming(_ item: Activity) -> some View {
+        let endpointFormat: Date.FormatStyle = item.kind == "hookRun" && (item.reportedDuration ?? 1) < 1
+            ? .dateTime.hour().minute().second().secondFraction(.fractional(3))
+            : .dateTime.hour().minute().second()
+        if item.kind == "userMessage" {
+            if let sent = item.started ?? item.finished ?? workspace.turns[item.turn]?.started {
+                LabeledContent("Sent", value: sent.formatted(date: .omitted, time: .standard))
+            }
+        } else if item.started != nil || item.finished != nil {
+            VStack(spacing: 7) {
+                if let start = item.started {
+                    LabeledContent("Started", value: start.formatted(endpointFormat))
                 }
-            } else if item.started != nil || item.finished != nil {
-                VStack(spacing: 7) {
-                    if let start = item.started {
-                        LabeledContent("Started", value: start.formatted(endpointFormat))
-                    }
-                    if let end = item.finished {
-                        LabeledContent(item.finishedWithTurn == true ? "Turn ended" : "Ended", value: end.formatted(endpointFormat))
-                    }
-                }.font(.callout)
+                if let end = item.finished {
+                    LabeledContent(item.finishedWithTurn == true ? "Turn ended" : "Ended", value: end.formatted(endpointFormat))
+                }
+            }.font(.callout)
+        }
+        if let exitCode = item.exitCode {
+            LabeledContent("Exit code", value: exitCode.formatted())
+        }
+        if let paths = item.skillReadPaths {
+            codeSection(item.statusLabel == "Completed" ? "Files read" : "Skill files", value: paths.joined(separator: "\n"))
+        }
+    }
+
+    @ViewBuilder
+    private func activityContent(_ item: Activity) -> some View {
+        if item.kind == "hookRun" {
+            if let tool = workspace.linkedTool(for: item) {
+                linkedToolButton(tool)
             }
-            if let status = item.result {
-                LabeledContent("Status", value: status == "inProgress" ? "Running" : status.capitalized)
-            }
-            let observedDuration = item.started.flatMap { start -> TimeInterval? in
-                guard item.finishedWithTurn != true else { return nil }
-                return item.finished.map { max(0, $0.timeIntervalSince(start)) }
-            }
-            if let seconds = item.reportedDuration ?? observedDuration, item.kind != "userMessage" {
-                LabeledContent("Duration", value: seconds < 1
-                    ? "\(Int((seconds * 1000).rounded())) ms"
-                    : seconds.formatted(.number.precision(.fractionLength(0...3))) + " s")
-            }
-            if let exitCode = item.exitCode {
-                LabeledContent("Exit code", value: exitCode.formatted())
-            }
-            if let paths = item.skillReadPaths {
-                codeSection("Files read", value: paths.joined(separator: "\n"))
-            }
-            if item.kind == "hookRun" {
-                if let source = item.detail, !source.isEmpty {
+            if let source = item.detail, !source.isEmpty {
+                DisclosureGroup("Details") {
                     codeSection("Hook source", value: source)
                 }
-                if let turn = workspace.turns[item.turn] {
-                    Button("View turn") { workspace.revealWorkflowTurn(turn) }
-                } else if !item.turn.isEmpty {
-                    LabeledContent("Turn ID", value: item.turn).textSelection(.enabled)
+            }
+            if let turn = workspace.turns[item.turn] {
+                Button("View turn") { workspace.revealWorkflowTurn(turn) }
+            } else if !item.turn.isEmpty {
+                LabeledContent("Turn ID", value: item.turn).textSelection(.enabled)
+            }
+        } else if item.kind == "commandExecution" {
+            commandDetails(item)
+        } else if item.kind == "runtimeIssue", let turn = workspace.turns[item.turn] {
+            Button("View turn") { workspace.revealWorkflowTurn(turn) }
+        } else if let evidence = item.diagnostics, item.kind != "runtimeIssue", item.kind != "imageGeneration" {
+            if let input = evidence.input, !input.isEmpty {
+                DisclosureGroup("Arguments") { InspectorContent(raw: input, markdown: false, monospaced: true) }
+            }
+            if !item.failed, let output = evidence.output, !output.isEmpty {
+                DisclosureGroup("Output") { InspectorContent(raw: output, markdown: false, monospaced: true) }
+            }
+        } else if let value = item.detail, !value.isEmpty {
+            InspectorContent(raw: value, markdown: item.kind == "agentMessage" || item.kind == "plan")
+        }
+    }
+
+    private func linkedToolButton(_ tool: Activity) -> some View {
+        let executable = tool.command.flatMap(WorkflowOverviewLabel.executable)
+        let name = executable.map { "Run " + $0 } ?? tool.diagnosticTitle
+        let code = tool.exitCode.map { "Exit " + $0.formatted() }
+        let caption = [name, tool.statusLabel, code].compactMap { $0 }.joined(separator: " · ")
+        return Button {
+            workspace.locateWorkflowEntry(.activity(tool.id))
+        } label: {
+            Label {
+                Text(verbatim: caption)
+            } icon: {
+                Image(systemName: "arrow.up.right")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func relatedActivities(_ item: Activity) -> some View {
+        if let handoff = item.delegation, !handoff.recipients.isEmpty {
+            handoffDetails(handoff, item: item)
+        }
+        if close != nil, item.kind == "commandExecution",
+           let recovery = WorkflowCommandRecovery.matching(item, in: workspace.activities(in: item.thread)) {
+            let isFailure = recovery.failure.id == item.id
+            Button(isFailure ? "Show successful attempt" : "Show earlier failure", systemImage: "arrow.turn.up.right") {
+                workspace.locateWorkflowEntry(.activity(isFailure ? recovery.success.id : recovery.failure.id))
+            }
+        }
+        let requests = workspace.requests.values.filter {
+            $0.thread == item.thread && $0.turn == item.turn && $0.item == item.item
+        }.sorted { $0.started < $1.started }
+        if !requests.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Linked requests").font(.headline)
+                ForEach(requests) { request in
+                    Button {
+                        workspace.revealWorkflowRequest(request)
+                    } label: {
+                        detailLink(request.title, at: request.started, icon: "hand.raised")
+                    }.buttonStyle(.plain)
                 }
-            } else if item.kind == "commandExecution" {
-                commandDetails(item)
-            } else if let value = item.detail, !value.isEmpty {
-                InspectorContent(raw: value, markdown: item.kind == "agentMessage" || item.kind == "plan")
             }
-            if let handoff = item.delegation, !handoff.recipients.isEmpty {
-                handoffDetails(handoff, item: item)
+        }
+        if let server = item.toolServer, !server.isEmpty {
+            LabeledContent("MCP server", value: server)
+        }
+        if item.isToolCall || item.kind == "fileChange" {
+            let hooks = workspace.linkedHooks(for: item)
+            if !hooks.isEmpty {
+                activityList("Linked hooks", items: hooks)
             }
-            if close != nil, item.kind == "commandExecution",
-               let recovery = WorkflowCommandRecovery.matching(item, in: workspace.activities(in: item.thread)) {
-                let isFailure = recovery.failure.id == item.id
-                Button(isFailure ? "Show successful attempt" : "Show earlier failure", systemImage: "arrow.turn.up.right") {
-                    workspace.locateWorkflowEntry(.activity(isFailure ? recovery.success.id : recovery.failure.id))
-                }
-            }
-            let requests = workspace.requests.values.filter {
-                $0.thread == item.thread && $0.turn == item.turn && $0.item == item.item
-            }.sorted { $0.started < $1.started }
-            if !requests.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Linked requests").font(.headline)
-                    ForEach(requests) { request in
-                        Button {
-                            workspace.revealWorkflowRequest(request)
-                        } label: {
-                            detailLink(request.title, at: request.started, icon: "hand.raised")
-                        }.buttonStyle(.plain)
-                    }
-                }
-            }
-            if let server = item.toolServer, !server.isEmpty {
-                LabeledContent("MCP server", value: server)
-            }
-            if !item.changes.isEmpty {
-                Button("View changes") { workspace.pane = .changes }
-            }
+        }
+        if !item.changes.isEmpty {
+            Button("View changes") { workspace.pane = .changes }
         }
     }
 
@@ -2192,7 +2271,7 @@ struct InspectorView: View {
         if let command = item.command, !command.isEmpty {
             codeSection("Command", value: command)
         }
-        if let output = item.commandOutput, !output.isEmpty {
+        if !item.failed, let output = item.commandOutput, !output.isEmpty {
             contentSection("Output", value: output)
         }
         if let saved = item.detail, !saved.isEmpty {
@@ -2942,16 +3021,21 @@ private struct WorkflowLiveActivity: View {
             let laneTitle = session.titleForLane
             return workspace.activities(in: session.id).compactMap { item -> Entry? in
                 guard let date = item.finished ?? item.started,
-                      item.kind != "hookRun" || item.failed else { return nil }
+                      item.kind != "hookRun" || item.failed
+                        || item.diagnostics?.messages.contains(where: { $0.kind != "context" }) == true else { return nil }
                 let category = WorkflowCategory(item: item, session: session)
                 let failed = item.failed || (item.exitCode ?? 0) != 0
                 return Entry(id: item.id, date: date, title: {
-                    let text = item.command.flatMap(WorkflowOverviewLabel.executable).map { "Run " + $0 }
+                    let commandTitle = item.skillReadPaths == nil
+                        ? item.command.flatMap(WorkflowOverviewLabel.executable).map { "Run " + $0 } : nil
+                    let text = commandTitle
                         ?? item.detail.flatMap { detail in
                             item.kind == "agentMessage" || item.kind == "userMessage"
                                 ? detail.split(whereSeparator: \.isNewline).first.map(String.init) : nil
-                        } ?? item.title
-                    let state = failed ? " · Failed" : item.isRunning ? " · Running" : ""
+                        } ?? item.diagnosticTitle
+                    let showState = failed || item.isRunning || item.kind == "hookRun" || item.isToolCall
+                        || item.kind == "skillRequest" || item.kind == "runtimeIssue"
+                    let state = showState ? item.statusLabel.map { " · " + $0 } ?? "" : ""
                     return laneTitle + " · " + text + state
                 },
                              category: category, failed: failed) { workspace.select(item) }
@@ -2992,6 +3076,16 @@ private struct WorkflowLiveActivity: View {
                                     .frame(height: rowHeight)
                                     .contentShape(Rectangle())
                                 }.buttonStyle(.plain).id(entry.id)
+                                    .background {
+                                        if WorkflowView.liveActivityTarget?.id == entry.id {
+                                            GeometryReader { proxy in
+                                                let frame = proxy.frame(in: .global)
+                                                Color.clear.onAppear {
+                                                    WorkflowView.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
+                                                }
+                                            }.allowsHitTesting(false)
+                                        }
+                                    }
                             }
                         }
                     }

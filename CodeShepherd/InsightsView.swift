@@ -256,7 +256,7 @@ struct InsightsView: View {
                 Text("\(top.sessionCount) of \(report.observedSessions.count) sessions affected by the top failure")
                     .font(.callout.weight(.semibold))
             } else if !readingHistory {
-                Text("No matching failure across multiple observed sessions.")
+                Text("No repeated failures in the selected period.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             ForEach(report.failures) { group in
@@ -880,6 +880,7 @@ struct SessionInsightSignal: Sendable, Equatable {
         let kind: String
         let title: String
         let detail: String?
+        let hookHandler: String?
         let command: String?
         let exitCode: Int?
         let reportedDuration: TimeInterval?
@@ -891,17 +892,35 @@ struct SessionInsightSignal: Sendable, Equatable {
         let delegation: AgentHandoff?
 
         private enum CodingKeys: String, CodingKey {
-            case id, thread, kind, title, detail, command, exitCode, reportedDuration, toolServer
+            case id, thread, kind, title, detail, item, diagnostics, command, exitCode, reportedDuration, toolServer
             case started, finished, finishedWithTurn, result, delegation
         }
+
+        private enum HookKeys: String, CodingKey { case handler, label }
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             id = try values.decode(String.self, forKey: .id)
             thread = try values.decode(String.self, forKey: .thread)
             kind = try values.decode(String.self, forKey: .kind)
-            title = try values.decode(String.self, forKey: .title)
+            let activityTitle = try values.decode(String.self, forKey: .title)
             detail = kind == "hookRun" ? try values.decodeIfPresent(String.self, forKey: .detail) : nil
+            if kind == "hookRun" {
+                let source = detail ?? ""
+                let saved = values.contains(.diagnostics) && (try? values.decodeNil(forKey: .diagnostics)) == false
+                    ? try values.nestedContainer(keyedBy: HookKeys.self, forKey: .diagnostics) : nil
+                let item = try values.decodeIfPresent(String.self, forKey: .item)
+                hookHandler = try saved?.decodeIfPresent(String.self, forKey: .handler)
+                    ?? item.flatMap { raw in
+                        let id = raw.hasPrefix("hook:") ? String(raw.dropFirst(5)) : raw
+                        return ActivityDiagnostics.hook(["sourcePath": source], id: id).handler
+                    }
+                title = try ActivityDiagnostics.hookTitle(activityTitle, source: source,
+                    label: saved?.decodeIfPresent(String.self, forKey: .label), handler: hookHandler)
+            } else {
+                hookHandler = nil
+                title = activityTitle
+            }
             command = try values.decodeIfPresent(String.self, forKey: .command)
             exitCode = try values.decodeIfPresent(Int.self, forKey: .exitCode)
             reportedDuration = try values.decodeIfPresent(TimeInterval.self, forKey: .reportedDuration)
@@ -917,8 +936,9 @@ struct SessionInsightSignal: Sendable, Equatable {
             id = item.id
             thread = item.thread
             kind = item.kind
-            title = item.title
+            title = item.kind == "hookRun" ? item.diagnosticTitle : item.title
             detail = kind == "hookRun" ? item.detail : nil
+            hookHandler = item.diagnostics?.handler
             command = item.command
             exitCode = item.exitCode
             reportedDuration = item.reportedDuration
@@ -950,17 +970,18 @@ struct SessionInsightSignal: Sendable, Equatable {
             switch kind {
             case "commandExecution":
                 guard let command, !command.isEmpty else { return signals }
-                operation = command
-                label = WorkflowOverviewLabel.executable(in: command).map { "Run " + $0 } ?? "Command failed"
+                let executable = WorkflowOverviewLabel.executable(in: command)
+                operation = executable ?? command
+                label = executable.map { "Run " + $0 } ?? "Command failed"
             case "hookRun":
-                operation = detail ?? ""
+                operation = hookHandler ?? detail ?? ""
                 label = title
-            case "mcpToolCall", "dynamicToolCall", "webSearch", "imageView", "imageGeneration":
+            case "mcpToolCall", "dynamicToolCall", "webSearch", "imageView", "imageGeneration", "runtimeIssue":
                 operation = toolServer ?? ""
                 label = [toolServer, title].compactMap { $0 }.joined(separator: " / ")
             default: return signals
             }
-            let key = [kind, kind == "commandExecution" ? "" : title, operation, outcome]
+            let key = [kind, kind == "commandExecution" || kind == "hookRun" && hookHandler != nil ? "" : title, operation, outcome]
             signals.append(.init(id: id, thread: thread, date: date, label: label + " · " + outcome,
                                  evidence: .activity, kind: .failure(key)))
             return signals
@@ -1030,7 +1051,7 @@ struct SessionInsightReport {
             }
             var seen = Set<String>()
             let representatives = ordered.filter { seen.insert($0.root).inserted }
-            guard representatives.count > 1 else { return nil }
+            guard ordered.count > 1 else { return nil }
             return Failure(id: key, entries: ordered, representatives: representatives)
         }.sorted {
             ($0.sessionCount, $0.entries.count, $0.entries[0].signal.date, $0.entries[0].id) >
@@ -1791,6 +1812,10 @@ struct ProjectSetupView: View {
                         }
                         if let detail = workspace.attachmentMessage { Text(detail).foregroundStyle(.secondary).textSelection(.enabled) }
                         if let detail = workspace.cacheError { Text(detail).foregroundStyle(.secondary).textSelection(.enabled) }
+                        ForEach(workspace.configurationWarnings.keys.sorted(), id: \.self) { key in
+                            Label(workspace.configurationWarnings[key] ?? key, systemImage: "exclamationmark.triangle")
+                                .textSelection(.enabled)
+                        }
                     }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 AgentRuntimeConfigurationView(workspace: workspace)
@@ -1809,6 +1834,12 @@ struct ProjectSetupView: View {
                         if loading { ProgressView().controlSize(.small) }
                         ForEach(["Skills", "Hooks", "MCP connections"], id: \.self) { category in
                             DisclosureGroup(category) {
+                                if category == "MCP connections" {
+                                    ForEach(workspace.mcpStartupErrors.keys.sorted(), id: \.self) { server in
+                                        Label(server + " · " + (workspace.mcpStartupErrors[server] ?? ""),
+                                              systemImage: "exclamationmark.triangle").textSelection(.enabled)
+                                    }
+                                }
                                 if let result = workspace.setup[category] {
                                     VStack(alignment: .leading, spacing: 8) {
                                         if category == "MCP connections" {

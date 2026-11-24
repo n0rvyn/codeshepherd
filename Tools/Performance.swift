@@ -14,6 +14,10 @@ struct Benchmark {
     @MainActor static func main() async {
         if CommandLine.arguments.count > 1 {
             let args = CommandLine.arguments
+            if args.count == 2, args[1] == "sidebar" {
+                measureSidebar()
+                return
+            }
             guard args.count == 3 else { usage() }
             switch args[1] {
             case "render": render(to: args[2])
@@ -93,8 +97,71 @@ struct Benchmark {
         withExtendedLifetime(observer) {}
     }
 
+    @MainActor
+    private static func measureSidebar() {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let sessionCount = 30
+        let visibleCount = 12
+        let turnCount = 40
+        let activitiesPerTurn = 20
+        let passes = 200
+
+        for section in 0..<sessionCount {
+            let thread = "sidebar-\(section)"
+            workspace.consume(["method": "thread/started", "params": ["thread": [
+                "id": thread, "name": "Fixture \(section)", "cwd": "/fixture", "status": ["type": "idle"]
+            ]]], received: start)
+
+            for index in 0..<turnCount {
+                let turn = "\(thread)-turn-\(index)"
+                let timestamp = start.timeIntervalSince1970 + Double(index)
+                workspace.consume(["method": "turn/completed", "params": ["threadId": thread, "turn": [
+                    "id": turn, "status": "completed", "startedAt": timestamp, "completedAt": timestamp + 1
+                ]]], received: start)
+                for item in 0..<activitiesPerTurn {
+                    workspace.consume(["method": "item/completed", "params": [
+                        "threadId": thread, "turnId": turn,
+                        "item": ["id": "item-\(item)", "type": "commandExecution", "status": "completed",
+                                 "command": "printf fixture", "exitCode": 0, "durationMs": 12]
+                    ]], received: start)
+                }
+            }
+        }
+
+        func measure(_ label: String, _ operation: () -> Int) {
+            let clock = ContinuousClock()
+            let began = clock.now
+            let check = operation()
+            print("\(label): \(String(format: "%.2f", milliseconds(began.duration(to: clock.now)))) ms (check \(check))")
+        }
+
+        let visible = workspace.workbenchTasks.prefix(visibleCount).compactMap(\.turn)
+        precondition(visible.count == visibleCount && visible.allSatisfy {
+            $0.id.hasSuffix("-turn-39") && workspace.taskProgress($0) == "20 activities"
+        })
+        measure("Sidebar refresh (200 passes)") {
+            var check = 0
+            for _ in 0..<passes {
+                let tasks = workspace.workbenchTasks
+                check += tasks.count
+                for task in tasks.prefix(visibleCount) {
+                    check += task.turn.flatMap(workspace.taskProgress)?.utf8.count ?? 0
+                }
+            }
+            return check
+        }
+        measure("Sidebar summaries (2,400 rows)") {
+            var check = 0
+            for _ in 0..<passes {
+                for turn in visible { check += workspace.taskProgress(turn)?.utf8.count ?? 0 }
+            }
+            return check
+        }
+    }
+
     static func usage() -> Never {
-        print("Usage: benchmark [render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory>]")
+        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory>]")
         exit(2)
     }
 

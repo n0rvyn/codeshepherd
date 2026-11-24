@@ -180,3 +180,19 @@ The current standard-token and reviewed-reply build failed full cold-render chec
 The release containing the scheduling and FinOps corrections first exceeded the cold budget at 361.3 ms. The previous binary also exceeded the formal cold budget in both alternating controls, while the compared PNGs matched. The same candidate executable then passed the full Intel gate at 345.0 ms cold render and 4.87 seconds SQLite ingest. The exact signed Intel app reopened the 3,600-activity fixture, expanded Activity details, and displayed the expected FinOps totals. The package used a local Xcode configuration with `DEBUG_INFORMATION_FORMAT=dwarf` to omit a separate dSYM. Every file in the ZIP matched the locally verified ad hoc-signed bundle by streaming SHA-256. [Matched controls](../.build/releases/release.tktN5x/cold-comparison/comparison.log) · [Passing gate](../.build/releases/release.RfCY53/performance/) · [Signed window](../.build/releases/release.RfCY53/signed-window/) · [Package verification](../.build/releases/release.RfCY53/package-verification.log).
 
 The universal release with Trace Extractor and the FinOps usage selector initially missed the cold median at 361.9 ms. In alternating formal cold checks both the previous and current executables passed once and failed once. The same current executable passed the full unchanged gate at 346.8 ms cold median and 4.25 seconds SQLite ingest. The exact signed Intel app switched the usage source, filtered the trace candidates, and reopened the reviewed dataset revision. The ZIP matched every entry in the locally verified ad hoc-signed bundle, with x86_64 and arm64. The local package omitted a separate dSYM. [Cold comparison](../.build/releases/release.BsI7Cf/cold-comparison/comparison.log) · [Passing gate](../.build/releases/release.0Jkb0v/performance/) · [Signed window](../.build/releases/release.0Jkb0v/signed-window/) · [Package verification](../.build/releases/release.0Jkb0v/package-verification.log).
+
+
+## November 24, 2026 sidebar and Session Insight profiling
+
+The first live sample pointed to sidebar turn summaries reading and copying complete thread histories. Sidebar summaries now update as each activity is recorded or restored. The sidebar reads the selected turn's counts and follows recorded handoffs only when needed.
+
+Run `CodeShepherdPerformance sidebar` to compare the same 30 sessions, 1,200 turns and 24,000 activities. Five alternating pairs on the Intel reference Mac using the final source produced these medians. Both builds returned identical counts.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Refresh sidebar task list and 12 visible summaries 200 times | 1,479.45 ms | 236.51 ms |
+| Read 2,400 visible turn summaries | 1,227.63 ms | 8.87 ms |
+
+The selected-session Insight sample separately showed eager hook label formatting and Workflow verification scans during chart refresh. Chart evidence titles now resolve when shown, and the turn timing chart reads recorded intervals directly. The follow-up profile exercised the same live Session activity panel and still sampled Insight refresh work. It did not encounter either removed path. [Paired sidebar runs](../.build/sidebar-performance/final-paired.log) · [Live Insight follow-up](../.build/sidebar-performance/Session-Activity-After.sample.txt)
+
+The first final-source interaction check measured 135.75 ms zoom p95 against the 120 ms budget. The pre-change control measured 103.38 ms. The unchanged final executable passed the full repeat with a 336.81 ms cold-render median, 100.69 ms zoom p95, 90.70 ms saved-session restore p95, and 3.32 s SQLite ingest and flush. All 3,600 activities remained selectable. [Initial gate](../.build/sidebar-performance/gate/) · [Control](../.build/sidebar-performance/gate-control/interactions.log) · [Passing gate](../.build/sidebar-performance/gate-repeat/)

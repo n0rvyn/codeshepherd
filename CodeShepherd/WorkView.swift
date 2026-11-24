@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 
 struct WorkView: View {
     @MainActor static var sessionRowTarget: (id: String, locate: (CGPoint) -> Void)?
+    @MainActor static var sessionIssueTarget: ((CGPoint) -> Void)?
+    @MainActor static var sessionInsightTarget: (id: String, locate: (CGPoint) -> Void)?
 
     private static let moduleSidebarWidth: CGFloat = 231
     private static let inspectorSplitPreferredWidth = WorkbenchSidebarLayout.inspectorPreferred * 2
@@ -38,6 +40,7 @@ struct WorkView: View {
     @State private var insightSection: InsightSection = .overview
     @State private var insightPeriod: InsightPeriod = .week
     @State private var insightProject: String?
+    @StateObject private var sessionJudgments = SessionTurnJudgments()
 
     enum Module: String, CaseIterable {
         case sessions = "Sessions", insights = "Insights", finops = "FinOps", security = "Security"
@@ -75,7 +78,8 @@ struct WorkView: View {
 
     private var inspectorSelection: [String] {
         [workspace.selectedRequest, workspace.selectedActivity, workspace.selectedTurn,
-         workspace.selectedRuleHit?.id.uuidString, workspace.selectedWorkflowAgent].compactMap { $0 }
+         workspace.selectedRuleHit?.id.uuidString, workspace.selectedWorkflowAgent,
+         workspace.selectedSessionIssue].compactMap { $0 }
     }
 
     var body: some View {
@@ -401,7 +405,8 @@ struct WorkView: View {
                 && (session.claudeManaged != true || !workspace.hasActivities(in: session.id))
                 && workspace.claudeHistory[session.id]?.isEmpty == false
             let showsChat = workspace.pane == .workflow && chatSession == session.id
-            let showsInspector = workspace.pane == .workflow && !showsTranscript && !showsChat && !inspectorSelection.isEmpty
+            let showsInspector = workspace.pane == .workflow && !showsChat && !inspectorSelection.isEmpty
+                && (!showsTranscript || workspace.selectedSessionIssue != nil || workspace.selectedActivity != nil)
             let detailLayout = showsInspector || showsChat ? AnyLayout(WorkbenchSidebarLayout(
                 sidebar: .inspector,
                 minimumFillPaneWidth: WorkbenchSidebarLayout.inspectorPreferred))
@@ -430,6 +435,13 @@ struct WorkView: View {
                         }
                     case .changes: changes(session.id)
                     case .review: review(session.id)
+                    case .insight:
+                        SessionInsightView(workspace: workspace, judgments: sessionJudgments, session: session.id) { item in
+                            chatSession = nil
+                            workspace.closeWorkflowTurn()
+                            workspace.revealWorkflowActivity(item)
+                        }
+                        .id(session.id)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -480,7 +492,28 @@ struct WorkView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            sessionActions(session, isClaude: isClaude)
+            HStack(spacing: 8) {
+                if workspace.sessionIssue(for: session.id) != nil {
+                    Button("Session error", systemImage: "exclamationmark.triangle.fill") {
+                        chatSession = nil
+                        workspace.revealSessionIssue(session.id)
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.bordered)
+                    .foregroundStyle(.orange)
+                    .help("Show session error")
+                    .sessionControlHover()
+                    .background {
+                        if Self.sessionIssueTarget != nil {
+                            GeometryReader { proxy in
+                                let frame = proxy.frame(in: .global)
+                                Color.clear.onAppear { Self.sessionIssueTarget?(CGPoint(x: frame.midX, y: frame.midY)) }
+                            }.allowsHitTesting(false)
+                        }
+                    }
+                }
+                sessionActions(session, isClaude: isClaude)
+            }
         }
         .padding(16)
     }
@@ -627,6 +660,9 @@ struct WorkView: View {
                     else if hoveredPane == pane { hoveredPane = nil }
                 }
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                .background {
+                    if pane == .insight { Self.sessionInsightProbe("tab") }
+                }
             }
             Spacer(minLength: 0)
             Menu("Session evidence", systemImage: "doc.text.magnifyingglass") {
@@ -643,6 +679,17 @@ struct WorkView: View {
             }.labelStyle(.iconOnly).fixedSize().help("Session evidence").sessionControlHover()
         }
         .padding(.horizontal, 16)
+    }
+
+    @ViewBuilder
+    static func sessionInsightProbe(_ id: String) -> some View {
+        if let target = sessionInsightTarget, target.id == id {
+            GeometryReader { proxy in
+                let frame = proxy.frame(in: .global)
+                Color.clear.onAppear { target.locate(CGPoint(x: frame.midX, y: frame.midY)) }
+            }
+            .allowsHitTesting(false)
+        }
     }
 
     private func changes(_ id: String) -> some View {
@@ -1106,6 +1153,257 @@ private struct WorkbenchStatusLayout: Layout {
                           proposal: ProposedViewSize(width: bounds.width, height: height))
             y += height
         }
+    }
+}
+
+private struct SessionInsightView: View {
+    private enum Evidence: String, CaseIterable {
+        case prompts = "Prompts", skills = "Skills", hooks = "Hooks", results = "Results", commands = "Commands"
+        case changes = "Changes", artifacts = "Artifacts"
+
+        var tint: Color {
+            switch self {
+            case .prompts, .results: .blue
+            case .skills, .artifacts: .cyan
+            case .hooks: .green
+            case .commands: .teal
+            case .changes: .purple
+            }
+        }
+    }
+
+    @ObservedObject var workspace: Workspace
+    @ObservedObject var judgments: SessionTurnJudgments
+    let session: String
+    let open: (Activity) -> Void
+    @State private var selectedEvent: String?
+    @State private var inspecting: SessionInsightStatistics.Series?
+    @State private var explaining: SessionChartExplanationRequest?
+    @State private var showSessionActivity = false
+
+    private func evidence(for threads: [String]) -> [Evidence: [Activity]] {
+        let activities = threads.flatMap { workspace.activities(in: $0) }
+        let order = activities.enumerated()
+            .map { (index: $0.offset, date: $0.element.timelineDate, id: $0.element.id) }
+            .sorted { ($0.date, $0.id) > ($1.date, $1.id) }
+        var groups: [Evidence: [Activity]] = [:]
+        for key in order {
+            let item = activities[key.index]
+            switch item.kind {
+            case "userMessage": groups[.prompts, default: []].append(item)
+            case "skillRequest": groups[.skills, default: []].append(item)
+            case "hookRun": groups[.hooks, default: []].append(item)
+            case "fileChange": groups[.changes, default: []].append(item)
+            case "imageGeneration": groups[.artifacts, default: []].append(item)
+            case "commandExecution":
+                groups[.commands, default: []].append(item)
+                if item.skillReadPaths != nil { groups[.skills, default: []].append(item) }
+            case "agentMessage" where item.messagePhase == "final_answer":
+                groups[.results, default: []].append(item)
+            default: break
+            }
+        }
+        return groups
+    }
+
+    var body: some View {
+        let lanes = workspace.lanes(session)
+        let groups = evidence(for: lanes.map { $0.session.id })
+        let replies = groups[.results, default: []]
+        let commands = groups[.commands, default: []]
+        let allRecords = replies + groups.values.flatMap { $0 }
+        var seen: Set<SessionInsightTurn> = []
+        let choices = allRecords.filter { item in
+            !item.turn.isEmpty && seen.insert(SessionInsightTurn(item)).inserted
+        }.sorted { ($0.timelineDate, $0.id) > ($1.timelineDate, $1.id) }
+        let threads = Set(choices.map(\.thread))
+        let turnNumbers = Dictionary(grouping: workspace.turns.values.filter { threads.contains($0.thread) }, by: \.thread)
+            .values.reduce(into: [String: Int]()) { numbers, turns in
+                let ordered = turns.sorted { ($0.started ?? $0.finished ?? .distantFuture, $0.id)
+                    < ($1.started ?? $1.finished ?? .distantFuture, $1.id) }
+                for (offset, turn) in ordered.enumerated() { numbers[turn.id] = offset + 1 }
+            }
+        let selected = selectedEvent.flatMap(workspace.workflowActivity)
+            ?? replies.first(where: { $0.thread == session && !$0.turn.isEmpty }) ?? choices.first
+        let directories = Dictionary(uniqueKeysWithValues: lanes.map { ($0.session.id, $0.session.cwd) })
+        let statistics = SessionInsightStatistics(hooks: groups[.hooks, default: []], commands: commands,
+                                                   skillEvents: groups[.skills, default: []],
+                                                   changes: groups[.changes, default: []],
+                                                   generated: groups[.artifacts, default: []], directories: directories)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                SessionInsightDashboard(workspace: workspace, statistics: statistics, open: open)
+                DisclosureGroup {
+                    if let selected {
+                        let title = turnTitle(selected, numbers: turnNumbers)
+                        SessionTurnJudgePanel(workspace: workspace, judgments: judgments, event: selected,
+                                              title: title, open: open,
+                                              turnPicker: AnyView(turnPicker(title, choices: choices, numbers: turnNumbers)),
+                                              activityChart: AnyView(activityChart(groups, turn: SessionInsightTurn(selected))))
+                            .id(SessionInsightTurn(selected))
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Label("No recorded turns", systemImage: "circle.dashed").foregroundStyle(.secondary)
+                            activityChart(groups, turn: nil)
+                        }
+                    }
+                } label: {
+                    Text("Turn review").font(.headline)
+                        .background { WorkView.sessionInsightProbe("turn-review") }
+                }
+            }
+        }
+        .padding(16)
+        .sheet(item: $explaining) { request in
+            SessionInsightChartExplanation(workspace: workspace, request: request) { activity in
+                explaining = nil
+                open(activity)
+            }
+        }
+        .sheet(item: $inspecting) { metric in
+            SessionInsightEvidenceSheet(metric: metric) { activity in
+                inspecting = nil
+                open(activity)
+            }
+        }
+    }
+
+    private func turnPicker(_ title: String, choices: [Activity], numbers: [String: Int]) -> some View {
+        Menu {
+            ForEach(choices) { event in
+                Button(turnTitle(event, numbers: numbers)) { selectedEvent = event.id }
+            }
+        } label: {
+            Text(title).font(.headline)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .accessibilityHint("Choose a turn")
+    }
+
+    private func activityChart(_ groups: [Evidence: [Activity]], turn: SessionInsightTurn?) -> some View {
+        let scope = showSessionActivity ? nil : turn
+        let title = scope == nil ? "Session activity" : "Turn activity"
+        let scoped = groups.mapValues { items in
+            guard let scope else { return items }
+            return items.filter { SessionInsightTurn($0) == scope }
+        }
+        let series = Evidence.allCases.map { category in
+            let rows = scoped[category, default: []].map { item in
+                SessionInsightStatistics.Row(activity: item, label: self.title(item, in: category))
+            }
+            return SessionInsightStatistics.Series(title: category.rawValue, tint: category.tint, evidence: rows)
+        }
+        let outcomes = SessionInsightCommandOutcomes(scoped[.commands, default: []])
+        let commandFailures = outcomes.failures
+        let failures = SessionInsightStatistics.Series(title: "Reported command failures", tint: .orange,
+            evidence: commandFailures.map { item in
+                let command = WorkflowOverviewLabel.commandLabel(item.command ?? item.title)
+                let status = item.exitCode.map { "Exit \($0)" } ?? "Failed"
+                return SessionInsightStatistics.Row(activity: item, label: "\(command) · \(status)")
+            })
+        let unmatched = Set(outcomes.unmatchedFailures.map(\.id))
+        let followUp = SessionInsightStatistics.Series(title: "Failures without a matched retry", tint: .orange,
+            evidence: failures.evidence?.filter { unmatched.contains($0.activity.id) })
+        let retried = SessionInsightStatistics.Series(title: "Failures followed by a matched success", tint: .green,
+            evidence: failures.evidence?.filter { !unmatched.contains($0.activity.id) })
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title).font(.headline)
+                Spacer()
+                if turn != nil {
+                    Picker("Activity scope", selection: $showSessionActivity) {
+                        Text("Turn").tag(false)
+                        Text("Session").tag(true)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+                Button("Explain", systemImage: "sparkles") {
+                    explaining = SessionChartExplanationRequest(title: title,
+                        decision: "Does the activity show a risk worth checking? Focus on recorded outcomes and whether a follow-up is visible. Routine hook volume is not a risk signal.",
+                        measurement: "Counts of recorded events. Skill reads are also counted as commands. The command outcome metrics split reported failures by whether an exact later success was recorded. Exit status alone does not identify task impact.",
+                        series: series + [failures, followUp, retried])
+                }
+                .controlSize(.small)
+                .disabled(series.allSatisfy { $0.count == 0 })
+            }
+            SessionInsightMetricBars(series: series) { inspecting = $0 }
+            if !commandFailures.isEmpty {
+                Button {
+                    inspecting = failures
+                } label: {
+                    Label("\(commandFailures.count.formatted()) \(commandFailures.count == 1 ? "reported command failure" : "reported command failures")",
+                          systemImage: "exclamationmark.circle")
+                }
+                .buttonStyle(.link)
+                .foregroundStyle(.orange)
+                .help("Open the exit outcomes in Workflow")
+            }
+        }
+        .padding(14)
+        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 9))
+        .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.quaternary) }
+    }
+
+    private func turnTitle(_ event: Activity, numbers: [String: Int]) -> String {
+        let turn = numbers[event.turn].map { "Turn \($0)" } ?? "Recorded turn"
+        guard event.thread != session, let name = workspace.sessions[event.thread]?.title else { return turn }
+        return "\(turn) · \(name)"
+    }
+
+    private func title(_ item: Activity, in category: Evidence) -> String? {
+        switch category {
+        case .commands: return item.command ?? item.title
+        case .prompts, .results:
+            if let detail = item.detail, !detail.isEmpty { return detail }
+            return item.title
+        case .skills where item.kind == "commandExecution" && !item.readSkillInstructions:
+            return item.skillReadPaths?.first ?? item.title
+        case .skills, .hooks: return nil
+        case .changes, .artifacts: return item.detail ?? item.title
+        }
+    }
+}
+
+struct SessionInsightCommandOutcomes {
+    private struct Command: Hashable {
+        let thread: String
+        let text: String
+    }
+
+    let failures: [Activity]
+    let laterSuccesses: [Activity]
+    let unmatchedFailures: [Activity]
+
+    init(_ commands: [Activity]) {
+        var failures: [Activity] = []
+        var laterSuccesses: [Activity] = []
+        var matched: Set<String> = []
+        var pending: [Command: [Activity]] = [:]
+        // Use the actual completion time of each failure before considering a subsequent invocation.
+        let ordered = commands.sorted { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }
+        for item in ordered {
+            let command = item.command.flatMap { $0.isEmpty ? nil : Command(thread: item.thread, text: $0) }
+            if item.exitCode.map({ $0 != 0 }) == true || item.result == "failed" || item.result == "errored" {
+                failures.append(item)
+                if let command, item.finished != nil, item.finishedWithTurn != true {
+                    pending[command, default: []].append(item)
+                }
+            } else if let command, item.exitCode == 0, item.result == "completed", let start = item.started,
+                      item.finished != nil, item.finishedWithTurn != true, let earlier = pending[command] {
+                let confirmed = earlier.filter { $0.finished.map { $0 < start } == true }
+                if !confirmed.isEmpty {
+                    laterSuccesses.append(item)
+                    matched.formUnion(confirmed.map(\.id))
+                    pending[command] = earlier.filter { !matched.contains($0.id) }
+                }
+            }
+        }
+        self.failures = failures
+        self.laterSuccesses = laterSuccesses
+        unmatchedFailures = failures.filter { !matched.contains($0.id) }
     }
 }
 

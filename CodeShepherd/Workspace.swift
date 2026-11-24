@@ -40,6 +40,61 @@ struct Session: Identifiable, Codable, Equatable {
     var titleForLane: String { alias ?? (parent == nil ? "Main agent" : title) }
 }
 
+struct ActivityDiagnostics: Codable {
+    struct Message: Codable {
+        let kind: String
+        let text: String
+    }
+
+    var label: String? = nil
+    var handler: String? = nil
+    var linkedItem: String? = nil
+    var messages: [Message] = []
+    var input: String? = nil
+    var output: String? = nil
+
+    static func hook(_ value: JSONObject, id: String) -> Self {
+        let source = value.string("sourcePath") ?? ""
+        let marker = ":" + source
+        let split = source.isEmpty ? nil : id.range(of: marker + ":")
+        let identity = split ?? (source.isEmpty || !id.hasSuffix(marker) ? nil :
+            id.index(id.endIndex, offsetBy: -marker.count)..<id.endIndex)
+        let handler = identity.map {
+            String(id[..<(split == nil ? $0.upperBound : id.index(before: $0.upperBound))])
+        } ?? value.string("handlerId") ?? id
+        let suffix = split.map { String(id[$0.upperBound...]) }
+        let linkedItem = value.string("toolUseId") ?? suffix.flatMap { suffix in
+            guard !suffix.isEmpty else { return nil }
+            if let slash = suffix.lastIndex(of: "/"),
+               UUID(uuidString: String(suffix[suffix.index(after: slash)...])) != nil {
+                return String(suffix[..<slash])
+            }
+            return suffix
+        }
+        return .init(label: value.string("handlerName") ?? value.string("statusMessage"), handler: handler, linkedItem: linkedItem,
+                     messages: value.objects("entries").compactMap {
+            guard let kind = $0.string("kind"), let text = $0.string("text"), !text.isEmpty else { return nil }
+            return Message(kind: kind, text: text)
+        })
+    }
+
+    static func hookTitle(_ title: String, source: String?, label: String?, handler: String?) -> String {
+        if let label, !label.isEmpty { return title + " · " + label }
+        if let handler, let source, !source.isEmpty,
+           let index = handler.split(separator: ":", maxSplits: 2).dropFirst().first.flatMap({ Int($0) }),
+           index >= 0, index < Int.max {
+            return title + " · " + URL(fileURLWithPath: source).lastPathComponent + " #" + String(index + 1)
+        }
+        return title
+    }
+}
+
+struct SessionIssue: Codable {
+    let title: String
+    let message: String
+    let turn: String?
+}
+
 struct Activity: Identifiable {
     let id: String
     let thread: String
@@ -56,13 +111,28 @@ struct Activity: Identifiable {
     let reportedDuration: TimeInterval?
     let toolServer: String?
     let skillReadPaths: [String]?
+    let diagnostics: ActivityDiagnostics?
     let started: Date?
     var finished: Date?
     fileprivate(set) var finishedWithTurn: Bool?
     let result: String?
     let changes: [JSONObject]
     fileprivate(set) var delegation: AgentHandoff?
-    var failed: Bool { ["failed", "declined", "errored", "interrupted", "blocked"].contains(result ?? "") }
+    var failed: Bool { ["failed", "declined", "errored", "interrupted", "blocked", "stopped"].contains(result ?? "") }
+    var diagnosticTitle: String {
+        if kind == "hookRun" {
+            return ActivityDiagnostics.hookTitle(title, source: detail, label: diagnostics?.label,
+                                                 handler: diagnostics?.handler)
+        }
+        if let toolServer, !toolServer.isEmpty { return toolServer + " / " + title }
+        return title
+    }
+    var statusLabel: String? {
+        if isRunning { return "Running" }
+        if finishedWithTurn == true, result == "running" || result == "inProgress" { return "Ended with turn" }
+        if let exitCode, exitCode != 0, result == nil || result == "completed" { return "Failed" }
+        return result?.capitalized
+    }
     var isSteeredUserMessage: Bool {
         clientMessageID?.hasPrefix(Self.steeredMessagePrefix) == true
     }
@@ -81,22 +151,42 @@ struct Activity: Identifiable {
         self.started = started
         self.finished = finished
         finishedWithTurn = nil
-        result = value.string("status")
+        result = value.string("status") ?? (value["success"] as? Bool).map { $0 ? "completed" : "failed" }
         changes = value.objects("changes")
         delegation = AgentHandoff(value, thread: thread)
         command = kind == "commandExecution" ? value.string("command") : nil
         commandOutput = kind == "commandExecution" ? value.string("aggregatedOutput") : nil
-        exitCode = kind == "commandExecution" ? value.number("exitCode").flatMap { Int(exactly: $0) } : nil
+        exitCode = kind == "commandExecution" || kind == "hookRun"
+            ? value.number("exitCode").flatMap { Int(exactly: $0) } : nil
         reportedDuration = value.number("durationMs").flatMap { $0.isFinite && $0 >= 0 ? $0 / 1000 : nil }
         toolServer = kind == "mcpToolCall" ? value.string("server") : nil
-        let skillPaths = kind == "commandExecution" && finished != nil && exitCode == 0 && result == "completed"
+        let skillPaths = kind == "commandExecution"
             ? value.objects("commandActions").compactMap { action -> String? in
                 guard action.string("type") == "read", let path = action.string("path"),
                       (path as NSString).lastPathComponent == "SKILL.md" else { return nil }
                 return path
             } : []
         skillReadPaths = skillPaths.isEmpty ? nil : skillPaths
-        let arguments = value.object("arguments")
+        switch kind {
+        case "hookRun":
+            diagnostics = ActivityDiagnostics.hook(value, id: value.string("runtimeHookId") ?? item)
+        case "mcpToolCall", "dynamicToolCall", "imageGeneration", "runtimeIssue":
+            let arguments = value["arguments"].flatMap(Self.diagnosticJSON) ?? value.string("savedDiagnosticInput")
+            let error = value.object("error")?.string("message") ?? value.string("error")
+                ?? value["failure"].flatMap(Self.diagnosticJSON)
+            let output = value["contentItems"].flatMap { content -> String? in
+                if let items = content as? [JSONObject] {
+                    let text = items.compactMap { $0.string("text") }.joined(separator: "\n")
+                    if !text.isEmpty { return text }
+                    return items.isEmpty ? nil : items.compactMap { $0.string("type") }.joined(separator: ", ")
+                }
+                return Self.diagnosticJSON(content)
+            } ?? value["result"].flatMap(Self.diagnosticJSON)
+            diagnostics = .init(messages: error.map { [.init(kind: "error", text: $0)] } ?? [],
+                                input: arguments, output: output)
+        default:
+            diagnostics = nil
+        }
         switch kind {
         case "commandExecution":
             let action = value.objects("commandActions").first
@@ -126,8 +216,10 @@ struct Activity: Identifiable {
             detail = nil
         case "mcpToolCall", "dynamicToolCall":
             title = value.string("tool") ?? "Call tool"
-            detail = [value.string("server"), arguments?.formattedJSON, value.object("result")?.formattedJSON,
-                      value.object("error")?.formattedJSON].compactMap { $0 }.joined(separator: "\n\n")
+            detail = nil
+        case "skillRequest", "runtimeIssue":
+            title = value.string("name") ?? kind
+            detail = value.string("path")
         case "collabAgentToolCall", "collabToolCall":
             title = delegation?.tool.title ?? "Coordinate agents"
             detail = value.string("prompt")
@@ -149,6 +241,9 @@ struct Activity: Identifiable {
         case "imageView":
             title = "View image"
             detail = value.string("path")
+        case "imageGeneration":
+            title = "Image Generation"
+            detail = value.string("savedPath")
         case "contextCompaction":
             title = "Compact context"
             detail = nil
@@ -166,6 +261,16 @@ struct Activity: Identifiable {
     }
 
     var isRunning: Bool { kind != "userMessage" && finished == nil && ["inProgress", "running", nil].contains(result) }
+    var readSkillInstructions: Bool {
+        skillReadPaths != nil && finished != nil && finishedWithTurn != true && result == "completed" && exitCode == 0
+    }
+
+    private static func diagnosticJSON(_ value: Any) -> String? {
+        if let text = value as? String { return text }
+        guard !(value is NSNull), let data = try? JSONSerialization.data(withJSONObject: value,
+                options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed]) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
 }
 
 struct TurnSpan: Identifiable, Codable, Equatable {
@@ -175,6 +280,7 @@ struct TurnSpan: Identifiable, Codable, Equatable {
     let finished: Date?
     let status: String
     var errorMessage: String? = nil
+    var retryMessage: String? = nil
 }
 
 struct HumanRequest: Identifiable {
@@ -294,7 +400,10 @@ struct ProjectInventory {
                              status: status, detail: item.string("toolsError") ?? "\(count) tools")
             }
         }
-        issues = records.flatMap { $0.objects("errors") + $0.objects("warnings") }.compactMap { $0.string("message") }
+        issues = records.flatMap { $0.objects("errors") + $0.objects("warnings") }.compactMap { issue in
+            guard let message = issue.string("message") else { return nil }
+            return [issue.string("path"), message].compactMap { $0 }.joined(separator: "\n")
+        }
     }
 
     init(error: String) { issues = [error] }
@@ -307,7 +416,9 @@ final class Workspace: ObservableObject {
         case workflows = "Workflows"
         case finops = "FinOps", security = "Security", evals = "Evals", approvals = "Approvals"
     }
-    enum Pane: String, CaseIterable { case workflow = "Workflow", changes = "Changes", review = "Review" }
+    enum Pane: String, CaseIterable {
+        case workflow = "Workflow", changes = "Changes", review = "Review", insight = "Insight"
+    }
     enum SessionInput: String, CaseIterable {
         case task = "Task"
         case goal = "Codex goal"
@@ -333,6 +444,7 @@ final class Workspace: ObservableObject {
                 selectedWorkflowAgent = nil
                 workflowReveal = nil
                 selectedTurn = nil
+                selectedSessionIssue = nil
                 selectedRuleHit = nil
                 scheduleCacheWrite()
             }
@@ -348,6 +460,8 @@ final class Workspace: ObservableObject {
     @Published private(set) var selectedWorkflowAgent: String?
     @Published private(set) var workflowReveal: UUID?
     @Published private(set) var selectedTurn: String?
+    @Published private(set) var selectedSessionIssue: String?
+    @Published private var sessionIssues: [String: SessionIssue] = [:]
     @Published private(set) var focusedWorkflowTurn: String?
     @Published private(set) var selectedRuleHit: ExecutionRuleHit?
     @Published private(set) var attentionRuleHits: [ExecutionRuleHit] = []
@@ -372,6 +486,12 @@ final class Workspace: ObservableObject {
     private var activities: [String: Activity] = [:]
     private var pendingHookItems: [String: [String]] = [:]
     private var activityIDsByThread: [String: Set<String>] = [:]
+    private struct TurnProgress {
+        var activityCount = 0
+        var changeCount = 0
+        var handoffIDs: Set<String> = []
+    }
+    private var activityProgressByThread: [String: [String: TurnProgress]] = [:]
     private var changedActivityIDsByThread: [String: Set<String>] = [:]
     private var activityRefreshScheduled = false
     private var activityInsightSignals: [String: [SessionInsightSignal]] = [:]
@@ -415,6 +535,8 @@ final class Workspace: ObservableObject {
     private var observedTokenDeltas: [Date: Double] = [:]
     @Published var executionNoticeCount: Int = 0
     @Published private(set) var setup: [String: ProjectInventory] = [:]
+    @Published private(set) var configurationWarnings: [String: String] = [:]
+    @Published private(set) var mcpStartupErrors: [String: String] = [:]
     @Published private(set) var mcpSetupScope = "Server configuration"
     @Published private(set) var historyCursor: String?
     @Published private(set) var telemetryStatus = "Connect a CodeShepherd server to collect local telemetry."
@@ -614,6 +736,7 @@ final class Workspace: ObservableObject {
             for (id, history) in histories {
                 guard sessions[id] != nil else { continue }
                 try restoreActivities(history.activities, for: id)
+                if sessionIssues[id] == nil { sessionIssues[id] = history.sessionIssue }
                 for turn in history.turns where turns[turn.id] == nil { turns[turn.id] = turn }
                 for saved in history.requests {
                     if let request = try saved.restore(), requests[request.id] == nil { requests[request.id] = request }
@@ -693,7 +816,7 @@ final class Workspace: ObservableObject {
                     reviewTurns: Set(values.map(\.id)).intersection(reviewTurns),
                     version: historyVersions[id],
                     complete: cachedComplete.contains(id),
-                    includesPrompts: cachedPrompts.contains(id))
+                    includesPrompts: cachedPrompts.contains(id), sessionIssue: sessionIssues[id])
                 return (id, snapshot)
             })
             try await cache.save(index: index, histories: histories, removing: removed)
@@ -727,18 +850,26 @@ final class Workspace: ObservableObject {
         requests.values.filter { $0.finished == nil }.sorted { $0.started < $1.started }
     }
 
-    var roots: [Session] {
+    private var matchingRoots: [Session] {
         sessions.values.filter { session in
             session.parent == nil && (query.isEmpty || (session.title + " " + session.cwd).localizedCaseInsensitiveContains(query))
-        }.sorted {
+        }
+    }
+
+    var roots: [Session] {
+        matchingRoots.sorted {
             if ($0.status == "active") != ($1.status == "active") { return $0.status == "active" }
             return ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast)
         }
     }
 
     var workbenchTasks: [(session: Session, turn: TurnSpan?, status: String)] {
-        let latest = Dictionary(grouping: turns.values, by: \.thread).compactMapValues { history in
-            history.max { turnOrder($0) < turnOrder($1) }
+        let roots = matchingRoots
+        let historicalRoots = Set(roots.lazy.map(\.id).filter { self.liveTurns[$0].flatMap { self.turns[$0] } == nil })
+        var latest: [String: TurnSpan] = [:]
+        for turn in turns.values where historicalRoots.contains(turn.thread) {
+            if let current = latest[turn.thread], turnOrder(current) >= turnOrder(turn) { continue }
+            latest[turn.thread] = turn
         }
         let waiting = Set(pending.map { root(for: $0.thread) })
         let rules = Set(attentionRuleHits.map { root(for: $0.thread) })
@@ -777,25 +908,26 @@ final class Workspace: ObservableObject {
     }
 
     func taskProgress(_ turn: TurnSpan) -> String? {
-        let rootEvents = activities(in: turn.thread).filter { $0.turn == turn.id }
+        let rootCount = activityProgressByThread[turn.thread]?[turn.id]?.activityCount ?? 0
         var changes = 0
         var handoffs = 0
         var visitedThreads: Set<String> = [turn.thread]
-        var events = rootEvents
-        while let event = events.popLast() {
-            changes += event.changes.count
-            guard let handoff = event.delegation else { continue }
-            handoffs += 1
-            for recipient in handoff.recipients {
-                guard sessions[recipient.thread]?.parent == event.thread,
-                      visitedThreads.insert(recipient.thread).inserted else { continue }
-                events.append(contentsOf: activities(in: recipient.thread).filter { $0.turn == turn.id })
+        var threads = [turn.thread]
+        while let thread = threads.popLast() {
+            guard let summary = activityProgressByThread[thread]?[turn.id] else { continue }
+            changes += summary.changeCount
+            handoffs += summary.handoffIDs.count
+            for id in summary.handoffIDs {
+                guard let handoff = activities[id]?.delegation else { continue }
+                for recipient in handoff.recipients where sessions[recipient.thread]?.parent == thread {
+                    if visitedThreads.insert(recipient.thread).inserted { threads.append(recipient.thread) }
+                }
             }
         }
         var parts: [String] = []
         if let plan = turnPlanProgress[turn.id] { parts.append(plan) }
-        else if !rootEvents.isEmpty {
-            parts.append(rootEvents.count.formatted() + (rootEvents.count == 1 ? " activity" : " activities"))
+        else if rootCount > 0 {
+            parts.append(rootCount.formatted() + (rootCount == 1 ? " activity" : " activities"))
         }
         if changes > 0 { parts.append(changes.formatted() + (changes == 1 ? " change" : " changes")) }
         if handoffs > 0 { parts.append(handoffs.formatted() + (handoffs == 1 ? " handoff" : " handoffs")) }
@@ -867,6 +999,13 @@ final class Workspace: ObservableObject {
 
     func activities(in thread: String) -> [Activity] {
         activityIDsByThread[thread]?.compactMap { activities[$0] } ?? []
+    }
+
+    func activities(in thread: String, turn: String) -> [Activity] {
+        activityIDsByThread[thread]?.compactMap {
+            guard let activity = activities[$0], activity.turn == turn else { return nil }
+            return activity
+        } ?? []
     }
 
     func hasActivities(in thread: String) -> Bool { activityIDsByThread[thread]?.isEmpty == false }
@@ -1178,6 +1317,7 @@ final class Workspace: ObservableObject {
         workflowSelection = []
         selectedActivity = activity?.id
         selectedTurn = failedTurn?.id
+        selectedSessionIssue = nil
         focusedWorkflowTurn = failedTurn?.id
         selectedRuleHit = nil
         page = .work
@@ -1251,6 +1391,7 @@ final class Workspace: ObservableObject {
         selectedRequest = request.id
         selectedActivity = nil
         selectedTurn = nil
+        selectedSessionIssue = nil
         selectedRuleHit = nil
         page = destination
         pane = .workflow
@@ -1262,6 +1403,7 @@ final class Workspace: ObservableObject {
         selectedActivity = nil
         selectedRequest = nil
         selectedTurn = nil
+        selectedSessionIssue = nil
         selectedRuleHit = nil
     }
 
@@ -1271,6 +1413,7 @@ final class Workspace: ObservableObject {
         selectedActivity = activity.id
         selectedRequest = nil
         selectedTurn = nil
+        selectedSessionIssue = nil
         selectedRuleHit = nil
     }
 
@@ -1288,6 +1431,43 @@ final class Workspace: ObservableObject {
     }
 
     func workflowActivity(_ id: String) -> Activity? { activities[id] }
+
+    func linkedTool(for hook: Activity) -> Activity? {
+        guard let item = hook.diagnostics?.linkedItem, !hook.turn.isEmpty else { return nil }
+        let match = activities[hook.thread + "/" + hook.turn + "/" + item]
+        return match?.isToolCall == true || match?.kind == "fileChange" ? match : nil
+    }
+
+    func linkedHooks(for tool: Activity) -> [Activity] {
+        activities(in: tool.thread).filter {
+            $0.kind == "hookRun" && $0.turn == tool.turn && $0.diagnostics?.linkedItem == tool.item
+                && ($0.failed || $0.diagnostics?.messages.isEmpty == false)
+        }.sorted { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }
+    }
+
+    func sessionIssue(for thread: String) -> SessionIssue? {
+        if let issue = sessionIssues[thread] { return issue }
+        if liveTurns[thread] != nil { return nil }
+        if let turn = turns.values.lazy.filter({ $0.thread == thread }).max(by: {
+            ($0.finished ?? $0.started ?? .distantPast, $0.id) < ($1.finished ?? $1.started ?? .distantPast, $1.id)
+        }), turn.status == "failed" {
+            return SessionIssue(title: "Turn failed", message: turn.errorMessage ?? "No diagnostic was saved.", turn: turn.id)
+        }
+        return nil
+    }
+
+    func revealSessionIssue(_ thread: String) {
+        guard sessionIssue(for: thread) != nil else { return }
+        clearInspectorSelection()
+        selectedSessionIssue = thread
+        pane = .workflow
+    }
+
+    private func recordSessionIssue(_ issue: SessionIssue?, thread: String) {
+        sessionIssues[thread] = issue
+        if issue == nil, selectedSessionIssue == thread { selectedSessionIssue = nil }
+        scheduleCacheWrite(history: thread)
+    }
 
     func showWorkflowAgent(_ thread: String, reveal: Bool = true) {
         guard sessions[thread] != nil else { return }
@@ -1622,6 +1802,7 @@ final class Workspace: ObservableObject {
             guard connected, connection == connectionRevision else { return }
             if let thread = result.object("thread") { upsert(thread) }
             subscribed.insert(id)
+            if sessionIssues[id]?.title == "Couldn’t resume session" { recordSessionIssue(nil, thread: id) }
             if sessions[id]?.status == "active", liveTurns[id] == nil,
                let page = try? await rpc.request("thread/turns/list", ["threadId": id, "itemsView": "notLoaded"]),
                connected, connection == connectionRevision, sessions[id]?.status == "active",
@@ -1633,7 +1814,12 @@ final class Workspace: ObservableObject {
                 operationsObserver?.observeExecutionStart(thread: id, turn: turn, fresh: false)
             }
         } catch {
-            if !quiet, connection == connectionRevision { self.error = error.localizedDescription }
+            if connection == connectionRevision, sessions[id] != nil {
+                recordSessionIssue(.init(title: "Couldn’t resume session", message: error.localizedDescription, turn: nil),
+                                   thread: id)
+            } else if !quiet, connection == connectionRevision {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -2248,7 +2434,9 @@ final class Workspace: ObservableObject {
                     if ["Write", "Edit", "MultiEdit"].contains(tool), let path = block.object("input")?.string("file_path") {
                         claudeFileEdits[origin + "/" + turn + "/" + id] = path
                     }
-                    add(["id": id, "type": "dynamicToolCall", "tool": tool],
+                    var item: JSONObject = ["id": id, "type": "dynamicToolCall", "tool": tool]
+                    item["arguments"] = block["input"]
+                    add(item,
                         thread: origin, turn: turn, start: .now, end: nil)
                 }
             }
@@ -2262,6 +2450,7 @@ final class Workspace: ObservableObject {
                     let failed = block["is_error"] as? Bool == true
                     var item: JSONObject = ["id": id, "type": "dynamicToolCall", "tool": previous.title,
                                             "status": failed ? "failed" : "completed"]
+                    item["result"] = block["content"]
                     if let path, !failed {
                         item["type"] = "fileChange"
                         item["changes"] = [["path": path]]
@@ -2269,6 +2458,25 @@ final class Workspace: ObservableObject {
                     add(item, thread: origin, turn: turn, start: previous.started, end: .now)
                 }
             }
+        case "system":
+            guard let subtype = message.string("subtype"), ["hook_started", "hook_response"].contains(subtype),
+                  let id = message.string("hook_id"), let event = message.string("hook_event") else { return }
+            let isStart = subtype == "hook_started"
+            let status: String = switch message.string("outcome") {
+            case "success": "completed"
+            case "cancelled": "stopped"
+            default: isStart ? "running" : "failed"
+            }
+            let output = message.string("stderr").flatMap { $0.isEmpty ? nil : $0 }
+                ?? message.string("stdout").flatMap { $0.isEmpty ? nil : $0 } ?? message.string("output")
+            var run: JSONObject = ["id": id, "eventName": event, "status": status]
+            run["handlerName"] = message["hook_name"]
+            run["handlerId"] = message["hook_name"]
+            run["exitCode"] = message["exit_code"]
+            if let output, !output.isEmpty {
+                run["entries"] = [["kind": status == "failed" ? "error" : "output", "text": output]]
+            }
+            observeHook(run, thread: origin, turn: turn, isStart: isStart, received: .now)
         case "result":
             if let count = claudeTokens(message.object("usage")) { usage[thread] = ["total": ["totalTokens": count]] }
             let status = message.string("subtype") == "success" && message["is_error"] as? Bool != true ? "completed" : "failed"
@@ -2625,7 +2833,8 @@ final class Workspace: ObservableObject {
         turns[id] = TurnSpan(id: id, thread: thread, started: previous?.started ?? start ?? began,
                              finished: end ?? ended ?? previous?.finished, status: status,
                              errorMessage: status == "failed" ?
-                                 turn.object("error")?.string("message") ?? previous?.errorMessage : nil)
+                                 turn.object("error")?.string("message") ?? previous?.errorMessage : nil,
+                             retryMessage: previous?.retryMessage)
         scheduleCacheWrite(history: thread, checkpoint: false)
     }
 
@@ -2678,6 +2887,7 @@ final class Workspace: ObservableObject {
             recordTurn(turn, thread: thread, began: method == "turn/started" ? received : nil,
                        ended: method == "turn/completed" ? received : nil)
             if method == "turn/started" {
+                if sessionIssues[thread]?.title == "Session error" { recordSessionIssue(nil, thread: thread) }
                 sessions[thread]?.status = "active"
                 liveTurns[thread] = id
                 operationsObserver?.observeExecutionStart(thread: thread, turn: id,
@@ -2774,13 +2984,50 @@ final class Workspace: ObservableObject {
                 operationsObserver?.observeExecutionResponse(thread: thread, turn: turn, response: response, at: received)
             }
         case "error":
-            if params["willRetry"] as? Bool == false, let error = params.object("error")?.string("message") {
-                self.error = error
+            guard let message = params.object("error")?.string("message") else { return }
+            let retrying = params["willRetry"] as? Bool == true
+            guard let thread = params.string("threadId"), sessions[thread] != nil else {
+                if !retrying { self.error = message }
+                return
             }
+            let turn = params.string("turnId")
+            if let turn, turns[turn]?.thread == thread {
+                if retrying { turns[turn]?.retryMessage = message }
+                else { turns[turn]?.errorMessage = message }
+                scheduleCacheWrite(history: thread)
+            }
+            if !retrying {
+                recordSessionIssue(.init(title: "Session error", message: message, turn: turn), thread: thread)
+            } else if let turn {
+                let item: JSONObject = ["id": UUID().uuidString, "name": "Turn retry",
+                    "type": "runtimeIssue", "status": "retrying", "error": message]
+                add(item, thread: thread, turn: turn, start: received, end: received)
+            }
+        case "configWarning":
+            guard let summary = params.string("summary") else { return }
+            let path = params.string("path")
+            configurationWarnings[[path, summary].compactMap { $0 }.joined(separator: ": ")] =
+                [summary, path, params.string("details")].compactMap { $0 }.joined(separator: "\n")
+        case "mcpServer/startupStatus/updated":
+            guard let status = params.string("status"), let server = params.string("name") else { return }
+            let message = params.string("error") ?? params.object("failureReason")?.formattedJSON ?? params.string("failureReason")
+            guard let thread = params.string("threadId") else {
+                let key = [params.string("environmentId"), server].compactMap { $0 }.joined(separator: " / ")
+                if status == "failed" { mcpStartupErrors[key] = message ?? "No diagnostic was saved." }
+                else if status == "ready" || status == "cancelled" { mcpStartupErrors[key] = nil }
+                return
+            }
+            guard status == "failed" else { return }
+            ensure(thread)
+            let item: JSONObject = ["id": UUID().uuidString, "name": "MCP startup · " + server,
+                "type": "runtimeIssue", "status": "failed",
+                "error": message ?? "No diagnostic was saved."]
+            add(item, thread: thread, turn: liveTurns[thread] ?? "", start: received, end: received)
         case "thread/archived", "thread/deleted":
             if let thread = params.string("threadId") {
                 evidenceGrants.removeValue(forKey: thread)
                 sessions.removeValue(forKey: thread)
+                sessionIssues.removeValue(forKey: thread)
                 if cacheReady {
                     removedHistory.insert(thread)
                     scheduleCacheWrite()
@@ -2858,6 +3105,7 @@ final class Workspace: ObservableObject {
         var item = run
         item["type"] = "hookRun"
         item["id"] = itemID
+        item["runtimeHookId"] = handler
         if let activity = Activity(item: item, thread: thread, turn: turn, started: start, finished: finish) {
             updateActivity(activity)
         }
@@ -2877,9 +3125,23 @@ final class Workspace: ObservableObject {
         let inferredStart = end.flatMap { date in
             item.number("durationMs").flatMap { $0.isFinite && $0 >= 0 ? date.addingTimeInterval(-$0 / 1000) : nil }
         }
-        guard let activity = Activity(item: item, thread: thread, turn: turn,
+        var value = item
+        if item.string("type") == "dynamicToolCall" || item.string("type") == "mcpToolCall",
+           value["arguments"] == nil || value["arguments"] is NSNull {
+            value["savedDiagnosticInput"] = previous?.diagnostics?.input
+        }
+        guard let activity = Activity(item: value, thread: thread, turn: turn,
                                       started: previous?.started ?? start ?? inferredStart, finished: end) else { return }
         updateActivity(activity)
+        if activity.kind == "userMessage" {
+            for (index, input) in item.objects("content").enumerated() where input.string("type") == "skill" {
+                guard let name = input.string("name") else { continue }
+                var skill: JSONObject = ["id": id + "/skill/" + String(index), "type": "skillRequest",
+                                          "name": "Skill · " + name, "status": "requested"]
+                skill["path"] = input["path"]
+                add(skill, thread: thread, turn: turn, start: activity.started, end: activity.finished)
+            }
+        }
         if activity.kind == "enteredReviewMode" { reviewTurns.insert(turn) }
         if let handoff = activity.delegation { applyHandoff(handoff, item: item) }
     }
@@ -2908,7 +3170,7 @@ final class Workspace: ObservableObject {
         if save { scheduleCacheWrite(history: activity.thread, checkpoint: false) }
         let summaryChanged = page == .work && (
             activity.changes.count != (previous?.changes.count ?? 0) ||
-            (activity.delegation != nil) != (previous?.delegation != nil) ||
+            activity.delegation != previous?.delegation ||
             (previous == nil && sessions[activity.thread]?.parent == nil && turnPlanProgress[activity.turn] == nil)
         ) && turns[activity.turn].map { $0.thread == root(for: activity.thread) } == true
         if page == .insights ? insightChanged : (summaryChanged || selectedSession.map({ selected in
@@ -2941,6 +3203,7 @@ final class Workspace: ObservableObject {
         if previous == nil {
             activityIDsByThread[activity.thread, default: []].insert(activity.id)
         }
+        updateTaskProgress(for: activity, replacing: previous)
         if !activity.changes.isEmpty {
             changedActivityIDsByThread[activity.thread, default: []].insert(activity.id)
         } else if let previous, !previous.changes.isEmpty {
@@ -2948,6 +3211,21 @@ final class Workspace: ObservableObject {
         }
         let changedCoverage = observation.map { $0.timeIntervalSince(lastObservation) >= 60 } ?? false
         return insightChanged || (page == .insights && changedCoverage)
+    }
+
+    private func updateTaskProgress(for activity: Activity, replacing previous: Activity?) {
+        let changeDelta = activity.changes.count - (previous?.changes.count ?? 0)
+        let isHandoff = activity.delegation != nil
+        let wasHandoff = previous?.delegation != nil
+        guard previous == nil || changeDelta != 0 || isHandoff != wasHandoff else { return }
+        var summary = activityProgressByThread[activity.thread]?[activity.turn] ?? TurnProgress()
+        if previous == nil { summary.activityCount += 1 }
+        summary.changeCount += changeDelta
+        if isHandoff != wasHandoff {
+            if isHandoff { summary.handoffIDs.insert(activity.id) }
+            else { summary.handoffIDs.remove(activity.id) }
+        }
+        activityProgressByThread[activity.thread, default: [:]][activity.turn] = summary
     }
 
     private func scheduleActivityRefresh() {
@@ -2990,6 +3268,7 @@ extension Activity {
         exitCode = cached.exitCode
         reportedDuration = cached.reportedDuration
         skillReadPaths = cached.skillReadPaths
+        diagnostics = cached.diagnostics ?? (cached.kind == "hookRun" ? Self.legacyHook(cached) : nil)
         toolServer = cached.toolServer
         if cached.kind == "hookRun", let duration = cached.reportedDuration, duration.isFinite, duration >= 0,
            let previousEnd = cached.finished {
@@ -3005,6 +3284,11 @@ extension Activity {
         delegation = cached.delegation
         changes = cached.changes == SessionCache.History.Item.noChanges
             ? [] : (try JSONSerialization.jsonObject(with: cached.changes) as? [JSONObject] ?? [])
+    }
+
+    private static func legacyHook(_ cached: SessionCache.History.Item) -> ActivityDiagnostics {
+        let id = cached.item.hasPrefix("hook:") ? String(cached.item.dropFirst(5)) : cached.item
+        return ActivityDiagnostics.hook(["sourcePath": cached.detail ?? ""], id: id)
     }
 
     fileprivate func ending(at date: Date) -> Activity {
@@ -3121,7 +3405,7 @@ extension Workspace {
             elapsed: WorkflowAgentTiming.coveredTime(turnIntervals), tools: tools,
             toolTime: WorkflowAgentTiming.coveredTime(toolIntervals), approvals: approvals,
             approvalTime: WorkflowAgentTiming.coveredTime(approvalIntervals),
-            hooks: activities.filter { $0.kind == "hookRun" }, skillReads: tools.filter { $0.skillReadPaths != nil },
+            hooks: activities.filter { $0.kind == "hookRun" }, skillReads: tools.filter(\.readSkillInstructions),
             hasIncompleteTiming: turnIntervals.count < turns.count ||
                 toolIntervals.count < tools.count || approvalIntervals.count < approvals.count)
     }

@@ -4,6 +4,75 @@ import SQLite3
 
 final class WorkspaceTests: XCTestCase {
     @MainActor
+    func testSessionInsightChartsCountRecordedEvidenceAndDistinguishUnknownStages() throws {
+        let at = Date(timeIntervalSince1970: 1_200)
+        func activity(_ id: String, _ kind: String, _ status: String, extra: JSONObject = [:]) throws -> Activity {
+            try XCTUnwrap(Activity(item: extra.merging(["id": id, "type": kind, "status": status]) { _, value in value },
+                                   thread: "root", turn: "turn", started: at, finished: at.addingTimeInterval(1)))
+        }
+        let hook = try activity("hook", "hookRun", "failed")
+        let blocked = try activity("block", "hookRun", "blocked")
+        let request = try activity("request", "skillRequest", "requested")
+        let read = try activity("read", "commandExecution", "completed", extra: [
+            "exitCode": 0, "commandActions": [["type": "read", "path": "/skills/example/SKILL.md"]]
+        ])
+        let change = try activity("change", "fileChange", "completed", extra: [
+            "changes": [["path": "Sources.swift", "kind": ["type": "update"]],
+                        ["path": "/workspace/Sources.swift", "kind": ["type": "update"]],
+                        ["path": "notes.txt", "kind": ["type": "add"]]]
+        ])
+        let image = try activity("output", "imageGeneration", "completed", extra: ["savedPath": "/output/image.png"])
+        let stats = SessionInsightStatistics(hooks: [hook, blocked], commands: [], skillEvents: [request, read],
+                                             changes: [change], generated: [image], directories: ["root": "/workspace"])
+        XCTAssertEqual(stats.hooks.compactMap(\.count), [0, 1, 1, 0, 0])
+        XCTAssertEqual(stats.hookTrend.map(\.count).reduce(0, +), 2)
+        XCTAssertEqual(stats.skills.map(\.count), [1, 1, nil, nil, nil])
+        XCTAssertEqual(stats.outputs.map(\.count), [1, 1, 0, 0, 1])
+        XCTAssertEqual(stats.outputs.last?.evidence?.first?.activity.id, image.id)
+        let requestForModel = SessionChartExplanationRequest(panel: .outputs, statistics: stats)
+        let modelBody = String(decoding: try requestForModel.body(model: "fixture-model"), as: UTF8.self)
+        XCTAssertTrue(modelBody.contains("Images saved"))
+        XCTAssertFalse(modelBody.contains("Sources.swift"))
+        XCTAssertFalse(modelBody.contains("image.png"))
+        func explanation(metric: String, nextCheck: String? = "Open the saved image and compare it with the request.") throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "assessment": "verify", "takeaway": "The save record confirms an output exists. Visual correctness needs inspection.",
+                "nextCheck": nextCheck as Any? ?? NSNull(), "sourceMetric": metric
+            ])
+        }
+        let modelResult = try requestForModel.validate(explanation(metric: "Images saved"))
+        XCTAssertEqual(requestForModel.example(for: modelResult)?.id, image.id)
+        XCTAssertThrowsError(try requestForModel.validate(explanation(metric: "Files deleted")))
+        XCTAssertThrowsError(try requestForModel.validate(explanation(metric: "Images saved", nextCheck: nil)))
+    }
+
+    @MainActor
+    func testInsightTurnTimingPartitionsOverlapAndLinksLongestMeasuredEvent() throws {
+        func time(_ seconds: Double) -> Date { Date(timeIntervalSince1970: 1_000 + seconds) }
+        func tool(_ id: String, from start: Double, to end: Double?) throws -> Activity {
+            try XCTUnwrap(Activity(item: ["id": id, "type": "commandExecution", "command": id],
+                                   thread: "root", turn: "turn", started: time(start), finished: end.map(time)))
+        }
+        let turn = TurnSpan(id: "turn", thread: "root", started: time(0), finished: time(20), status: "completed")
+        let first = try tool("first", from: -5, to: 7)
+        let second = try tool("second", from: 5, to: 10)
+        let untimed = try tool("unmeasured", from: 16, to: nil)
+        var request = try XCTUnwrap(HumanRequest(message: [
+            "id": "approval", "method": "item/commandExecution/requestApproval",
+            "params": ["threadId": "root", "turnId": "turn"]
+        ], received: time(8)))
+        request.finished = time(16)
+        request.resolvedByServer = true
+        let timing = try XCTUnwrap(SessionInsightTurnTiming(
+            turn: turn, activities: [first, second, untimed], requests: [request]))
+        XCTAssertEqual(timing.segments.map(\.seconds), [8, 6, 2, 4])
+        XCTAssertEqual(timing.elapsed, 20)
+        XCTAssertEqual(timing.untimedTools, 1)
+        XCTAssertEqual(timing.longest?.source.id, request.id)
+        XCTAssertEqual(timing.longest?.seconds, 8)
+    }
+
+    @MainActor
     func testWorkbenchPrioritizesAttentionAndOpensTheFailedActivityAndRuleTurn() async throws {
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
         func emit(_ method: String, _ params: JSONObject, request: Int? = nil) {
@@ -40,6 +109,12 @@ final class WorkspaceTests: XCTestCase {
                                     "item": ["id": "edit", "type": "fileChange", "changes": [["path": path]]]])
         }
         XCTAssertEqual(workspace.taskProgress(running), "1/2 plan steps · 1 change · 1 handoff")
+        let replacement: JSONObject = ["threadId": "child", "turnId": running.id, "item": [
+            "id": "edit", "type": "fileChange", "changes": [["path": "current.swift"], ["path": "another.swift"]]
+        ]]
+        emit("item/completed", replacement)
+        emit("item/completed", replacement)
+        XCTAssertEqual(workspace.taskProgress(running), "1/2 plan steps · 2 changes · 1 handoff")
         let failed = try XCTUnwrap(workspace.workbenchTasks.first { $0.session.id == "failed" }?.turn)
         await workspace.selectTask("failed", failedTurn: failed)
         XCTAssertEqual(workspace.selectedTurn, "failed-turn")
@@ -1405,6 +1480,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(shell.reportedDuration, 2)
         XCTAssertEqual(shell.exitCode, 74)
         XCTAssertEqual(items.first { $0.item == "call" }?.toolServer, "fixture")
+        let turn = TurnSpan(id: "turn", thread: "root", started: start, finished: end, status: "completed")
+        XCTAssertEqual(restored.taskProgress(turn), "2 activities")
     }
 
     func testWorkflowOverviewNamesTheSequenceAndKeepsOutcomesVisible() {
@@ -1458,7 +1535,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(failure.representatives.map(\.root), [second.id, first.id])
         XCTAssertEqual(reportAll.observedSessions, [first.id, second.id])
         XCTAssertEqual(failure.entries.map(\.root), [second.id, first.id, first.id])
-        XCTAssertTrue(report(project: first.cwd).failures.isEmpty)
+        XCTAssertEqual(report(project: first.cwd).failures.first?.entries.count, 2)
+        XCTAssertEqual(report(project: first.cwd).failures.first?.sessionCount, 1)
         XCTAssertTrue(report(since: now.addingTimeInterval(-120)).failures.isEmpty)
         XCTAssertEqual(reportAll.waits.map(\.seconds).reduce(0, +), 60)
         XCTAssertTrue(reportAll.approvals.isEmpty)
@@ -1468,6 +1546,62 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.selectedSession, second.id)
         XCTAssertEqual(workspace.activity?.id, failure.entries[0].id)
         XCTAssertEqual(report().failures.first?.entries.count, 3)
+    }
+
+    @MainActor
+    func testActivityDiagnosticsKeepExactLinksAndSessionScopeAfterReopening() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        let thread = "diagnostics"
+        let turn = "diagnostics-turn"
+        let source = "/project/hooks.json"
+        func emit(_ method: String, _ params: JSONObject) {
+            workspace.consume(["method": method, "params": params.merging(["threadId": thread, "turnId": turn]) { a, _ in a }])
+        }
+        emit("turn/started", ["turn": ["id": turn, "status": "inProgress"]])
+        for slot in [0, 0, 1, 1] {
+            let tool = "exec-\(slot)-\(UUID().uuidString)"
+            emit("item/completed", ["item": ["id": tool, "type": "commandExecution", "command": "printf ready",
+                                                "status": "completed", "exitCode": 0]])
+            emit("hook/completed", ["run": ["id": "pre-tool-use:\(slot):\(source):\(tool)", "eventName": "preToolUse",
+                "sourcePath": source, "statusMessage": "Guard \(slot)", "status": "failed", "durationMs": 178,
+                "entries": [["kind": "error", "text": "Invalid rewrite for guard \(slot)"]]]])
+        }
+        emit("item/completed", ["item": ["id": "skill-request", "type": "userMessage",
+            "content": [["type": "skill", "name": "audit", "path": "/skills/audit/SKILL.md"]]]])
+        emit("item/completed", ["item": ["id": "skill-read", "type": "commandExecution", "status": "failed",
+            "exitCode": 1, "aggregatedOutput": "Permission denied",
+            "commandActions": [["type": "read", "name": "SKILL.md", "path": "/skills/audit/SKILL.md"]]]])
+        emit("item/completed", ["item": ["id": "dynamic", "type": "dynamicToolCall", "tool": "check",
+            "success": false, "contentItems": [["type": "inputText", "text": "Backend unavailable"]]]])
+        XCTAssertNil(workspace.sessionIssue(for: thread))
+        emit("error", ["error": ["message": "Provider disconnected"], "willRetry": false])
+        workspace.selectedSession = thread
+        workspace.revealSessionIssue(thread)
+        XCTAssertEqual(workspace.selectedSessionIssue, thread)
+        await workspace.flushCache()
+
+        let restored = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await restored.restoreSavedData()
+        await restored.restoreCachedHistory(thread)
+        let items = restored.activities(in: thread)
+        let hook = try XCTUnwrap(items.first { $0.diagnostics?.label == "Guard 0" })
+        XCTAssertEqual(hook.diagnostics?.messages.first?.text, "Invalid rewrite for guard 0")
+        let tool = try XCTUnwrap(restored.linkedTool(for: hook))
+        XCTAssertEqual(tool.exitCode, 0)
+        XCTAssertEqual(restored.linkedHooks(for: tool).map(\.id), [hook.id])
+        XCTAssertEqual(restored.sessionIssue(for: thread)?.message, "Provider disconnected")
+        XCTAssertEqual(items.first { $0.kind == "skillRequest" }?.result, "requested")
+        XCTAssertEqual(items.first { $0.item == "skill-read" }?.skillReadPaths, ["/skills/audit/SKILL.md"])
+        XCTAssertEqual(items.first { $0.item == "dynamic" }?.diagnostics?.output, "Backend unavailable")
+        let saved = await restored.savedInsightSignals(for: [thread])
+        XCTAssertFalse(saved.incomplete)
+        let report = SessionInsightReport(signals: saved.signals, sessions: restored.sessions, root: restored.root(for:),
+                                          project: nil, since: nil, now: .now)
+        XCTAssertEqual(report.failures.map { $0.entries.count }, [2, 2])
     }
 
     @MainActor

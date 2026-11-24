@@ -41,6 +41,8 @@ struct CodeShepherdApp: App {
                     .tabItem { Label("Project Setup", systemImage: "gearshape") }
                 WorkflowSettingsView()
                     .tabItem { Label("Workflow", systemImage: "chart.bar.xaxis") }
+                SessionTurnJudgeSettings(workspace: workspace)
+                    .tabItem { Label("Insight", systemImage: "text.magnifyingglass") }
                 CommandPaletteShortcutSettings(shortcut: lifecycle.shortcut)
                     .tabItem { Label("Shortcuts", systemImage: "keyboard") }
                 ApprovalReminderSettings(reminders: lifecycle.reminders)

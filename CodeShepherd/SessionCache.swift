@@ -26,6 +26,7 @@ actor SessionCache {
             let exitCode: Int?
             let reportedDuration: TimeInterval?
             let skillReadPaths: [String]?
+            let diagnostics: ActivityDiagnostics?
             let toolServer: String?
             let started: Date?
             let finished: Date?
@@ -49,6 +50,7 @@ actor SessionCache {
                 exitCode = activity.exitCode
                 reportedDuration = activity.reportedDuration
                 skillReadPaths = activity.skillReadPaths
+                diagnostics = activity.diagnostics
                 toolServer = activity.toolServer
                 started = activity.started
                 finished = activity.finished
@@ -97,6 +99,7 @@ actor SessionCache {
         let version: Date?
         let complete: Bool
         let includesPrompts: Bool?
+        var sessionIssue: SessionIssue? = nil
     }
 
     static var defaultDirectory: URL {

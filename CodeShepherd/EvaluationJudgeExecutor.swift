@@ -31,7 +31,7 @@ struct EvaluationJudgeTarget: Equatable, Sendable {
 }
 
 enum EvaluationJudgeExecutionError: LocalizedError {
-    case unsupportedProvider, routeChanged, missingCredential(String), invalidResponse, responseStatus(Int)
+    case unsupportedProvider, routeChanged, missingCredential(String), invalidResponse, invalidEnvelope, responseStatus(Int)
 
     var errorDescription: String? {
         switch self {
@@ -39,6 +39,7 @@ enum EvaluationJudgeExecutionError: LocalizedError {
         case .routeChanged: "The grader’s provider or model changed. Review the destination again."
         case .missingCredential(let name): "The app could not read the configured API key from \(name)."
         case .invalidResponse: "The provider did not return two independent structured scores from the selected model."
+        case .invalidEnvelope: "The provider did not return a completed structured response from the selected model."
         case .responseStatus(let status): "The grader’s endpoint returned HTTP \(status)."
         }
     }
@@ -62,16 +63,6 @@ enum EvaluationJudgeExecutor {
         -> (EvaluationJudgeMeasurement, EvaluationJudgeMeasurement) {
         guard input.definition.provider == target.provider else { throw EvaluationJudgeExecutionError.routeChanged }
         let reviewed = try input.request()
-        var request = URLRequest(url: target.endpoint, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let variable = target.credentialEnvironment {
-            guard let credential = ProcessInfo.processInfo.environment[variable], !credential.isEmpty,
-                  !credential.contains(where: \.isWhitespace) else {
-                throw EvaluationJudgeExecutionError.missingCredential(variable)
-            }
-            request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
-        }
         let content: JSONObject = ["case_input": input.input, "expected": input.expected, "candidate_output": input.output,
                                    "rubric": input.definition.rubric]
         let data = try JSONSerialization.data(withJSONObject: content, options: [.sortedKeys])
@@ -85,12 +76,17 @@ enum EvaluationJudgeExecutor {
             "input": [["role": "developer", "content": rules], ["role": "user", "content": String(decoding: data, as: UTF8.self)]],
             "text": ["format": ["type": "json_schema", "name": "judge_result", "strict": true, "schema": schema]]
         ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        let client = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        var credential: String?
+        if let variable = target.credentialEnvironment {
+            guard let key = ProcessInfo.processInfo.environment[variable], !key.isEmpty,
+                  !key.contains(where: \.isWhitespace) else {
+                throw EvaluationJudgeExecutionError.missingCredential(variable)
+            }
+            credential = key
+        }
+        let request = makeRequest(try JSONSerialization.data(withJSONObject: body),
+                                  target: target, credential: credential)
+        let client = makeClient()
         defer { client.invalidateAndCancel() }
 
         let first = try await send(request, client: client, reviewed: reviewed)
@@ -102,30 +98,69 @@ enum EvaluationJudgeExecutor {
         return (first, second)
     }
 
+    static func requestInsight(body: Data, model: String, target: EvaluationJudgeTarget) async throws -> Data {
+        let credential = try target.credentialEnvironment.map { _ in
+            guard let key = try SessionTurnJudgeKeychain.key(for: target) else {
+                throw SessionTurnJudgeError.missingKey
+            }
+            return key
+        }
+        let request = makeRequest(body, target: target, credential: credential)
+        let client = makeClient()
+        defer { client.invalidateAndCancel() }
+        let reply = try await response(request, client: client, model: model)
+        return Data(reply.text.utf8)
+    }
+
+    private static func makeRequest(_ body: Data, target: EvaluationJudgeTarget, credential: String?) -> URLRequest {
+        var request = URLRequest(url: target.endpoint, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let credential {
+            request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = body
+        return request
+    }
+
+    private static func makeClient() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+    }
+
     private static func send(_ request: URLRequest, client: URLSession, reviewed: EvaluationJudgeInput.Request) async throws
         -> EvaluationJudgeMeasurement {
+        let reply = try await response(request, client: client, model: reviewed.input.definition.model)
+        let score = try JSONDecoder().decode(StructuredScore.self, from: Data(reply.text.utf8))
+        return try EvaluationJudgeMeasurement(id: UUID(), inputDigest: reviewed.inputDigest,
+            provider: reviewed.input.definition.provider, model: reviewed.input.definition.model, score: score.score,
+            label: score.label, explanation: score.explanation,
+            providerResponseID: reply.id, servedModel: reply.model).validated(for: reviewed)
+    }
+
+    private static func response(_ request: URLRequest, client: URLSession, model: String) async throws
+        -> (id: String, model: String, text: String) {
         let (data, reply) = try await client.data(for: request)
-        guard let response = reply as? HTTPURLResponse else { throw EvaluationJudgeExecutionError.invalidResponse }
+        guard let response = reply as? HTTPURLResponse else { throw EvaluationJudgeExecutionError.invalidEnvelope }
         guard response.statusCode == 200 else { throw EvaluationJudgeExecutionError.responseStatus(response.statusCode) }
         guard let result = try JSONSerialization.jsonObject(with: data) as? JSONObject,
               result.string("status") == "completed", let id = result.string("id"), !id.isEmpty,
               !id.contains(where: \.isWhitespace), EvaluationPrivacy.redact(id) == id,
-              let served = result.string("model"), modelMatches(served, selected: reviewed.input.definition.model),
+              let served = result.string("model"), modelMatches(served, selected: model),
               let output = result["output"] as? [JSONObject],
               output.allSatisfy({ ["message", "reasoning"].contains($0.string("type") ?? "") }) else {
-            throw EvaluationJudgeExecutionError.invalidResponse
+            throw EvaluationJudgeExecutionError.invalidEnvelope
         }
         let messages = output.filter { $0.string("type") == "message" }
         guard messages.count == 1, let message = messages.first, message.string("role") == "assistant",
               let parts = message["content"] as? [JSONObject], parts.count == 1,
               let part = parts.first, part.string("type") == "output_text", let text = part.string("text") else {
-            throw EvaluationJudgeExecutionError.invalidResponse
+            throw EvaluationJudgeExecutionError.invalidEnvelope
         }
-        let score = try JSONDecoder().decode(StructuredScore.self, from: Data(text.utf8))
-        return try EvaluationJudgeMeasurement(id: UUID(), inputDigest: reviewed.inputDigest,
-            provider: reviewed.input.definition.provider, model: reviewed.input.definition.model, score: score.score,
-            label: score.label, explanation: score.explanation,
-            providerResponseID: id, servedModel: served).validated(for: reviewed)
+        return (id, served, text)
     }
 
     private static func modelMatches(_ actual: String, selected: String) -> Bool {

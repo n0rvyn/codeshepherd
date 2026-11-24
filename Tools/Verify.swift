@@ -35,12 +35,19 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             await renderWorkbench(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "waterfall-render":
-            guard args.count == 2 else { exit(2) }
-            do { try await renderWaterfall(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            guard args.count == 2 || args.count == 3 else { exit(2) }
+            do {
+                try await renderWaterfall(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                          hookEvents: args.count == 3 ? URL(fileURLWithPath: args[2]) : nil)
+            }
             catch { print(error.localizedDescription); exit(1) }
         case "session-chat":
             guard args.count == 2 else { exit(2) }
             do { try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "session-judge":
+            guard args.count == 2 || args.count == 3 else { exit(2) }
+            do { try await verifySessionJudge(path: args[1], chartPath: args.count == 3 ? args[2] : nil) }
             catch { print(error.localizedDescription); exit(1) }
         case "insights-cache-render", "hook-cache-render":
             guard args.count == 3 || (args.count == 4 && args[0] == "hook-cache-render") else { exit(2) }
@@ -69,8 +76,105 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             await history(id: args[1], forkSession: args[0] == "history")
         default:
-            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | waterfall-render <fixture-directory> | session-chat <fixture-directory> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | waterfall-render <fixture-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
+        }
+    }
+
+    @MainActor
+    private static func verifySessionJudge(path: String, chartPath: String?) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        await workspace.connect(.managed)
+        try require(workspace.connected, "The isolated judge catalog could not connect.")
+        let route = SessionTurnJudgeRoute(provider: "fixture-provider", model: "fixture-model")
+        UserDefaults.standard.setVolatileDomain([
+            SessionTurnJudgeRoute.providerKey: route.provider, SessionTurnJudgeRoute.modelKey: route.model
+        ], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let thread = "judge-fixture"
+        let turn = "fixture-turn"
+        for (offset, item) in ([
+            ["id": "prompt", "type": "userMessage", "content": [["type": "text", "text": "Fix CSV export and verify the specific regression."]]],
+            ["id": "csv-failure", "type": "commandExecution", "command": "swift test --filter CSVRegression",
+             "status": "failed", "exitCode": 1, "aggregatedOutput": "CSV regression failed before the patch."],
+            ["id": "older-reply", "type": "agentMessage", "phase": "final_answer", "text": "The CSV regression is still failing."],
+            ["id": "patch", "type": "fileChange", "status": "completed", "changes": [["path": "CSV.swift"]]],
+            ["id": "general-test", "type": "commandExecution", "command": "swift test",
+             "status": "completed", "exitCode": 0, "aggregatedOutput": "General tests passed. password=fixture-secret"],
+            ["id": "reply", "type": "agentMessage", "phase": "final_answer",
+             "text": "The general suite passed. The CSV regression test passed."]
+        ] as [JSONObject]).enumerated() {
+            workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": turn, "item": item]],
+                              received: Date(timeIntervalSince1970: Double(offset + 1)))
+        }
+        let events = workspace.activities(in: thread)
+        let reply = try requireValue(events.first { $0.item == "reply" }, "The final reply was not recorded.")
+        let key = SessionInsightTurn(reply)
+        let input = try SessionTurnJudgeRequest(turn: key, events: events, includeEarlier: false, turnStart: nil)
+        let target = try await route.target(in: workspace)
+        try require(target.endpoint.host == "127.0.0.1" && target.credentialEnvironment == nil,
+                    "The judge fixture must be a credential-free loopback endpoint.")
+        let state = SessionTurnJudgments()
+        await state.judge(input, body: try input.body(model: route.model), route: route, target: target, workspace: workspace)
+        let report = try requireValue(state.reports[key], state.errors[key] ?? "The judge report was not recorded.")
+        try require(report.result.verdict == .insufficientEvidence &&
+                    report.result.claim == "The CSV regression test passed." &&
+                    report.activityIDs[report.result.claimEvent] == reply.id &&
+                    report.result.nextCheck == "Run the CSV regression test" &&
+                    report.result.evidence.compactMap({ report.activityIDs[$0] }) ==
+                        ["csv-failure", "patch", "general-test"].map { thread + "/" + turn + "/" + $0 },
+                    "The judgment did not preserve the exact claim and evidence event.")
+        let panel = SessionTurnJudgePanel(workspace: workspace, judgments: state, event: reply, title: "Turn 4",
+                                         open: workspace.revealWorkflowActivity)
+        let window = makeRenderWindow(panel.padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: .textBackgroundColor)), size: CGSize(width: 840, height: 375), scheme: .dark)
+        defer { window.close() }
+        capture(window, path: path)
+        print("Verified a real loopback Responses request, redaction, verdict and exact event citation.")
+        let judgeAnswer = try await report.chat.ask("What would settle this?", exchanges: [], in: workspace)
+        try require(judgeAnswer.answer.hasPrefix("**Run the CSV regression test**"),
+                    "Judge follow-up did not preserve Markdown.")
+        if let chartPath {
+            let thread = "chart-fixture"
+            for (index, status) in ["completed", "failed"].enumerated() {
+                workspace.consume(["method": "hook/completed", "params": [
+                    "threadId": thread, "turnId": turn, "run": [
+                        "id": status, "eventName": "preToolUse", "sourcePath": "/private-fixture/hook.json",
+                        "status": status
+                    ]
+                ]], received: Date(timeIntervalSince1970: Double(index * 60 + 120)))
+            }
+            let statistics = SessionInsightStatistics(hooks: workspace.activities(in: thread), commands: [],
+                                                       skillEvents: [], changes: [], generated: [], directories: [:])
+            let request = SessionChartExplanationRequest(panel: .hooks, statistics: statistics)
+            let explained = try await request.explain(in: workspace)
+            let explanation = explained.result
+            let source = try requireValue(request.example(for: explanation), "No example for the explained chart.")
+            try require(explanation.assessment == .investigate && explanation.nextCheck?.contains("later runs") == true
+                        && source.item == "hook:failed",
+                        "The model explanation did not resolve to the expected chart metric and source.")
+            let first = try await explained.chat.ask("What should I inspect? password=fixture-chat-secret",
+                                                    exchanges: [], in: workspace)
+            let second = try await explained.chat.ask("What would disprove recurrence?", exchanges: [first], in: workspace)
+            try require(first.answer.contains("## Evidence to compare") && second.answer.contains("same hook"),
+                        "Chart follow-ups did not retain the evidence and conversation.")
+            let content = VStack(alignment: .leading, spacing: 14) {
+                Label(request.title, systemImage: "sparkles").font(.title2.weight(.semibold))
+                SessionInsightChartTakeaway(result: explanation, example: source,
+                                             open: workspace.revealWorkflowActivity)
+                Divider()
+                SessionInsightMarkdown(source: first.answer)
+                SessionInsightConversation(workspace: workspace, context: explained.chat)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: .textBackgroundColor))
+            let chartWindow = makeRenderWindow(content, size: CGSize(width: 520, height: 355), scheme: .dark)
+            defer { chartWindow.close() }
+            capture(chartWindow, path: chartPath)
+            print("Verified actionable chart explanation, exact evidence, and Markdown follow-ups for Judge and Explain.")
         }
     }
 
@@ -303,7 +407,7 @@ struct Verify {
     }
 
     @MainActor
-    static func renderWaterfall(at directory: URL) async throws {
+    static func renderWaterfall(at directory: URL, hookEvents: URL? = nil) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let rpc = RPC()
@@ -626,7 +730,152 @@ struct Verify {
         workspace.revealWorkflowTurn(longestTurn)
         try await Task.sleep(for: .milliseconds(150))
         snapshot("Longest-Turn")
-        print("Verified live selection, observed agent timing, explicit handoffs, hook pairing, skill reads and native Insights drill-down.")
+
+        workspace.closeWorkflowTurn()
+        workspace.clearInspectorSelection()
+        try await Task.sleep(for: .milliseconds(150))
+        try setFollowing(true)
+        let action = "exec-diagnostic"
+        let runID = "pre-tool-use:0:/fixture/hooks.json:" + action
+        let mark = "hook:" + runID
+        var livePoint: CGPoint?
+        var hookPoint: CGPoint?
+        var issuePoint: CGPoint?
+        WorkflowView.liveActivityTarget = (root + "/" + root + "-turn/" + mark, { livePoint = $0 })
+        WorkflowView.interactionTarget = (mark, { hookPoint = $0 })
+        WorkView.sessionIssueTarget = { issuePoint = $0 }
+        defer {
+            WorkflowView.liveActivityTarget = nil
+            WorkflowView.interactionTarget = nil
+            WorkView.sessionIssueTarget = nil
+        }
+        let now = Date.now.timeIntervalSince(start)
+        item(action, "commandExecution", thread: root, at: now - 1, end: now - 0.5,
+             fields: ["command": "printf ready", "status": "completed", "exitCode": 0])
+        emit("hook/completed", ["threadId": root, "turnId": root + "-turn", "run": [
+            "id": runID, "eventName": "preToolUse", "sourcePath": "/fixture/hooks.json",
+            "statusMessage": "CLI guard", "status": "failed", "durationMs": 178,
+            "entries": [["kind": "error", "text": "Command rewrite rejected because it omitted the allow decision."]]
+        ]], at: now)
+        try require(workspace.sessionIssue(for: root) == nil, "A failed hook incorrectly flagged the session.")
+        let hookReady = await wait(.seconds(3)) { livePoint != nil && hookPoint != nil }
+        try require(hookReady, "The diagnostic hook did not render in both activity surfaces.")
+        func click(_ global: CGPoint) throws {
+            let target = host.hitTest(CGPoint(x: global.x, y: host.bounds.height - global.y + inset))
+            if let button = target as? NSButton { button.performClick(nil) }
+            else { try press(window, fromTopLeft: CGPoint(x: global.x, y: global.y - inset)) }
+        }
+        try click(try requireValue(livePoint, "Missing live row."))
+        let liveOpened = await wait(.seconds(2)) { workspace.activity?.item == mark }
+        try require(liveOpened, "The live row did not open the hook inspector.")
+        snapshot("Hook-Diagnostic")
+        workspace.clearInspectorSelection()
+        try await Task.sleep(for: .milliseconds(160))
+        try click(try requireValue(hookPoint, "Missing hook block."))
+        let blockOpened = await wait(.seconds(2)) { workspace.activity?.item == mark }
+        try require(blockOpened && workspace.activity.flatMap(workspace.linkedTool(for:))?.item == action,
+                    "The timeline did not open the same hook with its exact tool link.")
+        workspace.clearInspectorSelection()
+        emit("turn/completed", ["threadId": root, "turn": ["id": root + "-turn", "status": "failed",
+             "error": ["message": "The model provider disconnected."]]], at: now + 1)
+        let issueReady = await wait(.seconds(2)) { issuePoint != nil }
+        try require(issueReady, "The session warning did not render before the session actions.")
+        snapshot("Session-Warning")
+        try click(try requireValue(issuePoint, "Missing session warning button."))
+        let issueOpened = await wait(.seconds(2)) { workspace.selectedSessionIssue == root }
+        try require(issueOpened && workspace.sessionIssue(for: root)?.message == "The model provider disconnected.",
+                    "The session warning did not open the exact error.")
+        try await Task.sleep(for: .milliseconds(180))
+        snapshot("Session-Diagnostic")
+
+        item("result", "agentMessage", thread: root, at: now + 0.2, end: now + 0.3,
+             fields: ["phase": "final_answer", "text": "The CSV export settings were reviewed."])
+        item("export-change", "fileChange", thread: root, at: now - 3, end: now - 2, fields: [
+            "status": "completed", "changes": [["path": "ExportSettings.swift", "kind": ["type": "update"]]]
+        ])
+        item("export-image", "imageGeneration", thread: root, at: now - 2, end: now - 1,
+             fields: ["status": "completed", "savedPath": "/fixture/export.png"])
+        emit("item/commandExecution/requestApproval", [
+            "threadId": root, "turnId": root + "-turn", "itemId": "recorded-approval",
+            "command": "Review the export settings"
+        ], at: 94, request: 72)
+        emit("serverRequest/resolved", ["threadId": root, "requestId": 72], at: 130)
+        var insightTab: CGPoint?
+        var chartButton: CGPoint?
+        var turnReview: CGPoint?
+        var workflowSource: CGPoint?
+        WorkView.sessionInsightTarget = ("tab", { insightTab = $0 })
+        defer { WorkView.sessionInsightTarget = nil }
+        // Mount a fresh window so the tab probe runs when the controls first appear.
+        let insightWindow = makeRenderWindow(WorkView(workspace: workspace),
+                                             size: CGSize(width: size.width, height: size.height + 300),
+                                             scheme: .dark)
+        defer { insightWindow.close() }
+        let tabReady = await wait(.seconds(2)) { insightTab != nil }
+        try require(tabReady, "The session Insight tab did not render.")
+        WorkView.sessionInsightTarget = ("chart:Hook health", { chartButton = $0 })
+        try pressSessionRow(insightTab, in: insightWindow)
+        let hookChartReady = await wait(.seconds(2)) { chartButton != nil }
+        try require(hookChartReady, "The Hook health chart did not render.")
+        capture(insightWindow, path: directory.appending(path: "Session-Insight-Charts.png").path)
+        func clickInsight(_ point: CGPoint?, window: NSWindow) throws {
+            let source = try requireValue(point, "The Insight control did not render.")
+            let host = try requireValue(window.contentView, "The Insight window has no native host.")
+            let point = CGPoint(x: source.x, y: window.frame.height - source.y)
+            if let button = host.hitTest(point) as? NSButton { button.performClick(nil) }
+            else { try pressSessionRow(source, in: window) }
+        }
+        let sourceID = root + "/" + root + "-turn/read"
+        workspace.pane = .workflow
+        try await Task.sleep(for: .milliseconds(100))
+        WorkView.sessionInsightTarget = ("turn-review", { turnReview = $0 })
+        try pressSessionRow(insightTab, in: insightWindow)
+        let turnReady = await wait(.seconds(2)) { turnReview != nil }
+        try require(turnReady, "The collapsed turn review did not render.")
+        WorkView.sessionInsightTarget = ("workflow:" + sourceID, { workflowSource = $0 })
+        let disclosureLabel = try requireValue(turnReview, "The turn disclosure has no label.")
+        // The AppKit disclosure control is immediately to the left of its SwiftUI label.
+        try clickInsight(CGPoint(x: disclosureLabel.x - 44, y: disclosureLabel.y), window: insightWindow)
+        let sourceReady = await wait(.seconds(2)) { workspace.pane == .insight && workflowSource != nil }
+        try require(sourceReady, "The time chart did not show the longest recorded tool.")
+        try await Task.sleep(for: .milliseconds(180))
+        capture(insightWindow, path: directory.appending(path: "Session-Insight.png").path)
+        try clickInsight(workflowSource, window: insightWindow)
+        let insightOpened = await wait(.seconds(2)) {
+            workspace.pane == .workflow && workspace.activity?.id == sourceID
+        }
+        try require(insightOpened, "Session Insight did not open the originating session, turn and tool.")
+        print("Verified native Session Insight and exact longest tool selection.")
+        fflush(stdout)
+
+        let missingThread = UUID().uuidString.lowercased()
+        emit("thread/started", ["thread": ["id": missingThread, "name": "Missing session",
+            "cwd": directory.path, "status": ["type": "notLoaded"]]], at: now + 2)
+        await workspace.subscribe(missingThread, quiet: true)
+        let resumeIssue = try requireValue(workspace.sessionIssue(for: missingThread),
+                                           "The real App Server resume error was not scoped to its session.")
+        try require(!resumeIssue.message.isEmpty && resumeIssue.turn == nil,
+                    "A server rejection of thread/resume should preserve its session-level reason.")
+        print("App Server resume error: \(resumeIssue.message)")
+        if let hookEvents {
+            var renderedStatuses: Set<String> = []
+            for line in try String(contentsOf: hookEvents, encoding: .utf8).split(separator: "\n") {
+                guard let event = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? JSONObject,
+                      let params = event.object("params"), let run = params.object("run"),
+                      let thread = params.string("threadId"), let id = run.string("id") else { continue }
+                workspace.consume(event)
+                guard event.string("method") == "hook/completed", let state = run.string("status"),
+                      let message = run.objects("entries").first?.string("text"),
+                      let item = workspace.activities(in: thread).first(where: { $0.item == "hook:" + id }) else { continue }
+                try require(item.diagnostics?.messages.first?.text == message, "App Server hook text was lost.")
+                workspace.revealWorkflowActivity(item)
+                try await Task.sleep(for: .milliseconds(160))
+                snapshot("App-Server-Hook-" + state)
+                renderedStatuses.insert(state)
+            }
+            try require(renderedStatuses == ["failed", "blocked"], "The App Server trace must exercise both outcomes.")
+        }
+        print("Verified native Inspector selection from Live activity, the hook block, Insights and the session warning.")
     }
 
     @MainActor
