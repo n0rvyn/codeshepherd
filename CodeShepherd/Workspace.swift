@@ -2,6 +2,8 @@ import Foundation
 import SwiftUI
 
 struct Session: Identifiable, Codable, Equatable {
+    private static let guardianTitle = "Guardian review"
+
     let id: String
     var title: String
     var cwd: String
@@ -12,6 +14,7 @@ struct Session: Identifiable, Codable, Equatable {
     var updated: Date?
     var conversationID: String?
     var claudeManaged: Bool?
+    var guardianReview: Bool?
 
     init?(_ data: JSONObject) {
         guard let id = data.string("id") else { return nil }
@@ -19,8 +22,15 @@ struct Session: Identifiable, Codable, Equatable {
         title = [data.string("name"), data.string("preview")].compactMap { $0 }.first { !$0.isEmpty } ?? "Untitled session"
         cwd = data.string("cwd") ?? ""
         alias = data.string("agentNickname") ?? data.string("agentRole")
-        let spawn = data.object("source")?.object("subAgent")?.object("thread_spawn")
+        let source = data.object("source")
+        let subagent = source?.object("subAgent")
+        let spawn = subagent?.object("thread_spawn")
         parent = data.string("parentThreadId") ?? spawn?.string("parent_thread_id") ?? spawn?.string("parentThreadId")
+        if data.string("threadSource") == "guardian_review" {
+            guardianReview = true
+        } else if source != nil || data.string("source") != nil {
+            guardianReview = subagent?.string("other") == "guardian"
+        }
         status = data.object("status")?.string("type") ?? "notLoaded"
         flags = data.object("status")?["activeFlags"] as? [String] ?? []
         updated = data.number("updatedAt").map { Date(timeIntervalSince1970: $0) }
@@ -37,7 +47,13 @@ struct Session: Identifiable, Codable, Equatable {
         flags = []
     }
 
-    var titleForLane: String { alias ?? (parent == nil ? "Main agent" : title) }
+    var hasLegacyGuardianTitle: Bool {
+        title.caseInsensitiveCompare(Self.guardianTitle) == .orderedSame ||
+            alias?.caseInsensitiveCompare(Self.guardianTitle) == .orderedSame
+    }
+
+    var isGuardianReview: Bool { guardianReview ?? (parent != nil && hasLegacyGuardianTitle) }
+    var titleForLane: String { isGuardianReview ? Self.guardianTitle : alias ?? (parent == nil ? "Main agent" : title) }
 }
 
 struct ActivityDiagnostics: Codable {
@@ -748,7 +764,7 @@ final class Workspace: ObservableObject {
                 reviewTurns.formUnion(history.reviewTurns)
                 if history.complete { cachedComplete.insert(id) }
                 if history.includesPrompts == true { cachedPrompts.insert(id) }
-                historyVersions[id] = history.version
+                historyVersions[id] = history.verifiedVersion
             }
         } catch {
             cacheHistoryReads.subtract(ids)
@@ -816,7 +832,8 @@ final class Workspace: ObservableObject {
                     reviewTurns: Set(values.map(\.id)).intersection(reviewTurns),
                     version: historyVersions[id],
                     complete: cachedComplete.contains(id),
-                    includesPrompts: cachedPrompts.contains(id), sessionIssue: sessionIssues[id])
+                    includesPrompts: cachedPrompts.contains(id), sessionIssue: sessionIssues[id],
+                    versionVerified: historyVersions[id] != nil ? true : nil)
                 return (id, snapshot)
             })
             try await cache.save(index: index, histories: histories, removing: removed)
@@ -852,7 +869,8 @@ final class Workspace: ObservableObject {
 
     private var matchingRoots: [Session] {
         sessions.values.filter { session in
-            session.parent == nil && (query.isEmpty || (session.title + " " + session.cwd).localizedCaseInsensitiveContains(query))
+            session.parent == nil && !session.isGuardianReview &&
+                (query.isEmpty || (session.title + " " + session.cwd).localizedCaseInsensitiveContains(query))
         }
     }
 
@@ -949,7 +967,7 @@ final class Workspace: ObservableObject {
 
     var topologyRoots: [Session] {
         sessions.values.filter { session in
-            session.parent.map { sessions[$0] == nil || $0 == session.id } ?? true
+            !session.isGuardianReview && (session.parent.map { sessions[$0] == nil || $0 == session.id } ?? true)
         }.sorted {
             if ($0.status == "active") != ($1.status == "active") { return $0.status == "active" }
             return ($0.updated ?? .distantPast, $0.id) > ($1.updated ?? .distantPast, $1.id)
@@ -1203,22 +1221,58 @@ final class Workspace: ObservableObject {
 
     func loadSessions(more: Bool = false, quietly: Bool = false) async {
         guard connected else { return }
+        let connection = connectionRevision
         do {
             var params: JSONObject = ["sourceKinds": Self.sessionSources]
             params["sortKey"] = "updated_at"
             if cacheReady, !sessions.isEmpty { params["useStateDbOnly"] = true }
             if more, let historyCursor { params["cursor"] = historyCursor }
             let result = try await rpc.request("thread/list", params)
+            guard connection == connectionRevision else { return }
             for record in result.objects("data") { upsert(record) }
             historyCursor = result.string("nextCursor")
             lastRefreshed = .now
+            await restoreGuardianParents(connection: connection, candidates: sessions.values.filter {
+                if $0.isGuardianReview { return $0.parent.map { sessions[$0] == nil } ?? true }
+                return $0.guardianReview == nil && $0.parent == nil && $0.hasLegacyGuardianTitle
+            })
         } catch {
+            guard connection == connectionRevision else { return }
             if quietly { attachmentMessage = "Couldn’t refresh Sessions. " + error.localizedDescription }
             else { self.error = error.localizedDescription }
         }
     }
 
     private static let sessionSources = ["cli", "vscode", "exec", "appServer", "subAgent", "subAgentThreadSpawn", "subAgentReview", "subAgentOther"]
+
+    private func restoreGuardianParents(connection: UUID, candidates: [Session]) async {
+        for candidate in candidates {
+            guard connection == connectionRevision, !Task.isCancelled else { return }
+            var review = sessions[candidate.id] ?? candidate
+            if review.parent == nil,
+               review.isGuardianReview || (review.guardianReview == nil && review.hasLegacyGuardianTitle) {
+                // The state-DB-only list can omit the rollout parent. Read the exact
+                // thread without loading turns or resuming the reviewer.
+                guard let record = try? await configurationThread(review.id),
+                      connection == connectionRevision else { continue }
+                upsert(record, historical: true)
+                review = sessions[review.id] ?? review
+            }
+            guard review.isGuardianReview, let parent = review.parent, parent != review.id else { continue }
+            if sessions[parent] == nil,
+               let result = try? await rpc.request("thread/list", ["includedThreadIds": [parent],
+                                                                  "sourceKinds": Self.sessionSources]),
+               connection == connectionRevision,
+               let owner = result.objects("data").first(where: { $0.string("id") == parent }) {
+                upsert(owner, historical: true)
+            }
+        }
+        if connection == connectionRevision, let selected = selectedSession,
+           sessions[selected]?.isGuardianReview == true {
+            let root = root(for: selected)
+            if root != selected { selectedSession = root }
+        }
+    }
 
     func configurationSessions(archived: Bool, cursor: String? = nil) async throws -> ConfigurationSessionPage {
         guard connected else { throw RPCError.offline }
@@ -1675,9 +1729,13 @@ final class Workspace: ObservableObject {
     private func loadHistory(_ thread: String, full: Bool = false) async {
         guard connected, refreshingHistory.insert(thread).inserted else { return }
         defer { refreshingHistory.remove(thread) }
+        let connection = connectionRevision
+        let version = sessions[thread]?.status == "active" ? nil : serverVersions[thread]
         do {
-            if !full, cachedComplete.contains(thread), !needsPromptBackfill(thread), try await loadChangedTurns(thread) {
-                await historyLoaded(thread)
+            if !full, !needsPromptBackfill(thread), let checkpoint = historyVersions[thread],
+               try await loadChangedTurns(thread, through: checkpoint) {
+                guard connection == connectionRevision else { return }
+                await historyLoaded(thread, verifiedVersion: version)
                 return
             }
             var cursor: String?
@@ -1694,33 +1752,40 @@ final class Workspace: ObservableObject {
                 cursor = result.string("nextCursor")
             } while cursor != nil
             try await loadTurnHistory(thread)
-            await historyLoaded(thread, completedDelegationBackfill: full)
+            guard connection == connectionRevision else { return }
+            await historyLoaded(thread, verifiedVersion: version, completedDelegationBackfill: full)
         } catch {
+            guard connection == connectionRevision else { return }
             // Older rollout stores differ in which history interface they expose.
             if await loadTimeline(thread) {
-                await historyLoaded(thread, completedDelegationBackfill: full)
+                guard connection == connectionRevision else { return }
+                await historyLoaded(thread, verifiedVersion: version, completedDelegationBackfill: full)
                 return
             }
             do {
                 let result = try await rpc.request("thread/read", ["threadId": thread, "includeTurns": true])
-                if let record = result.object("thread") { upsert(record, historical: true) }
-                await historyLoaded(thread, completedDelegationBackfill: full)
+                guard connection == connectionRevision, let record = result.object("thread") else { return }
+                upsert(record, historical: true)
+                await historyLoaded(thread, verifiedVersion: version, completedDelegationBackfill: full)
             } catch {
                 if historicalIssues.insert(thread).inserted { self.error = error.localizedDescription }
             }
         }
     }
 
-    private func historyLoaded(_ thread: String, completedDelegationBackfill: Bool = false) async {
+    private func historyLoaded(_ thread: String, verifiedVersion: Date? = nil,
+                               completedDelegationBackfill: Bool = false) async {
         loadedHistory.insert(thread)
         if completedDelegationBackfill { delegationBackfills.insert(thread) }
         cachedComplete.insert(thread)
         cachedPrompts.insert(thread)
-        historyVersions[thread] = sessions[thread]?.status == "active" ? nil : serverVersions[thread]
+        if let verifiedVersion, verifiedVersion == serverVersions[thread], sessions[thread]?.status != "active" {
+            historyVersions[thread] = verifiedVersion
+        }
         scheduleCacheWrite(history: thread)
     }
 
-    private func loadChangedTurns(_ thread: String) async throws -> Bool {
+    private func loadChangedTurns(_ thread: String, through checkpoint: Date) async throws -> Bool {
         let known = turns.values.filter { $0.thread == thread }
         guard !known.isEmpty else { return false }
         let knownByID = Dictionary(uniqueKeysWithValues: known.map { ($0.id, $0) })
@@ -1731,16 +1796,23 @@ final class Workspace: ObservableObject {
             let page = try await rpc.request("thread/turns/list", query)
             for turn in page.objects("data") {
                 guard let id = turn.string("id") else { continue }
-                if let prior = knownByID[id], prior.status != "inProgress" {
-                    recordTurn(turn, thread: thread)
+                recordTurn(turn, thread: thread)
+                // A live completion can arrive for a turn whose earlier items we missed.
+                // Only a turn covered by a persisted-history fetch can end the scan.
+                if Self.historyTurnIsCovered(turn, prior: knownByID[id], through: checkpoint) {
                     return true
                 }
-                recordTurn(turn, thread: thread)
                 try await loadTurnItems(thread: thread, turn: id)
             }
             cursor = page.string("nextCursor")
         } while cursor != nil
         return true
+    }
+
+    static func historyTurnIsCovered(_ turn: JSONObject, prior: TurnSpan?, through checkpoint: Date) -> Bool {
+        guard let prior, prior.status != "inProgress", turn.string("status") == prior.status,
+              let finished = turn.number("completedAt") else { return false }
+        return Date(timeIntervalSince1970: finished) <= checkpoint
     }
 
     private func loadTurnItems(thread: String, turn: String) async throws {
@@ -2810,6 +2882,7 @@ final class Workspace: ObservableObject {
             if session.cwd.isEmpty { session.cwd = previous.cwd }
             session.alias = session.alias ?? previous.alias
             session.parent = session.parent ?? previous.parent
+            session.guardianReview = previous.guardianReview == true ? true : session.guardianReview ?? previous.guardianReview
             if historical { session.status = previous.status; session.flags = previous.flags }
         }
         session.parent = session.parent ?? knownParent
@@ -2862,7 +2935,16 @@ final class Workspace: ObservableObject {
         }
         switch method {
         case "thread/started":
-            if let thread = params.object("thread") { upsert(thread) }
+            if let thread = params.object("thread") {
+                upsert(thread)
+                if let id = thread.string("id"), let review = sessions[id], review.isGuardianReview,
+                   review.parent.map({ sessions[$0] == nil }) ?? true {
+                    let connection = connectionRevision
+                    Task { [weak self] in
+                        await self?.restoreGuardianParents(connection: connection, candidates: [review])
+                    }
+                }
+            }
         case "thread/status/changed":
             guard let thread = params.string("threadId"), let state = params.object("status") else { return }
             ensure(thread)
@@ -2892,7 +2974,7 @@ final class Workspace: ObservableObject {
                 liveTurns[thread] = id
                 operationsObserver?.observeExecutionStart(thread: thread, turn: id,
                                                          fresh: freshExecutionThreads.remove(thread) != nil)
-                historyVersions.removeValue(forKey: thread)
+                loadedHistory.remove(thread)
                 if let started = turn.number("startedAt") {
                     serverVersions[thread] = Date(timeIntervalSince1970: started)
                 }
@@ -2913,9 +2995,7 @@ final class Workspace: ObservableObject {
                 if let completed = turn.number("completedAt") {
                     serverVersions[thread] = Date(timeIntervalSince1970: completed)
                 }
-                if cachedComplete.contains(thread) {
-                    historyVersions[thread] = serverVersions[thread]
-                }
+                loadedHistory.remove(thread)
             }
             sessions[thread]?.updated = received
             if cacheReady { lastRefreshed = received }

@@ -17,6 +17,18 @@ struct Verify {
         case "sessions":
             guard args.count == 2 else { exit(2) }
             await verifySessions(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "guardian-review":
+            guard args.count == 4 else { exit(2) }
+            do {
+                try await verifyGuardianReview(parent: args[1], review: args[2],
+                                               at: URL(fileURLWithPath: args[3], isDirectory: true))
+            } catch { print(error.localizedDescription); exit(1) }
+        case "repair-history":
+            guard args.count == 4 else { exit(2) }
+            do {
+                try await verifyHistoryRepair(thread: args[1], turn: args[2],
+                                              at: URL(fileURLWithPath: args[3], isDirectory: true))
+            } catch { print(error.localizedDescription); exit(1) }
         case "goal":
             await verifyGoal()
         case "operations":
@@ -40,6 +52,10 @@ struct Verify {
                 try await renderWaterfall(at: URL(fileURLWithPath: args[1], isDirectory: true),
                                           hookEvents: args.count == 3 ? URL(fileURLWithPath: args[2]) : nil)
             }
+            catch { print(error.localizedDescription); exit(1) }
+        case "workflow-stability":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifyWorkflowStability(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
             catch { print(error.localizedDescription); exit(1) }
         case "session-chat":
             guard args.count == 2 else { exit(2) }
@@ -76,7 +92,7 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             await history(id: args[1], forkSession: args[0] == "history")
         default:
-            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | waterfall-render <fixture-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | waterfall-render <fixture-directory> | workflow-stability <output-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
         }
     }
@@ -1478,6 +1494,9 @@ struct Verify {
             }
             try require(received && workspace.error == nil && workspace.observedMethods.contains("turn/completed"),
                         workspace.error ?? "The new session did not complete its first task.")
+            // Complete the persisted-history read before measuring an unchanged reconnect.
+            await workspace.reconnect()
+            try require(workspace.connected, "Could not verify the first task's persisted history.")
             let priorIDs = Set(workspace.activity(for: thread).map(\.id))
             let metric = TelemetryRecord(kind: .metric, name: "codex.fixture.metric", at: .now, session: thread,
                                          attributes: [:], count: 1, sum: 9)
@@ -1546,6 +1565,204 @@ struct Verify {
 
     private static func require(_ predicate: @autoclosure () -> Bool, _ message: String) throws {
         if !predicate() { throw RPCError.rejected(message) }
+    }
+
+    @MainActor
+    static func verifyWorkflowStability(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not connect to the isolated App Server.")
+        let thread = "workflow-stability"
+        let turn = "historical"
+        let start = Date.now.addingTimeInterval(-86_400)
+        let end = start.addingTimeInterval(240)
+        func emit(_ method: String, _ params: JSONObject, at date: Date) {
+            workspace.consume(["method": method, "params": params.merging(["threadId": thread]) { supplied, _ in supplied }],
+                              received: date)
+        }
+        emit("thread/started", ["thread": ["id": thread, "name": "Completed workflow", "status": ["type": "idle"]]],
+             at: start)
+        emit("turn/started", ["turn": ["id": turn, "status": "inProgress"]], at: start)
+        let hookDate = start.addingTimeInterval(90)
+        emit("hook/completed", ["turnId": turn, "run": ["id": "review-hook", "eventName": "preToolUse",
+             "sourcePath": "/fixture/hooks.json", "status": "completed", "durationMs": 1_956]],
+             at: hookDate.addingTimeInterval(1.956))
+        let commandDate = hookDate.addingTimeInterval(2.6)
+        let command: JSONObject = ["turnId": turn, "item": ["id": "neighbor", "type": "commandExecution",
+            "command": "printf ready", "status": "completed", "exitCode": 0]]
+        emit("item/started", command, at: commandDate)
+        emit("item/completed", command, at: commandDate.addingTimeInterval(0.309))
+        emit("turn/completed", ["turn": ["id": turn, "status": "completed"]], at: end)
+        emit("thread/status/changed", ["status": ["type": "active"]], at: .now)
+        workspace.selectedSession = thread
+
+        var frames: [String: CGRect] = [:]
+        var navigator: DateInterval?
+        var ticking = false
+        var hookPoint: CGPoint?
+        let hook = "hook:review-hook"
+        WorkflowView.plotBlockFrames = { frames = $0 }
+        WorkflowView.interactionTarget = (hook, { hookPoint = $0 })
+        WorkflowView.navigatorRange = { range, live in navigator = range; ticking = live }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1600, height: 850), scheme: .dark)
+        defer {
+            WorkflowView.plotBlockFrames = nil
+            WorkflowView.interactionTarget = nil
+            WorkflowView.navigatorRange = nil
+            window.close()
+        }
+        func snapshot(_ name: String) { capture(window, path: directory.appending(path: name + ".png").path) }
+        try await Task.sleep(for: .milliseconds(100))
+        snapshot("Before")
+        let before = try requireValue(frames[hook], "Missing the initial hook block.")
+        let point = try requireValue(hookPoint, "The initial hook was not clickable.")
+        let origin = CGPoint(x: point.x - before.midX, y: point.y - before.midY)
+        let host = try requireValue(window.contentView, "Missing native host.")
+        let inset = window.frame.height - host.bounds.height
+        func click(_ frame: CGRect) throws {
+            let point = CGPoint(x: origin.x + frame.midX, y: origin.y + frame.midY)
+            let target = host.hitTest(CGPoint(x: point.x, y: host.bounds.height - point.y + inset))
+            if let button = target as? NSButton { button.performClick(nil) }
+            else { try press(window, fromTopLeft: CGPoint(x: point.x, y: point.y - inset)) }
+        }
+        try require(navigator?.end == end && !ticking, "A stale Active status extended the closed session navigator.")
+        try click(before)
+        let hookOpened = await wait(.seconds(2)) { workspace.activity?.item == hook }
+        try require(hookOpened, "Clicking the hook did not open its Inspector.")
+        try await Task.sleep(for: .milliseconds(100))
+        snapshot("Hook-selected")
+        try require(frames[hook]?.width == before.width, "The hook shrank when its Inspector opened.")
+        try click(try requireValue(frames["neighbor"], "The neighboring command disappeared."))
+        let commandOpened = await wait(.seconds(2)) { workspace.activity?.item == "neighbor" }
+        try require(commandOpened, "Clicking the neighboring command did not open its Inspector.")
+        try await Task.sleep(for: .milliseconds(100))
+        snapshot("Command-selected")
+        try require(frames[hook]?.width == before.width, "The hook shrank or disappeared when the command was selected.")
+        try require(navigator?.end == end && !ticking, "Selection changed the closed session's end.")
+
+        let live = "new-live-turn"
+        emit("turn/started", ["turn": ["id": live, "status": "inProgress"]], at: .now)
+        let started = await wait(.seconds(2)) { ticking && (navigator?.end ?? .distantPast) > end }
+        try require(started, "The navigator did not follow a genuinely running turn.")
+        let finalEnd = Date.now
+        emit("turn/completed", ["turn": ["id": live, "status": "completed"]], at: finalEnd)
+        let stopped = await wait(.seconds(2)) { !ticking && navigator?.end == finalEnd }
+        try require(stopped, "The navigator did not stop at the completion of the live turn.")
+        print("Native clicks preserved the hook marker. The navigator stopped for closed history and followed a live turn until completion.")
+    }
+
+    @MainActor
+    static func verifyHistoryRepair(thread: String, turn: String, at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let cache = SessionCache(directory: directory)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        let checkpoint = try await cache.histories([thread])[thread]?.versionVerified == true
+        var backfillRequests: [String?] = []
+        rpc.onRequest = { method, params in
+            if method == "thread/items/list", params.string("threadId") == thread {
+                backfillRequests.append(params.string("turnId"))
+            }
+        }
+        await workspace.restoreSavedData()
+        try require(workspace.selectedSession == thread, "The replay cache did not restore the affected selection.")
+        let previous = Set(workspace.activities(in: thread).map(\.id))
+        let previousCommands = workspace.activities(in: thread, turn: turn).filter { $0.kind == "commandExecution" }.count
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not connect to the replay App Server.")
+        try require(backfillRequests.contains(checkpoint ? turn : nil),
+                    "The loader did not use the expected history query.")
+        if checkpoint {
+            try require(!backfillRequests.contains(nil), "An incremental history refresh re-read the whole thread.")
+        }
+
+        var expected = Set<String>()
+        var commands = Set<String>()
+        var fileChanges = Set<String>()
+        var cursor: String?
+        repeat {
+            var params: JSONObject = ["threadId": thread, "turnId": turn]
+            if let cursor { params["cursor"] = cursor }
+            let page = try await rpc.request("thread/items/list", params)
+            for entry in page.objects("data") {
+                guard let item = entry.object("item"),
+                      let activity = Activity(item: item, thread: thread, turn: turn, started: nil, finished: nil) else {
+                    continue
+                }
+                expected.insert(activity.id)
+                if activity.kind == "commandExecution" { commands.insert(activity.id) }
+                if activity.kind == "fileChange" { fileChanges.insert(activity.id) }
+            }
+            cursor = page.string("nextCursor")
+        } while cursor != nil
+        let repaired = Set(workspace.activities(in: thread, turn: turn).map(\.id))
+        try require(commands.count > previousCommands && expected.isSubset(of: repaired),
+                    "The repaired turn is still missing \(expected.subtracting(repaired).count) App Server activities.")
+        try require(previous.isSubset(of: Set(workspace.activities(in: thread).map(\.id))), "Recovery discarded cached activity.")
+
+        if let recovered = workspace.turns[turn] { workspace.revealWorkflowTurn(recovered) }
+        render(workspace, path: directory.appending(path: "Recovered.png").path)
+        await workspace.saveBeforeQuit()
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await reopened.restoreSavedData()
+        try require(expected.isSubset(of: Set(reopened.activities(in: thread, turn: turn).map(\.id))),
+                    "The recovered activities did not survive an offline reopen.")
+        let restored = try await cache.histories([thread])
+        try require(restored[thread]?.verifiedVersion != nil, "Recovery did not save a verified history checkpoint.")
+        print("Recovered and reopened all \(expected.count) displayable activities, including \(commands.count) commands and \(fileChanges.count) file changes. The original cache showed \(previousCommands) commands.")
+    }
+
+    @MainActor
+    static func verifyGuardianReview(parent: String, review: String, at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+        let legacyReview = Session(id: review, title: "Guardian review", cwd: "")
+        try await cache.save(index: .init(sessions: [legacyReview], selected: review, lastRefreshed: nil),
+                             histories: [:], removing: [])
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        var usedStateDB = false
+        rpc.onRequest = { method, params in
+            if method == "thread/list", params["useStateDbOnly"] as? Bool == true { usedStateDB = true }
+        }
+        await workspace.restoreSavedData()
+        await workspace.connect(.managed)
+        try require(workspace.connected && usedStateDB, workspace.error ?? "The fast App Server session list was not exercised.")
+        let fast = try await rpc.request("thread/list", ["useStateDbOnly": true, "sourceKinds": ["subAgentOther"]])
+        let fastReview = try requireValue(fast.objects("data").first { $0.string("id") == review },
+                                          "The fast App Server list did not return the saved review.")
+        try require(fastReview.string("parentThreadId") == nil, "The fixture did not reproduce the missing parent ID.")
+        try require(workspace.selectedSession == parent, "The former standalone selection did not move to the parent.")
+        try require(workspace.roots.contains { $0.id == parent } && !workspace.roots.contains { $0.id == review },
+                    "Sessions should show the parent and exclude its Guardian review.")
+        try require(workspace.lanes(parent).contains {
+            $0.session.id == review && $0.depth == 1 && $0.session.titleForLane == "Guardian review"
+        }, "Workflow did not nest the Guardian review under the recorded parent.")
+        let reviewItems = workspace.activities(in: review)
+        let reviewSession = try requireValue(workspace.sessions[review], "The Guardian thread is missing.")
+        try require(!reviewItems.isEmpty, "The Guardian lane did not load its saved activity from the App Server.")
+        try require(reviewItems.contains {
+            WorkflowCategory(item: $0, session: reviewSession) == .guardian
+        }, "The review history did not use the Guardian review filter.")
+        render(workspace, path: directory.appending(path: "Workflow.png").path)
+        workspace.showWorkflowAgent(review)
+        try require(workspace.selectedSession == parent && workspace.selectedWorkflowAgent == review,
+                    "Selecting the Guardian review did not keep the parent session open.")
+        render(workspace, path: directory.appending(path: "Guardian.png").path)
+
+        await workspace.saveBeforeQuit()
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await reopened.restoreSavedData()
+        try require(reopened.selectedSession == parent && reopened.root(for: review) == parent &&
+                    Set(reopened.activities(in: review).map(\.id)) == Set(reviewItems.map(\.id)),
+                    "Offline reopen did not restore the Guardian lane and its activity.")
+        print("Fast App Server list, parent selection, Guardian Workflow activity and offline reopen passed.")
     }
 
     @MainActor

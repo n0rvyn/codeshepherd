@@ -100,6 +100,9 @@ actor SessionCache {
         let complete: Bool
         let includesPrompts: Bool?
         var sessionIssue: SessionIssue? = nil
+        var versionVerified: Bool? = nil
+
+        var verifiedVersion: Date? { versionVerified == true ? version : nil }
     }
 
     static var defaultDirectory: URL {
@@ -204,7 +207,8 @@ actor SessionCache {
         let header = try JSONDecoder().decode(History.self, from: remainder)
         return History(activities: items, turns: header.turns, requests: header.requests, diffs: header.diffs,
                        usage: header.usage, reviewTurns: header.reviewTurns, version: header.version,
-                       complete: header.complete, includesPrompts: header.includesPrompts)
+                       complete: header.complete, includesPrompts: header.includesPrompts,
+                       sessionIssue: header.sessionIssue, versionVerified: header.versionVerified)
     }
 
     // Split only at commas in the top-level activities array. The JSON decoder

@@ -1248,6 +1248,46 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNil(timeline.end)
     }
 
+    @MainActor
+    func testLiveCompletionCannotCertifyPartialCachedHistory() async throws {
+        for verified in [nil, true] as [Bool?] {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let cache = SessionCache(directory: directory)
+            let session = Session(id: "root", title: "Session", cwd: "")
+            let cutoff = Date(timeIntervalSince1970: 100)
+            let history = SessionCache.History(activities: [], turns: [], requests: [], diffs: [:], usage: nil,
+                                               reviewTurns: [], version: cutoff, complete: true,
+                                               includesPrompts: true, versionVerified: verified)
+            try await cache.save(index: .init(sessions: [session], selected: session.id, lastRefreshed: nil),
+                                 histories: [session.id: history], removing: [])
+            let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+            await workspace.restoreSavedData()
+            workspace.consume(["method": "turn/completed", "params": [
+                "threadId": session.id, "turn": ["id": "tail", "status": "completed", "completedAt": 200]
+            ]])
+            await workspace.flushCache()
+            let snapshots = try await cache.histories([session.id])
+            let saved = try XCTUnwrap(snapshots[session.id])
+            XCTAssertEqual(saved.turns.first?.status, "completed")
+            XCTAssertEqual(saved.verifiedVersion, verified == true ? cutoff : nil)
+            XCTAssertEqual(saved.version, verified == true ? cutoff : nil)
+        }
+    }
+
+    @MainActor
+    func testIncrementalHistoryStopsOnlyAtPreviouslyCoveredTurn() {
+        let checkpoint = Date(timeIntervalSince1970: 100)
+        let prior = TurnSpan(id: "turn", thread: "root", started: nil, finished: checkpoint, status: "completed")
+        XCTAssertFalse(Workspace.historyTurnIsCovered(["status": "completed", "completedAt": 200],
+                                                      prior: prior, through: checkpoint))
+        XCTAssertFalse(Workspace.historyTurnIsCovered(["status": "completed"], prior: prior, through: checkpoint))
+        XCTAssertFalse(Workspace.historyTurnIsCovered(["status": "completed", "completedAt": 100],
+                                                      prior: nil, through: checkpoint))
+        XCTAssertTrue(Workspace.historyTurnIsCovered(["status": "completed", "completedAt": 100],
+                                                     prior: prior, through: checkpoint))
+    }
+
     func testLargeSavedHistoryPreservesEscapedOutputAndRejectsMalformedItems() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1263,7 +1303,7 @@ final class WorkspaceTests: XCTestCase {
         }
         let history = SessionCache.History(activities: items, turns: [], requests: [], diffs: ["turn": "diff"],
                                            usage: nil, reviewTurns: ["review"], version: .distantPast,
-                                           complete: true, includesPrompts: true)
+                                           complete: true, includesPrompts: true, versionVerified: true)
         try await cache.save(index: .init(sessions: [], selected: thread, lastRefreshed: nil),
                              histories: [thread: history], removing: [])
 
@@ -1277,6 +1317,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(restored.diffs, history.diffs)
         XCTAssertEqual(restored.reviewTurns, history.reviewTurns)
         XCTAssertEqual(restored.includesPrompts, true)
+        XCTAssertEqual(restored.verifiedVersion, history.version)
 
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
         var malformed = try XCTUnwrap(json["activities"] as? [[String: Any]])
@@ -1321,6 +1362,24 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(WorkflowPalette.colors(from: override)[.messages], WorkflowCategory.messages.defaultColor)
     }
 
+    @MainActor
+    func testGuardianUsesProtocolIdentityAndDoesNotAppearAsRootWithoutParent() throws {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        func started(_ record: JSONObject) {
+            workspace.consume(["method": "thread/started", "params": ["thread": record]])
+        }
+        started(["id": "root", "name": "Guardian review", "source": "cli"])
+        started(["id": "review", "name": "Renamed reviewer", "source": ["subAgent": ["other": "guardian"]]])
+        XCTAssertEqual(workspace.roots.map(\.id), ["root"])
+        XCTAssertEqual(workspace.topologyRoots.map(\.id), ["root"])
+
+        started(["id": "review", "parentThreadId": "root", "threadSource": "guardian_review"])
+        let lane = try XCTUnwrap(workspace.lanes("root").last)
+        XCTAssertEqual(lane.session.id, "review")
+        XCTAssertEqual(lane.session.titleForLane, "Guardian review")
+        XCTAssertEqual(lane.depth, 1)
+    }
+
     func testPinchKeepsTimeUnderFingerAndReturnsToFullRange() {
         let domain = DateInterval(start: Date(timeIntervalSince1970: 1_000), duration: 120)
         let zoomed = WorkflowZoom.magnify(domain, within: domain, by: 4, anchor: 0.75)
@@ -1328,6 +1387,25 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(zoomed.start.addingTimeInterval(zoomed.duration * 0.75),
                        domain.start.addingTimeInterval(domain.duration * 0.75))
         XCTAssertEqual(WorkflowZoom.magnify(zoomed, within: domain, by: 0.25, anchor: 0.75), domain)
+    }
+
+    func testWorkflowClockRequiresLiveWorkOnTheConnectedThread() {
+        let start = Date(timeIntervalSince1970: 100)
+        let running = TurnSpan(id: "run", thread: "thread", started: start, finished: nil, status: "inProgress")
+        let completed = TurnSpan(id: "run", thread: "thread", started: start, finished: start, status: "completed")
+        XCTAssertFalse(WorkflowClock.isLive(connected: true, status: "active", turn: nil, hasPendingRequest: false))
+        XCTAssertFalse(WorkflowClock.isLive(connected: true, status: "active", turn: completed, hasPendingRequest: false))
+        XCTAssertFalse(WorkflowClock.isLive(connected: true, status: "idle", turn: running, hasPendingRequest: false))
+        XCTAssertFalse(WorkflowClock.isLive(connected: false, status: "active", turn: running, hasPendingRequest: true))
+        XCTAssertTrue(WorkflowClock.isLive(connected: true, status: "active", turn: running, hasPendingRequest: false))
+        XCTAssertTrue(WorkflowClock.isLive(connected: true, status: "active", turn: nil, hasPendingRequest: true))
+    }
+
+    func testCompactHookMarkUsesSameStyleWhenInspectorNarrowsTimeline() {
+        XCTAssertTrue(WorkflowMark.compact(width: 12, routineHook: true))
+        XCTAssertTrue(WorkflowMark.compact(width: 9, routineHook: true))
+        XCTAssertFalse(WorkflowMark.compact(width: 24, routineHook: true))
+        XCTAssertFalse(WorkflowMark.compact(width: 9, routineHook: false))
     }
 
     func testHorizontalPanKeepsZoomAndStopsAtTimelineEdges() {

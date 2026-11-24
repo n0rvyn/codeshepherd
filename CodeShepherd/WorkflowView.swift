@@ -6,6 +6,8 @@ struct WorkflowView: View {
     @MainActor static var measurement: ((Measurement) -> Void)?
     @MainActor static var filterTarget: ((CGPoint) -> Void)?
     @MainActor static var interactionTarget: (item: String, locate: (CGPoint) -> Void)?
+    @MainActor static var plotBlockFrames: (([String: CGRect]) -> Void)?
+    @MainActor static var navigatorRange: ((DateInterval, Bool) -> Void)?
     @MainActor static var liveActivityTarget: (id: String, locate: (CGPoint) -> Void)?
 
     enum Measurement {
@@ -49,9 +51,9 @@ struct WorkflowView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let colors = WorkflowPalette.colors(from: colorData)
-            let live = layout.hasLiveActivity && workspace.runtimeConnected(for: root)
+            let live = hasLiveActivity(layout)
             let measuresFilter = Self.filterTarget != nil
-            let latest = layout.last ?? .now
+            let latest = layout.last ?? workspace.sessions[root]?.updated ?? .distantPast
             let full = domain(layout.earliest, end: live ? max(latest, .now) : latest)
             let viewport = visibleRange(full, live: live)
             VStack(spacing: 0) {
@@ -199,9 +201,19 @@ struct WorkflowView: View {
         }
     }
 
+    private func hasLiveActivity(_ layout: Layout) -> Bool {
+        layout.lanes.contains { lane in
+            guard !lane.isUser else { return false }
+            let turn = workspace.liveTurns[lane.id].flatMap { workspace.turns[$0] }
+            return WorkflowClock.isLive(connected: workspace.runtimeConnected(for: lane.id),
+                                        status: lane.session.status, turn: turn,
+                                        hasPendingRequest: layout.pendingThreads.contains(lane.id))
+        }
+    }
+
     private func timeline(_ layout: Layout, colors: [WorkflowCategory: Color]) -> some View {
-        let live = layout.hasLiveActivity && workspace.runtimeConnected(for: root)
-        let latest = layout.last ?? .now
+        let live = hasLiveActivity(layout)
+        let latest = layout.last ?? workspace.sessions[root]?.updated ?? .distantPast
         let history = domain(layout.earliest, end: live ? max(latest, .now) : latest)
         let agents = layout.lanes.filter { $0.depth > 0 }
         let rows = Rows(showsAgents: !agents.isEmpty)
@@ -260,6 +272,7 @@ struct WorkflowView: View {
     }
 
     private func sessionNavigator(_ layout: Layout, full: DateInterval, live: Bool) -> some View {
+        Self.navigatorRange?(full, live)
         let viewport = visibleRange(full, live: live)
         func move(to fraction: Double) {
             let center = full.start.addingTimeInterval(full.duration * min(1, max(0, fraction)))
@@ -529,6 +542,11 @@ struct WorkflowView: View {
                              width: CGFloat, now: Date?, colors: [WorkflowCategory: Color]) -> some View {
         let hasVisible = tracks.contains { !$0.spans.isEmpty || !$0.turns.isEmpty }
         let activityBlocks = tracks.map { blocks(for: $0, rows: rows, width: width) }
+        if let read = Self.plotBlockFrames {
+            read(Dictionary(activityBlocks.joined().compactMap { block in
+                block.primary.span.item.map { ($0.item, block.rect) }
+            }, uniquingKeysWith: { first, _ in first }))
+        }
         let selected = workspace.activity
         let recovery = selected.flatMap { item in
             WorkflowCommandRecovery.matching(item, in: layout.commandsByTurn[item.turn] ?? [])
@@ -625,7 +643,9 @@ struct WorkflowView: View {
         let leading: CGFloat
         let trailing: CGFloat
         let elapsed: TimeInterval?
-        var isCompact: Bool { trailing - leading < 8 }
+        var isCompact: Bool {
+            WorkflowMark.compact(width: trailing - leading, routineHook: span.isRoutineHook)
+        }
     }
 
     private struct TurnMark {
@@ -817,22 +837,28 @@ struct WorkflowView: View {
             return origin + 7 + CGFloat(min(slot, 3)) * 20
         }
         let blocks = track.groups.flatMap { group -> [PlotBlock] in
-            let active = group.entries.filter { !$0.span.isRoutineHook || $0.span.id == workspace.selectedActivity }
-            let visible = group.entries.allSatisfy { $0.span.isRoutineHook } ? group.entries : active
             let message = track.id == 0
-            let compact = visible.filter { $0.isCompact || message }
             let nearby = group.entries.map(\.span)
-            var results = visible.filter { !$0.isCompact && !message }.map { mark in
-                PlotBlock(marks: [mark], nearby: nearby,
-                    rect: CGRect(x: mark.leading, y: slotY(mark), width: mark.trailing - mark.leading, height: 16),
-                    message: false, primary: mark)
+            var results: [PlotBlock] = []
+            var compact: [PositionedSpan] = []
+            var hooks: [PositionedSpan] = []
+            for mark in group.entries {
+                if message || mark.isCompact {
+                    if mark.span.isRoutineHook { hooks.append(mark) }
+                    else { compact.append(mark) }
+                } else {
+                    results.append(PlotBlock(marks: [mark], nearby: nearby,
+                        rect: CGRect(x: mark.leading, y: slotY(mark), width: mark.trailing - mark.leading, height: 16),
+                        message: false, primary: mark))
+                }
             }
-            if let first = compact.first {
-                let chosen = compact.first { $0.span.failed || $0.span.waiting } ?? first
+            for marks in [compact, hooks] {
+                guard let first = marks.first else { continue }
+                let chosen = marks.first { $0.span.failed || $0.span.waiting } ?? first
                 let markerWidth = message ? max(8, min(94, width + 17 - first.leading)) : 8
                 let rect = CGRect(x: first.leading - 3, y: message ? origin + 17 : slotY(chosen),
                                   width: markerWidth, height: message ? 20 : 16)
-                results.append(PlotBlock(marks: compact, nearby: nearby, rect: rect,
+                results.append(PlotBlock(marks: marks, nearby: nearby, rect: rect,
                                          message: message, primary: chosen))
             }
             return results
@@ -861,7 +887,7 @@ struct WorkflowView: View {
             : colors[span.category, default: span.category.defaultColor]
         let title = block.marks.count == 1 ? span.overviewName
             : WorkflowOverviewLabel.summarize(block.marks.map { $0.span.groupLabel })
-        let sustained = !block.message && block.rect.width >= 24
+        let sustained = !block.message && block.rect.width >= WorkflowMark.labeledWidth
         return Button {
             openBlock(block.nearby, preferred: span)
         } label: {
@@ -997,7 +1023,7 @@ struct WorkflowView: View {
         let waits: [HumanRequest]
         let earliest: Date?
         let last: Date?
-        let hasLiveActivity: Bool
+        let pendingThreads: Set<String>
 
         var hasItems: Bool { lanes.contains { !$0.items.isEmpty } }
         let messages: [Span]
@@ -1035,7 +1061,7 @@ struct WorkflowView: View {
                 span.combinedTrack = combinedTracks.assign(start: span.start, finish: span.finish ?? .distantFuture)
             }
             untimed = lanes.flatMap(\.spans).filter { $0.start == .distantPast }
-            hasLiveActivity = lanes.contains { $0.session.status == "active" } || waits.contains { $0.finished == nil }
+            pendingThreads = Set(waits.lazy.filter { $0.finished == nil }.map(\.thread))
         }
     }
 
@@ -1275,6 +1301,21 @@ struct WorkflowView: View {
 
 }
 
+enum WorkflowClock {
+    static func isLive(connected: Bool, status: String, turn: TurnSpan?, hasPendingRequest: Bool) -> Bool {
+        connected && status == "active" &&
+            (hasPendingRequest || (turn?.status == "inProgress" && turn?.finished == nil))
+    }
+}
+
+enum WorkflowMark {
+    static let labeledWidth: CGFloat = 24
+
+    static func compact(width: CGFloat, routineHook: Bool) -> Bool {
+        width < (routineHook ? labeledWidth : 8)
+    }
+}
+
 enum WorkflowHitTest {
     static func matches<Mark>(_ marks: [Mark], rect: KeyPath<Mark, CGRect>, at point: CGPoint) -> [Mark] {
         let exact = marks.filter { $0[keyPath: rect].contains(point) }
@@ -1307,10 +1348,7 @@ enum WorkflowCategory: String, CaseIterable, Identifiable {
     }
 
     static func isGuardian(_ session: Session) -> Bool {
-        session.parent != nil && (
-            session.titleForLane.caseInsensitiveCompare("Guardian review") == .orderedSame ||
-            session.title.caseInsensitiveCompare("Guardian review") == .orderedSame
-        )
+        session.isGuardianReview
     }
 
     init(kind: String, isGuardian: Bool) {
