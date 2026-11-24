@@ -22,6 +22,7 @@ struct WorkView: View {
     @State private var reviewTarget = "Working tree"
     @State private var reviewReference = ""
     @State private var showReviewSheet = false
+    @State private var hoveredPane: Workspace.Pane?
     @State private var runTab: RunsView.Tab = .templates
     @State private var selectedRunRecord: UUID?
     @State private var selectedEval: UUID?
@@ -609,19 +610,23 @@ struct WorkView: View {
         let count = workspace.changeCount(for: session.id)
         return HStack(spacing: 13) {
             ForEach(Workspace.Pane.allCases.filter { !ClaudeCode.contains(session.id) || $0 != .review }, id: \.self) { pane in
+                let selected = workspace.pane == pane
                 Button {
                     workspace.pane = pane
                 } label: {
                     VStack(spacing: 9) {
                         Text(pane == .changes && count > 0 ? "Changes (\(count))" : pane.rawValue)
-                            .font(.system(size: 14, weight: workspace.pane == pane ? .semibold : .medium))
-                            .foregroundStyle(workspace.pane == pane ? Theme.accent : Color.secondary)
-                        Rectangle().fill(workspace.pane == pane ? Theme.accent : .clear).frame(height: 2)
+                            .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? Theme.accent : hoveredPane == pane ? Color.primary : Color.secondary)
+                        Rectangle().fill(selected ? Theme.accent : .clear).frame(height: 2)
                     }.fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.plain)
-                .sessionControlHover()
-                .accessibilityAddTraits(workspace.pane == pane ? .isSelected : [])
+                .onHover { hovered in
+                    if hovered { hoveredPane = pane }
+                    else if hoveredPane == pane { hoveredPane = nil }
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
             Spacer(minLength: 0)
             Menu("Session evidence", systemImage: "doc.text.magnifyingglass") {
