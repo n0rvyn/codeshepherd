@@ -27,6 +27,7 @@
 		0EDDCE96AE479BDC1233879F /* ClaudeCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBFA4B9DBE1833EEADDF8A2F /* ClaudeCode.swift */; };
 		0EF1CBA0E1A2C6A8B93710AE /* FinOpsAttributionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD9E81C8011628427CDDBFD2 /* FinOpsAttributionView.swift */; };
 		0F79BD4E3FC9BB7EF0731FE2 /* EvaluationJudgeExecutor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3D16011BE160ADA363E8988 /* EvaluationJudgeExecutor.swift */; };
+		0F7B2F416880C2080053BDF8 /* InspectorImagePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 295AF8A64B5FE6916F48531D /* InspectorImagePreview.swift */; };
 		10FD429FDB7BF9963C828A44 /* trace_service.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D82E47E107CA07354062B19 /* trace_service.pb.swift */; };
 		1148390C8CCD3F5936CDA890 /* FinOpsReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D7DEF47F5CF39BF26D91903 /* FinOpsReport.swift */; };
 		11AB598EDD8D44BFB4C94736 /* UnixWebSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E42D5E5E0CF589DD46C1537 /* UnixWebSocket.swift */; };
@@ -145,6 +146,7 @@
 		9236D0F7CC906C9D2FF0F319 /* FinOpsBilling.swift in Sources */ = {isa = PBXBuildFile; fileRef = 012EEF305D77002CE234F7A0 /* FinOpsBilling.swift */; };
 		9255FA4B21F928F827ADE31C /* EvaluationExperimentEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD4546C54F102A684B218B3B /* EvaluationExperimentEvidence.swift */; };
 		93F43C57EE0D16F90368430F /* UnixWebSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E42D5E5E0CF589DD46C1537 /* UnixWebSocket.swift */; };
+		94984E849B588CF072348534 /* InspectorImagePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 295AF8A64B5FE6916F48531D /* InspectorImagePreview.swift */; };
 		98D19BDD1DB57CC2ED45C023 /* CommandPaletteShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81D5761B830DDE82847D575F /* CommandPaletteShortcut.swift */; };
 		9C63CF247E8BAF9F600EF90E /* RPC.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EE26593E09456B53F8BF897 /* RPC.swift */; };
 		9C90ACEEA6A6722746BC6DCC /* TracePropagationProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 806A2D38B7ACFB0373ECEFFA /* TracePropagationProbe.swift */; };
@@ -199,6 +201,7 @@
 		CEBB6D4A833011C31136D27C /* SecurityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59A5A09CBA32DE78ACCC3943 /* SecurityView.swift */; };
 		D0A6A170B87618962F33A803 /* resource.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1043AF71BAA3F144935D3491 /* resource.pb.swift */; };
 		D0AC9128AC07A130962B35FC /* OperationsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4F308299252659496BD549D /* OperationsStore.swift */; };
+		D0ACFDA35090B83EAF0CE734 /* InspectorImagePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 295AF8A64B5FE6916F48531D /* InspectorImagePreview.swift */; };
 		D17D500A27F28FFC7C0284B1 /* SessionTurnJudgePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC66855737491A4EBADEB9C4 /* SessionTurnJudgePanel.swift */; };
 		D23172A46F7AC0FBC7D81345 /* TelemetryArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0D042CF25E5F000B22AB4EA /* TelemetryArchive.swift */; };
 		D35039009C9619AA1F5589F1 /* TelemetryReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = C78BE0FA94D47CB7C02DEE14 /* TelemetryReceiver.swift */; };
@@ -267,6 +270,7 @@
 		1D1927116C1FEA1105BED6EC /* SessionCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCache.swift; sourceTree = "<group>"; };
 		25F5A23AB2D2BD7A462442FC /* EvaluationJudgePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationJudgePanel.swift; sourceTree = "<group>"; };
 		27AC46656ABC0BD93989C59B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		295AF8A64B5FE6916F48531D /* InspectorImagePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorImagePreview.swift; sourceTree = "<group>"; };
 		2F82002516156CB90C81A324 /* EvaluationExperiment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationExperiment.swift; sourceTree = "<group>"; };
 		32AAA392A8174075B4F66B20 /* TraceContinuity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TraceContinuity.swift; sourceTree = "<group>"; };
 		3812A90E2D8C4E931DA6B729 /* WorkflowPerformance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkflowPerformance.swift; sourceTree = "<group>"; };
@@ -432,6 +436,7 @@
 				988AD130396DBC9E175142A7 /* FinOpsView.swift */,
 				4F13FBB8846922BF0CA68422 /* GRPCTelemetryReceiver.swift */,
 				F6914085417CA7DCF0962685 /* InsightsView.swift */,
+				295AF8A64B5FE6916F48531D /* InspectorImagePreview.swift */,
 				C1111B7DA64CDDDA0A412B85 /* LatencyDistribution.swift */,
 				0736D4FC84D10321505DDCF0 /* ManagedProcessUsage.swift */,
 				43ED31B3E9BAD73A092B3203 /* ManagedProcessUsageView.swift */,
@@ -706,6 +711,7 @@
 				018A55296DA650875516DE16 /* FinOpsView.swift in Sources */,
 				DFBCF5ACDA2C94644A3DF27E /* GRPCTelemetryReceiver.swift in Sources */,
 				70CA5405BCC45436D0A47BB1 /* InsightsView.swift in Sources */,
+				0F7B2F416880C2080053BDF8 /* InspectorImagePreview.swift in Sources */,
 				C837B6A841B9D913F62755EE /* LatencyDistribution.swift in Sources */,
 				B3C2E373E1D81FC6B8149727 /* MCPIntegrity.swift in Sources */,
 				E1D9A7B11635712C3170AA47 /* MCPIntegrityView.swift in Sources */,
@@ -786,6 +792,7 @@
 				76758BEBB42107A250882430 /* FinOpsView.swift in Sources */,
 				DE544811B1F40142DFBF52B2 /* GRPCTelemetryReceiver.swift in Sources */,
 				4BF562D1D355C61A1B7D9A3B /* InsightsView.swift in Sources */,
+				D0ACFDA35090B83EAF0CE734 /* InspectorImagePreview.swift in Sources */,
 				3A26527973337CACEE2B8DB5 /* LatencyDistribution.swift in Sources */,
 				2904D7691B83AC66E4734837 /* MCPIntegrity.swift in Sources */,
 				F3642FF26760B21F21F9EE3F /* MCPIntegrityView.swift in Sources */,
@@ -868,6 +875,7 @@
 				D53BBEB5D470F19D41B5D066 /* FinOpsView.swift in Sources */,
 				04484AB358F13CFE7CE8D01C /* GRPCTelemetryReceiver.swift in Sources */,
 				874ED547F2F0192F22F8929E /* InsightsView.swift in Sources */,
+				94984E849B588CF072348534 /* InspectorImagePreview.swift in Sources */,
 				DACC999CF97AE70FACF10F95 /* LatencyDistribution.swift in Sources */,
 				9E2882DC895F128B982D2510 /* MCPIntegrity.swift in Sources */,
 				3ECE590E743075C951C3C9DF /* MCPIntegrityView.swift in Sources */,

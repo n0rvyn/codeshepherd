@@ -46,6 +46,12 @@ struct Verify {
         case "workbench-render":
             guard args.count == 2 else { exit(2) }
             await renderWorkbench(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "inspector-media":
+            guard args.count == 3 else { exit(2) }
+            do {
+                try await verifyInspectorMedia(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                               image: URL(fileURLWithPath: args[2]))
+            } catch { print(error.localizedDescription); exit(1) }
         case "waterfall-render":
             guard args.count == 2 || args.count == 3 else { exit(2) }
             do {
@@ -92,7 +98,7 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             await history(id: args[1], forkSession: args[0] == "history")
         default:
-            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | waterfall-render <fixture-directory> | workflow-stability <output-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | waterfall-render <fixture-directory> | workflow-stability <output-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
         }
     }
@@ -423,6 +429,56 @@ struct Verify {
     }
 
     @MainActor
+    private static func verifyInspectorMedia(at directory: URL, image: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let sample = directory.appendingPathComponent("Inspector sample").appendingPathExtension(image.pathExtension)
+        try FileManager.default.copyItem(at: image, to: sample)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let thread = "inspector-media"
+        workspace.consume(["method": "thread/started", "params": ["thread":
+            ["id": thread, "name": "Inspector media verification", "cwd": directory.path, "status": ["type": "idle"]]]])
+        workspace.selectedSession = thread
+
+        let size = CGSize(width: 304, height: 570)
+        let window = makeRenderWindow(InspectorView(workspace: workspace, close: {})
+            .disclosureGroupStyle(Theme.disclosureGroup), size: size, scheme: .dark)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let fixtures: [(String, String, JSONObject)] = [
+            ("Image", "imageView", ["path": sample.lastPathComponent]),
+            ("Shell", "commandExecution", ["command": "printf ready", "aggregatedOutput": "ready", "exitCode": 0]),
+            ("MCP", "mcpToolCall", ["server": "codex_tui", "tool": "list_threads", "arguments": ["limit": 5],
+                "result": ["content": [["type": "text", "text": #"{"threads":[]}"#]]]])
+        ]
+        for (id, kind, fields) in fixtures {
+            let item = fields.merging(["id": id, "type": kind, "status": "completed", "durationMs": 40]) { _, value in value }
+            workspace.consume(["method": "item/completed", "params":
+                ["threadId": thread, "turnId": "media-turn", "item": item]])
+            let activity = try requireValue(workspace.activities(in: thread).first { $0.item == id }, "Missing Inspector fixture.")
+            workspace.select(activity)
+            try await Task.sleep(for: .milliseconds(400))
+            capture(window, path: directory.appending(path: id + ".png").path)
+        }
+
+        var opened: (file: URL, bundle: String?)?
+        let preview = InspectorImagePreview(path: sample.lastPathComponent, directory: directory.path) { url in
+            let application = try await InspectorImagePreview.openInPreview(url, activates: false)
+            opened = (url, application.bundleIdentifier)
+        }
+        let previewWindow = makeRenderWindow(preview.padding(16).frame(maxHeight: .infinity, alignment: .top),
+                                             size: size, scheme: .dark)
+        previewWindow.isReleasedWhenClosed = false
+        defer { previewWindow.close() }
+        try await Task.sleep(for: .milliseconds(400))
+        try press(previewWindow, fromTopLeft: CGPoint(x: size.width / 2, y: 55))
+        let clicked = await wait(.seconds(5)) { opened != nil }
+        try require(clicked && opened?.file == sample.standardizedFileURL && opened?.bundle == "com.apple.Preview",
+                    "The thumbnail click did not open the recorded original in macOS Preview.")
+        print("Verified native thumbnail click opened the original in com.apple.Preview.")
+    }
+
+    @MainActor
     static func renderWaterfall(at directory: URL, hookEvents: URL? = nil) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -516,12 +572,15 @@ struct Verify {
 
         var filter: CGPoint?
         var failure: CGPoint?
-        var locate: CGPoint?
-        InspectorView.locateTarget = { locate = $0 }
+        var inspectorPoints: [InspectorView.InspectorTarget: CGPoint] = [:]
+        var chartFocus: Workspace.WorkflowInspectorDestination?
+        InspectorView.interactionTarget = { inspectorPoints[$0] = $1 }
+        WorkflowView.renderedInspectorFocus = { chartFocus = $0 }
         WorkflowView.filterTarget = { filter = $0 }
         WorkflowView.interactionTarget = ("test", { failure = $0 })
         defer {
-            InspectorView.locateTarget = nil
+            InspectorView.interactionTarget = nil
+            WorkflowView.renderedInspectorFocus = nil
             WorkflowView.filterTarget = nil
             WorkflowView.interactionTarget = nil
         }
@@ -603,9 +662,83 @@ struct Verify {
         let selected = await wait(.seconds(3)) { workspace.activity?.item == "test" }
         try require(selected && workspace.activity?.exitCode == 1 && workspace.activity?.reportedDuration == 54,
                     "The native waterfall did not open the exact failed command.")
-        try require(workspace.workflowSelection.contains(.activity("tester/tester-turn/hook:test-setup")),
+        let nearbyHookID = "tester/tester-turn/hook:test-setup"
+        try require(workspace.workflowSelection.contains(.activity(nearbyHookID)),
                     "The nearby hook did not remain in the Inspector after clicking the tool block.")
         snapshot("Sessions-Live")
+        let originalActivity = try requireValue(workspace.activity?.id, "The timeline selection is missing.")
+        func synchronized(_ destination: Workspace.WorkflowInspectorDestination) -> Bool {
+            workspace.workflowInspectorDestination == destination && chartFocus == destination
+        }
+        func pressInspector(_ target: InspectorView.InspectorTarget) async throws {
+            let ready = await wait(.seconds(2)) { inspectorPoints[target] != nil }
+            try require(ready, "Missing Inspector control: \(target).")
+            let point = try requireValue(inspectorPoints[target], "Missing Inspector click position.")
+            let hit = host.hitTest(CGPoint(x: point.x, y: host.bounds.height - point.y + inset))
+            if let button = hit as? NSButton {
+                button.performClick(nil)
+            } else {
+                try press(window, fromTopLeft: CGPoint(x: point.x, y: point.y - inset))
+            }
+        }
+        try await pressInspector(.hooks)
+        let expanded = await wait(.seconds(2)) { inspectorPoints[.activity(nearbyHookID)] != nil }
+        try require(expanded, "The Hooks title did not expand the list.")
+        try await Task.sleep(for: .milliseconds(350))
+        snapshot("Inspector-Hooks-Expanded")
+        try await pressInspector(.activity(nearbyHookID))
+        inspectorPoints[.activity(nearbyHookID)] = nil
+        let openedHook = await wait(.seconds(2)) {
+            inspectorPoints[.heading(nearbyHookID)] != nil && synchronized(.activity(nearbyHookID))
+        }
+        try require(openedHook, "The Hook Inspector and its timeline block did not select the same record.")
+        snapshot("Inspector-Hook-Detail")
+        try await pressInspector(.turn)
+        let openedTurn = await wait(.seconds(2)) {
+            inspectorPoints[.heading("tester-turn")] != nil && synchronized(.turn("tester-turn"))
+        }
+        try require(openedTurn && workspace.focusedWorkflowTurn == "tester-turn",
+                    "View turn did not select the same subagent turn in the chart and Inspector.")
+        snapshot("Inspector-Turn-Synced")
+        inspectorPoints[.heading(nearbyHookID)] = nil
+        try await pressInspector(.back)
+        let returnedToHook = await wait(.seconds(2)) {
+            inspectorPoints[.heading(nearbyHookID)] != nil && synchronized(.activity(nearbyHookID))
+        }
+        try require(returnedToHook && workspace.focusedWorkflowTurn == nil,
+                    "Back from the turn did not return both surfaces to the Hook.")
+        inspectorPoints[.heading(originalActivity)] = nil
+        try await pressInspector(.back)
+        let restored = await wait(.seconds(2)) {
+            inspectorPoints[.heading(originalActivity)] != nil && inspectorPoints[.activity(nearbyHookID)] != nil
+                && synchronized(.activity(originalActivity))
+        }
+        try require(restored, "Back did not restore the original Inspector and its expanded Hooks.")
+        try await Task.sleep(for: .milliseconds(350))
+        snapshot("Inspector-Hooks-Back")
+        try await pressInspector(.activity(nearbyHookID))
+        let reopenedHook = await wait(.seconds(2)) { synchronized(.activity(nearbyHookID)) }
+        try require(reopenedHook, "The reopened Hook did not synchronize before the timeline click.")
+        inspectorPoints[.activity(nearbyHookID)] = nil
+        inspectorPoints[.heading(originalActivity)] = nil
+        let previousBlock = workspace.workflowBlockSelectionID
+        let again = try requireValue(failure, "The original color block is missing.")
+        try press(window, fromTopLeft: CGPoint(x: again.x, y: again.y - inset))
+        let fresh = await wait(.seconds(2)) {
+            inspectorPoints[.heading(originalActivity)] != nil && synchronized(.activity(originalActivity))
+        }
+        try require(fresh && workspace.workflowBlockSelectionID != previousBlock,
+                    "Clicking the color block did not reopen its record as a fresh Inspector entry.")
+        try require(inspectorPoints[.activity(nearbyHookID)] == nil,
+                    "The fresh Inspector entry inherited the previous Hooks expansion.")
+        print("Verified synchronized Hook, subagent turn, Back, and a fresh timeline selection.")
+        let message = try requireValue(workspace.activities(in: root).first { $0.item == "steer" },
+                                       "Missing message fixture for the Inspector.")
+        workspace.select(message)
+        let openedMessage = await wait(.seconds(2)) { inspectorPoints[.heading(message.id)] != nil }
+        try require(openedMessage, "The user message Inspector did not render.")
+        snapshot("Inspector-Message")
+        workspace.selectWorkflowBlock(.activity(originalActivity), nearby: [.activity(nearbyHookID)])
         let newActivityTime = Date.now.timeIntervalSince(start)
         item("scan", "commandExecution", thread: "scout", at: newActivityTime, end: nil,
              fields: ["command": "Scan CSV headers", "status": "inProgress"])
@@ -716,6 +849,8 @@ struct Verify {
         try require(chartReady, "The dated wait chart did not render.")
         let waitClick = try requireValue(waitPoint, "Missing wait chart target.")
         try press(window, fromTopLeft: CGPoint(x: waitClick.x, y: waitClick.y - inset))
+        var chartButton: CGPoint?
+        var turnReview: CGPoint?
         let expectedWait = try requireValue(workspace.requests.values.first { $0.item == "older-approval" },
                                             "The recorded approval fixture is missing.")
         let openedWait = await wait(.seconds(2)) { waitRecords == [expectedWait.id] }
@@ -728,6 +863,9 @@ struct Verify {
         item("structured", "agentMessage", thread: root, at: 219, end: 220,
              fields: ["phase": "commentary", "text":
                 #"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"This writes only local preview artifacts.","details":{"build_mode":"Debug","uses_signing":true}}"#])
+        let hookChartReady = await wait(.seconds(2)) { chartButton != nil }
+        try require(hookChartReady, "The Hook health chart did not render.")
+        capture(insightWindow, path: directory.appending(path: "Session-Insight-Charts.png").path)
         let structured = try requireValue(workspace.activities(in: root).first { $0.item == "structured" },
                                           "Missing structured Inspector fixture.")
         workspace.revealWorkflowActivity(structured)
@@ -735,29 +873,34 @@ struct Verify {
         snapshot("Structured-Inspector")
 
         let old = try requireValue(workspace.activities(in: root).first { $0.item == "older-read" },
+        let sourceID = root + "/" + root + "-turn/read"
+        workspace.pane = .workflow
+        try await Task.sleep(for: .milliseconds(100))
+        WorkView.sessionInsightTarget = ("turn-review", { turnReview = $0 })
+        try pressSessionRow(insightTab, in: insightWindow)
+        let turnReady = await wait(.seconds(2)) { turnReview != nil }
+        try require(turnReady, "The collapsed turn review did not render.")
+        WorkView.sessionInsightTarget = ("workflow:" + sourceID, { workflowSource = $0 })
+        let disclosureLabel = try requireValue(turnReview, "The turn disclosure has no label.")
+        // The AppKit disclosure control is immediately to the left of its SwiftUI label.
+        try clickInsight(CGPoint(x: disclosureLabel.x - 44, y: disclosureLabel.y), window: insightWindow)
                                   "Missing historical tool fixture.")
         var oldBlock: CGPoint?
         WorkflowView.interactionTarget = ("older-read", { oldBlock = $0 })
         workspace.select(old)
         try await Task.sleep(for: .milliseconds(150))
-        let locatePoint = try requireValue(locate, "Missing Inspector locator.")
         try require(oldBlock == nil, "Historical tool was already visible.")
-        let hit = host.hitTest(CGPoint(x: locatePoint.x, y: host.bounds.height - locatePoint.y + inset))
-        if let button = hit as? NSButton {
-            button.performClick(nil)
-        } else {
-            try press(window, fromTopLeft: CGPoint(x: locatePoint.x, y: locatePoint.y - inset))
-        }
+        workspace.revealWorkflowActivity(old)
         let located = await wait(.seconds(2)) { oldBlock != nil }
         try require(located && workspace.activity?.id == old.id,
-                    "The Inspector locator did not pan to the selected historical tool.")
+                    "The workspace reveal did not pan to the selected historical tool.")
         snapshot("Located-Activity")
 
         item("approval-result", "agentMessage", thread: root, at: 221, end: 222,
              fields: ["phase": "final_answer", "text":
                 #"{"risk_level":"low","outcome":"allow","rationale":"The export check reads local data."}"#])
-        item("mcp-poll", "mcpToolCall", thread: root, at: 217, end: 222,
-             fields: ["tool": "Wait for session", "status": "completed",
+        item("mcp-poll", "mcpToolCall", thread: root, at: 178, end: 215,
+             fields: ["server": "export", "tool": "Wait for session", "status": "completed",
                       "result": ["content": [["type": "text", "text":
                         #"{"timedOut":true,"polls":[{"cursor":"{\"turnStatus\":\"inProgress\"}"}]}"#]]]])
         let poll = try requireValue(workspace.activities(in: root).first { $0.item == "mcp-poll" },
@@ -774,6 +917,24 @@ struct Verify {
         workspace.revealWorkflowActivity(failed)
         try await Task.sleep(for: .milliseconds(150))
         snapshot("Later-Success")
+        let retry = try requireValue(workspace.activities(in: "tester").first { $0.item == "test-retry" },
+                                     "Missing successful retry fixture.")
+        try await pressInspector(.recovery)
+        let later = await wait(.seconds(2)) {
+            inspectorPoints[.heading(retry.id)] != nil && synchronized(.activity(retry.id))
+        }
+        try require(later, "Show successful attempt did not synchronize the Inspector and timeline.")
+        snapshot("Inspector-Success-Synced")
+        try await pressInspector(.back)
+        let backToFailure = await wait(.seconds(2)) { synchronized(.activity(failed.id)) }
+        try require(backToFailure, "Back did not restore the earlier failure in both views.")
+        workspace.revealWorkflowActivity(retry)
+        let retryOpened = await wait(.seconds(2)) { synchronized(.activity(retry.id)) }
+        try require(retryOpened, "The successful retry did not open.")
+        try await pressInspector(.recovery)
+        let earlier = await wait(.seconds(2)) { synchronized(.activity(failed.id)) }
+        try require(earlier, "Show earlier failure did not select the same record in both views.")
+        print("Verified synchronized earlier failure, later success, and Back.")
         let longestTurn = try requireValue(workspace.turns["prior-long"], "Missing completed turn.")
         workspace.revealWorkflowTurn(longestTurn)
         try await Task.sleep(for: .milliseconds(150))
@@ -849,8 +1010,6 @@ struct Verify {
         ], at: 94, request: 72)
         emit("serverRequest/resolved", ["threadId": root, "requestId": 72], at: 130)
         var insightTab: CGPoint?
-        var chartButton: CGPoint?
-        var turnReview: CGPoint?
         var workflowSource: CGPoint?
         WorkView.sessionInsightTarget = ("tab", { insightTab = $0 })
         defer { WorkView.sessionInsightTarget = nil }
@@ -863,9 +1022,6 @@ struct Verify {
         try require(tabReady, "The session Insight tab did not render.")
         WorkView.sessionInsightTarget = ("chart:Hook health", { chartButton = $0 })
         try pressSessionRow(insightTab, in: insightWindow)
-        let hookChartReady = await wait(.seconds(2)) { chartButton != nil }
-        try require(hookChartReady, "The Hook health chart did not render.")
-        capture(insightWindow, path: directory.appending(path: "Session-Insight-Charts.png").path)
         func clickInsight(_ point: CGPoint?, window: NSWindow) throws {
             let source = try requireValue(point, "The Insight control did not render.")
             let host = try requireValue(window.contentView, "The Insight window has no native host.")
@@ -873,17 +1029,6 @@ struct Verify {
             if let button = host.hitTest(point) as? NSButton { button.performClick(nil) }
             else { try pressSessionRow(source, in: window) }
         }
-        let sourceID = root + "/" + root + "-turn/read"
-        workspace.pane = .workflow
-        try await Task.sleep(for: .milliseconds(100))
-        WorkView.sessionInsightTarget = ("turn-review", { turnReview = $0 })
-        try pressSessionRow(insightTab, in: insightWindow)
-        let turnReady = await wait(.seconds(2)) { turnReview != nil }
-        try require(turnReady, "The collapsed turn review did not render.")
-        WorkView.sessionInsightTarget = ("workflow:" + sourceID, { workflowSource = $0 })
-        let disclosureLabel = try requireValue(turnReview, "The turn disclosure has no label.")
-        // The AppKit disclosure control is immediately to the left of its SwiftUI label.
-        try clickInsight(CGPoint(x: disclosureLabel.x - 44, y: disclosureLabel.y), window: insightWindow)
         let sourceReady = await wait(.seconds(2)) { workspace.pane == .insight && workflowSource != nil }
         try require(sourceReady, "The time chart did not show the longest recorded tool.")
         try await Task.sleep(for: .milliseconds(180))

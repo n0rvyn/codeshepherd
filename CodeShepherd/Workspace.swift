@@ -472,7 +472,12 @@ final class Workspace: ObservableObject {
         case activity(String), request(String)
     }
 
+    enum WorkflowInspectorDestination: Hashable {
+        case issue(String), request(String), rule(UUID), agent(String), activity(String), turn(String)
+    }
+
     @Published private(set) var workflowSelection: [WorkflowSelection] = []
+    @Published private(set) var workflowBlockSelectionID: UUID?
     @Published private(set) var selectedWorkflowAgent: String?
     @Published private(set) var workflowReveal: UUID?
     @Published private(set) var selectedTurn: String?
@@ -1482,6 +1487,7 @@ final class Workspace: ObservableObject {
         }
         var seen = Set([primary])
         workflowSelection = nearby.filter { seen.insert($0).inserted }
+        workflowBlockSelectionID = UUID()
     }
 
     func workflowActivity(_ id: String) -> Activity? { activities[id] }
@@ -1573,6 +1579,44 @@ final class Workspace: ObservableObject {
         if let selectedRequest { nearby.insert(.request(selectedRequest), at: 0) }
         selectWorkflowBlock(entry, nearby: nearby)
         workflowReveal = UUID()
+    }
+
+    var workflowInspectorDestination: WorkflowInspectorDestination? {
+        if let id = selectedSessionIssue { return .issue(id) }
+        if let id = selectedRequest { return .request(id) }
+        if let id = selectedRuleHit?.id { return .rule(id) }
+        if let id = selectedWorkflowAgent { return .agent(id) }
+        if let id = selectedActivity { return .activity(id) }
+        return selectedTurn.map { .turn($0) }
+    }
+
+    func focusWorkflowInspector(_ destination: WorkflowInspectorDestination, focusedTurn: String?) -> Bool {
+        let nearby = workflowSelection
+        switch destination {
+        case .activity(let id):
+            guard let item = activities[id], selectedSession == root(for: item.thread) else { return false }
+            select(item)
+        case .request(let id):
+            guard let request = requests[id], selectedSession == root(for: request.thread) else { return false }
+            selectWorkflowRequest(request)
+        case .turn(let id):
+            guard let turn = turns[id], selectedSession == root(for: turn.thread) else { return false }
+            revealWorkflowTurn(turn, reveal: false)
+        case .agent(let id):
+            guard sessions[id] != nil, selectedSession == root(for: id) else { return false }
+            showWorkflowAgent(id, reveal: false)
+        case .issue(let id):
+            guard selectedSession == root(for: id), sessionIssue(for: id) != nil else { return false }
+            revealSessionIssue(id)
+        case .rule(let id):
+            guard let hit = attentionRuleHits.first(where: { $0.id == id }),
+                  selectedSession == root(for: hit.thread) else { return false }
+            selectRuleHit(hit)
+        }
+        workflowSelection = nearby
+        focusedWorkflowTurn = focusedTurn.flatMap { turns[$0]?.id }
+        workflowReveal = UUID()
+        return true
     }
 
     func savedInsightSignals(for threads: [String]) async -> (signals: [SessionInsightSignal], incomplete: Bool) {
