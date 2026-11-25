@@ -22,6 +22,8 @@ actor SessionCache {
             let title: String
             let detail: String?
             let command: String?
+            let commandWorkingDirectory: String?
+            let fileReadPaths: [String]?
             let commandOutput: String?
             let exitCode: Int?
             let reportedDuration: TimeInterval?
@@ -46,6 +48,8 @@ actor SessionCache {
                 title = activity.title
                 detail = activity.detail
                 command = activity.command
+                commandWorkingDirectory = activity.commandWorkingDirectory
+                fileReadPaths = activity.fileReadPaths
                 commandOutput = activity.commandOutput
                 exitCode = activity.exitCode
                 reportedDuration = activity.reportedDuration

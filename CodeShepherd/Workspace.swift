@@ -122,6 +122,8 @@ struct Activity: Identifiable {
     let title: String
     let detail: String?
     let command: String?
+    let commandWorkingDirectory: String?
+    let fileReadPaths: [String]?
     let commandOutput: String?
     let exitCode: Int?
     let reportedDuration: TimeInterval?
@@ -154,7 +156,8 @@ struct Activity: Identifiable {
     }
     fileprivate static let steeredMessagePrefix = "codeshepherd-steer:"
 
-    init?(item value: JSONObject, thread: String, turn: String, started: Date?, finished: Date?) {
+    init?(item value: JSONObject, thread: String, turn: String, started: Date?, finished: Date?,
+          previous: Activity? = nil) {
         guard let item = value.string("id"), let kind = value.string("type"),
               kind != "reasoning" else { return nil }
         id = thread + "/" + turn + "/" + item
@@ -170,18 +173,23 @@ struct Activity: Identifiable {
         result = value.string("status") ?? (value["success"] as? Bool).map { $0 ? "completed" : "failed" }
         changes = value.objects("changes")
         delegation = AgentHandoff(value, thread: thread)
-        command = kind == "commandExecution" ? value.string("command") : nil
+        command = kind == "commandExecution" ? value.string("command") ?? previous?.command : nil
+        commandWorkingDirectory = kind == "commandExecution"
+            ? value.string("cwd") ?? previous?.commandWorkingDirectory : nil
+        fileReadPaths = kind == "commandExecution"
+            ? (value["commandActions"] as? [JSONObject])?.compactMap { action in
+                guard action.string("type") == "read", let path = action.string("path"), !path.isEmpty else {
+                    return nil
+                }
+                return path
+            } ?? previous?.fileReadPaths : nil
         commandOutput = kind == "commandExecution" ? value.string("aggregatedOutput") : nil
         exitCode = kind == "commandExecution" || kind == "hookRun"
             ? value.number("exitCode").flatMap { Int(exactly: $0) } : nil
         reportedDuration = value.number("durationMs").flatMap { $0.isFinite && $0 >= 0 ? $0 / 1000 : nil }
         toolServer = kind == "mcpToolCall" ? value.string("server") : nil
-        let skillPaths = kind == "commandExecution"
-            ? value.objects("commandActions").compactMap { action -> String? in
-                guard action.string("type") == "read", let path = action.string("path"),
-                      (path as NSString).lastPathComponent == "SKILL.md" else { return nil }
-                return path
-            } : []
+        let skillPaths = fileReadPaths?.filter { ($0 as NSString).lastPathComponent == "SKILL.md" }
+            ?? previous?.skillReadPaths ?? []
         skillReadPaths = skillPaths.isEmpty ? nil : skillPaths
         switch kind {
         case "hookRun":
@@ -214,7 +222,9 @@ struct Activity: Identifiable {
                 case "read": title = "Read " + (action?.string("name") ?? "file")
                 case "search": title = "Search files"
                 case "listFiles": title = "List files"
-                default: title = value.string("command") ?? "Run command"
+                default:
+                    title = value["commandActions"] == nil ? previous?.title ?? command ?? "Run command"
+                        : command ?? "Run command"
                 }
             }
             detail = nil
@@ -3286,7 +3296,8 @@ final class Workspace: ObservableObject {
             value["savedDiagnosticInput"] = previous?.diagnostics?.input
         }
         guard let activity = Activity(item: value, thread: thread, turn: turn,
-                                      started: previous?.started ?? start ?? inferredStart, finished: end) else { return }
+                                      started: previous?.started ?? start ?? inferredStart, finished: end,
+                                      previous: previous) else { return }
         updateActivity(activity)
         if activity.kind == "userMessage" {
             for (index, input) in item.objects("content").enumerated() where input.string("type") == "skill" {
@@ -3419,6 +3430,8 @@ extension Activity {
         title = cached.title
         detail = cached.detail
         command = cached.command
+        commandWorkingDirectory = cached.commandWorkingDirectory
+        fileReadPaths = cached.fileReadPaths
         commandOutput = cached.commandOutput
         exitCode = cached.exitCode
         reportedDuration = cached.reportedDuration

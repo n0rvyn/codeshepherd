@@ -7,8 +7,12 @@ struct SessionInsightTurn: Hashable {
     let turn: String
 
     init(_ event: Activity) {
-        thread = event.thread
-        turn = event.turn
+        self.init(thread: event.thread, turn: event.turn)
+    }
+
+    init(thread: String, turn: String) {
+        self.thread = thread
+        self.turn = turn
     }
 }
 

@@ -16,6 +16,29 @@ enum Theme {
         static let halfCycle: TimeInterval = 1.1
     }
 
+    enum Insight {
+        static let cardInset: CGFloat = 14
+        static let cardRadius: CGFloat = 9
+        static let cardOpacity = 0.28
+        static let sectionSpacing: CGFloat = 12
+        static let rowSpacing: CGFloat = 8
+        static let titleSpacing: CGFloat = 4
+        static let barHeight: CGFloat = 7
+        static let minimumBarWidth: CGFloat = 2
+        static let timingBarHeight: CGFloat = 12
+        static let timingHoverWidth: CGFloat = 260
+        static let timingHoverRadius: CGFloat = 4
+        static let timingValueWidth: CGFloat = 78
+        static let timingShareWidth: CGFloat = 60
+        static let timingMarkerSize: CGFloat = 7
+        static let timingOverlapTint = Color.purple
+        static let timingOverlapOpacity = 0.15
+        static let timingGapTint = Color.secondary.opacity(0.45)
+        static let evidenceInset: CGFloat = 18
+        static let evidenceWidth: CGFloat = 520
+        static let evidenceHeight: CGFloat = 365
+    }
+
     enum Conversation {
         static let headerInset: CGFloat = 14
         static let transcriptInset: CGFloat = 12

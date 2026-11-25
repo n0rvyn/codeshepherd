@@ -1376,8 +1376,7 @@ private struct SessionInsightView: View {
     @State private var explaining: SessionChartExplanationRequest?
     @State private var showSessionActivity = false
 
-    private func evidence(for threads: [String]) -> [Evidence: [Activity]] {
-        let activities = threads.flatMap { workspace.activities(in: $0) }
+    private func evidence(for activities: [Activity]) -> [Evidence: [Activity]] {
         let order = activities.enumerated()
             .map { (index: $0.offset, date: $0.element.timelineDate, id: $0.element.id) }
             .sorted { ($0.date, $0.id) > ($1.date, $1.id) }
@@ -1403,7 +1402,10 @@ private struct SessionInsightView: View {
 
     var body: some View {
         let lanes = workspace.lanes(session)
-        let groups = evidence(for: lanes.map { $0.session.id })
+        let laneIDs = Set(lanes.map { $0.session.id })
+        let activities = lanes.flatMap { workspace.activities(in: $0.session.id) }
+        let sessionTurns = workspace.turns.values.filter { laneIDs.contains($0.thread) }
+        let groups = evidence(for: activities)
         let replies = groups[.results, default: []]
         let commands = groups[.commands, default: []]
         let allRecords = replies + groups.values.flatMap { $0 }
@@ -1412,7 +1414,7 @@ private struct SessionInsightView: View {
             !item.turn.isEmpty && seen.insert(SessionInsightTurn(item)).inserted
         }.sorted { ($0.timelineDate, $0.id) > ($1.timelineDate, $1.id) }
         let threads = Set(choices.map(\.thread))
-        let turnNumbers = Dictionary(grouping: workspace.turns.values.filter { threads.contains($0.thread) }, by: \.thread)
+        let turnNumbers = Dictionary(grouping: sessionTurns.filter { threads.contains($0.thread) }, by: \.thread)
             .values.reduce(into: [String: Int]()) { numbers, turns in
                 let ordered = turns.sorted { ($0.started ?? $0.finished ?? .distantFuture, $0.id)
                     < ($1.started ?? $1.finished ?? .distantFuture, $1.id) }
@@ -1426,9 +1428,19 @@ private struct SessionInsightView: View {
                                                    changes: groups[.changes, default: []],
                                                    generated: groups[.artifacts, default: []], directories: directories)
         return ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 18) {
                 SessionTokenBreakdown(lanes: lanes.map(\.session), root: session, usage: workspace.usage)
+                SessionElapsedTimingCard(timing: SessionElapsedTiming(turns: sessionTurns, activities: activities,
+                    requests: workspace.requests.values.filter { laneIDs.contains($0.thread) })) { source in
+                    switch source {
+                    case .tool(let activity): open(activity)
+                    case .request(let request):
+                        workspace.closeWorkflowTurn()
+                        workspace.revealWorkflowRequest(request)
+                    }
+                }
                 SessionInsightDashboard(workspace: workspace, statistics: statistics, open: open)
+                SessionRepeatedActivityCard(statistics: SessionRepeatedActivity(commands: commands), open: open)
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Turn review").font(.headline).accessibilityAddTraits(.isHeader)
                     if let selected {

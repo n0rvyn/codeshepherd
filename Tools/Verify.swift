@@ -59,6 +59,14 @@ struct Verify {
                                           hookEvents: args.count == 3 ? URL(fileURLWithPath: args[2]) : nil)
             }
             catch { print(error.localizedDescription); exit(1) }
+        case "repeated-activity":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifyRepeatedActivity(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "session-timing":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifySessionTiming(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
         case "workflow-stability":
             guard args.count == 2 else { exit(2) }
             do { try await verifyWorkflowStability(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
@@ -656,6 +664,202 @@ struct Verify {
         try require(clicked && opened?.file == sample.standardizedFileURL && opened?.bundle == "com.apple.Preview",
                     "The thumbnail click did not open the recorded original in macOS Preview.")
         print("Verified native thumbnail click opened the original in com.apple.Preview.")
+    }
+
+    @MainActor
+    static func verifySessionTiming(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let root = "timing-fixture"
+        let worker = "timing-worker"
+        let start = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970) - 400)
+        func emit(_ method: String, _ params: JSONObject, at offset: Double, request: Int? = nil) {
+            var message: JSONObject = ["method": method, "params": params]
+            if let request { message["id"] = request }
+            workspace.consume(message, received: start.addingTimeInterval(offset))
+        }
+        emit("thread/started", ["thread": ["id": root, "name": "Review export settings",
+             "cwd": "/Projects/Exports", "status": ["type": "idle"]]], at: 0)
+        emit("thread/started", ["thread": ["id": worker, "name": "Worker", "parentThreadId": root,
+             "cwd": "/Projects/Exports", "status": ["type": "idle"]]], at: 20)
+        func turn(_ thread: String, _ id: String, _ from: Double, _ to: Double) {
+            emit("turn/completed", ["threadId": thread, "turn": ["id": id, "status": "completed",
+                "startedAt": start.timeIntervalSince1970 + from, "completedAt": start.timeIntervalSince1970 + to]], at: to)
+        }
+        func tool(_ thread: String, _ turn: String, _ id: String, _ from: Double, _ to: Double) {
+            emit("item/completed", ["threadId": thread, "turnId": turn, "item": [
+                "id": id, "type": "commandExecution", "command": id,
+                "durationMs": (to - from) * 1000, "status": "completed", "exitCode": 0]], at: to)
+        }
+        tool(root, "first", "Review export configuration", 0, 100)
+        tool(worker, "parallel", "Read export configuration", 30, 70)
+        emit("item/commandExecution/requestApproval", ["threadId": root, "turnId": "first", "itemId": "approval",
+            "command": "Apply export changes"], at: 80, request: 91)
+        emit("serverRequest/resolved", ["threadId": root, "requestId": 91], at: 130)
+        turn(worker, "parallel", 20, 80)
+        turn(root, "first", 0, 130)
+        tool(root, "second", "Verify export fixture", 190, 200)
+        turn(root, "second", 190, 300)
+
+        let activities = workspace.lanes(root).flatMap { workspace.activities(in: $0.session.id) }
+        let turns = Array(workspace.turns.values)
+        let requests = Array(workspace.requests.values)
+        try require(activities.contains { $0.thread == worker }, "The concurrent worker was omitted from the session.")
+        let timing = try requireValue(SessionElapsedTiming(turns: turns, activities: activities, requests: requests),
+                                      "Expected a measured session.")
+        try require(timing.elapsed == 300 && timing.seconds == [.tools: 90, .waits: 30, .overlap: 20,
+                    .unattributed: 100, .between: 60], "The time categories must partition elapsed time without duplication.")
+        try require(timing.segments(orderedBy: .longestFirst) == [.unattributed, .tools, .between, .waits, .overlap] &&
+                    timing.segments(orderedBy: .shortestFirst) == [.overlap, .waits, .between, .tools, .unattributed],
+                    "The chart's longest- and shortest-first orders must use the measured durations.")
+        try require(timing.help(for: .overlap) == "Tools and human wait · 20 s · " +
+                    (20.0 / 300).formatted(.percent.precision(.fractionLength(0...1))),
+                    "The tooltip must report the category, measured duration and share.")
+        let overlap = timing.evidence(for: .overlap)
+        try require(overlap.count == 2 && overlap.allSatisfy { $0.seconds == 20 },
+                    "The overlap must link to both original events and their contributing time.")
+        let incomplete = TurnSpan(id: "unfinished", thread: root, started: start.addingTimeInterval(140),
+                                  finished: nil, status: "inProgress")
+        let partial = SessionElapsedTiming(turns: turns + [incomplete], activities: activities, requests: requests)
+        try require(partial?.title(for: .between) == "Outside timed turns" &&
+                    SessionElapsedTiming(turns: [incomplete], activities: [], requests: []) == nil,
+                    "Incomplete turns must preserve the chart's evidence boundaries.")
+
+        workspace.selectedSession = root
+        workspace.pane = .insight
+        var picker: CGPoint?
+        WorkView.sessionInsightTarget = ("session-time-sort", { picker = $0 })
+        defer { WorkView.sessionInsightTarget = nil }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1360, height: 1000), scheme: .dark)
+        defer { window.close() }
+        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.orderFront(nil)
+        let rendered = await wait(.seconds(2)) { picker != nil }
+        try require(rendered, "Session Insight did not mount the time card.")
+        capture(window, path: directory.appending(path: "Session-Time.png").path)
+        let sortControl = try requireValue(picker, "Missing duration sort control.")
+        var point: CGPoint?
+        WorkView.sessionInsightTarget = ("session-time:" + SessionElapsedTiming.Segment.overlap.rawValue, { point = $0 })
+        try pressSessionRow(CGPoint(x: sortControl.x + 31, y: sortControl.y), in: window)
+        let sorted = await wait(.seconds(2)) { point != nil }
+        try require(sorted, "Shortest first did not update the timing chart.")
+        capture(window, path: directory.appending(path: "Shortest-First.png").path)
+        let source = try requireValue(point, "Missing overlap row.")
+        let host = try requireValue(window.contentView, "Missing Insight host.")
+        if let button = host.hitTest(CGPoint(x: source.x, y: window.frame.height - source.y)) as? NSButton {
+            button.performClick(nil)
+        } else {
+            try pressSessionRow(source, in: window)
+        }
+        let attached = await wait(.seconds(2)) { window.attachedSheet != nil }
+        try require(attached, "The overlap row did not open its evidence.")
+        let sheet = try requireValue(window.attachedSheet, "Missing evidence sheet.")
+        capture(sheet, path: directory.appending(path: "Session-Time-Evidence.png").path)
+        try press(sheet, fromTopLeft: CGPoint(x: 65, y: 82))
+        let opened = await wait(.seconds(2)) {
+            workspace.pane == .workflow && workspace.selectedRequest == requests.first?.id
+        }
+        try require(opened, "The evidence row did not reveal its original approval in Workflow.")
+        print("Verified duration order, tooltip values, the five-minute partition, and native sort and evidence navigation.")
+    }
+
+    @MainActor
+    static func verifyRepeatedActivity(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let root = "repeated-fixture"
+        let turn = "session-turn"
+        let cwd = "/Projects/Exports"
+        let file = cwd + "/ExportSettings.swift"
+        let command = "cat ExportSettings.swift"
+        workspace.consume(["method": "thread/started", "params": ["thread": [
+            "id": root, "name": "Review export settings", "cwd": cwd, "status": ["type": "active"]
+        ]]])
+        let now = Date.now
+        func addCommand(_ id: String, command: String, cwd: String, paths: [String],
+                        exit: Int, shift: TimeInterval) {
+            let actions = paths.map { ["type": "read", "path": $0, "command": command,
+                                       "name": ($0 as NSString).lastPathComponent] }
+            let item: JSONObject = ["id": id, "type": "commandExecution", "status": "inProgress",
+                                    "command": command, "cwd": cwd, "commandActions": actions]
+            let completed: JSONObject = ["id": id, "type": "commandExecution",
+                                         "status": exit == 0 ? "completed" : "failed", "exitCode": exit]
+            workspace.consume(["method": "item/started", "params": [
+                "threadId": root, "turnId": turn, "item": item
+            ]], received: now.addingTimeInterval(shift))
+            workspace.consume(["method": "item/completed", "params": [
+                "threadId": root, "turnId": turn, "item": completed
+            ]], received: now.addingTimeInterval(shift + 1))
+        }
+        addCommand("first", command: command, cwd: cwd, paths: [file, "./ExportSettings.swift"], exit: 0, shift: -12)
+        addCommand("failed", command: command, cwd: cwd, paths: [file], exit: 1, shift: -10)
+        addCommand("second", command: command, cwd: cwd, paths: [file], exit: 0, shift: -8)
+        addCommand("other-directory", command: command, cwd: cwd + "/Sources",
+                   paths: ["ExportSettings.swift"], exit: 0, shift: -6)
+        addCommand("third", command: "head ExportSettings.swift", cwd: cwd, paths: [file], exit: 0, shift: -4)
+        addCommand("another-head", command: "head ExportSettings.swift", cwd: cwd, paths: [file], exit: 0, shift: -2)
+        let activities = workspace.activities(in: root)
+        let statistics = SessionRepeatedActivity(commands: activities)
+        try require(statistics.commands.map(\.count) == [3, 2] && statistics.fileReads.map(\.count) == [4] &&
+                    !statistics.missingReadMetadata, "Repeated activity counted a duplicate, failed read or different directory.")
+        let first = try requireValue(activities.first(where: { $0.item == "first" }), "Missing recorded command.")
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let persisted = try encoder.encode(SessionCache.History.Item(first))
+        let saved = try decoder.decode(SessionCache.History.Item.self, from: persisted)
+        try require(saved.commandWorkingDirectory == cwd && saved.fileReadPaths == [file, "./ExportSettings.swift"],
+                    "Recorded file actions were lost during the cache round trip.")
+        var legacy = try requireValue(JSONSerialization.jsonObject(with: persisted) as? JSONObject, "Missing cache data.")
+        legacy.removeValue(forKey: "commandWorkingDirectory")
+        legacy.removeValue(forKey: "fileReadPaths")
+        let old = try decoder.decode(SessionCache.History.Item.self, from: JSONSerialization.data(withJSONObject: legacy))
+        try require(old.fileReadPaths == nil && old.commandWorkingDirectory == nil, "An older history cache could not be decoded.")
+
+        workspace.selectedSession = root
+        workspace.pane = .insight
+        var point: CGPoint?
+        func target(_ id: String) {
+            point = nil
+            WorkView.sessionInsightTarget = (id, { point = $0 })
+        }
+        defer { WorkView.sessionInsightTarget = nil }
+        target("repeat-picker")
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 1100), scheme: .dark)
+        defer { window.close() }
+        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.orderFront(nil)
+        let pickerReady = await wait(.seconds(2)) { point != nil }
+        try require(pickerReady, "The session Insight did not render the Repeated activity card.")
+        capture(window, path: directory.appending(path: "Commands.png").path)
+        let picker = try requireValue(point, "Missing activity picker.")
+        target("repeat:" + file)
+        try pressSessionRow(CGPoint(x: picker.x + 25, y: picker.y), in: window)
+        let readReady = await wait(.seconds(2)) { point != nil }
+        try require(readReady, "Switching to File reads did not show the repeated file.")
+        capture(window, path: directory.appending(path: "File-Reads.png").path)
+
+        let row = point
+        let occurrence = root + "/" + turn + "/another-head"
+        target("repeat-event:" + occurrence)
+        let source = try requireValue(row, "Missing repeated file row.")
+        let host = try requireValue(window.contentView, "Missing native Insight host.")
+        if let button = host.hitTest(CGPoint(x: source.x, y: window.frame.height - source.y)) as? NSButton {
+            button.performClick(nil)
+        } else {
+            try pressSessionRow(source, in: window)
+        }
+        let sheetReady = await wait(.seconds(2)) { point != nil && window.attachedSheet != nil }
+        try require(sheetReady, "Evidence rendered: \(point != nil). Native sheet attached: \(window.attachedSheet != nil).")
+        let sheet = try requireValue(window.attachedSheet, "Missing attached evidence sheet.")
+        capture(sheet, path: directory.appending(path: "Occurrences.png").path)
+        // The sheet has its own AppKit coordinate space. Click the first visible occurrence.
+        try press(sheet, fromTopLeft: CGPoint(x: 65, y: 110))
+        let selected = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.activity?.id == occurrence }
+        try require(selected, "Clicking an occurrence did not reveal the exact Workflow activity.")
+        capture(window, path: directory.appending(path: "Selected-Workflow.png").path)
+        print("Verified repeated commands, recorded file reads, compatible cache metadata, and exact native evidence navigation.")
     }
 
     @MainActor
@@ -1754,7 +1958,7 @@ struct Verify {
         }
         let down = try event(.leftMouseDown)
         let up = try event(.leftMouseUp)
-        if target is NSButton {
+        if target is NSButton || target is NSSegmentedControl {
             NSApp.postEvent(up, atStart: true)
             target.mouseDown(with: down)
         } else {
