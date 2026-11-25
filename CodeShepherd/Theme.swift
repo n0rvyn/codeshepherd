@@ -2,17 +2,76 @@ import SwiftUI
 
 enum Theme {
     static let accent = Color(red: 0.08, green: 0.33, blue: 0.46)
+    static let disclosureHeaderPadding: CGFloat = 3
     @MainActor static let disclosureGroup = FullWidthDisclosureGroupStyle()
+    @MainActor static let timelineDisclosureGroup = FullWidthDisclosureGroupStyle(indentsContent: false, animatesExpansion: false)
+
+    enum StopIndicator {
+        static let diameter: CGFloat = 18
+        static let glyphSize: CGFloat = 9
+        static let lineWidth: CGFloat = 1
+        static let tint = Color.green
+        static let dimOpacity = 0.4
+        static let staticOpacity = 0.8
+        static let halfCycle: TimeInterval = 1.1
+    }
+
+    enum Conversation {
+        static let headerInset: CGFloat = 14
+        static let transcriptInset: CGFloat = 12
+        static let messageSpacing: CGFloat = 14
+        static let controlSpacing: CGFloat = 8
+        static let itemSpacing: CGFloat = 10
+        static let captionSpacing: CGFloat = 4
+        static let jumpButtonInset: CGFloat = 10
+        static let composerHeight: CGFloat = 72
+        static let composerInset: CGFloat = 7
+        static let composerRadius: CGFloat = 8
+        static let placeholderInset = EdgeInsets(top: 1, leading: 5, bottom: 0, trailing: 0)
+        static let bubbleInset: CGFloat = 10
+        static let bubbleRadius: CGFloat = 9
+        static let bubbleIndent: CGFloat = 22
+        static let bubbleContentSpacing: CGFloat = 6
+        static var minimumMessageFootprint: CGFloat { bubbleInset * 2 + bubbleContentSpacing + messageSpacing }
+        static let timelineLinkSpacing: CGFloat = 5
+        static let timelineLinkInset = EdgeInsets(top: 3, leading: 5, bottom: 3, trailing: 5)
+        static let userBubbleOpacity = 0.10
+        static let agentBubbleOpacity = 0.048
+    }
+
+    enum Inspector {
+        static let pageSpacing: CGFloat = 15
+        static let pagePadding: CGFloat = 16
+        static let titleFont: Font = .title2.weight(.semibold)
+        static let sectionFont: Font = .headline
+        static let bodyFont: Font = .callout
+        static let listSpacing: CGFloat = 5
+        static let rowPadding: CGFloat = 8
+        static let rowRadius: CGFloat = 6
+        static let rowOpacity = 0.42
+        static let cardPadding: CGFloat = 11
+        static let cardRadius: CGFloat = 9
+        static let cardOpacity = 0.45
+        static let iconSize: CGFloat = 34
+        static let iconRadius: CGFloat = 8
+        static let iconTintOpacity = 0.15
+        static let badgeFont: Font = .caption.weight(.semibold)
+        static let badgeHorizontalPadding: CGFloat = 8
+        static let badgeVerticalPadding: CGFloat = 4
+        static let badgeOpacity = 0.12
+    }
 }
 
 struct FullWidthDisclosureGroupStyle: DisclosureGroupStyle {
+    var indentsContent = true
+    var animatesExpansion = true
     private let indicatorWidth: CGFloat = 12
     private let spacing: CGFloat = 6
 
     func makeBody(configuration: Configuration) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation { configuration.isExpanded.toggle() }
+                withAnimation(animatesExpansion ? .default : nil) { configuration.isExpanded.toggle() }
             } label: {
                 HStack(spacing: spacing) {
                     Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
@@ -23,7 +82,7 @@ struct FullWidthDisclosureGroupStyle: DisclosureGroupStyle {
                     configuration.label
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 3)
+                .padding(.vertical, Theme.disclosureHeaderPadding)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -32,7 +91,7 @@ struct FullWidthDisclosureGroupStyle: DisclosureGroupStyle {
 
             if configuration.isExpanded {
                 configuration.content
-                    .padding(.leading, indicatorWidth + spacing)
+                    .padding(.leading, indentsContent ? indicatorWidth + spacing : 0)
             }
         }
     }

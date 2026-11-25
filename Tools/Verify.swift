@@ -67,6 +67,11 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             do { try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true)) }
             catch { print(error.localizedDescription); exit(1) }
+        case "conversation-cache-render":
+            guard args.count == 3 else { exit(2) }
+            do { try await renderCachedConversation(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                    output: args[2]) }
+            catch { print(error.localizedDescription); exit(1) }
         case "session-judge":
             guard args.count == 2 || args.count == 3 else { exit(2) }
             do { try await verifySessionJudge(path: args[1], chartPath: args.count == 3 ? args[2] : nil) }
@@ -273,6 +278,77 @@ struct Verify {
             capture(window, path: directory.appending(path: "Live-Resolved.png").path)
             print("App Server resolved receipt \(request.receipt) on \(approvalTurn ?? "unknown") and completed the original turn.")
         } catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    private static func renderCachedConversation(directory: URL, output: String) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: directory))
+        await workspace.restoreSavedData()
+        let thread = try requireValue(workspace.selectedSession, "No selected session in the copied cache.")
+        let records = workspace.activities(in: thread).filter {
+            ($0.kind == "userMessage" || $0.kind == "agentMessage") &&
+                $0.detail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }
+        try require(!records.isEmpty, "The copied session had no conversation messages.")
+        var row: CGRect?
+        SessionMessageButton.interactionTarget = { row = $0 }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 822), scheme: .dark)
+        defer { SessionMessageButton.interactionTarget = nil; window.close() }
+        let ready = await wait(.seconds(2)) { row != nil }
+        try require(ready, "The conversation opener did not render.")
+        let opener = try requireValue(row, "The conversation opener had no frame.")
+        let openedAt = ContinuousClock.now
+        try pressSessionRow(CGPoint(x: opener.midX, y: opener.midY), in: window)
+
+        let host = try requireValue(window.contentView, "The workspace has no native host.")
+        func scrollViews(in view: NSView) -> [NSScrollView] {
+            let nested = view.subviews.flatMap(scrollViews)
+            return (view as? NSScrollView).map { [$0] + nested } ?? nested
+        }
+        let url = URL(fileURLWithPath: output)
+        let initial = url.deletingPathExtension().path + "-Initial.png"
+        func checkVisible(at path: String) throws {
+            capture(window, path: path)
+            let scroll = try requireValue(scrollViews(in: host).max {
+                let a = $0.convert($0.bounds, to: host)
+                let b = $1.convert($1.bounds, to: host)
+                return (a.maxX, a.height) < (b.maxX, b.height)
+            }, "The conversation scroller did not render.")
+            let document = try requireValue(scroll.documentView, "The conversation document did not render.")
+            let clip = scroll.contentView.bounds
+            let bottomGap = document.bounds.maxY - clip.maxY
+            print("First conversation open: \(records.count) messages, \(openedAt.duration(to: .now)) since click, offset \(clip.minY), height \(document.bounds.height)")
+            try require(clip.maxY <= document.bounds.maxY.rounded(.up) && bottomGap < SessionChatPanel.latestProximity,
+                        "First open did not settle at the latest message.")
+            let bitmap = try requireValue(NSBitmapImageRep(data: Data(contentsOf: URL(fileURLWithPath: path))),
+                                          "The first-open screenshot has no bitmap.")
+            let sampleInset = Theme.Conversation.transcriptInset + Theme.Conversation.controlSpacing
+            let frame = scroll.convert(scroll.bounds, to: host).insetBy(dx: sampleInset, dy: sampleInset)
+            let top = host.isFlipped ? frame.minY : host.bounds.height - frame.maxY
+            let scaleX = CGFloat(bitmap.pixelsWide) / host.bounds.width
+            let scaleY = CGFloat(bitmap.pixelsHigh) / host.bounds.height
+            let pixelSampleStride = 3
+            let readableBrightness: CGFloat = 0.55
+            let xs = stride(from: Int(frame.minX * scaleX), to: Int(frame.maxX * scaleX), by: pixelSampleStride)
+            let ys = stride(from: Int(top * scaleY), to: Int((top + frame.height) * scaleY), by: pixelSampleStride)
+            func showsMessageText(in rows: some Sequence<Int>) -> Bool {
+                rows.contains { y in xs.contains { x in
+                    guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                    return min(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) > readableBrightness
+                } }
+            }
+            let middle = Int((top + frame.height / 2) * scaleY)
+            try require(showsMessageText(in: ys.prefix { $0 < middle }) &&
+                        showsMessageText(in: ys.drop { $0 < middle }),
+                        "Conversation did not render messages across the initial viewport.")
+        }
+        let initialLayoutInterval: Duration = .milliseconds(350)
+        let stabilityInterval: Duration = .seconds(3)
+        try await Task.sleep(for: initialLayoutInterval)
+        try checkVisible(at: initial)
+        try await Task.sleep(for: stabilityInterval)
+        try checkVisible(at: output)
     }
 
     @MainActor
@@ -501,6 +577,7 @@ struct Verify {
             if child {
                 data["parentThreadId"] = root
                 data["agentNickname"] = title
+                if title == "Guardian review" { data["threadSource"] = "guardian_review" }
             }
             emit("thread/started", ["thread": data], at: seconds)
             emit("turn/started", ["threadId": id, "turn": ["id": id + "-turn", "status": "inProgress"]],
@@ -522,6 +599,8 @@ struct Verify {
         thread(root, title: "Review export settings", at: 0)
         thread("tester", title: "Tester", at: 64, child: true)
         thread("scout", title: "Scout", at: 72, child: true)
+        thread("track-review-1", title: "Guardian review", at: 84, child: true)
+        thread("track-review-2", title: "Guardian review", at: 96, child: true)
         for index in 1...16 {
             let id = "worker-\(index)"
             thread(id, title: "Worker \(index)", at: 79, child: true)
@@ -543,6 +622,13 @@ struct Verify {
                       "aggregatedOutput": "12 tests passed, 1 failed", "durationMs": 54_000])
         item("search", "commandExecution", thread: "scout", at: 78, end: 102,
              fields: ["commandActions": [["type": "search"]], "exitCode": 0, "status": "completed"])
+        item("parallel-read", "commandExecution", thread: "scout", at: 92, end: 133,
+             fields: ["commandActions": [["type": "read", "name": "ExportConfig.swift"]],
+                      "command": "cat ExportConfig.swift", "exitCode": 0, "status": "completed"])
+        item("review-request-1", "agentMessage", thread: "track-review-1", at: 84, end: 88,
+             fields: ["phase": "commentary", "text": "Checking the export settings."])
+        item("review-request-2", "agentMessage", thread: "track-review-2", at: 96, end: 99,
+             fields: ["phase": "commentary", "text": "Checking the export tests."])
         item("spawn", "collabAgentToolCall", thread: root, at: 53, end: 58,
              fields: ["tool": "spawnAgent", "receiverThreadIds": ["tester"],
                       "agentsStates": ["tester": ["status": "running"]], "status": "completed"])
@@ -574,13 +660,23 @@ struct Verify {
         var failure: CGPoint?
         var inspectorPoints: [InspectorView.InspectorTarget: CGPoint] = [:]
         var chartFocus: Workspace.WorkflowInspectorDestination?
+        var blockFrames: [String: CGRect] = [:]
+        var stopShowsRunning: Bool?
+        var subagentsExpanded: Bool?
+        var subagentsPoint: CGPoint?
+        WorkView.stopButtonTarget = { stopShowsRunning = $0 }
+        WorkflowView.subagentsTarget = { subagentsExpanded = $0; subagentsPoint = $1 }
         InspectorView.interactionTarget = { inspectorPoints[$0] = $1 }
         WorkflowView.renderedInspectorFocus = { chartFocus = $0 }
+        WorkflowView.plotBlockFrames = { blockFrames = $0 }
         WorkflowView.filterTarget = { filter = $0 }
         WorkflowView.interactionTarget = ("test", { failure = $0 })
         defer {
             InspectorView.interactionTarget = nil
             WorkflowView.renderedInspectorFocus = nil
+            WorkflowView.plotBlockFrames = nil
+            WorkView.stopButtonTarget = nil
+            WorkflowView.subagentsTarget = nil
             WorkflowView.filterTarget = nil
             WorkflowView.interactionTarget = nil
         }
@@ -624,7 +720,34 @@ struct Verify {
             fflush(stdout)
         }
         try await Task.sleep(for: .milliseconds(100))
+        let compact = await wait(.seconds(2)) { subagentsExpanded == false && blockFrames["test"] != nil }
+        try require(compact && blockFrames["parallel-read"] == nil, "Subagents did not open as one compact row.")
+        snapshot("Subagents-Collapsed")
+        func toggleSubagents() throws {
+            try pressSessionRow(try requireValue(subagentsPoint, "The Subagents title did not render."), in: window)
+        }
+        try toggleSubagents()
+        let expandedSubagents = await wait(.seconds(2)) { subagentsExpanded == true && blockFrames["parallel-read"] != nil }
+        try require(expandedSubagents, "Clicking the Subagents title did not expose the individual rows.")
+        try await Task.sleep(for: .milliseconds(350))
         snapshot("Sessions")
+        let searchBlock = try requireValue(blockFrames["search"], "Scout's first activity did not render.")
+        let parallelBlock = try requireValue(blockFrames["parallel-read"], "Scout's parallel activity did not render.")
+        let testBlock = try requireValue(blockFrames["test"], "Tester's concurrent activity did not render.")
+        let reviewBlock = try requireValue(blockFrames["review-request-1"], "The first Guardian activity did not render.")
+        let secondReviewBlock = try requireValue(blockFrames["review-request-2"], "The second Guardian activity did not render.")
+        try require(searchBlock.maxX > parallelBlock.minX && searchBlock.maxY < parallelBlock.minY &&
+                    parallelBlock.maxX > testBlock.minX && parallelBlock.maxY < testBlock.minY &&
+                    testBlock.maxY < reviewBlock.minY && reviewBlock.maxY < secondReviewBlock.minY,
+                    "Concurrent activities or identically named Guardian reviews did not get distinct positions.")
+        snapshot("Subagent-Parallel")
+        try toggleSubagents()
+        let foldedAgain = await wait(.seconds(2)) { subagentsExpanded == false && blockFrames["parallel-read"] == nil }
+        try require(foldedAgain, "Clicking Subagents again did not return to the compact row.")
+        try toggleSubagents()
+        let expandedAgain = await wait(.seconds(2)) { subagentsExpanded == true && blockFrames["parallel-read"] != nil }
+        try require(expandedAgain, "Subagent rows did not reopen.")
+        try await Task.sleep(for: .milliseconds(350))
         guard let host = window.contentView else { throw RPCError.rejected("Missing native host.") }
         let inset = window.frame.height - host.bounds.height
         let filterPosition = try requireValue(filter, "The Workflow toolbar did not render.")
@@ -641,7 +764,11 @@ struct Verify {
             }
         }
         func liveScroll(in view: NSView) -> NSScrollView? {
-            if let scroll = view as? NSScrollView, scroll.bounds.width > size.width / 2 { return scroll }
+            if let scroll = view as? NSScrollView, scroll.bounds.width > size.width / 2 {
+                let frame = scroll.convert(scroll.bounds, to: host)
+                let top = host.isFlipped ? frame.minY : host.bounds.height - frame.maxY
+                if top > size.height / 3 { return scroll }
+            }
             return view.subviews.lazy.compactMap(liveScroll).first
         }
         try setFollowing(true)
@@ -781,6 +908,25 @@ struct Verify {
                     workspace.workflowHandoffs(in: root, involving: ["tester"]).map(\.item) == ["spawn", "wait", "close"],
                     "Tester timing or explicit handoffs are missing.")
         snapshot("Agent-Timing")
+        let reviewThread = "track-review-1"
+        let reviewTurnID = reviewThread + "-turn"
+        emit("turn/completed", ["threadId": reviewThread, "turn": ["id": reviewTurnID, "status": "completed"]], at: 99)
+        emit("thread/status/changed", ["threadId": reviewThread, "status": ["type": "notLoaded"]], at: 100)
+        inspectorPoints[.agentTurns] = nil
+        inspectorPoints[.back] = nil
+        workspace.showWorkflowAgent(reviewThread)
+        try await pressInspector(.agentTurns)
+        let reviewTurnVisible = await wait(.seconds(2)) { inspectorPoints[.agentTurn(reviewTurnID)] != nil }
+        try require(reviewTurnVisible, "Clicking the Guardian Turns title did not expand its rows.")
+        try await Task.sleep(for: .milliseconds(350))
+        snapshot("Guardian-Inspector")
+        try await pressInspector(.agentTurn(reviewTurnID))
+        let reviewTurnOpened = await wait(.seconds(2)) { synchronized(.turn(reviewTurnID)) }
+        try require(reviewTurnOpened, "The styled Guardian turn row did not select the exact turn.")
+        snapshot("Guardian-Turn-Inspector")
+        try await pressInspector(.back)
+        let reviewReturned = await wait(.seconds(2)) { workspace.workflowInspectorDestination == .agent(reviewThread) }
+        try require(reviewReturned, "Back did not return to the Guardian Inspector.")
         let items = workspace.activities(in: root)
         let waitItem = try requireValue(items.first { $0.item == "wait" }, "Wait activity missing.")
         workspace.revealWorkflowActivity(waitItem)
@@ -968,6 +1114,65 @@ struct Verify {
         let blockOpened = await wait(.seconds(2)) { workspace.activity?.item == mark }
         try require(blockOpened && workspace.activity.flatMap(workspace.linkedTool(for:))?.item == action,
                     "The timeline did not open the same hook with its exact tool link.")
+        try require(stopShowsRunning == false, "Stop indicated running while an approval was pending.")
+        snapshot("Stop-Waiting")
+        emit("serverRequest/resolved", ["threadId": root, "requestId": 31], at: 170)
+        let runningIndicator = await wait(.seconds(2)) { stopShowsRunning == true }
+        try require(runningIndicator, "Stop did not indicate that the session resumed running.")
+        snapshot("Stop-Running")
+
+        let explicitHook = "linked-clean-hook"
+        let adjacentHook = "adjacent-clean-hook"
+        for (hook, related) in [(explicitHook, true), (adjacentHook, false)] {
+            var run: JSONObject = ["id": hook, "eventName": "preToolUse", "sourcePath": "/fixture/hooks.json",
+                                   "status": "completed", "durationMs": 15]
+            if related { run["toolUseId"] = action }
+            emit("hook/completed", ["threadId": root, "turnId": root + "-turn", "run": run], at: now + 0.2)
+        }
+        emit("item/commandExecution/requestApproval", ["threadId": root, "turnId": root + "-turn",
+             "itemId": action, "command": "printf ready"], at: now + 0.25, request: 83)
+        emit("serverRequest/resolved", ["threadId": root, "requestId": 83], at: now + 0.4)
+        item("adjacent-search", "commandExecution", thread: root, at: now + 0.2, end: now + 0.3,
+             fields: ["commandActions": [["type": "search"]], "exitCode": 0, "status": "completed"])
+        let toolID = root + "/" + root + "-turn/" + action
+        let explicitID = root + "/" + root + "-turn/hook:" + explicitHook
+        let adjacentID = root + "/" + root + "-turn/hook:" + adjacentHook
+        let requestID = try requireValue(workspace.requests.values.first { $0.item == action && $0.turn == root + "-turn" }?.id,
+                                         "The correlated request was not recorded.")
+        let relatedHook = Workspace.WorkflowSelection.activity(explicitID)
+        let unrelatedHook = Workspace.WorkflowSelection.activity(adjacentID)
+        let relatedRequest = Workspace.WorkflowSelection.request(requestID)
+        let nearbySearch = Workspace.WorkflowSelection.activity(root + "/" + root + "-turn/adjacent-search")
+        let sharedHandoffs = workspace.workflowRelatedActivity(to: .agent("tester"))
+        try require(sharedHandoffs.contains(.activity(root + "/" + root + "-turn/spawn")),
+                    "The subagent lost its explicitly addressed handoff.")
+        inspectorPoints[.hooks] = nil
+        inspectorPoints[.back] = nil
+        workspace.selectWorkflowBlock(.activity(toolID), nearby: [relatedHook, unrelatedHook, relatedRequest, nearbySearch])
+        let relatedVisible = await wait(.seconds(2)) {
+            inspectorPoints[.related(relatedHook)] != nil && inspectorPoints[.related(relatedRequest)] != nil &&
+                inspectorPoints[.hooks] != nil && inspectorPoints[.nearby(nearbySearch)] != nil
+        }
+        try require(relatedVisible, "The explicit links and the unrelated search did not render in their respective sections.")
+        let linked = Set(workspace.workflowRelatedActivity(to: .activity(toolID)))
+        try require(linked.contains(relatedHook) && linked.contains(relatedRequest),
+                    "The command lost an exact link to its clean hook or the approval.")
+        try require(linked.isDisjoint(with: [unrelatedHook, nearbySearch]),
+                    "The command treated a timestamp neighbor as an explicit relationship.")
+        let remainingNearby = workspace.workflowSelection.filter { !linked.contains($0) }
+        try require(remainingNearby == [unrelatedHook, nearbySearch],
+                    "Only the unrelated hook and search should remain in Nearby activity.")
+        try await Task.sleep(for: .milliseconds(300))
+        snapshot("Related-Activity")
+        try await pressInspector(.related(relatedRequest))
+        let approvalSelected = await wait(.seconds(2)) {
+            synchronized(.request(requestID)) && inspectorPoints[.related(.activity(toolID))] != nil
+        }
+        try require(approvalSelected, "The related approval did not select the same request and link back to the command.")
+        try await pressInspector(.back)
+        let linkBack = await wait(.seconds(2)) { synchronized(.activity(toolID)) }
+        try require(linkBack, "Back did not restore the linked command.")
+        print("Verified Related and Nearby membership, approval round-trip, agent handoff, and Stop running state.")
         workspace.clearInspectorSelection()
         emit("turn/completed", ["threadId": root, "turn": ["id": root + "-turn", "status": "failed",
              "error": ["message": "The model provider disconnected."]]], at: now + 1)

@@ -10,6 +10,7 @@ struct WorkflowView: View {
     @MainActor static var renderedInspectorFocus: ((Workspace.WorkflowInspectorDestination?) -> Void)?
     @MainActor static var navigatorRange: ((DateInterval, Bool) -> Void)?
     @MainActor static var liveActivityTarget: (id: String, locate: (CGPoint) -> Void)?
+    @MainActor static var subagentsTarget: ((Bool, CGPoint) -> Void)?
 
     enum Measurement {
         case layout(Duration, detailIDs: [String])
@@ -28,8 +29,8 @@ struct WorkflowView: View {
     @State private var hidden: Set<WorkflowCategory> = []
     @State private var showingFilters = false
     @State private var following = false
+    @State private var subagentsExpanded = false
     @State private var frozen: DateInterval?
-    @State private var agent: String?
     @State private var related: Set<String> = []
     @State private var rangeBrush = WorkflowRangeBrush()
     @State private var inspectedRange: DateInterval?
@@ -98,8 +99,8 @@ struct WorkflowView: View {
             .onChange(of: root) {
                 zoom = nil
                 frozen = defaultRange(in: full)
-                agent = nil
                 following = false
+                subagentsExpanded = false
                 inspectedRange = nil
                 rangeBrush.clear()
             }
@@ -108,26 +109,19 @@ struct WorkflowView: View {
                     inspectedRange = nil
                 }
             }
-            .onChange(of: workspace.selectedWorkflowAgent, initial: true) {
-                if let thread = workspace.selectedWorkflowAgent {
-                    agent = thread == root ? nil : thread
-                }
-                refreshRelations()
-            }
+            .onChange(of: workspace.selectedWorkflowAgent, initial: true) { refreshRelations() }
             .onChange(of: workspace.selectedActivity, initial: true) { refreshRelations() }
             .onChange(of: workspace.workflowHandoffRevision) { refreshRelations() }
             .onChange(of: workspace.workflowReveal, initial: true) {
                 guard workspace.workflowReveal != nil else { return }
                 let thread = workspace.activity?.thread ?? workspace.request?.thread
                     ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread } ?? workspace.selectedWorkflowAgent
-                if let thread, thread != root, agent != nil || workspace.selectedWorkflowAgent != nil { agent = thread }
-                if thread == root, workspace.selectedWorkflowAgent != nil { agent = nil }
                 if let item = workspace.activity, let session = workspace.sessions[item.thread] {
                     hidden.remove(WorkflowCategory(item: item, session: session))
                 }
                 if workspace.request != nil { hidden.remove(.requests) }
                 if let id = workspace.selectedActivity ?? workspace.selectedRequest {
-                    let spans = thread == root ? [layout.messages, layout.main] : [layout.agents]
+                    let spans = thread == root ? [layout.messages, layout.main] : [thread.flatMap { layout.agentSpans[$0] } ?? []]
                     if let span = spans.lazy.compactMap({ $0.first { $0.id == id } }).first {
                         let end = span.finish ?? (live && (span.current || span.waiting) ? full.end : span.start)
                         let target = DateInterval(start: span.start, end: max(span.start, end))
@@ -141,6 +135,13 @@ struct WorkflowView: View {
                     let target = DateInterval(start: start, end: max(start, end))
                     let next = WorkflowZoom.reveal(target, in: viewport, within: full)
                     if next != viewport { setRange(next, in: full, live: live) }
+                } else if let thread = workspace.selectedWorkflowAgent, thread != root {
+                    let date = workspace.turns.values.lazy.filter { $0.thread == thread }
+                        .compactMap { $0.started ?? $0.finished }.max() ?? layout.agentSpans[thread]?.last?.start
+                    if let date {
+                        let next = WorkflowZoom.reveal(DateInterval(start: date, duration: 0), in: viewport, within: full)
+                        if next != viewport { setRange(next, in: full, live: live) }
+                    }
                 } else {
                     zoom = nil
                     frozen = defaultRange(in: full)
@@ -223,21 +224,41 @@ struct WorkflowView: View {
         let live = hasLiveActivity(layout)
         let latest = layout.last ?? workspace.sessions[root]?.updated ?? .distantPast
         let history = domain(layout.earliest, end: live ? max(latest, .now) : latest)
-        let agents = layout.lanes.filter { $0.depth > 0 }
-        let rows = Rows(showsAgents: !agents.isEmpty)
+        let rows = subagentsExpanded ? layout.expandedRows : layout.collapsedRows
+        let height = rows.total + 30
+        return GeometryReader { geometry in
+            let hasDetails = (following && live) || inspectedRange != nil || workspace.focusedWorkflowTurn != nil
+            let available = max(0, geometry.size.height - 32)
+            let chartBudget = hasDetails ? min(available, rows.origin(2) + 142) : available
+            let chartHeight = min(height, chartBudget)
+            timelineContent(layout, rows: rows, chartHeight: chartHeight, fullHeight: height,
+                            history: history, latest: latest, live: live, colors: colors)
+        }
+    }
+
+    private var inspectedAgentThread: String? {
+        workspace.activity?.thread ?? workspace.request?.thread
+            ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread } ?? workspace.selectedWorkflowAgent
+    }
+
+    private func timelineContent(_ layout: Layout, rows: Rows, chartHeight: CGFloat, fullHeight: CGFloat,
+                                 history: DateInterval, latest: Date, live: Bool,
+                                 colors: [WorkflowCategory: Color]) -> some View {
         return VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 0) {
-                laneHeaders(layout, agents: agents, rows: rows)
-                if live {
-                    TimelineView(.periodic(from: .now, by: 1)) { clock in
-                        let current = domain(layout.earliest, end: max(latest, clock.date))
-                        plot(layout, rows: rows, domain: current, now: clock.date, colors: colors)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    timelineChart(layout, rows: rows, history: history, latest: latest, live: live, colors: colors)
+                        .frame(height: fullHeight)
+                }
+                .scrollDisabled(chartHeight >= fullHeight)
+                .accessibilityIdentifier("workflow-chart-scroll")
+                .onChange(of: inspectedAgentThread, initial: true) { _, thread in
+                    if let thread, thread == root || (rows.expanded && layout.agentSpans[thread] != nil) {
+                        proxy.scrollTo(thread)
                     }
-                } else {
-                    plot(layout, rows: rows, domain: history, now: nil, colors: colors)
                 }
             }
-            .frame(height: rows.total + 30)
+            .frame(height: chartHeight)
             if following && live {
                 WorkflowLiveActivity(workspace: workspace, root: root, colors: colors)
                     .padding(.horizontal, 12).padding(.bottom, 8)
@@ -275,6 +296,21 @@ struct WorkflowView: View {
                 }
             } else {
                 sessionNavigator(layout, full: history, live: false)
+            }
+        }
+    }
+
+    private func timelineChart(_ layout: Layout, rows: Rows, history: DateInterval, latest: Date,
+                               live: Bool, colors: [WorkflowCategory: Color]) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            laneHeaders(layout, rows: rows, colors: colors)
+            if live {
+                TimelineView(.periodic(from: .now, by: 1)) { clock in
+                    let current = domain(layout.earliest, end: max(latest, clock.date))
+                    plot(layout, rows: rows, domain: current, now: clock.date, colors: colors)
+                }
+            } else {
+                plot(layout, rows: rows, domain: history, now: nil, colors: colors)
             }
         }
     }
@@ -340,15 +376,9 @@ struct WorkflowView: View {
         .overlay(alignment: .top) { Divider() }
     }
 
-    private func laneHeaders(_ layout: Layout, agents: [Lane], rows: Rows) -> some View {
-        let running = agents.count { workspace.runtimeConnected(for: $0.id) && workspace.liveTurns[$0.id] != nil }
-        let failed = agents.count { lane in
-            workspace.status(lane.session) == "Failed" || lane.turns.max(by: {
-                ($0.finished ?? $0.started ?? .distantPast) < ($1.finished ?? $1.started ?? .distantPast)
-            })?.status == "failed"
-        }
+    private func laneHeaders(_ layout: Layout, rows: Rows, colors: [WorkflowCategory: Color]) -> some View {
         return VStack(alignment: .leading, spacing: 0) {
-            laneHeader(rows.ruler) { Text("Time") }
+            laneHeader(rows.ruler) { Text("Time") }.id(root)
             if let openChat {
                 SessionMessageButton(height: rows.height(0), isOpen: chatOpen, action: openChat)
                     .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
@@ -365,35 +395,59 @@ struct WorkflowView: View {
                 .sessionControlHover()
                 .accessibilityHint("Show agent timing")
             }
-            if !agents.isEmpty {
-                laneHeader(rows.height(2)) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Subagents")
-                        Menu {
-                            Button("All Subagents") {
-                                if workspace.selectedWorkflowAgent == agent { workspace.clearInspectorSelection() }
-                                agent = nil
-                            }
-                            Divider()
-                            ForEach(agents) { lane in
-                                Button {
-                                    workspace.showWorkflowAgent(lane.id)
-                                } label: {
-                                    Text((layout.agentTitles[lane.id] ?? lane.title) + " · " + workspace.status(lane.session))
+            if rows.showsAgents {
+                DisclosureGroup(isExpanded: $subagentsExpanded) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(layout.agentLanes) { lane in
+                            let title = layout.agentTitles[lane.id] ?? lane.title
+                            let guardian = lane.session.isGuardianReview
+                            let name = guardian ? "Review" + title.dropFirst(lane.title.count) : title
+                            let tint = colors[.guardian, default: WorkflowCategory.guardian.defaultColor]
+                            Button {
+                                workspace.showWorkflowAgent(lane.id, reveal: false)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: guardian ? WorkflowCategory.guardian.icon : "person.crop.circle")
+                                        .foregroundStyle(guardian ? tint : Color.secondary)
+                                    Text(name).lineLimit(1)
                                 }
+                                .font(.caption)
+                                .padding(.leading, 4).padding(.trailing, 8)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
-                        } label: {
-                            let title = agent.flatMap { layout.agentTitles[$0] }
-                            Text(title ?? "\(agents.count) agents").lineLimit(1)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .tint(.primary)
-                        .accessibilityLabel("Subagents")
-                        if agent == nil, running > 0 || failed > 0 {
-                            Text("\(running) running · \(failed) failed").font(.caption).foregroundStyle(.secondary)
+                            .buttonStyle(.plain)
+                            .sessionControlHover()
+                            .frame(height: rows.height(for: lane.id))
+                            .help(title)
+                            .accessibilityLabel(title)
+                            .accessibilityHint("Show agent timing")
+                            .id(lane.id)
                         }
                     }
+                } label: {
+                    Text("Subagents")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(height: Rows.subagentHeading - 2 * Theme.disclosureHeaderPadding)
+                        .background {
+                            if Self.subagentsTarget != nil {
+                                GeometryReader { proxy in
+                                    let frame = proxy.frame(in: .global)
+                                    Color.clear
+                                        .onChange(of: frame, initial: true) {
+                                            Self.subagentsTarget?(subagentsExpanded, CGPoint(x: frame.midX, y: frame.midY))
+                                        }
+                                        .onChange(of: subagentsExpanded) {
+                                            Self.subagentsTarget?(subagentsExpanded, CGPoint(x: frame.midX, y: frame.midY))
+                                        }
+                                }
+                                .allowsHitTesting(false)
+                            }
+                        }
                 }
+                .disclosureGroupStyle(Theme.timelineDisclosureGroup)
+                .padding(.horizontal, 12)
+                .overlay(alignment: .bottom) { Divider() }
             }
         }
         .frame(width: 152)
@@ -450,10 +504,8 @@ struct WorkflowView: View {
         GeometryReader { geometry in
             let width = max(1, geometry.size.width - 20)
             let range = visibleRange(domain, live: now != nil, plotWidth: geometry.size.width)
-            let tracks = projections(layout, range: range, width: width, now: now)
-            let untimed = layout.untimed.filter {
-                !hidden.contains($0.category) && (agent == nil || $0.source == nil || $0.thread == agent)
-            }
+            let tracks = projections(layout, rows: rows, range: range, width: width, now: now)
+            let untimed = layout.untimed.filter { !hidden.contains($0.category) }
             let selectionFrame = inspectedRange?.intersection(with: range).map { marked in
                 CGRect(x: 10 + width * marked.start.timeIntervalSince(range.start) / range.duration,
                        y: 0, width: width * marked.duration / range.duration, height: rows.total)
@@ -574,7 +626,7 @@ struct WorkflowView: View {
             .accessibilityHidden(true)
             ForEach(tracks) { track in
                 ForEach(activityBlocks[track.id]) { block in
-                    blockControl(block, recovery: recovery, colors: colors)
+                    blockControl(block, recovery: recovery, colors: colors, summary: track.id == 2 && !rows.expanded)
                         .frame(width: block.rect.width, height: block.rect.height)
                         .offset(x: block.rect.minX, y: block.rect.minY)
                 }
@@ -586,8 +638,8 @@ struct WorkflowView: View {
                             Rectangle().fill(.clear).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .frame(width: max(8, turn.trailing - turn.leading), height: 18)
-                        .offset(x: turn.leading, y: rows.turnRail(track.id) - 5)
+                        .frame(width: max(8, turn.trailing - turn.leading), height: track.id < 2 ? 18 : 7)
+                        .offset(x: turn.leading, y: rows.turnRail(track.id) - (track.id < 2 ? 5 : 2))
                         .help(turn.label + " · " + turnDurationLabel(turn))
                         .accessibilityLabel(turn.label + " turn")
                         .accessibilityValue(turnDurationLabel(turn))
@@ -622,9 +674,39 @@ struct WorkflowView: View {
     }
 
     private struct Rows {
-        let showsAgents: Bool
-        let ruler: CGFloat = 32
-        var total: CGFloat { origin(2) + (showsAgents ? height(2) : 0) }
+        static let subagentHeading: CGFloat = 28
+        static let trackPitch: CGFloat = 20
+        private static let rulerHeight: CGFloat = 32
+        private static let messageHeight: CGFloat = 54
+        private static let mainHeight: CGFloat = 112
+        var ruler: CGFloat { Self.rulerHeight }
+        let agentPlots: [String: Int]
+        let agentOrigins: [CGFloat]
+        let agentHeights: [CGFloat]
+        let expanded: Bool
+        var showsAgents: Bool { !agentHeights.isEmpty }
+        var total: CGFloat { (agentOrigins.last ?? origin(2)) + (agentHeights.last ?? 0) }
+
+        init(agents: [Lane], spans: [String: [Span]], expanded: Bool) {
+            self.expanded = expanded
+            let subagentStart = Self.rulerHeight + Self.messageHeight + Self.mainHeight
+            if !expanded {
+                agentPlots = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, 2) })
+                agentHeights = agents.isEmpty ? [] : [Self.subagentHeading]
+                agentOrigins = agents.isEmpty ? [] : [subagentStart]
+                return
+            }
+            agentPlots = Dictionary(uniqueKeysWithValues: agents.enumerated().map { ($0.element.id, $0.offset + 2) })
+            agentHeights = agents.map { lane in
+                let highestTrack = spans[lane.id]?.lazy.map(\.track).max() ?? 0
+                return CGFloat(highestTrack + 1) * Self.trackPitch + 9
+            }
+            var next = subagentStart + Self.subagentHeading
+            agentOrigins = agentHeights.map { height in
+                defer { next += height }
+                return next
+            }
+        }
 
         func origin(_ lane: Int) -> CGFloat {
             switch lane {
@@ -634,8 +716,13 @@ struct WorkflowView: View {
             }
         }
 
-        func height(_ lane: Int) -> CGFloat { lane == 0 ? 54 : 112 }
-        func turnRail(_ lane: Int) -> CGFloat { origin(lane) + height(lane) - 16 }
+        func height(_ lane: Int) -> CGFloat { lane == 0 ? Self.messageHeight : Self.mainHeight }
+        func height(for thread: String) -> CGFloat { agentPlots[thread].map { agentHeights[$0 - 2] } ?? 0 }
+        func trackOrigin(_ plot: Int) -> CGFloat { plot < 2 ? origin(plot) : agentOrigins[plot - 2] }
+        func turnRail(_ plot: Int) -> CGFloat {
+            if plot < 2 { return origin(plot) + height(plot) - 16 }
+            return trackOrigin(plot) + agentHeights[plot - 2] - 5
+        }
     }
 
     private struct Projection: Identifiable {
@@ -671,13 +758,13 @@ struct WorkflowView: View {
         let leading: CGFloat
     }
 
-    private func projections(_ layout: Layout, range: DateInterval, width: CGFloat, now: Date?) -> [Projection] {
+    private func projections(_ layout: Layout, rows: Rows, range: DateInterval, width: CGFloat, now: Date?) -> [Projection] {
         func x(_ date: Date) -> CGFloat {
             10 + width * min(1, max(0, date.timeIntervalSince(range.start) / range.duration))
         }
         func project(_ plot: Int, spans: [Span], lanes: [Lane]) -> Projection {
             let visible = spans.prefix { $0.start <= range.end }.compactMap { span -> PositionedSpan? in
-                guard !hidden.contains(span.category), plot != 2 || agent == nil || agent == span.thread else { return nil }
+                guard !hidden.contains(span.category) else { return nil }
                 let finish = span.finish ?? (span.current || span.waiting ? now : nil)
                 guard (finish ?? span.start) >= range.start else { return nil }
                 let elapsed = finish.flatMap { end in
@@ -688,7 +775,8 @@ struct WorkflowView: View {
             }
             let turns = lanes.flatMap { lane in
                 lane.turns.compactMap { turn -> TurnMark? in
-                    if plot == 2, agent == nil, workspace.workflowInspectorDestination != .turn(turn.id) { return nil }
+                    if plot >= 2, workspace.selectedWorkflowAgent != lane.id,
+                       workspace.workflowInspectorDestination != .turn(turn.id) { return nil }
                     let running = now != nil && workspace.liveTurns[lane.id] == turn.id
                     guard let start = turn.started, let end = turn.finished ?? (running ? now : nil),
                           end >= start, start <= range.end, end >= range.start else { return nil }
@@ -710,13 +798,17 @@ struct WorkflowView: View {
             }
             return Projection(id: plot, spans: visible, turns: turns, groups: groups)
         }
-        let selectedAgent = agent ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread }
-        let selectedAgents = layout.lanes.filter { $0.depth > 0 && $0.id == selectedAgent }
-        return [
+        let base = [
             project(0, spans: layout.messages, lanes: []),
-            project(1, spans: layout.main, lanes: layout.lanes.filter { !$0.isUser && $0.depth == 0 }),
-            project(2, spans: layout.agents, lanes: selectedAgents)
+            project(1, spans: layout.main, lanes: layout.lanes.filter { !$0.isUser && $0.depth == 0 })
         ]
+        guard rows.showsAgents else { return base }
+        if !rows.expanded {
+            return base + [project(2, spans: layout.combinedAgentSpans, lanes: layout.agentLanes)]
+        }
+        return base + layout.agentLanes.enumerated().map { index, lane in
+            project(index + 2, spans: layout.agentSpans[lane.id] ?? [], lanes: [lane])
+        }
     }
 
     private func drawAxis(in context: GraphicsContext, rows: Rows, range: DateInterval, width: CGFloat,
@@ -725,7 +817,8 @@ struct WorkflowView: View {
         for lane in 0..<lanes {
             let y = rows.origin(lane)
             if lane.isMultiple(of: 2) {
-                context.fill(Path(CGRect(x: 0, y: y, width: width + 20, height: rows.height(lane))),
+                let height = lane == 2 ? rows.total - y : rows.height(lane)
+                context.fill(Path(CGRect(x: 0, y: y, width: width + 20, height: height)),
                              with: .color(.secondary.opacity(0.045)))
             }
             context.fill(Path(CGRect(x: 0, y: y, width: width + 20, height: 1)),
@@ -770,6 +863,7 @@ struct WorkflowView: View {
             let tint = workspace.workflowInspectorDestination == .turn(turn.id) ? Color.blue
                 : turn.longest ? Color.indigo : Color.indigo.opacity(turn.running ? 0.94 : 0.62)
             context.fill(Path(roundedRect: bar, cornerRadius: 2), with: .color(tint))
+            guard track.id < 2 else { continue }
             let label = context.resolve(Text(turnDurationLabel(turn))
                 .font(.caption2.weight(turn.longest ? .semibold : .regular).monospacedDigit())
                 .foregroundStyle(turn.longest ? Color.primary : Color.secondary))
@@ -791,10 +885,11 @@ struct WorkflowView: View {
         func rect(for id: String) -> CGRect? {
             blocks.lazy.flatMap { $0 }.first { $0.marks.contains { $0.span.id == id } }?.rect
         }
-        if let handoff = item.delegation, handoff.tool == .wait, !handoff.recipients.isEmpty,
-           rows.showsAgents, let source = rect(for: item.id) {
+        if let handoff = item.delegation, handoff.tool == .wait,
+           let recipientPlot = handoff.recipients.compactMap({ rows.agentPlots[$0.thread] }).min(),
+           let source = rect(for: item.id) {
             let names = handoff.recipients.map { agentTitles[$0.thread] ?? $0.path ?? $0.thread }
-            let y = rows.turnRail(2) - 14
+            let y = rows.turnRail(recipientPlot) - 14
             let label = "Waiting on " + names.formatted(.list(type: .and))
             let fallback = "Waiting on \(names.count) " + (names.count == 1 ? "agent" : "agents")
             let text = context.resolve(Text(label).font(.caption2.weight(.semibold)).foregroundStyle(Color.primary))
@@ -840,10 +935,10 @@ struct WorkflowView: View {
     }
 
     private func blocks(for track: Projection, rows: Rows, width: CGFloat) -> [PlotBlock] {
-        let origin = rows.origin(track.id)
+        let origin = rows.trackOrigin(track.id)
         func slotY(_ mark: PositionedSpan) -> CGFloat {
-            let slot = track.id == 2 && agent == nil ? mark.span.combinedTrack : mark.span.track
-            return origin + 7 + CGFloat(min(slot, 3)) * 20
+            if track.id >= 2 { return origin + (rows.expanded ? 3 + CGFloat(mark.span.track) * Rows.trackPitch : 5) }
+            return origin + 7 + CGFloat(min(mark.span.track, 3)) * Rows.trackPitch
         }
         let blocks = track.groups.flatMap { group -> [PlotBlock] in
             let message = track.id == 0
@@ -861,7 +956,10 @@ struct WorkflowView: View {
                         message: false, primary: mark))
                 }
             }
-            for marks in [compact, hooks] {
+            let compactTracks = track.id < 2 || !rows.expanded ? [compact, hooks] : [compact, hooks].flatMap { marks in
+                Dictionary(grouping: marks, by: \.span.track).values
+            }
+            for marks in compactTracks {
                 guard let first = marks.first else { continue }
                 let chosen = marks.first { $0.span.failed || $0.span.waiting } ?? first
                 let markerWidth = message ? max(8, min(94, width + 17 - first.leading)) : 8
@@ -885,13 +983,17 @@ struct WorkflowView: View {
         return merged
     }
 
-    private func blockControl(_ block: PlotBlock, recovery: WorkflowCommandRecovery?, colors: [WorkflowCategory: Color]) -> some View {
+    private func blockControl(_ block: PlotBlock, recovery: WorkflowCommandRecovery?, colors: [WorkflowCategory: Color],
+                              summary: Bool) -> some View {
         let span = block.primary.span
         let selected = block.marks.contains { $0.span.id == workspace.selectedActivity || $0.span.id == workspace.selectedRequest }
         let linked = block.marks.contains { related.contains($0.span.id) }
         let recovered = block.marks.contains { $0.span.id == recovery?.success.id }
         let waitingOn = span.item?.delegation.flatMap { $0.tool == .wait ? $0.recipients.count : nil }
         let tint = colors[span.category, default: span.category.defaultColor]
+        let summaryColors: [WorkflowCategory] = if summary && block.marks.count > 1 {
+            WorkflowCategory.allCases.filter(Set(block.marks.map(\.span.category)).contains)
+        } else { [] }
         let status: (icon: String, color: Color, label: String)? = if span.failed {
             ("exclamationmark.circle.fill", .red, "Failed")
         } else if recovered {
@@ -920,7 +1022,17 @@ struct WorkflowView: View {
                 RoundedRectangle(cornerRadius: 3).fill(tint.opacity(block.message ? 0.18 : sustained ? 0.15 : 0.80))
                 if sustained {
                     VStack(spacing: 0) {
-                        Capsule().fill(tint).frame(height: 2)
+                        if summaryColors.count > 1 {
+                            HStack(spacing: 0) {
+                                ForEach(summaryColors) { category in
+                                    Rectangle().fill(colors[category, default: category.defaultColor])
+                                }
+                            }
+                            .clipShape(Capsule()).frame(height: 3)
+                            .padding(.top, 2).padding(.horizontal, 2)
+                        } else {
+                            Capsule().fill(tint).frame(height: 2)
+                        }
                         Spacer(minLength: 0)
                     }
                 }
@@ -936,6 +1048,8 @@ struct WorkflowView: View {
                                 .foregroundStyle(Color.primary)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if summary && block.marks.count > 1 && width >= 39 {
+                            Text(block.marks.count.formatted()).monospacedDigit()
                         }
                         if showDuration, let elapsed = block.primary.elapsed {
                             Text((waitingOn ?? 0) > 1 && width >= 104
@@ -1069,7 +1183,12 @@ struct WorkflowView: View {
         var hasItems: Bool { lanes.contains { !$0.items.isEmpty } }
         let messages: [Span]
         let main: [Span]
-        let agents: [Span]
+        let agentLanes: [Lane]
+        let agentSpans: [String: [Span]]
+        lazy var expandedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: true)
+        lazy var collapsedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: false)
+        lazy var combinedAgentSpans = WorkflowView.orderByTime(agentLanes.flatMap { agentSpans[$0.id] ?? [] },
+                                                               date: \.start, by: <)
         let untimed: [Span]
         let alerts: [WorkflowAlert]
         lazy var threads = Set(lanes.filter { !$0.isUser }.map(\.id))
@@ -1095,12 +1214,10 @@ struct WorkflowView: View {
             self.alerts = alerts
             messages = lanes.first(where: \.isUser)?.spans.filter { $0.start != .distantPast } ?? []
             main = lanes.first { !$0.isUser && $0.depth == 0 }?.spans.filter { $0.start != .distantPast } ?? []
-            let childSpans = lanes.filter { $0.depth > 0 }.flatMap(\.spans)
-            agents = WorkflowView.orderByTime(childSpans.filter { $0.start != .distantPast }, date: \.start, by: <)
-            var combinedTracks = WorkflowTracks()
-            for span in agents {
-                span.combinedTrack = combinedTracks.assign(start: span.start, finish: span.finish ?? .distantFuture)
-            }
+            agentLanes = lanes.filter { $0.depth > 0 }.sorted { $0.id < $1.id }
+            agentSpans = Dictionary(uniqueKeysWithValues: agentLanes.map { lane in
+                (lane.id, lane.spans.filter { $0.start != .distantPast })
+            })
             untimed = lanes.flatMap(\.spans).filter { $0.start == .distantPast }
             pendingThreads = Set(waits.lazy.filter { $0.finished == nil }.map(\.thread))
         }
@@ -1226,7 +1343,6 @@ struct WorkflowView: View {
 
         var typeIcon: String { item?.kind == "mcpToolCall" ? "powerplug" : category.icon }
         var track = 0
-        var combinedTrack = 0
 
         init(id: String, start: Date, finish: Date?, item: Activity?, request: HumanRequest?, current: Bool,
              category: WorkflowCategory, source: String?) {
@@ -1899,7 +2015,8 @@ struct InspectorView: View {
     var close: (() -> Void)? = nil
 
     enum InspectorTarget: Hashable {
-        case back, hooks, activity(String), heading(String), turn, recovery
+        case back, hooks, activity(String), heading(String), turn, recovery, agentTurns, agentTurn(String)
+        case related(Workspace.WorkflowSelection), nearby(Workspace.WorkflowSelection)
     }
 
     fileprivate struct Entry: Equatable {
@@ -1925,6 +2042,7 @@ struct InspectorView: View {
 
 private struct InspectorPages: View {
     typealias Destination = Workspace.WorkflowInspectorDestination
+    private typealias Style = Theme.Inspector
 
     private struct HistoryEntry {
         let destination: Destination
@@ -1943,19 +2061,22 @@ private struct InspectorPages: View {
     private var destination: Destination? { entry.destination }
 
     var body: some View {
+        let related = workspace.workflowRelatedActivity(to: destination)
+        let relatedIDs = Set(related)
+        let nearby = workspace.workflowSelection.filter { !relatedIDs.contains($0) }
         ScrollView {
-            VStack(alignment: .leading, spacing: 15) {
+            VStack(alignment: .leading, spacing: Style.pageSpacing) {
                 if case .issue(let thread) = destination, let issue = workspace.sessionIssue(for: thread) {
-                    Label(issue.title, systemImage: "exclamationmark.triangle.fill").font(.title2.bold())
+                    InspectorHeading(issue.title, icon: "exclamationmark.triangle.fill", tint: .orange)
                     Text(issue.message).textSelection(.enabled)
                     if let id = issue.turn, let turn = workspace.turns[id] {
-                        Button("View turn") { open(.turn(turn.id)) }
+                        turnLink(turn)
                     }
                 } else if case .request(let id) = destination, let request = workspace.requests[id] {
-                    RequestDetails(workspace: workspace, request: request, openActivity: close == nil ? nil : { open(.activity($0.id)) })
+                    RequestDetails(workspace: workspace, request: request)
                         .id(request.receipt)
                 } else if case .rule = destination, let hit = workspace.selectedRuleHit {
-                    Text(hit.rule.name).font(.title2.bold())
+                    InspectorHeading(hit.rule.name, icon: "bell.badge", tint: .orange)
                     LabeledContent("Rule", value: hit.rule.metric.title)
                     LabeledContent("Observed", value: (hit.lowerBound ? "≥ " : "") + hit.measured.formatted())
                     LabeledContent("Result", value: hit.outcome.title)
@@ -1979,20 +2100,25 @@ private struct InspectorPages: View {
                 } else if case .activity(let id) = destination, let item = workspace.workflowActivity(id) {
                     activityDetails(item)
                 } else if case .turn(let id) = destination, let turn = workspace.turns[id] {
-                    Text("Turn").font(.title2.bold()).background { target(.heading(id)) }
-                    LabeledContent("Status", value: workspace.turnStatus(id, thread: turn.thread) ?? turn.status)
+                    let status = workspace.turnStatus(id, thread: turn.thread) ?? turn.status
+                    InspectorHeading("Turn", icon: "clock.arrow.circlepath", tint: .indigo,
+                                     subtitle: workspace.sessions[turn.thread].map(workspace.workflowAgentTitle))
+                        .background { target(.heading(id)) }
+                    InspectorStatusBadge(status)
                     LabeledContent("Turn ID", value: id).textSelection(.enabled)
-                    if let start = turn.started {
-                        LabeledContent("Started", value: start.formatted(date: .omitted, time: .standard))
-                        if let end = turn.finished, end >= start {
-                            LabeledContent("Ended", value: end.formatted(date: .omitted, time: .standard))
-                            LabeledContent("Turn time", value: WorkflowAgentTiming.durationLabel(end.timeIntervalSince(start)))
+                    if turn.started != nil || turn.finished != nil {
+                        let elapsed = turn.started.flatMap { start in
+                            turn.finished.flatMap { $0 >= start ? durationLabel($0.timeIntervalSince(start)) : nil }
+                        }
+                        inspectorSurface {
+                            timingDetails(start: turn.started, end: turn.finished, duration: elapsed,
+                                          format: .dateTime.hour().minute().second())
                         }
                     }
                     if !path.isEmpty || workspace.focusedWorkflowTurn != id {
                         let activities = workspace.activities(in: turn.thread).filter { $0.turn == id }
-                        activityList("Tool calls", items: activities.filter(\.isToolCall))
-                        activityList("Hooks", items: activities.filter { $0.kind == "hookRun" })
+                        activityList("Tool calls", icon: "terminal", items: activities.filter(\.isToolCall))
+                        activityList("Hooks", icon: "bolt", items: activities.filter { $0.kind == "hookRun" })
                     }
                     if let message = turn.errorMessage, !message.isEmpty {
                         Text(message).font(.callout).textSelection(.enabled)
@@ -2007,12 +2133,15 @@ private struct InspectorPages: View {
                         Text("Select an activity or request.")
                     }
                 }
-                if path.isEmpty, !workspace.workflowSelection.isEmpty {
-                    nearbyActivity
+                if !related.isEmpty {
+                    relatedActivity(related)
+                }
+                if path.isEmpty, !nearby.isEmpty {
+                    nearbyActivity(nearby)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
+            .padding(Style.pagePadding)
             .id(destination)
         }
         .scrollPosition($scrollPosition)
@@ -2053,7 +2182,12 @@ private struct InspectorPages: View {
         guard entry != destination else { return }
         if close == nil {
             switch entry {
-            case .activity(let id): workspace.locateWorkflowEntry(.activity(id))
+            case .activity(let id):
+                if workspace.page == .approvals, let item = workspace.workflowActivity(id) {
+                    workspace.revealWorkflowActivity(item)
+                } else {
+                    workspace.locateWorkflowEntry(.activity(id))
+                }
             case .request(let id): workspace.locateWorkflowEntry(.request(id))
             case .turn(let id):
                 if let turn = workspace.turns[id] { workspace.revealWorkflowTurn(turn) }
@@ -2100,55 +2234,46 @@ private struct InspectorPages: View {
     }
 
     @ViewBuilder
-    private var nearbyActivity: some View {
-        let items = workspace.workflowSelection
+    private func nearbyActivity(_ items: [Workspace.WorkflowSelection]) -> some View {
+        inspectorActivityList("Nearby activity", items: items, groupSingleHook: true, nearby: true)
+    }
+
+    private func relatedActivity(_ items: [Workspace.WorkflowSelection]) -> some View {
+        inspectorActivityList("Related activity", items: items, groupSingleHook: false, nearby: false)
+    }
+
+    private func inspectorActivityList(_ title: LocalizedStringKey, items: [Workspace.WorkflowSelection],
+                                       groupSingleHook: Bool, nearby: Bool) -> some View {
         let hooks = items.compactMap { entry -> Activity? in
             guard case .activity(let id) = entry, let activity = workspace.workflowActivity(id),
                   activity.kind == "hookRun", !activity.failed else { return nil }
             return activity
         }
-        let hookIDs = Set(hooks.map(\.id))
-        let remaining = items.filter {
-            guard case .activity(let id) = $0 else { return true }
-            return !hookIDs.contains(id)
-        }
-        Divider()
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Nearby activity").font(.headline)
-            ForEach(remaining, id: \.self) { entry in
-                nearbyRow(entry)
+        let groupedHooks = groupSingleHook || hooks.count > 1 ? hooks : []
+        let groupedIDs = Set(groupedHooks.map { Workspace.WorkflowSelection.activity($0.id) })
+        return VStack(alignment: .leading, spacing: Style.rowPadding) {
+            Divider()
+            Text(title).font(Style.sectionFont).accessibilityAddTraits(.isHeader)
+            ForEach(items.filter { !groupedIDs.contains($0) }, id: \.self) { entry in
+                inspectorActivityRow(entry)
+                    .background { target(nearby ? .nearby(entry) : .related(entry)) }
             }
-            if !hooks.isEmpty {
-                DisclosureGroup(isExpanded: $nearbyHooksExpanded) {
-                    LazyVStack(alignment: .leading, spacing: 5) {
-                        ForEach(hooks) { hook in
-                            workflowActivityLink(hook, fromNearbyHooks: true)
+            if !groupedHooks.isEmpty {
+                inspectorList("Hooks", icon: "bolt", count: groupedHooks.count,
+                              expansion: nearby ? $nearbyHooksExpanded : nil, probe: nearby ? .hooks : nil) {
+                    LazyVStack(alignment: .leading, spacing: Style.listSpacing) {
+                        ForEach(groupedHooks) { hook in
+                            workflowActivityLink(hook, fromNearbyHooks: nearby)
+                                .background { target(nearby ? .nearby(.activity(hook.id)) : .related(.activity(hook.id))) }
                         }
                     }
-                    .padding(.top, 4)
-                } label: {
-                    HStack {
-                        Label("Hooks", systemImage: "bolt")
-                            .font(.callout.weight(.semibold))
-                        Spacer()
-                        Text(hooks.count.formatted())
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(.quaternary, in: Capsule())
-                    }
-                    .accessibilityElement(children: .combine)
-                    .background { target(.hooks) }
                 }
-                .padding(8)
-                .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 8))
-                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
             }
         }
     }
 
     @ViewBuilder
-    private func nearbyRow(_ entry: Workspace.WorkflowSelection) -> some View {
+    private func inspectorActivityRow(_ entry: Workspace.WorkflowSelection) -> some View {
         switch entry {
         case .activity(let id):
             if let item = workspace.workflowActivity(id) {
@@ -2156,95 +2281,94 @@ private struct InspectorPages: View {
             }
         case .request(let id):
             if let request = workspace.requests[id] {
-                Button {
+                inspectorLink(request.title, at: request.started, icon: "hand.raised") {
                     open(.request(id))
-                } label: {
-                    detailLink(request.title, at: request.started, icon: "hand.raised")
-                }.buttonStyle(.plain)
+                }
             }
         }
     }
 
     private func agentDetails(_ timing: WorkflowAgentTiming) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(timing.title)
-                    .font(.title2.bold())
-                Text(workspace.status(timing.session)).foregroundStyle(.secondary)
-                if let parent = timing.session.parent, let session = workspace.sessions[parent] {
-                    Button {
-                        open(.agent(parent))
-                    } label: {
-                        Label(workspace.workflowAgentTitle(session),
-                              systemImage: "arrow.turn.left.up")
+        let category: WorkflowCategory = timing.session.isGuardianReview ? .guardian : .agents
+        return VStack(alignment: .leading, spacing: Style.pageSpacing) {
+            InspectorHeading(timing.title, icon: category.icon, tint: category.defaultColor)
+            InspectorStatusBadge(workspace.status(timing.session))
+            if let parent = timing.session.parent, let session = workspace.sessions[parent] {
+                inspectorLink(workspace.workflowAgentTitle(session), icon: "arrow.turn.left.up") {
+                    open(.agent(parent))
+                }
+            }
+            inspectorSurface {
+                VStack(alignment: .leading, spacing: 7) {
+                    timingField("Turn time", value: WorkflowAgentTiming.durationLabel(timing.elapsed), emphasized: true)
+                    Divider()
+                    timingField("Tool time", value: WorkflowAgentTiming.durationLabel(timing.toolTime))
+                    timingField("Approval wait", value: WorkflowAgentTiming.durationLabel(timing.approvalTime))
+                    Text(timing.hasIncompleteTiming
+                         ? "Some timestamps are missing. Tool time and approval wait can overlap."
+                         : "Tool time and approval wait can overlap.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !timing.turns.isEmpty {
+                inspectorList("Turns", icon: "clock.arrow.circlepath", count: timing.turns.count, probe: .agentTurns) {
+                    LazyVStack(alignment: .leading, spacing: Style.listSpacing) {
+                        ForEach(timing.turns.reversed()) { turn in
+                            inspectorLink(workspace.turnStatus(turn.id, thread: turn.thread) ?? turn.status,
+                                          at: turn.started ?? turn.finished, icon: "arrow.up.right") {
+                                open(.turn(turn.id))
+                            }
+                            .background { target(.agentTurn(turn.id)) }
+                        }
                     }
                 }
             }
-            VStack(spacing: 9) {
-                LabeledContent("Turn time", value: WorkflowAgentTiming.durationLabel(timing.elapsed))
-                LabeledContent("Tool time", value: WorkflowAgentTiming.durationLabel(timing.toolTime))
-                LabeledContent("Approval wait", value: WorkflowAgentTiming.durationLabel(timing.approvalTime))
-            }
-            .monospacedDigit()
-            Text(timing.hasIncompleteTiming
-                 ? "Some timestamps are missing. Tool time and approval wait can overlap."
-                 : "Tool time and approval wait can overlap.")
-                .font(.caption).foregroundStyle(.secondary)
-            relatedHandoffs(workspace.workflowHandoffs(in: workspace.root(for: timing.id), involving: [timing.id]))
-            if !timing.turns.isEmpty {
-                DisclosureGroup("Turns (\(timing.turns.count))") {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(timing.turns.reversed()) { turn in
-                            Button {
-                                open(.turn(turn.id))
-                            } label: {
-                                detailLink(workspace.turnStatus(turn.id, thread: turn.thread) ?? turn.status,
-                                           at: turn.started ?? turn.finished, icon: "arrow.up.right")
-                            }.buttonStyle(.plain)
-                        }
-                    }.padding(.top, 8)
-                }
-            }
-            activityList("Tool calls", items: timing.tools)
+            activityList("Tool calls", icon: "terminal", items: timing.tools)
             if !timing.approvals.isEmpty {
-                DisclosureGroup("Approvals (\(timing.approvals.count))") {
-                    LazyVStack(alignment: .leading, spacing: 10) {
+                inspectorList("Approvals", icon: "hand.raised", count: timing.approvals.count) {
+                    LazyVStack(alignment: .leading, spacing: Style.listSpacing) {
                         ForEach(timing.approvals) { request in
-                            Button {
+                            inspectorLink(request.title, at: request.started, icon: "hand.raised") {
                                 open(.request(request.id))
-                            } label: {
-                                detailLink(request.title, at: request.started, icon: "hand.raised")
-                            }.buttonStyle(.plain)
+                            }
                         }
-                    }.padding(.top, 8)
+                    }
                 }
             }
-            activityList("Hooks", items: timing.hooks)
-            activityList("Skill reads", items: timing.skillReads)
+            activityList("Hooks", icon: "bolt", items: timing.hooks)
+            activityList("Skill reads", icon: "book.closed", items: timing.skillReads)
         }
     }
 
     @ViewBuilder
-    private func relatedHandoffs(_ items: [Activity]) -> some View {
+    private func activityList(_ label: LocalizedStringKey, icon: String, items: [Activity]) -> some View {
         if !items.isEmpty {
-            VStack(alignment: .leading, spacing: 9) {
-                Text("Related handoffs").font(.headline)
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(items) { item in workflowActivityLink(item, icon: "arrow.triangle.branch") }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func activityList(_ label: String, items: [Activity]) -> some View {
-        if !items.isEmpty {
-            DisclosureGroup("\(label) (\(items.count))") {
-                LazyVStack(alignment: .leading, spacing: 10) {
+            inspectorList(label, icon: icon, count: items.count) {
+                LazyVStack(alignment: .leading, spacing: Style.listSpacing) {
                     ForEach(items.sorted { ($0.timelineDate, $0.id) > ($1.timelineDate, $1.id) }) {
                         workflowActivityLink($0)
                     }
-                }.padding(.top, 8)
+                }
+            }
+        }
+    }
+
+    private func inspectorList<Content: View>(_ title: LocalizedStringKey, icon: String, count: Int,
+                                               expansion: Binding<Bool>? = nil, probe: InspectorView.InspectorTarget? = nil,
+                                               @ViewBuilder content: () -> Content) -> some View {
+        inspectorSurface {
+            InspectorDisclosure(expansion: expansion, content: content) {
+                HStack {
+                    Label(title, systemImage: icon).font(Style.sectionFont)
+                    Spacer()
+                    Text(count.formatted())
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
+                }
+                .accessibilityElement(children: .combine)
+                .background { if let probe { target(probe) } }
             }
         }
     }
@@ -2271,22 +2395,26 @@ private struct InspectorPages: View {
                     Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
-                .padding(8)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
+                .modifier(InspectorLinkSurface())
                 .help([item.diagnosticTitle, (item.started ?? item.finished)?.formatted(date: .omitted, time: .standard)]
                     .compactMap { $0 }.joined(separator: " · "))
             } else {
                 detailLink(item.title, at: item.started ?? item.finished, icon: icon)
-                    .padding(8)
-                    .background(.quaternary.opacity(0.42), in: RoundedRectangle(cornerRadius: 6))
-                    .contentShape(Rectangle())
             }
         }
         .buttonStyle(.plain)
         .sessionControlHover()
         .accessibilityValue(Text(item.statusLabel ?? ""))
         .background { target(.activity(item.id)) }
+    }
+
+    private func inspectorLink(_ title: String, at date: Date? = nil, icon: String,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            detailLink(title, at: date, icon: icon)
+        }
+        .buttonStyle(.plain)
+        .sessionControlHover()
     }
 
     private func detailLink(_ title: String, at date: Date?, icon: String) -> some View {
@@ -2299,13 +2427,13 @@ private struct InspectorPages: View {
                     .monospacedDigit().foregroundStyle(.secondary)
             }
         }
-        .font(.callout)
-        .contentShape(Rectangle())
+        .font(Style.bodyFont)
+        .modifier(InspectorLinkSurface())
         .help(title)
     }
 
     @ViewBuilder
-    private func handoffDetails(_ handoff: AgentHandoff, item: Activity) -> some View {
+    private func handoffDetails(_ handoff: AgentHandoff) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Agents").font(.headline)
             HStack(alignment: .firstTextBaseline) {
@@ -2328,9 +2456,6 @@ private struct InspectorPages: View {
                 }
             }
         }
-        relatedHandoffs(workspace.workflowHandoffs(in: workspace.root(for: item.thread),
-                                                  involving: Set(handoff.recipients.map(\.thread)))
-            .filter { $0.id != item.id })
     }
 
     @ViewBuilder
@@ -2357,7 +2482,7 @@ private struct InspectorPages: View {
                 activityContent(item)
                 activityTiming(item)
             }
-            relatedActivities(item)
+            activityActions(item)
         }
     }
 
@@ -2383,27 +2508,9 @@ private struct InspectorPages: View {
         case "agentMessage": title = item.messagePhase == "final_answer" ? "Final reply" : item.title
         default: title = item.diagnosticTitle
         }
-        return HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon)
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(category.defaultColor)
-                .frame(width: 34, height: 34)
-                .background(category.defaultColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.title2.weight(.semibold)).textSelection(.enabled)
-                if item.kind == "hookRun",
-                   let context = hookContext(item) ?? (title == item.title ? nil : hookEvent(item)) {
-                    Text(context).font(.system(.callout, design: .monospaced))
-                        .foregroundStyle(.secondary).textSelection(.enabled)
-                }
-                if item.kind != "userMessage" {
-                    Text(workspace.sessions[item.thread]?.titleForLane ?? "Codex agent")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 0)
-        }
+        let context = item.kind == "hookRun" ? hookContext(item) ?? (title == item.title ? nil : hookEvent(item)) : nil
+        let source = item.kind == "userMessage" ? nil : workspace.sessions[item.thread]?.titleForLane ?? "Codex agent"
+        return InspectorHeading(title, icon: icon, tint: category.defaultColor, subtitle: source, context: context)
     }
 
     private func hookEvent(_ item: Activity) -> String {
@@ -2418,12 +2525,7 @@ private struct InspectorPages: View {
     }
 
     private func statusAppearance(_ item: Activity) -> (icon: String, color: Color) {
-        if item.failed || (item.exitCode ?? 0) != 0 { return ("exclamationmark.circle.fill", .red) }
-        switch item.statusLabel {
-        case "Completed": return ("checkmark.circle.fill", .green)
-        case "Running": return ("clock.fill", .orange)
-        default: return ("circle", .secondary)
-        }
+        InspectorStatusBadge.appearance(item.statusLabel ?? "", failed: item.failed || (item.exitCode ?? 0) != 0)
     }
 
     private func activityDuration(_ item: Activity) -> TimeInterval? {
@@ -2449,18 +2551,11 @@ private struct InspectorPages: View {
             if status != nil || turn != nil || !inlineTiming.isEmpty {
                 HStack {
                     if let status {
-                        let appearance = statusAppearance(item)
-                        Label(status, systemImage: appearance.icon)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(appearance.color)
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(appearance.color.opacity(0.12), in: Capsule())
+                        InspectorStatusBadge(status, failed: item.failed || (item.exitCode ?? 0) != 0)
                     }
                     Spacer(minLength: 4)
                     if let turn {
-                        Button("View turn", systemImage: "arrow.turn.up.right") { open(.turn(turn.id)) }
-                            .controlSize(.small)
-                            .background { target(.turn) }
+                        turnLink(turn)
                     } else if !inlineTiming.isEmpty {
                         Text(inlineTiming.joined(separator: " · ")).font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
@@ -2468,6 +2563,12 @@ private struct InspectorPages: View {
                 }
             }
         }
+    }
+
+    private func turnLink(_ turn: TurnSpan) -> some View {
+        Button("View turn", systemImage: "arrow.turn.up.right") { open(.turn(turn.id)) }
+            .controlSize(.small)
+            .background { target(.turn) }
     }
 
     @ViewBuilder
@@ -2503,22 +2604,9 @@ private struct InspectorPages: View {
             let duration = usesToolDetails(item) ? nil : activityDuration(item)
             let hasEndpoints = item.started != nil || item.finished != nil
             if hasEndpoints || duration != nil {
-                let timing = VStack(alignment: .leading, spacing: 7) {
-                    if let duration {
-                        HStack {
-                            Text("Duration").foregroundStyle(.secondary)
-                            Spacer()
-                            Text(durationLabel(duration)).font(.title3.weight(.semibold)).monospacedDigit()
-                        }
-                        if hasEndpoints { Divider() }
-                    }
-                    if let start = item.started {
-                        timingField("Started", value: start.formatted(endpointFormat))
-                    }
-                    if let end = item.finished {
-                        timingField(item.finishedWithTurn == true ? "Turn ended" : "Ended", value: end.formatted(endpointFormat))
-                    }
-                }
+                let timing = timingDetails(start: item.started, end: item.finished, duration: duration.map(durationLabel),
+                                           endTitle: item.finishedWithTurn == true ? "Turn ended" : "Ended",
+                                           format: endpointFormat)
                 if usesToolDetails(item) {
                     toolSection("Timing", expanded: item.kind != "commandExecution") { timing }
                 } else {
@@ -2534,32 +2622,43 @@ private struct InspectorPages: View {
         }
     }
 
-    private func timingField(_ title: LocalizedStringKey, value: String) -> some View {
+    private func timingDetails(start: Date?, end: Date?, duration: String?, endTitle: LocalizedStringKey = "Ended",
+                               format: Date.FormatStyle) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let duration {
+                timingField("Duration", value: duration, emphasized: true)
+                if start != nil || end != nil { Divider() }
+            }
+            if let start { timingField("Started", value: start.formatted(format)) }
+            if let end { timingField(endTitle, value: end.formatted(format)) }
+        }
+    }
+
+    private func timingField(_ title: LocalizedStringKey, value: String, emphasized: Bool = false) -> some View {
         HStack {
             Text(title).foregroundStyle(.secondary)
             Spacer()
-            Text(value).monospacedDigit()
+            Text(value).font(emphasized ? .title3.weight(.semibold) : Style.bodyFont).monospacedDigit()
         }
-        .font(.callout)
+        .font(Style.bodyFont)
     }
 
     private func inspectorSurface<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         content()
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(11)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 9))
-            .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.quaternary).allowsHitTesting(false) }
+            .padding(Style.cardPadding)
+            .background(.quaternary.opacity(Style.cardOpacity), in: RoundedRectangle(cornerRadius: Style.cardRadius))
+            .overlay { RoundedRectangle(cornerRadius: Style.cardRadius).strokeBorder(.quaternary).allowsHitTesting(false) }
     }
 
     @ViewBuilder
     private func activityContent(_ item: Activity) -> some View {
         if item.kind == "hookRun" {
-            if let tool = workspace.linkedTool(for: item) {
-                linkedToolButton(tool)
-            }
             if let source = item.detail, !source.isEmpty {
-                DisclosureGroup("Hook source") {
-                    code(source, wrap: true).padding(.top, 6)
+                InspectorDisclosure {
+                    code(source, wrap: true)
+                } label: {
+                    Text("Hook source").font(Style.sectionFont)
                 }
             }
             if workspace.turns[item.turn] == nil, !item.turn.isEmpty {
@@ -2572,7 +2671,7 @@ private struct InspectorPages: View {
             InspectorImagePreview(path: path,
                                   directory: directory?.isEmpty == false ? directory : workspace.sessions[workspace.root(for: item.thread)]?.cwd)
         } else if item.kind == "runtimeIssue", let turn = workspace.turns[item.turn] {
-            Button("View turn") { open(.turn(turn.id)) }
+            turnLink(turn)
         } else if let evidence = item.diagnostics, item.kind != "runtimeIssue", item.kind != "imageGeneration" {
             if let input = evidence.input, !input.isEmpty {
                 toolPayload("Arguments", value: input, expanded: false)
@@ -2587,58 +2686,21 @@ private struct InspectorPages: View {
         }
     }
 
-    private func linkedToolButton(_ tool: Activity) -> some View {
-        let executable = tool.command.flatMap(WorkflowOverviewLabel.executable)
-        let name = executable.map { "Run " + $0 } ?? tool.diagnosticTitle
-        let code = tool.exitCode.map { "Exit " + $0.formatted() }
-        let caption = [name, tool.statusLabel, code].compactMap { $0 }.joined(separator: " · ")
-        return Button {
-            open(.activity(tool.id))
-        } label: {
-            Label {
-                Text(verbatim: caption)
-            } icon: {
-                Image(systemName: "arrow.up.right")
-            }
-        }
-    }
-
     @ViewBuilder
-    private func relatedActivities(_ item: Activity) -> some View {
+    private func activityActions(_ item: Activity) -> some View {
         if let handoff = item.delegation, !handoff.recipients.isEmpty {
-            handoffDetails(handoff, item: item)
+            handoffDetails(handoff)
         }
         if close != nil, item.kind == "commandExecution",
            let recovery = WorkflowCommandRecovery.matching(item, in: workspace.activities(in: item.thread)) {
             let isFailure = recovery.failure.id == item.id
-            Button(isFailure ? "Show successful attempt" : "Show earlier failure", systemImage: "arrow.turn.up.right") {
+            inspectorLink(isFailure ? "Show successful attempt" : "Show earlier failure", icon: "arrow.turn.up.right") {
                 open(.activity(isFailure ? recovery.success.id : recovery.failure.id))
             }
             .background { target(.recovery) }
         }
-        let requests = workspace.requests.values.filter {
-            $0.thread == item.thread && $0.turn == item.turn && $0.item == item.item
-        }.sorted { $0.started < $1.started }
-        if !requests.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Linked requests").font(.headline)
-                ForEach(requests) { request in
-                    Button {
-                        open(.request(request.id))
-                    } label: {
-                        detailLink(request.title, at: request.started, icon: "hand.raised")
-                    }.buttonStyle(.plain)
-                }
-            }
-        }
         if let server = item.toolServer, !server.isEmpty {
             LabeledContent("MCP server", value: server)
-        }
-        if item.isToolCall || item.kind == "fileChange" {
-            let hooks = workspace.linkedHooks(for: item)
-            if !hooks.isEmpty {
-                activityList("Linked hooks", items: hooks)
-            }
         }
         if !item.changes.isEmpty {
             Button("View changes") { workspace.pane = .changes }
@@ -2686,8 +2748,10 @@ private struct InspectorPages: View {
 
     private func toolSection<Content: View>(_ title: LocalizedStringKey, expanded: Bool,
                                            @ViewBuilder content: () -> Content) -> some View {
-        InspectorToolSection(title: title, initiallyExpanded: expanded) {
-            inspectorSurface(content: content).padding(.top, 5)
+        InspectorDisclosure(initiallyExpanded: expanded) {
+            inspectorSurface(content: content)
+        } label: {
+            Text(title).font(Style.sectionFont)
         }
     }
 
@@ -2706,30 +2770,116 @@ private struct InspectorPages: View {
     }
 }
 
-private struct InspectorToolSection<Content: View>: View {
-    let title: LocalizedStringKey
+private struct InspectorDisclosure<Content: View, Title: View>: View {
+    let title: Title
     let content: Content
+    let expansion: Binding<Bool>?
     @State private var expanded: Bool
 
-    init(title: LocalizedStringKey, initiallyExpanded: Bool, @ViewBuilder content: () -> Content) {
-        self.title = title
+    init(initiallyExpanded: Bool = false, expansion: Binding<Bool>? = nil,
+         @ViewBuilder content: () -> Content, @ViewBuilder label: () -> Title) {
+        title = label()
         self.content = content()
+        self.expansion = expansion
         _expanded = State(initialValue: initiallyExpanded)
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
-            content
+        DisclosureGroup(isExpanded: expansion ?? $expanded) {
+            content.padding(.top, Theme.Inspector.listSpacing)
         } label: {
-            Text(title).font(.headline)
+            title
         }
+        .disclosureGroupStyle(Theme.disclosureGroup)
+    }
+}
+
+private struct InspectorHeading: View {
+    let title: String
+    let icon: String
+    let tint: Color
+    let subtitle: String?
+    let context: String?
+
+    init(_ title: String, icon: String, tint: Color, subtitle: String? = nil, context: String? = nil) {
+        self.title = title
+        self.icon = icon
+        self.tint = tint
+        self.subtitle = subtitle
+        self.context = context
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(tint)
+                .frame(width: Theme.Inspector.iconSize, height: Theme.Inspector.iconSize)
+                .background(tint.opacity(Theme.Inspector.iconTintOpacity),
+                            in: RoundedRectangle(cornerRadius: Theme.Inspector.iconRadius))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(Theme.Inspector.titleFont).textSelection(.enabled)
+                if let context {
+                    Text(context).font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                if let subtitle {
+                    Text(subtitle).font(Theme.Inspector.bodyFont).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct InspectorStatusBadge: View {
+    let title: String
+    let icon: String
+    let tint: Color
+
+    init(_ title: String, state: String? = nil, failed: Bool = false) {
+        self.title = title
+        (icon, tint) = Self.appearance(state ?? title, failed: failed)
+    }
+
+    static func appearance(_ status: String, failed: Bool = false) -> (icon: String, color: Color) {
+        if failed { return ("exclamationmark.circle.fill", .red) }
+        switch status {
+        case "Failed", "Errored", "Blocked", "Interrupted", "Declined", "Stopped", "Unavailable":
+            return ("exclamationmark.circle.fill", .red)
+        case "Completed", "Resolved": return ("checkmark.circle.fill", .green)
+        case "Running", "Starting", "Needs you", "Awaiting approval", "Awaiting answer", "Waiting":
+            return ("clock.fill", .orange)
+        case "History": return ("clock.arrow.circlepath", .secondary)
+        default: return ("circle", .secondary)
+        }
+    }
+
+    var body: some View {
+        Label(title, systemImage: icon)
+            .font(Theme.Inspector.badgeFont)
+            .foregroundStyle(tint)
+            .padding(.horizontal, Theme.Inspector.badgeHorizontalPadding)
+            .padding(.vertical, Theme.Inspector.badgeVerticalPadding)
+            .background(tint.opacity(Theme.Inspector.badgeOpacity), in: Capsule())
+    }
+}
+
+private struct InspectorLinkSurface: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.Inspector.rowPadding)
+            .background(.quaternary.opacity(Theme.Inspector.rowOpacity),
+                        in: RoundedRectangle(cornerRadius: Theme.Inspector.rowRadius))
+            .contentShape(Rectangle())
     }
 }
 
 struct RequestDetails: View {
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
-    var openActivity: ((Activity) -> Void)? = nil
     @State private var selected: [String: String] = [:]
     @State private var multiple: [String: Set<String>] = [:]
     @State private var custom: [String: String] = [:]
@@ -2739,25 +2889,18 @@ struct RequestDetails: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label(request.title, systemImage: request.host == nil ? "person.crop.circle.badge.questionmark" : "globe")
-                .font(.title2.bold())
-            Text(workspace.sessions[request.thread]?.titleForLane ?? "Codex agent")
-                .foregroundStyle(.secondary)
+            InspectorHeading(request.title, icon: request.host == nil ? "person.crop.circle.badge.questionmark" : "globe",
+                             tint: WorkflowCategory.requests.defaultColor,
+                             subtitle: workspace.sessions[request.thread]?.titleForLane ?? "Codex agent")
             TimelineView(.periodic(from: .now, by: 1)) { time in
                 let duration = max(0, (request.finished ?? time.date).timeIntervalSince(request.started))
                 let elapsed = Duration.seconds(duration).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated))
-                let state = request.finished == nil ? "Waiting " : request.resolvedByServer ? "Resolved after " : "Closed after "
-                StatusBadge(title: state + elapsed,
-                            tint: request.finished == nil ? .orange : .gray)
+                let state = request.finished == nil ? "Waiting" : request.resolvedByServer ? "Resolved" : "Closed"
+                let caption = request.finished == nil ? "Waiting " : state + " after "
+                InspectorStatusBadge(caption + elapsed, state: state)
             }
             if let turn = request.turn, let status = workspace.turnStatus(turn, thread: request.thread) {
                 LabeledContent("Turn status", value: status)
-            }
-            if let activity = workspace.activity(for: request) {
-                Button("Open activity", systemImage: "arrow.up.right") {
-                    if let openActivity { openActivity(activity) }
-                    else { workspace.revealWorkflowActivity(activity) }
-                }
             }
             if request.finished != nil {
                 Button("Open Session") { Task { await workspace.select(request.thread) } }

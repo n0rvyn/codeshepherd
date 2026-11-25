@@ -6,6 +6,7 @@ struct WorkView: View {
     @MainActor static var sessionIssueTarget: ((CGPoint) -> Void)?
     @MainActor static var sessionInsightTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var sessionTabTarget: ((Workspace.Pane, CGRect) -> Void)?
+    @MainActor static var stopButtonTarget: ((Bool) -> Void)?
 
     private static let moduleSidebarWidth: CGFloat = 231
     private static let inspectorSplitPreferredWidth = WorkbenchSidebarLayout.inspectorPreferred * 2
@@ -524,7 +525,8 @@ struct WorkView: View {
                         }
                     }
                 }
-                sessionActions(session, isClaude: isClaude)
+                sessionActions(session, isClaude: isClaude,
+                               isRunning: status == "Running" && workspace.runtimeConnected(for: session.id))
             }
         }
         .padding(16)
@@ -549,7 +551,7 @@ struct WorkView: View {
         .font(.caption).foregroundStyle(.secondary)
     }
 
-    private func sessionActions(_ session: Session, isClaude: Bool) -> some View {
+    private func sessionActions(_ session: Session, isClaude: Bool, isRunning: Bool) -> some View {
         HStack(spacing: 8) {
             if workspace.liveTurns[session.id] != nil {
                 if !isClaude {
@@ -557,9 +559,23 @@ struct WorkView: View {
                         .buttonStyle(.bordered)
                         .sessionControlHover()
                 }
-                Button("Stop", systemImage: "stop.fill") { confirmStop = true }
+                Button { confirmStop = true } label: {
+                    Label {
+                        Text("Stop")
+                    } icon: {
+                        SessionStopGlyph(isRunning: isRunning)
+                    }
+                }
+                    .accessibilityValue(isRunning ? Text("Session running") : Text(""))
                     .buttonStyle(PrimaryButtonStyle())
                     .sessionControlHover()
+                    .background {
+                        if Self.stopButtonTarget != nil {
+                            Color.clear.onChange(of: isRunning, initial: true) {
+                                Self.stopButtonTarget?(isRunning)
+                            }.allowsHitTesting(false)
+                        }
+                    }
             } else {
                 if !isClaude || session.claudeManaged == true {
                     Button("Resume", systemImage: "play") { openChat(session.id) }
@@ -894,7 +910,9 @@ struct SessionMessageButton: View {
 }
 
 struct SessionChatPanel: View {
+    private typealias Style = Theme.Conversation
     private enum ScrollAnchor { case latest }
+    static let latestProximity: CGFloat = 24
 
     private struct ScrollMetrics: Equatable {
         let contentHeight: CGFloat
@@ -904,7 +922,7 @@ struct SessionChatPanel: View {
         init(_ geometry: ScrollGeometry) {
             contentHeight = geometry.contentSize.height
             viewportHeight = geometry.containerSize.height
-            isNearLatest = contentHeight + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= 24
+            isNearLatest = contentHeight + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= SessionChatPanel.latestProximity
         }
 
         func hasSameSize(as other: Self) -> Bool {
@@ -941,131 +959,150 @@ struct SessionChatPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: Style.itemSpacing) {
+                VStack(alignment: .leading, spacing: Style.captionSpacing) {
                     Text("Conversation").font(.headline)
                     Text(title).font(.callout).foregroundStyle(.secondary).lineLimit(2).help(title)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: Style.captionSpacing)
                 Button("Close conversation", systemImage: "xmark", action: close)
                     .labelStyle(.iconOnly).buttonStyle(.borderless)
                     .sessionControlHover()
             }
-            .padding(14)
+            .padding(Style.headerInset)
             Divider()
             if messages.isEmpty {
                 ContentUnavailableView("No messages yet", systemImage: "bubble.left.and.bubble.right")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 14) {
-                            ForEach(messages) { message in bubble(message) }
-                            Color.clear.frame(height: 0).id(ScrollAnchor.latest).accessibilityHidden(true)
-                        }
-                        .padding(12)
-                    }
-                    .defaultScrollAnchor(.bottom, for: .initialOffset)
-                    .onScrollGeometryChange(for: ScrollMetrics.self, of: ScrollMetrics.init) { old, new in
-                        if new.hasSameSize(as: old) {
-                            followsLatest = new.isNearLatest
-                        } else if followsLatest && !new.isNearLatest {
-                            proxy.scrollTo(ScrollAnchor.latest, anchor: .bottom)
-                        }
-                    }
-                    .overlay(alignment: .bottom) {
-                        if !followsLatest {
-                            Button("Jump to latest message", systemImage: "arrow.down") {
-                                followsLatest = true
-                                proxy.scrollTo(ScrollAnchor.latest, anchor: .bottom)
-                            }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.circle)
-                            .controlSize(.large)
-                            .sessionControlHover()
-                            .help("Jump to latest message")
-                            .padding(.bottom, 10)
-                        }
-                    }
+                GeometryReader { geometry in
+                    transcript(viewportHeight: geometry.size.height)
                 }
-                .frame(maxHeight: .infinity)
             }
             Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                if let error {
-                    Label(error, systemImage: "exclamationmark.circle").font(.caption)
-                        .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                }
-                if let limitation {
-                    Text(limitation).font(.caption).foregroundStyle(.secondary)
-                }
-                ZStack(alignment: .topLeading) {
-                    TextEditor(text: $draft).font(.body)
-                        .scrollContentBackground(.hidden)
-                        .focused($editing)
-                        .accessibilityLabel("Message")
-                        .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
-                            guard enterSends, press.modifiers.isEmpty,
-                                  (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
-                                return .ignored
-                            }
-                            if press.phase == .down, canSend { send() }
-                            return .handled
-                        }
-                    if draft.isEmpty {
-                        Text("Message this session")
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 1).padding(.leading, 5)
-                            .allowsHitTesting(false).accessibilityHidden(true)
-                    }
-                }
-                .frame(height: 72)
-                .padding(7)
-                .background(.background, in: RoundedRectangle(cornerRadius: 8))
-                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
-                HStack(spacing: 10) {
-                    if sending { ProgressView().controlSize(.small).accessibilityLabel("Sending") }
-                    else if limitation == nil {
-                        Text(isSteering ? "Current turn" : "New turn").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button(isSteering ? "Steer turn" : "Send", systemImage: "arrow.up", action: send)
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.return, modifiers: [.command])
-                        .sessionControlHover()
-                        .disabled(!canSend)
-                }
-            }
-            .padding(12)
+            composer
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { editing = true }
     }
 
+    private func transcript(viewportHeight: CGFloat) -> some View {
+        let recentCount = max(1, Int(ceil(viewportHeight / Style.minimumMessageFootprint)))
+        let recent = messages.suffix(recentCount)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: Style.messageSpacing) {
+                    if messages.count > recent.count {
+                        LazyVStack(spacing: Style.messageSpacing) {
+                            ForEach(messages.dropLast(recent.count)) { message in bubble(message) }
+                        }
+                    }
+                    // Keep the first viewport measured while the older rows remain lazy.
+                    ForEach(recent) { message in bubble(message) }
+                    Color.clear.frame(height: 0).id(ScrollAnchor.latest).accessibilityHidden(true)
+                }
+                .padding(Style.transcriptInset)
+            }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .onScrollGeometryChange(for: ScrollMetrics.self, of: ScrollMetrics.init) { old, new in
+                if new.hasSameSize(as: old) {
+                    followsLatest = new.isNearLatest
+                } else if followsLatest && !new.isNearLatest {
+                    proxy.scrollTo(ScrollAnchor.latest, anchor: .bottom)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if !followsLatest {
+                    Button("Jump to latest message", systemImage: "arrow.down") {
+                        followsLatest = true
+                        proxy.scrollTo(ScrollAnchor.latest, anchor: .bottom)
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.large)
+                    .sessionControlHover()
+                    .help("Jump to latest message")
+                    .padding(.bottom, Style.jumpButtonInset)
+                }
+            }
+        }
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: Style.controlSpacing) {
+            if let error {
+                Label(error, systemImage: "exclamationmark.circle").font(.caption)
+                    .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            if let limitation {
+                Text(limitation).font(.caption).foregroundStyle(.secondary)
+            }
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $draft).font(.body)
+                    .scrollContentBackground(.hidden)
+                    .focused($editing)
+                    .accessibilityLabel("Message")
+                    .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                        guard enterSends, press.modifiers.isEmpty,
+                              (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
+                            return .ignored
+                        }
+                        if press.phase == .down, canSend { send() }
+                        return .handled
+                    }
+                if draft.isEmpty {
+                    Text("Message this session")
+                        .foregroundStyle(.secondary)
+                        .padding(Style.placeholderInset)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .frame(height: Style.composerHeight)
+            .padding(Style.composerInset)
+            .background(.background, in: RoundedRectangle(cornerRadius: Style.composerRadius))
+            .overlay {
+                RoundedRectangle(cornerRadius: Style.composerRadius).strokeBorder(.quaternary).allowsHitTesting(false)
+            }
+            HStack(spacing: Style.itemSpacing) {
+                if sending { ProgressView().controlSize(.small).accessibilityLabel("Sending") }
+                else if limitation == nil {
+                    Text(isSteering ? "Current turn" : "New turn").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(isSteering ? "Steer turn" : "Send", systemImage: "arrow.up", action: send)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: [.command])
+                    .sessionControlHover()
+                    .disabled(!canSend)
+            }
+        }
+        .padding(Style.transcriptInset)
+    }
+
     private func bubble(_ message: SessionChatMessage) -> some View {
         let body = message.fromUser ? AttributedString(message.text)
             : (try? AttributedString(markdown: message.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
                 ?? AttributedString(message.text)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: Style.bubbleContentSpacing) {
+            HStack(spacing: Style.controlSpacing) {
                 Text(message.fromUser ? "You" : "Agent").font(.caption.weight(.semibold))
                 if message.activity?.isSteeredUserMessage == true {
                     Label("Steered", systemImage: "arrow.turn.down.right")
                         .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: Style.captionSpacing)
                 if let item = message.activity {
                     Button { reveal(item) } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: Style.timelineLinkSpacing) {
                             if item.timelineDate != .distantPast {
                                 Text(item.timelineDate.formatted(date: .omitted, time: .shortened)).monospacedDigit()
                             }
                             Image(systemName: "arrow.up.right")
                         }
                         .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 5).padding(.vertical, 3)
+                        .padding(Style.timelineLinkInset)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
@@ -1077,10 +1114,10 @@ struct SessionChatPanel: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(10)
-        .background(Color.primary.opacity(message.fromUser ? 0.10 : 0.048),
-                    in: RoundedRectangle(cornerRadius: 9))
-        .padding(message.fromUser ? .leading : .trailing, 22)
+        .padding(Style.bubbleInset)
+        .background(Color.primary.opacity(message.fromUser ? Style.userBubbleOpacity : Style.agentBubbleOpacity),
+                    in: RoundedRectangle(cornerRadius: Style.bubbleRadius))
+        .padding(message.fromUser ? .leading : .trailing, Style.bubbleIndent)
     }
 }
 
@@ -1536,6 +1573,32 @@ struct SessionInsightCommandOutcomes {
         self.failures = failures
         self.laterSuccesses = laterSuccesses
         unmatchedFailures = failures.filter { !matched.contains($0.id) }
+    }
+}
+
+private struct SessionStopGlyph: View {
+    private typealias Style = Theme.StopIndicator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isRunning: Bool
+
+    var body: some View {
+        ZStack {
+            if isRunning {
+                let ring = Circle().strokeBorder(Style.tint, lineWidth: Style.lineWidth)
+                if reduceMotion {
+                    ring.opacity(Style.staticOpacity)
+                } else {
+                    ring.phaseAnimator([true, false]) { content, bright in
+                        content.opacity(bright ? 1 : Style.dimOpacity)
+                    } animation: { _ in
+                        .easeInOut(duration: Style.halfCycle)
+                    }
+                }
+            }
+            Image(systemName: "stop.fill").font(.system(size: Style.glyphSize, weight: .semibold))
+        }
+        .frame(width: Style.diameter, height: Style.diameter)
+        .accessibilityHidden(true)
     }
 }
 

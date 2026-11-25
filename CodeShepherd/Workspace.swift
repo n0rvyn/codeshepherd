@@ -1499,10 +1499,41 @@ final class Workspace: ObservableObject {
     }
 
     func linkedHooks(for tool: Activity) -> [Activity] {
-        activities(in: tool.thread).filter {
-            $0.kind == "hookRun" && $0.turn == tool.turn && $0.diagnostics?.linkedItem == tool.item
-                && ($0.failed || $0.diagnostics?.messages.isEmpty == false)
+        guard !tool.turn.isEmpty else { return [] }
+        return activities(in: tool.thread, turn: tool.turn).filter {
+            $0.kind == "hookRun" && $0.diagnostics?.linkedItem == tool.item
         }.sorted { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }
+    }
+
+    func workflowRelatedActivity(to destination: WorkflowInspectorDestination?) -> [WorkflowSelection] {
+        switch destination {
+        case .activity(let id):
+            guard let item = activities[id] else { return [] }
+            var related: [WorkflowSelection] = []
+            if item.kind == "hookRun", let tool = linkedTool(for: item) {
+                related.append(.activity(tool.id))
+            }
+            if item.isToolCall || item.kind == "fileChange" {
+                related += linkedHooks(for: item).map { .activity($0.id) }
+            }
+            if !item.turn.isEmpty {
+                related += requests.values.filter {
+                    $0.thread == item.thread && $0.turn == item.turn && $0.item == item.item
+                }.sorted { ($0.started, $0.id) < ($1.started, $1.id) }.map { .request($0.id) }
+            }
+            if let handoff = item.delegation, !handoff.recipients.isEmpty {
+                related += workflowHandoffs(in: root(for: item.thread), involving: Set(handoff.recipients.map(\.thread)))
+                    .map { .activity($0.id) }
+            }
+            var seen: Set<WorkflowSelection> = [.activity(id)]
+            return related.filter { seen.insert($0).inserted }
+        case .request(let id):
+            return requests[id].flatMap { activity(for: $0) }.map { [.activity($0.id)] } ?? []
+        case .agent(let thread):
+            return workflowHandoffs(in: root(for: thread), involving: [thread]).map { .activity($0.id) }
+        default:
+            return []
+        }
     }
 
     func sessionIssue(for thread: String) -> SessionIssue? {
