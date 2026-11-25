@@ -887,7 +887,14 @@ struct WorkflowView: View {
             : colors[span.category, default: span.category.defaultColor]
         let title = block.marks.count == 1 ? span.overviewName
             : WorkflowOverviewLabel.summarize(block.marks.map { $0.span.groupLabel })
-        let sustained = !block.message && block.rect.width >= WorkflowMark.labeledWidth
+        let width = block.rect.width
+        let sustained = !block.message && width >= WorkflowMark.labeledWidth
+        let operationName = sustained && block.marks.count == 1 && width >= WorkflowMark.operationNameWidth
+            ? span.operationName : nil
+        let showDuration = block.marks.count == 1 && (operationName == nil ? width >= 51 : width >= 200)
+        let accessibleName = operationName.map { name in
+            [span.source, name, span.failed ? "Failed" : nil].compactMap { $0 }.joined(separator: " · ")
+        } ?? title
         return Button {
             openBlock(block.nearby, preferred: span)
         } label: {
@@ -909,8 +916,15 @@ struct WorkflowView: View {
                 } else if sustained {
                     HStack(spacing: 4) {
                         Image(systemName: span.failed ? "exclamationmark.circle" : waitingOn != nil ? "hourglass" : span.category.icon)
-                        if block.marks.count == 1, block.rect.width >= 51, let elapsed = block.primary.elapsed {
-                            Text((waitingOn ?? 0) > 1 && block.rect.width >= 104
+                            .fixedSize()
+                        if let operationName {
+                            Text(operationName)
+                                .foregroundStyle(Color.primary)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if showDuration, let elapsed = block.primary.elapsed {
+                            Text((waitingOn ?? 0) > 1 && width >= 104
                                  ? "\(waitingOn ?? 0) agents · \(duration(elapsed))" : duration(elapsed))
                                 .monospacedDigit().lineLimit(1)
                         }
@@ -925,8 +939,8 @@ struct WorkflowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(title)
-        .accessibilityLabel(title)
+        .help(accessibleName)
+        .accessibilityLabel(accessibleName)
         .accessibilityValue(block.primary.elapsed.map(duration) ?? "")
         .accessibilityHint("Open in Inspector")
     }
@@ -1191,6 +1205,16 @@ struct WorkflowView: View {
             failed = item?.failed == true || (item?.exitCode ?? 0) != 0
         }
 
+        lazy var operationName: String = {
+            if let request { return request.finished == nil ? request.waitLabel : request.title }
+            guard let item else { return category.title }
+            if item.kind == "agentMessage" { return overviewLabel.singular }
+            if item.kind == "commandExecution", item.title == item.command {
+                return WorkflowOverviewLabel.commandLabel(String(item.title.prefix(160)))
+            }
+            return item.diagnosticTitle
+        }()
+
         lazy var name: String = {
             let title: String
             if let request {
@@ -1310,6 +1334,7 @@ enum WorkflowClock {
 
 enum WorkflowMark {
     static let labeledWidth: CGFloat = 24
+    static let operationNameWidth: CGFloat = 110
 
     static func compact(width: CGFloat, routineHook: Bool) -> Bool {
         width < (routineHook ? labeledWidth : 8)
