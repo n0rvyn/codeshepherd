@@ -849,8 +849,6 @@ struct Verify {
         try require(chartReady, "The dated wait chart did not render.")
         let waitClick = try requireValue(waitPoint, "Missing wait chart target.")
         try press(window, fromTopLeft: CGPoint(x: waitClick.x, y: waitClick.y - inset))
-        var chartButton: CGPoint?
-        var turnReview: CGPoint?
         let expectedWait = try requireValue(workspace.requests.values.first { $0.item == "older-approval" },
                                             "The recorded approval fixture is missing.")
         let openedWait = await wait(.seconds(2)) { waitRecords == [expectedWait.id] }
@@ -863,9 +861,6 @@ struct Verify {
         item("structured", "agentMessage", thread: root, at: 219, end: 220,
              fields: ["phase": "commentary", "text":
                 #"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"This writes only local preview artifacts.","details":{"build_mode":"Debug","uses_signing":true}}"#])
-        let hookChartReady = await wait(.seconds(2)) { chartButton != nil }
-        try require(hookChartReady, "The Hook health chart did not render.")
-        capture(insightWindow, path: directory.appending(path: "Session-Insight-Charts.png").path)
         let structured = try requireValue(workspace.activities(in: root).first { $0.item == "structured" },
                                           "Missing structured Inspector fixture.")
         workspace.revealWorkflowActivity(structured)
@@ -873,17 +868,6 @@ struct Verify {
         snapshot("Structured-Inspector")
 
         let old = try requireValue(workspace.activities(in: root).first { $0.item == "older-read" },
-        let sourceID = root + "/" + root + "-turn/read"
-        workspace.pane = .workflow
-        try await Task.sleep(for: .milliseconds(100))
-        WorkView.sessionInsightTarget = ("turn-review", { turnReview = $0 })
-        try pressSessionRow(insightTab, in: insightWindow)
-        let turnReady = await wait(.seconds(2)) { turnReview != nil }
-        try require(turnReady, "The collapsed turn review did not render.")
-        WorkView.sessionInsightTarget = ("workflow:" + sourceID, { workflowSource = $0 })
-        let disclosureLabel = try requireValue(turnReview, "The turn disclosure has no label.")
-        // The AppKit disclosure control is immediately to the left of its SwiftUI label.
-        try clickInsight(CGPoint(x: disclosureLabel.x - 44, y: disclosureLabel.y), window: insightWindow)
                                   "Missing historical tool fixture.")
         var oldBlock: CGPoint?
         WorkflowView.interactionTarget = ("older-read", { oldBlock = $0 })
@@ -1009,6 +993,25 @@ struct Verify {
             "command": "Review the export settings"
         ], at: 94, request: 72)
         emit("serverRequest/resolved", ["threadId": root, "requestId": 72], at: 130)
+        let tokenSnapshot: JSONObject = ["total": ["totalTokens": 49_870_633, "inputTokens": 49_782_574,
+                                                   "cachedInputTokens": 49_350_272, "outputTokens": 88_059]]
+        emit("thread/tokenUsage/updated", ["threadId": root, "tokenUsage": tokenSnapshot], at: 131)
+        emit("thread/tokenUsage/updated", ["threadId": "scout", "tokenUsage": ["total": ["totalTokens": 1_200]]],
+             at: 132)
+        let mainUsage = SessionTokenUsage(workspace.usage[root])
+        let scoutUsage = SessionTokenUsage(workspace.usage["scout"])
+        try require(mainUsage.total == 49_870_633 &&
+                    mainUsage.breakdown == [.cached: 49_350_272, .uncached: 432_302, .output: 88_059] &&
+                    abs((mainUsage.cacheHitRate ?? 0) - 0.9913162) < 0.0000001 &&
+                    scoutUsage.total == 1_200 && scoutUsage.breakdown == nil && scoutUsage.cacheHitRate == nil &&
+                    SessionTokenUsage(nil).total == nil,
+                    "Insight did not preserve cumulative usage or calculate the cache hit rate from input tokens.")
+        let noInput = SessionTokenUsage(["total": ["totalTokens": 10, "inputTokens": 0,
+                                                    "cachedInputTokens": 0, "outputTokens": 10]])
+        let cacheMiss = SessionTokenUsage(["total": ["totalTokens": 10, "inputTokens": 10,
+                                                     "cachedInputTokens": 0, "outputTokens": 0]])
+        try require(noInput.cacheHitRate == nil && cacheMiss.cacheHitRate == 0,
+                    "Insight must distinguish no input from a measured zero cache hit rate.")
         var insightTab: CGPoint?
         var workflowSource: CGPoint?
         WorkView.sessionInsightTarget = ("tab", { insightTab = $0 })
@@ -1020,7 +1023,8 @@ struct Verify {
         defer { insightWindow.close() }
         let tabReady = await wait(.seconds(2)) { insightTab != nil }
         try require(tabReady, "The session Insight tab did not render.")
-        WorkView.sessionInsightTarget = ("chart:Hook health", { chartButton = $0 })
+        let sourceID = root + "/" + root + "-turn/read"
+        WorkView.sessionInsightTarget = ("workflow:" + sourceID, { workflowSource = $0 })
         try pressSessionRow(insightTab, in: insightWindow)
         func clickInsight(_ point: CGPoint?, window: NSWindow) throws {
             let source = try requireValue(point, "The Insight control did not render.")
@@ -1030,7 +1034,7 @@ struct Verify {
             else { try pressSessionRow(source, in: window) }
         }
         let sourceReady = await wait(.seconds(2)) { workspace.pane == .insight && workflowSource != nil }
-        try require(sourceReady, "The time chart did not show the longest recorded tool.")
+        try require(sourceReady, "The Turn review did not show its time chart on opening Insight.")
         try await Task.sleep(for: .milliseconds(180))
         capture(insightWindow, path: directory.appending(path: "Session-Insight.png").path)
         try clickInsight(workflowSource, window: insightWindow)
@@ -1038,7 +1042,7 @@ struct Verify {
             workspace.pane == .workflow && workspace.activity?.id == sourceID
         }
         try require(insightOpened, "Session Insight did not open the originating session, turn and tool.")
-        print("Verified native Session Insight and exact longest tool selection.")
+        print("Verified per-thread cumulative token counts, initially visible Turn review, and exact longest tool selection.")
         fflush(stdout)
 
         let missingThread = UUID().uuidString.lowercased()

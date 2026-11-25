@@ -481,7 +481,7 @@ struct WorkView: View {
     private func header(_ session: Session) -> some View {
         let isClaude = ClaudeCode.contains(session.id)
         let status = workspace.workbenchStatus(session)
-        let count = workspace.usage[session.id]?.object("total")?.number("totalTokens")
+        let count = SessionTokenUsage(workspace.usage[session.id]).total
         let tint: Color = status == "Running" ? .green
             : status == "Needs you" || status.hasPrefix("Awaiting") ? .orange : .gray
         let badge = StatusBadge(title: status, tint: tint)
@@ -530,16 +530,21 @@ struct WorkView: View {
         .padding(16)
     }
 
-    private func sessionMetadata(_ session: Session, count: Double?) -> some View {
+    private func sessionMetadata(_ session: Session, count: UInt64?) -> some View {
         HStack(spacing: 8) {
             if !session.cwd.isEmpty {
                 Label(URL(fileURLWithPath: session.cwd).lastPathComponent, systemImage: "folder")
                     .lineLimit(1).truncationMode(.middle).help(session.cwd)
                 Text("·").accessibilityHidden(true)
             }
-            Text(count.map { $0.formatted(.number.precision(.fractionLength(0))) + " tokens" }
-                 ?? "Token usage unknown")
-                .monospacedDigit().fixedSize()
+            if let count {
+                Text("\(count.formatted(.number.notation(.compactName).precision(.fractionLength(0...2)))) cumulative tokens")
+                    .monospacedDigit().fixedSize()
+                    .help("\(count.formatted()) cumulative tokens · \(session.titleForLane)")
+                    .accessibilityLabel("\(count.formatted()) cumulative tokens")
+            } else {
+                Text("Token usage unknown").fixedSize()
+            }
         }
         .font(.caption).foregroundStyle(.secondary)
     }
@@ -1360,8 +1365,10 @@ private struct SessionInsightView: View {
                                                    generated: groups[.artifacts, default: []], directories: directories)
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                SessionTokenBreakdown(lanes: lanes.map(\.session), root: session, usage: workspace.usage)
                 SessionInsightDashboard(workspace: workspace, statistics: statistics, open: open)
-                DisclosureGroup {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Turn review").font(.headline).accessibilityAddTraits(.isHeader)
                     if let selected {
                         let title = turnTitle(selected, numbers: turnNumbers)
                         SessionTurnJudgePanel(workspace: workspace, judgments: judgments, event: selected,
@@ -1375,9 +1382,6 @@ private struct SessionInsightView: View {
                             activityChart(groups, turn: nil)
                         }
                     }
-                } label: {
-                    Text("Turn review").font(.headline)
-                        .background { WorkView.sessionInsightProbe("turn-review") }
                 }
             }
         }

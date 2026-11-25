@@ -1,4 +1,5 @@
 import Charts
+import CoreFoundation
 import SwiftUI
 
 struct SessionInsightStatistics {
@@ -178,6 +179,130 @@ struct SessionInsightStatistics {
         case .skills: skills
         case .outputs: outputs
         }
+    }
+}
+
+struct SessionTokenUsage {
+    enum Category: String, CaseIterable {
+        case cached = "Cached input"
+        case uncached = "Uncached input"
+        case output = "Output"
+
+        var tint: Color {
+            switch self {
+            case .cached: .blue
+            case .uncached: .mint
+            case .output: .orange
+            }
+        }
+    }
+
+    let total: UInt64?
+    let breakdown: [Category: UInt64]?
+
+    var cacheHitRate: Double? {
+        guard let cached = breakdown?[.cached], let uncached = breakdown?[.uncached],
+              cached + uncached > 0 else { return nil }
+        return Double(cached) / Double(cached + uncached)
+    }
+
+    init(_ snapshot: JSONObject?) {
+        let fields = snapshot?.object("total")
+        func count(_ key: String) -> UInt64? {
+            guard let value = fields?[key] else { return nil }
+            if let number = value as? NSNumber {
+                guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+                return UInt64(number.stringValue) ?? UInt64(exactly: number.doubleValue)
+            }
+            return (value as? String).flatMap { UInt64($0) }
+        }
+        total = count("totalTokens")
+        if let cached = count("cachedInputTokens"), let input = count("inputTokens"),
+           let output = count("outputTokens"), let total, cached <= input,
+           input <= total, output == total - input {
+            breakdown = [.cached: cached, .uncached: input - cached, .output: output]
+        } else {
+            breakdown = nil
+        }
+    }
+}
+
+struct SessionTokenBreakdown: View {
+    let lanes: [Session]
+    let root: String
+    let usage: [String: JSONObject]
+    @State private var selectedThread: String?
+
+    var body: some View {
+        let available = lanes.filter { $0.id == root || SessionTokenUsage(usage[$0.id]).total != nil }
+        let thread = available.first { $0.id == selectedThread } ?? available.first
+        let tokens = SessionTokenUsage(usage[thread?.id ?? root])
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Token breakdown").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if available.count > 1 {
+                    Picker("Thread", selection: Binding(get: { thread?.id ?? root }, set: { selectedThread = $0 })) {
+                        ForEach(available) { Text($0.titleForLane).tag($0.id) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                } else {
+                    Text(thread?.titleForLane ?? "Main agent")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let total = tokens.total {
+                Text("\(total.formatted()) cumulative tokens")
+                    .font(.title3.weight(.semibold)).monospacedDigit()
+            }
+            if let breakdown = tokens.breakdown, let total = tokens.total {
+                let categories = SessionTokenUsage.Category.allCases
+                if total > 0 {
+                    GeometryReader { geometry in
+                        HStack(spacing: 0) {
+                            ForEach(categories, id: \.self) { category in
+                                let count = breakdown[category, default: 0]
+                                category.tint.frame(width: geometry.size.width * (Double(count) / Double(total)))
+                            }
+                        }
+                        .clipShape(Capsule())
+                    }
+                    .frame(height: 8)
+                    .accessibilityHidden(true)
+                }
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(categories, id: \.self) { category in
+                        HStack(alignment: .top, spacing: 6) {
+                            Circle().fill(category.tint).frame(width: 7, height: 7).padding(.top, 4)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(category.rawValue).foregroundStyle(.secondary)
+                                HStack(spacing: 4) {
+                                    Text(breakdown[category, default: 0].formatted()).monospacedDigit()
+                                    if category == .cached, let rate = tokens.cacheHitRate {
+                                        Text("· \(rate, format: .percent.precision(.fractionLength(0...2))) cache hit")
+                                            .foregroundStyle(.secondary)
+                                            .help("Cached input tokens ÷ all input tokens")
+                                            .accessibilityLabel("Cache hit rate \(rate, format: .percent.precision(.fractionLength(0...2)))")
+                                    }
+                                }
+                            }
+                        }
+                        .font(.caption)
+                        .accessibilityElement(children: .combine)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } else {
+                Text(tokens.total == nil ? "Token usage unavailable" : "Token breakdown unavailable")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 9))
+        .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.quaternary) }
     }
 }
 
