@@ -37,6 +37,7 @@
 		19A2EF26881B43C1F5C27822 /* TraceExtractorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A505335C9651FDC8BBFB7C10 /* TraceExtractorView.swift */; };
 		1C34E69EA943E7F3BED50B76 /* Performance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496C129BE8AFBA144BB4EAF1 /* Performance.swift */; };
 		1C7D412C7E921E32579835FC /* OperationsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4F308299252659496BD549D /* OperationsStore.swift */; };
+		1D39EE18FC7489672531C2A1 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC21F55FF238837823E058AB /* Theme.swift */; };
 		1DCCAD06B5DA69BF794923D6 /* CodeShepherdApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 479E8F9349C194098E4C1AF0 /* CodeShepherdApp.swift */; };
 		1E1C8EA18B42761A44A63C8C /* MCPManagement.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C98D051745338F51483D41D /* MCPManagement.swift */; };
 		1E804BC64C6654ACB17A3349 /* EvaluationModelJudge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 991AB7AA5DA4D071AC4021DC /* EvaluationModelJudge.swift */; };
@@ -113,6 +114,7 @@
 		70CA5405BCC45436D0A47BB1 /* InsightsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6914085417CA7DCF0962685 /* InsightsView.swift */; };
 		70F4674667D711973D9C75FF /* SourceEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = D99D73153F8C730172264B5A /* SourceEvidence.swift */; };
 		723C2258B967890D03363118 /* MCPManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E705598B9A28E7D29187CD4 /* MCPManagementView.swift */; };
+		7246F19D4FE15D2756D348F6 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC21F55FF238837823E058AB /* Theme.swift */; };
 		7613016DEF66454C50903A73 /* SecurityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59A5A09CBA32DE78ACCC3943 /* SecurityView.swift */; };
 		76510C32616D04E06C879EBF /* CommandPaletteShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81D5761B830DDE82847D575F /* CommandPaletteShortcut.swift */; };
 		76758BEBB42107A250882430 /* FinOpsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 988AD130396DBC9E175142A7 /* FinOpsView.swift */; };
@@ -229,6 +231,7 @@
 		EDFEE076FB3A8C2A628B505F /* FinOpsAttributionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD9E81C8011628427CDDBFD2 /* FinOpsAttributionView.swift */; };
 		F3642FF26760B21F21F9EE3F /* MCPIntegrityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6420178C8160C4B22C7B81A /* MCPIntegrityView.swift */; };
 		F70C8837F6C7F69E3F2F5D8A /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 818966A26FD5CDDE1C9BA7B2 /* Workspace.swift */; };
+		F73A2B5CB77B79DEF593D419 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC21F55FF238837823E058AB /* Theme.swift */; };
 		F791F45FF5215CD36424F8B7 /* ManagedProcessUsage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0736D4FC84D10321505DDCF0 /* ManagedProcessUsage.swift */; };
 		F79D37C4CAC985D96F8F9F54 /* WorkflowOperations.swift in Sources */ = {isa = PBXBuildFile; fileRef = F05B090E83A0139E534DB5B5 /* WorkflowOperations.swift */; };
 		F7C50614569C1E2FACEDBD6B /* logs_service.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7924883BB5BD629FB526D767 /* logs_service.pb.swift */; };
@@ -314,6 +317,7 @@
 		B41B89304137B3622E61B031 /* AgentModelRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentModelRoute.swift; sourceTree = "<group>"; };
 		B4F308299252659496BD549D /* OperationsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperationsStore.swift; sourceTree = "<group>"; };
 		BBEC983097D74FCAEABA7F79 /* EvaluationCSV.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationCSV.swift; sourceTree = "<group>"; };
+		BC21F55FF238837823E058AB /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		BF0EF670A09F0F708EF79373 /* metrics.pb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = metrics.pb.swift; sourceTree = "<group>"; };
 		C1111B7DA64CDDDA0A412B85 /* LatencyDistribution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LatencyDistribution.swift; sourceTree = "<group>"; };
 		C50E3FCC8C45371272AE430D /* CodeShepherd.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CodeShepherd.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -452,6 +456,7 @@
 				AAD2176CB6F422CDEC0ECACD /* Telemetry.swift */,
 				B0D042CF25E5F000B22AB4EA /* TelemetryArchive.swift */,
 				C78BE0FA94D47CB7C02DEE14 /* TelemetryReceiver.swift */,
+				BC21F55FF238837823E058AB /* Theme.swift */,
 				32AAA392A8174075B4F66B20 /* TraceContinuity.swift */,
 				A505335C9651FDC8BBFB7C10 /* TraceExtractorView.swift */,
 				806A2D38B7ACFB0373ECEFFA /* TracePropagationProbe.swift */,
@@ -725,6 +730,7 @@
 				913509CFA5F0AFEFE5801E59 /* Telemetry.swift in Sources */,
 				B26F309B9EA20FF46B445A71 /* TelemetryArchive.swift in Sources */,
 				D35039009C9619AA1F5589F1 /* TelemetryReceiver.swift in Sources */,
+				1D39EE18FC7489672531C2A1 /* Theme.swift in Sources */,
 				6376A0150ABE648AA6A4E45A /* TraceContinuity.swift in Sources */,
 				19A2EF26881B43C1F5C27822 /* TraceExtractorView.swift in Sources */,
 				9C90ACEEA6A6722746BC6DCC /* TracePropagationProbe.swift in Sources */,
@@ -805,6 +811,7 @@
 				B60F58DE0871BAE0A1D8DF69 /* Telemetry.swift in Sources */,
 				D23172A46F7AC0FBC7D81345 /* TelemetryArchive.swift in Sources */,
 				624EFD6B97F236B783B7A3E1 /* TelemetryReceiver.swift in Sources */,
+				F73A2B5CB77B79DEF593D419 /* Theme.swift in Sources */,
 				AFB014CA4406D0391E668979 /* TraceContinuity.swift in Sources */,
 				312F43B77FF4820169B45A14 /* TraceExtractorView.swift in Sources */,
 				30E0D28A7C4590AD92DDEBF7 /* TracePropagationProbe.swift in Sources */,
@@ -885,6 +892,7 @@
 				C4FB1D9EC96E575ABE1CE9AD /* Telemetry.swift in Sources */,
 				4B05F417AF7B3D9B98E0B69C /* TelemetryArchive.swift in Sources */,
 				B00281083DAADBD983E731B5 /* TelemetryReceiver.swift in Sources */,
+				7246F19D4FE15D2756D348F6 /* Theme.swift in Sources */,
 				A1C50212B0F0CCCD4456C9CA /* TraceContinuity.swift in Sources */,
 				A8D508CD85226D534BB86B03 /* TraceExtractorView.swift in Sources */,
 				C596B8F0F503A6FBE3B17BAB /* TracePropagationProbe.swift in Sources */,

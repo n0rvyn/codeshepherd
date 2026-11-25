@@ -49,6 +49,7 @@ struct CodeShepherdApp: App {
                     .tabItem { Label("Notifications", systemImage: "bell") }
             }
             .frame(width: 640, height: 480)
+            .disclosureGroupStyle(Theme.disclosureGroup)
         }
     }
 

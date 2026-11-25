@@ -167,6 +167,7 @@ struct WorkView: View {
         } message: {
             Text(workspace.error ?? "")
         }
+        .disclosureGroupStyle(Theme.disclosureGroup)
     }
 
     private var secondaryPage: AnyView {
@@ -435,14 +436,7 @@ struct WorkView: View {
                     switch workspace.pane {
                     case .workflow:
                         if showsTranscript, let history = workspace.claudeHistory[session.id] {
-                            HStack {
-                                Text("Your messages").font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Button("Message this session", systemImage: "plus") { openChat(session.id) }
-                                    .labelStyle(.iconOnly).buttonStyle(.borderless)
-                                    .help("Message this session")
-                                    .sessionControlHover()
-                            }.padding(12)
+                            SessionMessageButton(height: 46, isOpen: showsChat) { openChat(session.id) }
                             Divider()
                             claudeTranscript(history)
                         } else {
@@ -858,6 +852,42 @@ struct SessionChatMessage: Identifiable {
     let activity: Activity?
 }
 
+struct SessionMessageButton: View {
+    @MainActor static var interactionTarget: ((CGRect) -> Void)?
+
+    let height: CGFloat
+    let isOpen: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let measuresTarget = Self.interactionTarget != nil
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text("Your messages").lineLimit(1)
+                Spacer(minLength: 0)
+                Image(systemName: "plus").font(.caption.weight(.semibold))
+                    .foregroundStyle(isOpen ? Color.primary : Color.secondary)
+                    .frame(width: 22, height: 22)
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sessionControlHover()
+        .help("Message this session")
+        .accessibilityLabel("Message this session")
+        .accessibilityAddTraits(isOpen ? .isSelected : [])
+        .onGeometryChange(for: CGRect.self) { proxy in
+            measuresTarget ? proxy.frame(in: .global) : .zero
+        } action: { frame in
+            if !frame.isEmpty { Self.interactionTarget?(frame) }
+        }
+    }
+}
+
 struct SessionChatPanel: View {
     private enum ScrollAnchor { case latest }
 
@@ -1049,10 +1079,6 @@ struct SessionChatPanel: View {
     }
 }
 
-extension View {
-    func sessionControlHover() -> some View { modifier(SessionControlHover()) }
-}
-
 private struct SessionTitleEditBounds: PreferenceKey {
     struct Edit {
         let bounds: Anchor<CGRect>
@@ -1159,24 +1185,6 @@ private struct SessionTabButton: View {
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
-private struct SessionControlHover: ViewModifier {
-    @Environment(\.isEnabled) private var enabled
-    @State private var hovered = false
-
-    func body(content: Content) -> some View {
-        content
-            .overlay {
-                if enabled && hovered {
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(.primary.opacity(0.14))
-                        .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.primary.opacity(0.22)) }
-                        .allowsHitTesting(false).accessibilityHidden(true)
-                }
-            }
-            .onHover { hovered = $0 }
     }
 }
 
@@ -1525,10 +1533,6 @@ struct SessionInsightCommandOutcomes {
         self.laterSuccesses = laterSuccesses
         unmatchedFailures = failures.filter { !matched.contains($0.id) }
     }
-}
-
-enum Theme {
-    static let accent = Color(red: 0.08, green: 0.33, blue: 0.46)
 }
 
 struct PrimaryButtonStyle: ButtonStyle {

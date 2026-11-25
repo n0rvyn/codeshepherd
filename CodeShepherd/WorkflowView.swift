@@ -341,23 +341,11 @@ struct WorkflowView: View {
         }
         return VStack(alignment: .leading, spacing: 0) {
             laneHeader(rows.ruler) { Text("Time") }
-            laneHeader(rows.height(0)) {
-                HStack(spacing: 5) {
-                    Text("Your messages").lineLimit(1)
-                    if let openChat {
-                        Spacer(minLength: 0)
-                        Button(action: openChat) {
-                            Image(systemName: "plus").font(.caption.weight(.semibold))
-                                .frame(width: 22, height: 22).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(chatOpen ? Color.primary : Color.secondary)
-                        .sessionControlHover()
-                        .help("Message this session")
-                        .accessibilityLabel("Message this session")
-                        .accessibilityAddTraits(chatOpen ? .isSelected : [])
-                    }
-                }
+            if let openChat {
+                SessionMessageButton(height: rows.height(0), isOpen: chatOpen, action: openChat)
+                    .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
+            } else {
+                laneHeader(rows.height(0)) { Text("Your messages").lineLimit(1) }
             }
             laneHeader(rows.height(1)) {
                 Button {

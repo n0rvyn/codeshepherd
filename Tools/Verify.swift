@@ -526,6 +526,38 @@ struct Verify {
             WorkflowView.interactionTarget = nil
         }
         let size = CGSize(width: 1600, height: 900)
+        for region in ["title", "blank space", "plus"] {
+            filter = nil
+            var row: CGRect?
+            SessionMessageButton.interactionTarget = { row = $0 }
+            let chatWindow = makeRenderWindow(WorkView(workspace: workspace), size: size, scheme: .dark)
+            chatWindow.isReleasedWhenClosed = false
+            defer {
+                SessionMessageButton.interactionTarget = nil
+                chatWindow.close()
+            }
+            let rowVisible = await wait(.seconds(2)) { row != nil && filter != nil }
+            try require(rowVisible, "The Your messages row did not render.")
+            let frame = try requireValue(row, "Missing Your messages row.")
+            let before = try requireValue(filter, "Missing Workflow toolbar.")
+            let host = try requireValue(chatWindow.contentView, "Missing native host.")
+            let inset = chatWindow.frame.height - host.bounds.height
+            let point: CGPoint
+            switch region {
+            case "title": point = CGPoint(x: frame.minX + 40, y: frame.midY)
+            case "blank space": point = CGPoint(x: frame.midX, y: frame.minY + 4)
+            default: point = CGPoint(x: frame.maxX - 23, y: frame.midY)
+            }
+            try press(chatWindow, fromTopLeft: CGPoint(x: point.x, y: point.y - inset))
+            let opened = await wait(.seconds(2)) { (filter?.x ?? before.x) < before.x - 200 }
+            try require(opened, "Clicking the Your messages \(region) did not open the conversation sidebar.")
+            print("Verified Your messages \(region) opens the conversation sidebar.")
+            fflush(stdout)
+            if region == "blank space" {
+                capture(chatWindow, path: directory.appending(path: "Your-Messages-Conversation.png").path)
+            }
+        }
+        filter = nil
         let window = makeRenderWindow(WorkView(workspace: workspace), size: size, scheme: .dark)
         defer { window.close() }
         func snapshot(_ name: String) {
