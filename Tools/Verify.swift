@@ -384,6 +384,7 @@ struct Verify {
                     "Only the server-correlated steer message should receive the badge.")
         try await verifyChatComposer(prompts, directory: directory)
         try await verifyChatScrolling(directory: directory)
+        try await verifyWorkbenchTyping(workspace, thread: thread, directory: directory)
         workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
                            "turn": ["id": "chat-live", "status": "completed"]]])
         do {
@@ -407,10 +408,11 @@ struct Verify {
 
     private struct ChatScrollProbe: View {
         @ObservedObject var fixture: ChatScrollFixture
+        @State private var draft = SessionChatDraft()
 
         var body: some View {
             SessionChatPanel(title: "Live conversation", messages: fixture.messages, action: .send,
-                             draft: .constant(""), sending: false, error: nil,
+                             draft: draft, sending: false,
                              close: {}, reveal: { _ in }, send: {})
         }
     }
@@ -459,6 +461,108 @@ struct Verify {
     }
 
     @MainActor
+    private static func verifyWorkbenchTyping(_ workspace: Workspace, thread: String, directory: URL) async throws {
+        let date = Date.now.addingTimeInterval(-3_600)
+        for index in 0..<160 {
+            workspace.consume(["method": "item/completed", "params": [
+                "threadId": thread, "turnId": "typing-history", "item": [
+                    "id": "typing-\(index)", "type": "agentMessage", "phase": "commentary",
+                    "text": "Message \(index). **Verification** covered the saved settings. "
+                        + String(repeating: "Review the displayed evidence and matching activity. ", count: index % 8)
+                ]
+            ]], received: date.addingTimeInterval(Double(index)))
+        }
+        var messageFrame: CGRect?
+        SessionMessageButton.interactionTarget = { messageFrame = $0 }
+        defer {
+            SessionMessageButton.interactionTarget = nil
+            WorkView.sessionChatTranscriptRead = nil
+        }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1360, height: 800), scheme: .dark)
+        defer { window.close() }
+        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.orderFront(nil)
+        let messageButtonReady = await wait(.seconds(2)) { messageFrame != nil }
+        try require(messageButtonReady, "The Workflow message button did not render.")
+        let frame = try requireValue(messageFrame, "Missing Workflow message button.")
+        try pressSessionRow(CGPoint(x: frame.midX, y: frame.midY), in: window)
+        func find<T: NSView>(_ type: T.Type, under view: NSView, where matches: (T) -> Bool) -> T? {
+            if let candidate = view as? T, matches(candidate) { return candidate }
+            for subview in view.subviews {
+                if let candidate = find(type, under: subview, where: matches) { return candidate }
+            }
+            return nil
+        }
+        let host = try requireValue(window.contentView, "Missing workbench host.")
+        func findComposer() -> NSTextView? {
+            find(NSTextView.self, under: host) {
+                $0.isEditable && $0.convert($0.bounds, to: host).minX > host.bounds.midX
+            }
+        }
+        let mounted = await wait(.seconds(2)) { findComposer() != nil }
+        try require(mounted, "The real Conversation composer did not open.")
+        let editor = try requireValue(findComposer(), "Missing message editor.")
+        let editorFrame = editor.convert(editor.bounds, to: nil)
+        let transcript = try requireValue(find(NSScrollView.self, under: host) {
+            let frame = $0.convert($0.bounds, to: nil)
+            return $0.bounds.height > 200 && abs(frame.midX - editorFrame.midX) < 40
+        }, "Missing Conversation transcript.")
+        try require(window.makeFirstResponder(editor), "The Conversation editor did not receive focus.")
+        try await Task.sleep(for: .milliseconds(200))
+        var transcriptReads = 0
+        var workspaceUpdates = 0
+        let publication = workspace.objectWillChange.sink { workspaceUpdates += 1 }
+        defer { publication.cancel() }
+        WorkView.sessionChatTranscriptRead = { transcriptReads += 1 }
+        let composerClip = try requireValue(editor.enclosingScrollView, "Missing message editor viewport.")
+        try require(workspace.query.isEmpty, "The session search should start empty.")
+        func type(_ sample: String, position: String) async throws {
+            let readsBeforeTyping = transcriptReads
+            let existingText = editor.string
+            var timings: [Double] = []
+            var displacement: CGFloat = 0
+            let scrollY = transcript.contentView.bounds.minY
+            let composerFrame = composerClip.convert(composerClip.bounds, to: nil)
+            for (index, character) in sample.enumerated() {
+                let text = String(character)
+                let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: 0),
+                    "Could not construct native typing input.")
+                let start = ProcessInfo.processInfo.systemUptime
+                window.sendEvent(event)
+                host.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                timings.append((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+                try await Task.sleep(for: .milliseconds(8))
+                let moved = abs(transcript.contentView.bounds.minY - scrollY)
+                let frame = composerClip.convert(composerClip.bounds, to: nil)
+                displacement = max(displacement, moved, abs(frame.minY - composerFrame.minY),
+                                   abs(frame.maxY - composerFrame.maxY))
+                try require(editor.string == existingText + String(sample.prefix(index + 1)) &&
+                            window.firstResponder === editor && workspace.query.isEmpty,
+                            "Native typing lost text, editor focus, or reached the session search.")
+            }
+            let sorted = timings.sorted()
+            let p95 = sorted[Int(ceil(Double(sorted.count) * 0.95)) - 1]
+            let reads = transcriptReads - readsBeforeTyping
+            print(String(format: "Workbench typing (%@): %d keys, p50 %.2f ms, p95 %.2f ms, %d transcript reads, %.1f pt movement, %d workspace publications.",
+                         position, sorted.count, sorted[sorted.count / 2], p95, reads, displacement, workspaceUpdates))
+            try require(reads == 0 && displacement <= 1,
+                        "Draft typing should not rebuild or move the transcript or composer.")
+        }
+        try await type("typing should stay smooth while reading older messages ", position: "latest")
+        capture(window, path: directory.appending(path: "Conversation-Typing.png").path)
+        transcript.contentView.scroll(to: .zero)
+        transcript.reflectScrolledClipView(transcript.contentView)
+        try await Task.sleep(for: .milliseconds(200))
+        try require(transcript.contentView.bounds.minY < SessionChatPanel.latestProximity,
+                    "Could not move to older messages before typing.")
+        try await type("without moving the view", position: "history")
+        capture(window, path: directory.appending(path: "Conversation-Typing-History.png").path)
+    }
+
+    @MainActor
     private static func verifyChatComposer(_ prompts: [Activity], directory: URL) async throws {
         let defaults = try requireValue(UserDefaults(suiteName: "CodeShepherd.ChatProbe." + UUID().uuidString),
                                         "Could not isolate chat preferences.")
@@ -469,10 +573,10 @@ struct Verify {
         }
         for enterSends in [true, false] {
             defaults.set(enterSends, forKey: key)
-            var draft = "Draft"
+            let draft = SessionChatDraft("Draft")
             var sends = 0
             let panel = SessionChatPanel(title: "Verify export settings", messages: messages, action: .steer("chat-live"),
-                                         draft: Binding(get: { draft }, set: { draft = $0 }), sending: false, error: nil,
+                                         draft: draft, sending: false,
                                          close: {}, reveal: { _ in }, send: { sends += 1 })
                 .defaultAppStorage(defaults)
             let window = makeRenderWindow(panel, size: CGSize(width: 304, height: 440), scheme: .dark)
@@ -493,11 +597,11 @@ struct Verify {
             }
             try returnKey()
             if enterSends {
-                try require(sends == 1 && draft == "Draft", "Enter should submit without inserting a newline. Sends: \(sends).")
+                try require(sends == 1 && draft.text == "Draft", "Enter should submit without inserting a newline. Sends: \(sends).")
                 try returnKey(.shift)
-                try require(sends == 1 && draft.contains("\n"), "Shift+Enter should insert a newline.")
+                try require(sends == 1 && draft.text.contains("\n"), "Shift+Enter should insert a newline.")
             } else {
-                try require(sends == 0 && draft.contains("\n"), "Enter should insert a newline by default.")
+                try require(sends == 0 && draft.text.contains("\n"), "Enter should insert a newline by default.")
                 try returnKey(.command)
                 try require(sends == 1, "Command+Enter should submit.")
             }

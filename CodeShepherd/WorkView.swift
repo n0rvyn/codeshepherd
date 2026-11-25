@@ -7,6 +7,7 @@ struct WorkView: View {
     @MainActor static var sessionInsightTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var sessionTabTarget: ((Workspace.Pane, CGRect) -> Void)?
     @MainActor static var stopButtonTarget: ((Bool) -> Void)?
+    @MainActor static var sessionChatTranscriptRead: (() -> Void)?
 
     private static let moduleSidebarWidth: CGFloat = 231
     private static let inspectorSplitPreferredWidth = WorkbenchSidebarLayout.inspectorPreferred * 2
@@ -15,9 +16,8 @@ struct WorkView: View {
     @State private var workflowLayout = WorkflowView.LayoutCache()
     @State private var showingNewSession = false
     @State private var chatSession: String?
-    @State private var chatDrafts: [String: String] = [:]
+    @State private var chatDrafts: [String: SessionChatDraft] = [:]
     @State private var chatSending: Set<String> = []
-    @State private var chatErrors: [String: String] = [:]
     @State private var prompt = ""
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var sessionInput: Workspace.SessionInput = .task
@@ -460,7 +460,7 @@ struct WorkView: View {
                 if showsChat || showsInspector {
                     Divider()
                     Group {
-                        if showsChat { chat(session) }
+                        if showsChat, let draft = chatDrafts[session.id] { chat(session, storedDraft: draft) }
                         else { InspectorView(workspace: workspace, close: workspace.clearInspectorSelection) }
                     }
                     .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
@@ -597,32 +597,29 @@ struct WorkView: View {
     private func openChat(_ thread: String) {
         workspace.clearInspectorSelection()
         workspace.pane = .workflow
+        if chatDrafts[thread] == nil { chatDrafts[thread] = SessionChatDraft() }
         chatSession = thread
     }
 
-    private func chat(_ session: Session) -> some View {
+    private func chat(_ session: Session, storedDraft: SessionChatDraft) -> some View {
         let thread = session.id
-        let draft = Binding(get: { chatDrafts[thread] ?? "" }, set: { value in
-            chatDrafts[thread] = value.isEmpty ? nil : value
-            chatErrors[thread] = nil
-        })
         let action = workspace.sessionChatAction(for: thread)
         return SessionChatPanel(
-            title: session.title, messages: chatMessages(thread), action: action, draft: draft,
-            sending: chatSending.contains(thread), error: chatErrors[thread],
+            title: session.title, messages: chatMessages(thread), action: action, draft: storedDraft,
+            sending: chatSending.contains(thread),
             close: { chatSession = nil },
             reveal: { item in workspace.revealWorkflowActivity(item); chatSession = nil }
         ) {
             guard chatSending.insert(thread).inserted else { return }
-            let input = draft.wrappedValue
-            chatErrors[thread] = nil
+            let input = storedDraft.text
+            storedDraft.error = nil
             Task {
                 defer { chatSending.remove(thread) }
                 do {
                     try await workspace.sendSessionChat(input, thread: thread, action: action)
-                    if chatDrafts[thread] == input { chatDrafts.removeValue(forKey: thread) }
+                    if storedDraft.text == input { storedDraft.text = "" }
                 } catch {
-                    chatErrors[thread] = error.localizedDescription
+                    storedDraft.error = error.localizedDescription
                 }
             }
         }
@@ -630,6 +627,7 @@ struct WorkView: View {
     }
 
     private func chatMessages(_ thread: String) -> [SessionChatMessage] {
+        Self.sessionChatTranscriptRead?()
         let live = workspace.activities(in: thread).compactMap { item -> SessionChatMessage? in
             guard item.kind == "userMessage" || item.kind == "agentMessage",
                   let text = item.detail, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -866,6 +864,21 @@ struct WorkView: View {
     }
 }
 
+@MainActor
+final class SessionChatDraft: ObservableObject {
+    @Published var text: String
+    @Published var error: String?
+
+    init(_ text: String = "") {
+        self.text = text
+    }
+
+    func edit(_ value: String) {
+        text = value
+        if error != nil { error = nil }
+    }
+}
+
 struct SessionChatMessage: Identifiable {
     let id: String
     let fromUser: Bool
@@ -917,11 +930,13 @@ struct SessionChatPanel: View {
     private struct ScrollMetrics: Equatable {
         let contentHeight: CGFloat
         let viewportHeight: CGFloat
+        let offsetY: CGFloat
         let isNearLatest: Bool
 
         init(_ geometry: ScrollGeometry) {
             contentHeight = geometry.contentSize.height
             viewportHeight = geometry.containerSize.height
+            offsetY = geometry.contentOffset.y
             isNearLatest = contentHeight + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= SessionChatPanel.latestProximity
         }
 
@@ -933,29 +948,12 @@ struct SessionChatPanel: View {
     let title: String
     let messages: [SessionChatMessage]
     let action: Workspace.SessionChatAction
-    @Binding var draft: String
+    let draft: SessionChatDraft
     let sending: Bool
-    let error: String?
     let close: () -> Void
     let reveal: (Activity) -> Void
     let send: () -> Void
-    @FocusState private var editing: Bool
-    @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
     @State private var followsLatest = true
-
-    private var canSend: Bool {
-        !sending && limitation == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var limitation: String? {
-        if case .unavailable(let reason) = action { return reason }
-        return nil
-    }
-
-    private var isSteering: Bool {
-        if case .steer = action { return true }
-        return false
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -980,11 +978,10 @@ struct SessionChatPanel: View {
                 }
             }
             Divider()
-            composer
+            SessionChatComposer(action: action, draft: draft, sending: sending, send: send)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear { editing = true }
     }
 
     private func transcript(viewportHeight: CGFloat) -> some View {
@@ -1006,7 +1003,9 @@ struct SessionChatPanel: View {
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .onScrollGeometryChange(for: ScrollMetrics.self, of: ScrollMetrics.init) { old, new in
-                if new.hasSameSize(as: old) {
+                // Revealing older lazy rows can change the estimated content height while scrolling up.
+                let movedTowardHistory = new.viewportHeight == old.viewportHeight && new.offsetY < old.offsetY
+                if new.hasSameSize(as: old) || movedTowardHistory {
                     followsLatest = new.isNearLatest
                 } else if followsLatest && !new.isNearLatest {
                     proxy.scrollTo(ScrollAnchor.latest, anchor: .bottom)
@@ -1028,57 +1027,6 @@ struct SessionChatPanel: View {
                 }
             }
         }
-    }
-
-    private var composer: some View {
-        VStack(alignment: .leading, spacing: Style.controlSpacing) {
-            if let error {
-                Label(error, systemImage: "exclamationmark.circle").font(.caption)
-                    .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-            }
-            if let limitation {
-                Text(limitation).font(.caption).foregroundStyle(.secondary)
-            }
-            ZStack(alignment: .topLeading) {
-                TextEditor(text: $draft).font(.body)
-                    .scrollContentBackground(.hidden)
-                    .focused($editing)
-                    .accessibilityLabel("Message")
-                    .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
-                        guard enterSends, press.modifiers.isEmpty,
-                              (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
-                            return .ignored
-                        }
-                        if press.phase == .down, canSend { send() }
-                        return .handled
-                    }
-                if draft.isEmpty {
-                    Text("Message this session")
-                        .foregroundStyle(.secondary)
-                        .padding(Style.placeholderInset)
-                        .allowsHitTesting(false).accessibilityHidden(true)
-                }
-            }
-            .frame(height: Style.composerHeight)
-            .padding(Style.composerInset)
-            .background(.background, in: RoundedRectangle(cornerRadius: Style.composerRadius))
-            .overlay {
-                RoundedRectangle(cornerRadius: Style.composerRadius).strokeBorder(.quaternary).allowsHitTesting(false)
-            }
-            HStack(spacing: Style.itemSpacing) {
-                if sending { ProgressView().controlSize(.small).accessibilityLabel("Sending") }
-                else if limitation == nil {
-                    Text(isSteering ? "Current turn" : "New turn").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button(isSteering ? "Steer turn" : "Send", systemImage: "arrow.up", action: send)
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.return, modifiers: [.command])
-                    .sessionControlHover()
-                    .disabled(!canSend)
-            }
-        }
-        .padding(Style.transcriptInset)
     }
 
     private func bubble(_ message: SessionChatMessage) -> some View {
@@ -1118,6 +1066,83 @@ struct SessionChatPanel: View {
         .background(Color.primary.opacity(message.fromUser ? Style.userBubbleOpacity : Style.agentBubbleOpacity),
                     in: RoundedRectangle(cornerRadius: Style.bubbleRadius))
         .padding(message.fromUser ? .leading : .trailing, Style.bubbleIndent)
+    }
+}
+
+private struct SessionChatComposer: View {
+    private typealias Style = Theme.Conversation
+
+    let action: Workspace.SessionChatAction
+    @ObservedObject var draft: SessionChatDraft
+    let sending: Bool
+    let send: () -> Void
+    @FocusState private var editing: Bool
+    @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
+
+    private var canSend: Bool {
+        !sending && limitation == nil && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var limitation: String? {
+        if case .unavailable(let reason) = action { return reason }
+        return nil
+    }
+
+    private var isSteering: Bool {
+        if case .steer = action { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Style.controlSpacing) {
+            if let error = draft.error {
+                Label(error, systemImage: "exclamationmark.circle").font(.caption)
+                    .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            if let limitation {
+                Text(limitation).font(.caption).foregroundStyle(.secondary)
+            }
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: Binding(get: { draft.text }, set: draft.edit)).font(.body)
+                    .scrollContentBackground(.hidden)
+                    .focused($editing)
+                    .accessibilityLabel("Message")
+                    .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                        guard enterSends, press.modifiers.isEmpty,
+                              (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
+                            return .ignored
+                        }
+                        if press.phase == .down, canSend { send() }
+                        return .handled
+                    }
+                if draft.text.isEmpty {
+                    Text("Message this session")
+                        .foregroundStyle(.secondary)
+                        .padding(Style.placeholderInset)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .frame(height: Style.composerHeight)
+            .padding(Style.composerInset)
+            .background(.background, in: RoundedRectangle(cornerRadius: Style.composerRadius))
+            .overlay {
+                RoundedRectangle(cornerRadius: Style.composerRadius).strokeBorder(.quaternary).allowsHitTesting(false)
+            }
+            HStack(spacing: Style.itemSpacing) {
+                if sending { ProgressView().controlSize(.small).accessibilityLabel("Sending") }
+                else if limitation == nil {
+                    Text(isSteering ? "Current turn" : "New turn").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(isSteering ? "Steer turn" : "Send", systemImage: "arrow.up", action: send)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: [.command])
+                    .sessionControlHover()
+                    .disabled(!canSend)
+            }
+        }
+        .padding(Style.transcriptInset)
+        .onAppear { editing = true }
     }
 }
 
