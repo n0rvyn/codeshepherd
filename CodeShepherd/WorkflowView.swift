@@ -25,6 +25,8 @@ struct WorkflowView: View {
     let layoutCache: LayoutCache
     var chatOpen = false
     var openChat: (() -> Void)?
+    var explain: ((Workspace.WorkflowSelection) -> Void)?
+    @State private var hover = WorkflowBlockHover()
     @State private var zoom: DateInterval?
     @State private var hidden: Set<WorkflowCategory> = []
     @State private var showingFilters = false
@@ -661,6 +663,41 @@ struct WorkflowView: View {
                 .offset(y: rows.total + 6)
             }
         }
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            guard case .active(let point) = phase,
+                  let block = activityBlocks.reversed().lazy.compactMap({ row in
+                      row.last { $0.rect.contains(point) }
+                  }).first else {
+                if hover.label != nil { hover.label = nil }
+                return
+            }
+            guard hover.label?.id != block.id else { return }
+            hover.label = hoverLabel(for: block, point: point)
+        }
+        .overlay(alignment: .topLeading) {
+            WorkflowBlockHoverLabel(hover: hover, width: width + 20, height: rows.total)
+        }
+        .onDisappear { hover.label = nil }
+    }
+
+    private func hoverLabel(for block: PlotBlock, point: CGPoint) -> WorkflowBlockHover.Label {
+        let span = block.primary.span
+        let time = Date.FormatStyle.dateTime.hour().minute().second()
+        if block.marks.count > 1 {
+            let starts = block.marks.map(\.span.start)
+            let ends = block.marks.map { $0.span.finish ?? $0.span.start }
+            let failures = block.marks.filter(\.span.failed).count
+            let title = WorkflowOverviewLabel.summarize(block.marks.map(\.span.groupLabel))
+            let range = (starts.min() ?? span.start).formatted(time) + " – " + (ends.max() ?? span.start).formatted(time)
+            return .init(id: block.id, title: title, details: [range, "\(failures) failed"], point: point)
+        }
+        let status = span.item?.statusLabel ?? span.request.map { request in
+            request.finished == nil ? request.waitLabel : request.resolvedByServer ? "Resolved" : "Ended"
+        }
+        let agent = span.source ?? span.thread.flatMap { workspace.sessions[$0]?.titleForLane }
+        let details = [agent, status, span.start.formatted(time), block.primary.elapsed.map(duration)].compactMap { $0 }
+        return .init(id: block.id, title: span.operationName, details: details, point: point)
     }
 
     private func recentRange(in full: DateInterval, duration: TimeInterval) -> DateInterval {
@@ -1015,7 +1052,7 @@ struct WorkflowView: View {
         let name = operationName.map { [span.source, $0].compactMap { $0 }.joined(separator: " · ") } ?? title
         let accessibleName = [block.marks.count == 1 ? span.toolTypeName : nil, name, status?.label]
             .compactMap { $0 }.joined(separator: " · ")
-        return Button {
+        let control = Button {
             openBlock(block.nearby, preferred: span)
         } label: {
             ZStack {
@@ -1080,10 +1117,28 @@ struct WorkflowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(accessibleName)
         .accessibilityLabel(accessibleName)
         .accessibilityValue(block.primary.elapsed.map(duration) ?? "")
         .accessibilityHint("Open in Inspector")
+        return blockContext(control, block: block)
+    }
+
+    @ViewBuilder
+    private func blockContext<Content: View>(_ control: Content, block: PlotBlock) -> some View {
+        let span = block.primary.span
+        if let explain, block.marks.count == 1,
+           let selection = span.item.map({ Workspace.WorkflowSelection.activity($0.id) })
+                ?? span.request.map({ Workspace.WorkflowSelection.request($0.id) }) {
+            control.contextMenu {
+                Button("Explain", systemImage: "sparkles") { explain(selection) }
+            }
+        } else if block.marks.count > 1 {
+            control.contextMenu {
+                Button("Inspect activities") { openBlock(block.nearby, preferred: span) }
+            }
+        } else {
+            control
+        }
     }
 
     private func openBlock(_ spans: [Span], preferred: Span?) {
@@ -2009,10 +2064,49 @@ struct WorkflowTracks {
     }
 }
 
+private final class WorkflowBlockHover: ObservableObject {
+    struct Label {
+        let id: String
+        let title: String
+        let details: [String]
+        let point: CGPoint
+    }
+
+    @Published var label: Label?
+}
+
+private struct WorkflowBlockHoverLabel: View {
+    @ObservedObject var hover: WorkflowBlockHover
+    let width: CGFloat
+    let height: CGFloat
+
+    var body: some View {
+        if let label = hover.label {
+            let tooltipWidth = min(width, Theme.Insight.timingHoverWidth)
+            VStack(alignment: .leading, spacing: Theme.Insight.titleSpacing) {
+                Text(label.title).font(.callout.weight(.semibold)).lineLimit(2)
+                Text(label.details.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(Theme.Insight.rowSpacing)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.Insight.cardRadius))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.Insight.cardRadius)
+                    .strokeBorder(Color(nsColor: .separatorColor))
+            }
+            .frame(width: tooltipWidth, alignment: .leading)
+            .offset(x: min(max(0, label.point.x), width - tooltipWidth),
+                    y: min(label.point.y + Theme.Insight.rowSpacing, max(0, height - Theme.Insight.workflowHoverClearance)))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 struct InspectorView: View {
     @MainActor static var interactionTarget: ((InspectorTarget, CGPoint) -> Void)?
     @ObservedObject var workspace: Workspace
     var close: (() -> Void)? = nil
+    var explain: ((Workspace.WorkflowSelection) -> Void)? = nil
 
     enum InspectorTarget: Hashable {
         case back, hooks, activity(String), heading(String), turn, recovery, agentTurns, agentTurn(String)
@@ -2035,7 +2129,7 @@ struct InspectorView: View {
     var body: some View {
         let entry = Entry(session: workspace.selectedSession, destination: workspace.workflowInspectorDestination,
                           block: workspace.workflowBlockSelectionID)
-        InspectorPages(workspace: workspace, entry: entry, close: close)
+        InspectorPages(workspace: workspace, entry: entry, close: close, explain: explain)
             .id(entry.source)
     }
 }
@@ -2052,6 +2146,7 @@ private struct InspectorPages: View {
     @ObservedObject var workspace: Workspace
     let entry: InspectorView.Entry
     let close: (() -> Void)?
+    let explain: ((Workspace.WorkflowSelection) -> Void)?
     @State private var path: [HistoryEntry] = []
     @State private var expectedEntry: InspectorView.Entry?
     @State private var nearbyHooksExpanded = false
@@ -2073,6 +2168,7 @@ private struct InspectorPages: View {
                         turnLink(turn)
                     }
                 } else if case .request(let id) = destination, let request = workspace.requests[id] {
+                    explainButton(for: .request(id))
                     RequestDetails(workspace: workspace, request: request)
                         .id(request.receipt)
                 } else if case .rule = destination, let hit = workspace.selectedRuleHit {
@@ -2472,7 +2568,11 @@ private struct InspectorPages: View {
 
     private func activityDetails(_ item: Activity) -> some View {
         VStack(alignment: .leading, spacing: 15) {
-            activityHeading(item).background { target(.heading(item.id)) }
+            HStack(alignment: .top) {
+                activityHeading(item).background { target(.heading(item.id)) }
+                Spacer(minLength: 0)
+                explainButton(for: .activity(item.id))
+            }
             activitySummary(item)
             outcomeDetails(item)
             if item.kind == "hookRun" {
@@ -2483,6 +2583,15 @@ private struct InspectorPages: View {
                 activityTiming(item)
             }
             activityActions(item)
+        }
+    }
+
+    @ViewBuilder
+    private func explainButton(for selection: Workspace.WorkflowSelection) -> some View {
+        if let explain {
+            Button("Explain", systemImage: "sparkles") { explain(selection) }
+                .controlSize(.small)
+                .background { WorkView.sessionInsightProbe("event-explain") }
         }
     }
 

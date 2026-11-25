@@ -28,6 +28,7 @@ enum Theme {
         static let timingBarHeight: CGFloat = 12
         static let timingHoverWidth: CGFloat = 260
         static let timingHoverRadius: CGFloat = 4
+        static let workflowHoverClearance: CGFloat = 64
         static let timingValueWidth: CGFloat = 78
         static let timingShareWidth: CGFloat = 60
         static let timingMarkerSize: CGFloat = 7

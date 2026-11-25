@@ -31,6 +31,7 @@ struct WorkView: View {
     @State private var selectedRunRecord: UUID?
     @State private var selectedEval: UUID?
     @State private var sessionTraces: SessionTraces?
+    @State private var eventExplanation: WorkflowEventExplanation?
     @State private var evidenceThreads: Set<String>?
 
     private struct SessionTraces: Identifiable {
@@ -156,6 +157,17 @@ struct WorkView: View {
                                sessionThreads: evidenceThreads, library: EvidenceLibrary())
         }
         .sheet(isPresented: $workspace.showingCommandPalette) { CommandPalette(workspace: workspace) }
+        .sheet(item: $eventExplanation) { request in
+            WorkflowEventExplanationSheet(workspace: workspace, request: request) { selection in
+                eventExplanation = nil
+                switch selection {
+                case .activity(let id):
+                    if let activity = workspace.workflowActivity(id) { workspace.revealWorkflowActivity(activity) }
+                case .request(let id):
+                    if let request = workspace.requests[id] { workspace.revealWorkflowRequest(request) }
+                }
+            }
+        }
         .confirmationDialog("Stop this turn?", isPresented: $confirmStop) {
             if let id = workspace.selectedSession {
                 Button("Stop turn", role: .destructive) { Task { await workspace.stop(id) } }
@@ -443,7 +455,7 @@ struct WorkView: View {
                         } else {
                             WorkflowView(workspace: workspace, root: session.id, layoutCache: workflowLayout,
                                          chatOpen: showsChat,
-                                         openChat: { openChat(session.id) })
+                                         openChat: { openChat(session.id) }, explain: explainEvent)
                         }
                     case .changes: changes(session.id)
                     case .review: review(session.id)
@@ -461,7 +473,8 @@ struct WorkView: View {
                     Divider()
                     Group {
                         if showsChat, let draft = chatDrafts[session.id] { chat(session, storedDraft: draft) }
-                        else { InspectorView(workspace: workspace, close: workspace.clearInspectorSelection) }
+                        else { InspectorView(workspace: workspace, close: workspace.clearInspectorSelection,
+                                             explain: explainEvent) }
                     }
                     .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
                            idealWidth: WorkbenchSidebarLayout.inspectorPreferred,
@@ -599,6 +612,10 @@ struct WorkView: View {
         workspace.pane = .workflow
         if chatDrafts[thread] == nil { chatDrafts[thread] = SessionChatDraft() }
         chatSession = thread
+    }
+
+    private func explainEvent(_ selection: Workspace.WorkflowSelection) {
+        eventExplanation = WorkflowEventExplanation(workspace: workspace, selection: selection)
     }
 
     private func chat(_ session: Session, storedDraft: SessionChatDraft) -> some View {

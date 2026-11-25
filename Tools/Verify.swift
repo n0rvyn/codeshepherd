@@ -84,6 +84,10 @@ struct Verify {
             guard args.count == 2 || args.count == 3 else { exit(2) }
             do { try await verifySessionJudge(path: args[1], chartPath: args.count == 3 ? args[2] : nil) }
             catch { print(error.localizedDescription); exit(1) }
+        case "event-explain":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifyWorkflowExplanation(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
         case "insights-cache-render", "hook-cache-render":
             guard args.count == 3 || (args.count == 4 && args[0] == "hook-cache-render") else { exit(2) }
             do { try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true), path: args[2],
@@ -114,6 +118,87 @@ struct Verify {
             print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | waterfall-render <fixture-directory> | workflow-stability <output-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
         }
+    }
+
+    @MainActor
+    private static func verifyWorkflowExplanation(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        await workspace.connect(.managed)
+        let route = SessionTurnJudgeRoute(provider: "fixture-provider", model: "fixture-model")
+        UserDefaults.standard.setVolatileDomain([
+            SessionTurnJudgeRoute.providerKey: route.provider, SessionTurnJudgeRoute.modelKey: route.model
+        ], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let target = try await route.target(in: workspace)
+        try require(target.endpoint.host == "127.0.0.1" && target.credentialEnvironment == nil,
+                    "Activity Explain must use the isolated provider for this test.")
+        let thread = "explain-fixture"
+        let clock = Date.now.addingTimeInterval(-60)
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": thread, "name": "Check export",
+            "cwd": "/Projects/Exports", "status": ["type": "idle"]]]])
+        func command(_ id: String, turn: String, exit: Int, offset: Double, output: String) throws -> Activity {
+            workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": turn, "item": [
+                "id": id, "type": "commandExecution", "command": "swift test --filter ExportTests", "exitCode": exit,
+                "durationMs": 1000, "status": exit == 0 ? "completed" : "failed", "aggregatedOutput": output
+            ]]], received: clock.addingTimeInterval(offset))
+            return try requireValue(workspace.activities(in: thread).first { $0.item == id }, "Missing tool result.")
+        }
+        let failed = try command("first", turn: "recovery", exit: 1, offset: 2, output: "password=fixture-event-secret")
+        let success = try command("retry", turn: "recovery", exit: 0, offset: 5, output: "Tests passed")
+        let blocked = try command("blocked", turn: "blocked-turn", exit: 1, offset: 10,
+                                  output: "Export failed; release validation is blocked")
+        workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
+            "turn": ["id": blocked.turn, "status": "failed"]]], received: clock.addingTimeInterval(11))
+        let recovered = try requireValue(WorkflowEventExplanation(workspace: workspace, selection: .activity(failed.id)),
+                                         "Missing recovery explanation.")
+        let recoveredResult = try await recovered.explain(in: workspace)
+        try require(recoveredResult.attention == nil && recovered.evidence.last?.selection == .activity(success.id),
+                    "A recovered failure should have factual evidence and no alert.")
+        let badAlert = Data(#"{"summary":"The command retried successfully","evidence":["e1","e2"],"attention":{"message":"Investigate","evidence":"e1"}}"#.utf8)
+        try require((try? recovered.validate(badAlert)) == nil, "A recovered failure must reject an alert on the original attempt.")
+        let unresolved = try requireValue(WorkflowEventExplanation(workspace: workspace, selection: .activity(blocked.id)),
+                                          "Missing blocked explanation.")
+        let result = try await unresolved.explain(in: workspace)
+        try require(result.attention?.evidence == "e1", "A recorded blocker should show its cited alert.")
+        var ordinary: CGPoint?
+        WorkView.sessionInsightTarget = ("event-explain-result", { ordinary = $0 })
+        let ordinaryWindow = makeRenderWindow(WorkflowEventExplanationSheet(workspace: workspace, request: recovered) { _ in },
+            size: CGSize(width: 520, height: 230), scheme: .dark)
+        defer { ordinaryWindow.close() }
+        let ordinaryReady = await wait(.seconds(3)) { ordinary != nil }
+        try require(ordinaryReady, "The normal Explain result did not render.")
+        capture(ordinaryWindow, path: directory.appending(path: "Explain-Recovered.png").path)
+        ordinaryWindow.orderOut(nil)
+
+        workspace.revealWorkflowActivity(blocked)
+        var button: CGPoint?
+        WorkView.sessionInsightTarget = ("event-explain", { button = $0 })
+        defer { WorkView.sessionInsightTarget = nil }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 900), scheme: .dark)
+        defer { window.close() }
+        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.orderFront(nil)
+        let buttonReady = await wait(.seconds(3)) { button != nil }
+        try require(buttonReady, "The Inspector Explain button did not render.")
+        capture(window, path: directory.appending(path: "Explain-Inspector.png").path)
+        var answer: CGPoint?
+        WorkView.sessionInsightTarget = ("event-explain-result", { answer = $0 })
+        let point = try requireValue(button, "Missing Inspector Explain control.")
+        let host = try requireValue(window.contentView, "Missing Inspector window host.")
+        if let native = host.hitTest(CGPoint(x: point.x, y: window.frame.height - point.y)) as? NSButton {
+            native.performClick(nil)
+        } else {
+            try pressSessionRow(point, in: window)
+        }
+        let answerReady = await wait(.seconds(3)) { answer != nil && window.attachedSheet != nil }
+        try require(answerReady, "The Inspector did not show the explanation response.")
+        let sheet = try requireValue(window.attachedSheet, "Missing activity Explain sheet.")
+        capture(sheet, path: directory.appending(path: "Explain-Attention.png").path)
+        print("Verified redacted connected evidence, no alert for recovery, cited critical alert, and native Inspector Explain.")
     }
 
     @MainActor

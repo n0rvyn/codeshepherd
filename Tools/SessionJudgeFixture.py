@@ -47,6 +47,27 @@ class Responses(BaseHTTPRequestHandler):
                 "sourceMetric": "Failed",
             })
             return
+        if request["text"]["format"]["name"] == "workflow_event_explanation":
+            snapshot = json.loads(request["input"][1]["content"])
+            event = snapshot["events"][0]
+            assert snapshot["selectedEvent"] == event["id"] == "e1"
+            assert event["exitCode"] == 1
+            assert "fixture-event-secret" not in json.dumps(snapshot)
+            if "matchedCommandRetry" in snapshot:
+                assert snapshot["matchedCommandRetry"] == {"failed": "e1", "succeeded": "e2"}
+                assert snapshot["events"][1]["exitCode"] == 0
+                assert snapshot["attentionCandidateIDs"] == []
+                self.reply({"summary": "The export check initially failed, then the same command succeeded.",
+                            "evidence": ["e1", "e2"], "attention": None})
+            else:
+                assert snapshot["turnStatus"] == "failed"
+                assert snapshot["attentionCandidateIDs"] == ["e1"]
+                assert "release validation is blocked" in event["diagnostic"]
+                self.reply({"summary": "The export check failed during release validation.",
+                            "evidence": ["e1"], "attention": {
+                                "message": "Release validation is blocked. Open the failed export check.",
+                                "evidence": "e1"}})
+            return
         evidence = json.loads(request["input"][1]["content"])
         assert "greatest consequence" in request["input"][0]["content"]
         assert len(evidence) == 6

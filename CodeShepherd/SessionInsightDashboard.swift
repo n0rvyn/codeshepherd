@@ -1282,6 +1282,87 @@ struct SessionChartExplanationRequest: Identifiable {
     }
 }
 
+struct WorkflowEventExplanationSheet: View {
+    let workspace: Workspace
+    let request: WorkflowEventExplanation
+    let open: (Workspace.WorkflowSelection) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var result: WorkflowEventExplanation.Result?
+    @State private var error: String?
+    @State private var attempt = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Insight.sectionSpacing) {
+            Label("Explain", systemImage: "sparkles").font(.title2.weight(.semibold))
+            Text(request.title).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+            if let result {
+                answer(result)
+            } else if let error {
+                Text(error).foregroundStyle(.secondary)
+                HStack {
+                    SettingsLink { Text("Open Settings") }
+                    Button("Try Again") { attempt += 1 }
+                }
+            } else {
+                ProgressView("Explaining activity…").controlSize(.small)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button(result == nil && error == nil ? "Cancel" : "Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(Theme.Insight.evidenceInset)
+        .frame(width: Theme.Insight.evidenceWidth, alignment: .leading)
+        .task(id: attempt) {
+            error = nil
+            do {
+                result = try await request.explain(in: workspace)
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+    }
+
+    private func answer(_ result: WorkflowEventExplanation.Result) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Insight.sectionSpacing) {
+            Text(result.summary).textSelection(.enabled)
+                .accessibilityIdentifier("workflow-explanation-summary")
+                .background { WorkView.sessionInsightProbe("event-explain-result") }
+            if let attention = result.attention {
+                VStack(alignment: .leading, spacing: Theme.Insight.titleSpacing) {
+                    Label("Needs attention", systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout.weight(.semibold)).foregroundStyle(.orange)
+                    Text(attention.message).font(.callout).textSelection(.enabled)
+                }
+                .padding(Theme.Insight.rowSpacing)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(Theme.Insight.timingOverlapOpacity),
+                            in: RoundedRectangle(cornerRadius: Theme.Insight.cardRadius))
+            }
+            let cited = Set(result.evidence + [result.attention?.evidence].compactMap { $0 })
+            ForEach(request.evidence.filter { cited.contains($0.id) }) { record in
+                Button {
+                    open(record.selection)
+                } label: {
+                    Label {
+                        HStack(spacing: Theme.Insight.titleSpacing) {
+                            Text(record.title).lineLimit(1)
+                            if let status = record.facts.string("status") {
+                                Text(status).font(.caption).foregroundStyle(.secondary).fixedSize()
+                            }
+                        }
+                    } icon: {
+                        Image(systemName: "arrow.up.right")
+                    }
+                }
+                .buttonStyle(.link)
+            }
+        }
+    }
+}
+
 struct SessionInsightChartExplanation: View {
     let workspace: Workspace
     let request: SessionChartExplanationRequest
