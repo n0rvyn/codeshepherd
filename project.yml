@@ -5,7 +5,10 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_IDENTITY: Apple Development
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: 2JXYA862GQ
+    PROVISIONING_PROFILE_SPECIFIER: ""
 packages:
   SwiftProtobuf:
     url: https://github.com/apple/swift-protobuf.git
@@ -42,7 +45,8 @@ targets:
         product: GRPCNIOTransportHTTP2TransportServices
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.norvyn.AgentTracter
+        PRODUCT_BUNDLE_IDENTIFIER: com.norvyn.CodeShepherd
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         MARKETING_VERSION: "0.1.0"
