@@ -50,6 +50,7 @@ enum AgentConfigurationError: LocalizedError {
 
 struct AgentRuntimeConfigurationView: View {
     @ObservedObject var workspace: Workspace
+    @Environment(\.dismiss) private var dismiss
     @State private var archived = false
     @State private var roster: [Session] = []
     @State private var selected: String?
@@ -178,6 +179,7 @@ struct AgentRuntimeConfigurationView: View {
                     perform {
                         _ = try await workspace.resumeConfiguredSession(session.id)
                         await workspace.select(session.id)
+                        dismiss()
                     }
                 }
                 Button("Rename…") {
@@ -253,6 +255,494 @@ struct AgentRuntimeConfigurationView: View {
             defer { changing = false }
             do { try await action() }
             catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+@Observable
+private final class ClaudeConnectionEditor {
+    var draft = ClaudeConnection(usesGateway: false)
+    var saved = ClaudeConnection(usesGateway: false)
+    var message: String?
+    var failed = false
+    var loaded = false
+}
+
+private struct ClaudeConnectionView: View {
+    let workspace: Workspace
+    @Bindable var editor: ClaudeConnectionEditor
+
+    var body: some View {
+        GroupBox("Connection") {
+            VStack(alignment: .leading, spacing: 11) {
+                Picker("Connection mode", selection: $editor.draft.usesGateway) {
+                    Text("Claude CLI settings").tag(false)
+                    Text("Custom gateway").tag(true)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                if editor.draft.usesGateway {
+                    LabeledContent("Base URL") {
+                        TextField("Base URL", text: $editor.draft.baseURL)
+                            .labelsHidden().textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("claude-connection-base-url")
+                    }
+                    Picker("Authentication", selection: $editor.draft.authentication) {
+                        ForEach(ClaudeConnection.Authentication.allCases, id: \.self) {
+                            Text($0.environmentKey).tag($0)
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    LabeledContent(editor.draft.authentication.environmentKey) {
+                        SecureField(editor.draft.authentication.environmentKey, text: $editor.draft.credential)
+                            .labelsHidden().textFieldStyle(.roundedBorder)
+                    }
+                    DisclosureGroup("Headers") {
+                        LabeledContent("Custom headers") {
+                            SecureField("Name: Value", text: $editor.draft.customHeaders)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        LabeledContent("Gateway hint headers") {
+                            SecureField("Gateway hint headers", text: $editor.draft.gatewayHints)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                }
+                HStack {
+                    if let message = editor.message {
+                        Text(message).font(.caption).foregroundStyle(editor.failed ? Color.red : Color.secondary)
+                    }
+                    Spacer()
+                    Button("Save", action: save).disabled(!editor.loaded || editor.draft == editor.saved)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+        .task {
+            guard !editor.loaded else { return }
+            do {
+                if let connection = try ClaudeConnectionStore.read() {
+                    editor.draft = connection
+                    editor.saved = connection
+                }
+                editor.message = nil
+                editor.failed = false
+                editor.loaded = true
+            } catch {
+                editor.message = error.localizedDescription
+                editor.failed = true
+            }
+        }
+    }
+
+    private func save() {
+        do {
+            let value = try editor.draft.validated()
+            try workspace.saveClaudeConnection(value)
+            editor.saved = value
+            editor.draft = value
+            editor.message = "Saved"
+            editor.failed = false
+        } catch {
+            editor.message = error.localizedDescription
+            editor.failed = true
+        }
+    }
+}
+
+
+private struct AgentConfigurationPanelStyle: GroupBoxStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            configuration.label
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Divider()
+            configuration.content
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12)
+            .strokeBorder(Color.secondary.opacity(0.23))
+            .allowsHitTesting(false))
+    }
+}
+
+struct AgentConfigurationCenter: View {
+    private enum PlatformPage: String, CaseIterable, Identifiable {
+        case codex = "Codex"
+        case claudeCode = "Claude Code"
+        case deepSeek = "DeepSeek Harness"
+        case qcoder = "Qcoder"
+
+        var id: Self { self }
+
+        var platform: AgentPlatform? {
+            switch self {
+            case .codex: .codex
+            case .claudeCode: .claudeCode
+            case .deepSeek, .qcoder: nil
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .codex: "terminal"
+            case .claudeCode: "sparkle"
+            case .deepSeek: "point.3.connected.trianglepath.dotted"
+            case .qcoder: "chevron.left.forwardslash.chevron.right"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .codex: .blue
+            case .claudeCode: .orange
+            case .deepSeek: .indigo
+            case .qcoder: .teal
+            }
+        }
+    }
+
+    private enum SetupCheck {
+        case checking
+        case available([AgentModelChoice])
+        case failed(String)
+    }
+
+    private enum CodexTool: String, Identifiable {
+        case mcp = "Codex MCP Servers"
+        case sessionRuntime = "Session Runtime"
+
+        var id: Self { self }
+    }
+
+    @ObservedObject var workspace: Workspace
+    @State private var page: PlatformPage?
+    @State private var scrollPosition = ScrollPosition(edge: .top)
+    @State private var claudeEditor = ClaudeConnectionEditor()
+    @State private var checks: [AgentPlatform: SetupCheck] = [:]
+    @State private var checkTasks: [AgentPlatform: Task<Void, Never>] = [:]
+    @State private var codexTool: CodexTool?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                if let page {
+                    detail(page)
+                } else {
+                    Text("Agent Configuration").font(.system(size: 30, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 16)], spacing: 16) {
+                        ForEach(PlatformPage.allCases, content: platformCard)
+                    }
+                }
+            }
+            .frame(maxWidth: 920, alignment: .topLeading)
+            .padding(28)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .scrollPosition($scrollPosition)
+        .onChange(of: page) { scrollPosition.scrollTo(edge: .top) }
+        .groupBoxStyle(AgentConfigurationPanelStyle())
+        .sheet(item: $codexTool) { tool in
+            ConfigurationSheet(title: tool.rawValue) {
+                switch tool {
+                case .mcp:
+                    MCPManagementView(workspace: workspace)
+                case .sessionRuntime:
+                    AgentRuntimeConfigurationView(workspace: workspace)
+                }
+            }
+        }
+        .onChange(of: workspace.claudeConnectionRevision) { _, _ in invalidateCheck(.claudeCode) }
+        .onChange(of: workspace.connected) { _, connected in
+            if !connected, case .available = checks[.codex] { invalidateCheck(.codex) }
+        }
+        .onDisappear {
+            for platform in Array(checkTasks.keys) { invalidateCheck(platform) }
+        }
+    }
+
+    private func platformCard(_ item: PlatformPage) -> some View {
+        let status = status(for: item)
+        return Button {
+            page = item
+        } label: {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    platformIcon(item)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(item.rawValue).font(.headline)
+                StatusBadge(title: status.title, tint: status.tint)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(17)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.secondary.opacity(0.25)).allowsHitTesting(false))
+            .contentShape(.rect(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(item.rawValue)
+        .accessibilityValue(status.title)
+    }
+
+    private func platformIcon(_ item: PlatformPage) -> some View {
+        Image(systemName: item.icon)
+            .font(.system(size: 19, weight: .medium))
+            .foregroundStyle(item.tint)
+            .frame(width: 42, height: 42)
+            .background(item.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func detail(_ item: PlatformPage) -> some View {
+        let status = status(for: item)
+        Button {
+            page = nil
+        } label: {
+            Label("Agent Configuration", systemImage: "chevron.left")
+        }
+        .buttonStyle(.link)
+        .accessibilityLabel("Back to Agent Configuration")
+
+        HStack(spacing: 12) {
+            platformIcon(item)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.rawValue).font(.system(size: 27, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                StatusBadge(title: status.title, tint: status.tint)
+            }
+            Spacer()
+            if let platform = item.platform {
+                if case .checking = checks[platform] {
+                    ProgressView().controlSize(.small).accessibilityLabel("Checking " + item.rawValue)
+                } else {
+                    Button("Check Setup") { check(platform) }
+                        .accessibilityLabel("Check " + item.rawValue + " Setup")
+                }
+            }
+        }
+
+        if let platform = item.platform {
+            switch platform {
+            case .codex: codexConnection
+            case .claudeCode: ClaudeConnectionView(workspace: workspace, editor: claudeEditor)
+            }
+            setupResult(for: platform)
+            if platform == .codex {
+                GroupBox {
+                    HStack {
+                        Label("MCP Servers", systemImage: "server.rack").font(.headline)
+                        Spacer()
+                        Button("Manage…") { codexTool = .mcp }
+                            .accessibilityLabel("Manage MCP Servers")
+                    }
+                }
+                .groupBoxStyle(.automatic)
+                Button("Session Runtime…", systemImage: "clock") { codexTool = .sessionRuntime }
+            }
+        } else {
+            GroupBox("Connection") {
+                Text("Setup is unavailable until CodeShepherd adds this integration.")
+                    .foregroundStyle(.secondary)
+            }
+            GroupBox("Telemetry") {
+                Text("No metrics collected").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func status(for page: PlatformPage) -> (title: String, tint: Color) {
+        guard let platform = page.platform else { return ("Not integrated", .gray) }
+        return platformStatus(platform)
+    }
+
+    private func platformStatus(_ item: AgentPlatform) -> (title: String, tint: Color) {
+        if case .checking = checks[item] { return ("Checking", .orange) }
+        if case .failed = checks[item] { return ("Check failed", .orange) }
+        switch item {
+        case .codex:
+            return workspace.connected ? ("Connected", .green) : (workspace.connecting ? "Connecting" : "Offline", .gray)
+        case .claudeCode:
+            if case .available = checks[item] { return ("Models available", .green) }
+            if workspace.claudeConnected { return ("SDK available", .blue) }
+            return ClaudeCode.available ? ("CLI detected", .gray) : ("Unavailable", .gray)
+        }
+    }
+
+    @ViewBuilder private func setupResult(for platform: AgentPlatform) -> some View {
+        if let check = checks[platform] {
+            switch check {
+            case .checking:
+                EmptyView()
+            case .failed(let reason):
+                Label(reason, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange).textSelection(.enabled)
+            case .available(let models):
+                GroupBox("Model catalog") {
+                    VStack(alignment: .leading, spacing: Theme.Insight.rowSpacing) {
+                        LabeledContent("Available models", value: models.count.formatted())
+                        if let configured = models.first(where: \.isDefault) {
+                            LabeledContent("Default model", value: configured.name)
+                        }
+                        DisclosureGroup("Browse models") {
+                            ForEach(models) { model in
+                                LabeledContent(model.name, value: model.efforts.map { $0.capitalized }.joined(separator: ", "))
+                            }
+                        }
+                        if platform == .claudeCode {
+                            Text("This check reads the SDK model catalog. Authentication is verified when a request reaches the provider.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(6)
+                }
+            }
+        }
+    }
+
+    private func check(_ item: AgentPlatform) {
+        guard checkTasks[item] == nil else { return }
+        checks[item] = .checking
+        let selectedDirectory = workspace.selected?.cwd ?? ""
+        let cwd = selectedDirectory.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path
+            : (selectedDirectory as NSString).expandingTildeInPath
+        checkTasks[item] = Task {
+            do {
+                let models = try await workspace.sessionLaunchModels(cwd: cwd, platform: item)
+                try Task.checkCancellation()
+                checks[item] = models.isEmpty ? .failed("The runtime returned no selectable models.") : .available(models)
+            } catch {
+                guard !Task.isCancelled else { return }
+                checks[item] = .failed(EvaluationPrivacy.redact(error.localizedDescription))
+            }
+            checkTasks[item] = nil
+        }
+    }
+
+    private func invalidateCheck(_ item: AgentPlatform) {
+        checkTasks.removeValue(forKey: item)?.cancel()
+        checks[item] = nil
+    }
+
+    private var codexConnection: some View {
+        GroupBox("Connection") {
+            VStack(alignment: .leading, spacing: Theme.Insight.rowSpacing) {
+                LabeledContent("Server", value: workspace.mode?.rawValue ?? "Offline")
+                LabeledContent("Executable") {
+                    TextField("Codex executable", text: $workspace.executable)
+                        .labelsHidden().textFieldStyle(.roundedBorder)
+                        .font(.system(.body, design: .monospaced))
+                        .frame(maxWidth: 490)
+                }
+                if let date = workspace.lastRefreshed {
+                    LabeledContent("Last updated", value: date.formatted(.dateTime.month().day().hour().minute()))
+                }
+                if let detail = workspace.attachmentMessage { Text(detail).foregroundStyle(.secondary).textSelection(.enabled) }
+                if let detail = workspace.cacheError { Text(detail).foregroundStyle(.secondary).textSelection(.enabled) }
+                ForEach(workspace.configurationWarnings.keys.sorted(), id: \.self) { key in
+                    Label(workspace.configurationWarnings[key] ?? key, systemImage: "exclamationmark.triangle")
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+}
+
+struct ConfigurationSheet<Content: View>: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(16)
+            Divider()
+            ScrollView {
+                content.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+            }
+        }
+        .frame(idealWidth: 680, minHeight: 380, idealHeight: 510)
+        .disclosureGroupStyle(Theme.disclosureGroup)
+    }
+}
+
+struct ProjectToolsView: View {
+    @ObservedObject var workspace: Workspace
+    @State var directory: String
+    @State private var loading = false
+    @State private var inspectedDirectory: String?
+
+    private var projectDirectory: String {
+        (directory.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+    }
+
+    var body: some View {
+        GroupBox("Project") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    TextField("Project folder", text: $directory).textFieldStyle(.roundedBorder)
+                        .disabled(loading)
+                    Button("Inspect") {
+                        loading = true
+                        let cwd = projectDirectory
+                        inspectedDirectory = nil
+                        Task {
+                            await workspace.inspectProject(cwd: cwd)
+                            inspectedDirectory = cwd
+                            loading = false
+                        }
+                    }.disabled(projectDirectory.isEmpty || !workspace.connected || loading)
+                }
+                if loading { ProgressView().controlSize(.small) }
+                ForEach(["Skills", "Hooks", "MCP connections"], id: \.self) { category in
+                    DisclosureGroup(category) {
+                        if category == "MCP connections" {
+                            ForEach(workspace.mcpStartupErrors.keys.sorted(), id: \.self) { server in
+                                Label(server + " · " + (workspace.mcpStartupErrors[server] ?? ""),
+                                      systemImage: "exclamationmark.triangle").textSelection(.enabled)
+                            }
+                        }
+                        if inspectedDirectory == projectDirectory, let result = workspace.setup[category] {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if category == "MCP connections" {
+                                    Text(workspace.mcpSetupScope).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if result.entries.isEmpty && result.issues.isEmpty {
+                                    Text("None found").foregroundStyle(.secondary)
+                                }
+                                ForEach(Array(result.entries.enumerated()), id: \.offset) { _, entry in
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        LabeledContent(entry.title, value: entry.status ?? "")
+                                        if let detail = entry.detail {
+                                            Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                        }
+                                    }
+                                }
+                                ForEach(Array(result.issues.enumerated()), id: \.offset) { _, issue in
+                                    Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+                                }
+                            }.padding(.vertical, 6)
+                        } else {
+                            Text("Inspect this project to load \(category.lowercased()).").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

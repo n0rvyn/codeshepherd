@@ -12,6 +12,7 @@ struct RunsView: View {
     @Binding var tab: Tab
     @Binding var selected: UUID?
     var evaluationOnly = false
+    var openLaunchProfiles: (() -> Void)?
     var navigate: ((Tab, UUID) -> Void)?
     @State private var editor: Editor?
     @State private var working = false
@@ -55,6 +56,9 @@ struct RunsView: View {
                     .frame(maxWidth: 460)
                 }
                 Spacer()
+                if !evaluationOnly, tab == .templates, let openLaunchProfiles {
+                    Button("Launch Profiles…", systemImage: "slider.horizontal.3", action: openLaunchProfiles)
+                }
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 14)

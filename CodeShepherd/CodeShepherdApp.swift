@@ -37,8 +37,8 @@ struct CodeShepherdApp: App {
         }.menuBarExtraStyle(.window)
         Settings {
             TabView {
-                ProjectSetupView(workspace: workspace)
-                    .tabItem { Label("Project Setup", systemImage: "gearshape") }
+                AgentConfigurationCenter(workspace: workspace)
+                    .tabItem { Label("Agent Configuration", systemImage: "gearshape") }
                 WorkflowSettingsView()
                     .tabItem { Label("Workflow", systemImage: "chart.bar.xaxis") }
                 SessionTurnJudgeSettings(workspace: workspace)

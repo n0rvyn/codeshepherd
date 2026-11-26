@@ -88,6 +88,9 @@ struct Session: Identifiable, Codable, Equatable {
     var flags: [String]
     var updated: Date?
     var conversationID: String?
+    var origin: SessionOrigin?
+    var launchReceipt: SessionLaunchReceipt?
+    var platform: AgentPlatform { (origin ?? .legacy(id)).platform }
     var claudeManaged: Bool?
     var claudeLaunchOptions: SessionLaunchOptions?
     var guardianReview: Bool?
@@ -95,6 +98,7 @@ struct Session: Identifiable, Codable, Equatable {
     init?(_ data: JSONObject) {
         guard let id = data.string("id") else { return nil }
         self.id = id
+        origin = .local(.codex, id: id)
         title = [data.string("name"), data.string("preview")].compactMap { $0 }.first { !$0.isEmpty } ?? "Untitled session"
         cwd = data.string("cwd") ?? ""
         alias = data.string("agentNickname") ?? data.string("agentRole")
@@ -111,10 +115,12 @@ struct Session: Identifiable, Codable, Equatable {
         flags = data.object("status")?["activeFlags"] as? [String] ?? []
         updated = data.number("updatedAt").map { Date(timeIntervalSince1970: $0) }
         conversationID = data.string("sessionId")
+        launchReceipt = SessionLaunchReceipt(codexThread: data)
     }
 
     init(id: String, title: String, cwd: String, parent: String? = nil, alias: String? = nil, status: String = "notLoaded") {
         self.id = id
+        origin = .legacy(id)
         self.title = title
         self.cwd = cwd
         self.parent = parent
@@ -405,6 +411,8 @@ struct HumanRequest: Identifiable {
     let wireID: Any
     let method: String
     let thread: String
+    let origin: SessionOrigin
+    var platform: AgentPlatform { origin.platform }
     let turn: String?
     let item: String?
     let data: JSONObject
@@ -413,7 +421,7 @@ struct HumanRequest: Identifiable {
     var resolvedByServer = false
     var endedWithTurn: Bool?
 
-    init?(message: JSONObject, received: Date = .now) {
+    init?(message: JSONObject, received: Date = .now, origin: SessionOrigin? = nil) {
         guard let method = message.string("method"), let data = message.object("params"),
               let thread = data.string("threadId"), let wireID = message["id"],
               Self.methods.contains(method) else { return nil }
@@ -422,6 +430,7 @@ struct HumanRequest: Identifiable {
         self.wireID = wireID
         self.method = method
         self.thread = thread
+        self.origin = origin ?? .legacy(thread)
         turn = data.string("turnId")
         item = data.string("itemId")
         self.data = data
@@ -676,15 +685,19 @@ final class Workspace: ObservableObject {
     @Published private var turnPlanProgress: [String: String] = [:]
     @Published private(set) var diffs: [String: [String: String]] = [:]
     @Published private(set) var usage: [String: JSONObject] = [:]
-    @Published private(set) var claudeHistory: [String: [JSONObject]] = [:]
+    private var loadedClaudeHistory: Set<String> = []
     @Published private(set) var claudeConnected = false {
         didSet { workflowStructureRevision &+= 1 }
     }
-    private lazy var claude: ClaudeCode = {
-        let client = ClaudeCode()
-        client.onEvent = { [weak self] in self?.consumeClaude($0) }
-        client.onDisconnect = { [weak self] in self?.disconnectClaude() }
-        return client
+    private lazy var sessionManager: SessionManager = {
+        let manager = SessionManager(workspace: self, rpc: rpc)
+        let adapter = manager.claude
+        adapter.client.onEvent = { [weak self, weak adapter] message in
+            guard let update = adapter?.event(message) else { return }
+            self?.consumeClaude(update)
+        }
+        manager.claude.client.onDisconnect = { [weak self] in self?.disconnectClaude() }
+        return manager
     }()
     private var refreshingClaude = false
     private var lastClaudeRefresh: Date?
@@ -863,7 +876,7 @@ final class Workspace: ObservableObject {
     }
 
     func saveBeforeQuit() async {
-        claude.close()
+        sessionManager.claude.client.close()
         receiver?.stop()
         await stopGRPCCollector()
         await flushCache()
@@ -1009,8 +1022,37 @@ final class Workspace: ObservableObject {
     }
 
     var connected: Bool { mode != nil }
+    var codexSessionConnection: String {
+        guard lastMode == .existing, let socketPath,
+              socketPath != RPC.existingSocketPath(override: nil) else { return "local" }
+        return "socket:" + URL(fileURLWithPath: socketPath).standardizedFileURL.path
+    }
+
+    func supports(_ feature: AgentPlatform.Feature, for id: String) -> Bool {
+        sessionManager.origin(for: id).platform.supports(feature)
+    }
+
+    func sessionControlsAvailable(for id: String) -> Bool {
+        let origin = sessionManager.origin(for: id)
+        guard sessionManager.owns(origin) else { return false }
+        return switch origin.platform {
+        case .codex: connected
+        case .claudeCode: ClaudeCode.available
+        }
+    }
+
+    func canRenameSession(_ id: String) -> Bool {
+        supports(.rename, for: id) && sessionControlsAvailable(for: id)
+    }
+
+    func showsResume(for session: Session) -> Bool {
+        session.platform == .codex || session.claudeManaged == true
+    }
+
     func runtimeConnected(for thread: String) -> Bool {
-        ClaudeCode.contains(thread) ? claudeConnected : connected
+        let origin = sessionManager.origin(for: thread)
+        guard sessionManager.owns(origin) else { return false }
+        return origin.platform == .claudeCode ? claudeConnected : connected
     }
     var selected: Session? { selectedSession.flatMap { sessions[$0] } }
     var request: HumanRequest? { selectedRequest.flatMap { requests[$0] } }
@@ -1238,7 +1280,7 @@ final class Workspace: ObservableObject {
 
     func connect(_ target: RPC.Mode, socketPath: String? = nil, quietly: Bool = false) async {
         guard !connecting else { return }
-        if mode == .managed && (liveTurns.keys.contains { !ClaudeCode.contains($0) } || pending.contains { !ClaudeCode.contains($0.thread) }) {
+        if mode == .managed && (liveTurns.keys.contains { self.sessionManager.origin(for: $0).platform == .codex } || pending.contains { self.sessionManager.origin(for: $0.thread).platform == .codex }) {
             error = "Finish or stop the active turns before switching this server connection."
             return
         }
@@ -1297,7 +1339,7 @@ final class Workspace: ObservableObject {
         evidenceGrants.removeAll()
         connectionRevision = UUID()
         invalidateCodexSkillCatalogs()
-        let codexPending = pending.filter { !ClaudeCode.contains($0.thread) }
+        let codexPending = pending.filter { self.sessionManager.origin(for: $0.thread).platform == .codex }
         for request in codexPending { approvalReminders?.clear(request.receipt) }
         freshExecutionThreads.removeAll()
         operationsObserver?.resetExecutionConnection()
@@ -1310,7 +1352,7 @@ final class Workspace: ObservableObject {
         refreshTask?.cancel()
         refreshTask = nil
         mode = nil
-        liveTurns = liveTurns.filter { ClaudeCode.contains($0.key) }
+        liveTurns = liveTurns.filter { self.sessionManager.origin(for: $0.key).platform == .claudeCode }
         observedTokenTotals.removeAll()
         observedTokenDeltas.removeAll()
         queuingDenialGuidance.removeAll()
@@ -1324,7 +1366,7 @@ final class Workspace: ObservableObject {
             requests.removeValue(forKey: request.id)
             awaitingAcknowledgement.remove(request.id)
         }
-        for id in sessions.keys where !ClaudeCode.contains(id) { sessions[id]?.status = "notLoaded"; sessions[id]?.flags = [] }
+        for id in sessions.keys where sessionManager.origin(for: id).platform == .codex { sessions[id]?.status = "notLoaded"; sessions[id]?.flags = [] }
     }
 
     private func startTelemetry() async {
@@ -1401,7 +1443,7 @@ final class Workspace: ObservableObject {
             params["sortKey"] = "updated_at"
             if cacheReady, !sessions.isEmpty { params["useStateDbOnly"] = true }
             if more, let historyCursor { params["cursor"] = historyCursor }
-            let result = try await rpc.request("thread/list", params)
+            let result = try await sessionManager.codex.list(params)
             guard connection == connectionRevision else { return }
             for record in result.objects("data") { upsert(record) }
             historyCursor = result.string("nextCursor")
@@ -1434,7 +1476,7 @@ final class Workspace: ObservableObject {
             }
             guard review.isGuardianReview, let parent = review.parent, parent != review.id else { continue }
             if sessions[parent] == nil,
-               let result = try? await rpc.request("thread/list", ["includedThreadIds": [parent],
+               let result = try? await sessionManager.codex.list(["includedThreadIds": [parent],
                                                                   "sourceKinds": Self.sessionSources]),
                connection == connectionRevision,
                let owner = result.objects("data").first(where: { $0.string("id") == parent }) {
@@ -1452,7 +1494,7 @@ final class Workspace: ObservableObject {
         guard connected else { throw RPCError.offline }
         var request: JSONObject = ["archived": archived, "sourceKinds": Self.sessionSources, "sortKey": "updated_at"]
         if let cursor { request["cursor"] = cursor }
-        let result = try await rpc.request("thread/list", request)
+        let result = try await sessionManager.codex.list(request)
         return ConfigurationSessionPage(sessions: result.objects("data").compactMap(Session.init), nextCursor: result.string("nextCursor"))
     }
 
@@ -1467,7 +1509,7 @@ final class Workspace: ObservableObject {
     }
 
     func renameConfiguredSession(_ id: String, name: String) async throws -> Session {
-        guard connected else { throw RPCError.offline }
+        guard canRenameSession(id) else { throw RPCError.offline }
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw AgentConfigurationError.invalidName }
         _ = try await rpc.request("thread/name/set", ["threadId": id, "name": name])
@@ -1518,7 +1560,7 @@ final class Workspace: ObservableObject {
 
     private func configurationThread(_ id: String) async throws -> JSONObject {
         guard connected else { throw RPCError.offline }
-        let reply = try await rpc.request("thread/read", ["threadId": id, "includeTurns": false])
+        let reply = try await sessionManager.codex.read(id, includeTurns: false)
         guard let record = reply.object("thread"), record.string("id") == id else { throw AgentConfigurationError.missingSession }
         return record
     }
@@ -1913,7 +1955,7 @@ final class Workspace: ObservableObject {
     private func readSessionIdentifier(_ identifier: String, revealAgent: Bool) async {
         guard connected else { error = "Connect to Codex to look up this session."; return }
         do {
-            let result = try await rpc.request("thread/read", ["threadId": identifier, "includeTurns": false])
+            let result = try await sessionManager.codex.read(identifier, includeTurns: false)
             guard let thread = result.object("thread"), let returned = thread.string("id"),
                   returned.caseInsensitiveCompare(identifier) == .orderedSame else { throw AgentConfigurationError.missingSession }
             upsert(thread)
@@ -1923,10 +1965,10 @@ final class Workspace: ObservableObject {
     }
 
     private func history(_ root: String, refreshDelegation: Bool = false) async {
-        if ClaudeCode.contains(root) {
-            await readClaudeHistory(root)
-            return
-        }
+        await sessionManager.loadHistory(root, refreshDelegation: refreshDelegation)
+    }
+
+    func readCodexHistory(_ root: String, refreshDelegation: Bool) async {
         guard connected else { return }
         let needsRefresh = refreshDelegation ? true : await historyNeedsRefresh(root)
         if needsRefresh {
@@ -1935,7 +1977,7 @@ final class Workspace: ObservableObject {
                 guard !Task.isCancelled else { return }
                 var params: JSONObject = ["ancestorThreadId": root, "sourceKinds": ["subAgent", "subAgentThreadSpawn", "subAgentReview", "subAgentOther"]]
                 if let cursor { params["cursor"] = cursor }
-                let children = try? await rpc.request("thread/list", params)
+                let children = try? await sessionManager.codex.list(params)
                 for child in children?.objects("data") ?? [] { upsert(child) }
                 cursor = children?.string("nextCursor")
             } while cursor != nil
@@ -1964,7 +2006,7 @@ final class Workspace: ObservableObject {
         guard cachedComplete.contains(thread), !needsPromptBackfill(thread),
               let saved = historyVersions[thread] else { return true }
         if serverVersions[thread] == nil {
-            guard let result = try? await rpc.request("thread/read", ["threadId": thread, "includeTurns": false]),
+            guard let result = try? await sessionManager.codex.read(thread, includeTurns: false),
                   let record = result.object("thread") else { return false }
             upsert(record)
         }
@@ -1991,7 +2033,7 @@ final class Workspace: ObservableObject {
             repeat {
                 var params: JSONObject = ["threadId": thread]
                 if let cursor { params["cursor"] = cursor }
-                let result = try await rpc.request("thread/items/list", params)
+                let result = try await sessionManager.codex.items(params)
                 for entry in result.objects("data") {
                     if let item = entry.object("item"), let turn = entry.string("turnId") {
                         add(item, thread: thread, turn: turn, start: dateFromMilliseconds(entry.number("startedAtMs")),
@@ -2012,7 +2054,7 @@ final class Workspace: ObservableObject {
                 return
             }
             do {
-                let result = try await rpc.request("thread/read", ["threadId": thread, "includeTurns": true])
+                let result = try await sessionManager.codex.read(thread, includeTurns: true)
                 guard connection == connectionRevision, let record = result.object("thread") else { return }
                 upsert(record, historical: true)
                 await historyLoaded(thread, verifiedVersion: version, completedDelegationBackfill: full)
@@ -2042,7 +2084,7 @@ final class Workspace: ObservableObject {
         repeat {
             var query: JSONObject = ["threadId": thread, "itemsView": "notLoaded", "sortDirection": "desc"]
             if let cursor { query["cursor"] = cursor }
-            let page = try await rpc.request("thread/turns/list", query)
+            let page = try await sessionManager.codex.turns(query)
             for turn in page.objects("data") {
                 guard let id = turn.string("id") else { continue }
                 recordTurn(turn, thread: thread)
@@ -2069,7 +2111,7 @@ final class Workspace: ObservableObject {
         repeat {
             var params: JSONObject = ["threadId": thread, "turnId": turn]
             if let cursor { params["cursor"] = cursor }
-            let page = try await rpc.request("thread/items/list", params)
+            let page = try await sessionManager.codex.items(params)
             for entry in page.objects("data") {
                 guard let item = entry.object("item") else { continue }
                 add(item, thread: thread, turn: turn, start: dateFromMilliseconds(entry.number("startedAtMs")),
@@ -2084,7 +2126,7 @@ final class Workspace: ObservableObject {
         repeat {
             var query: JSONObject = ["threadId": thread, "itemsView": "notLoaded"]
             if let cursor { query["cursor"] = cursor }
-            let page = try await rpc.request("thread/turns/list", query)
+            let page = try await sessionManager.codex.turns(query)
             for turn in page.objects("data") { recordTurn(turn, thread: thread) }
             cursor = page.string("nextCursor")
         } while cursor != nil
@@ -2113,19 +2155,21 @@ final class Workspace: ObservableObject {
     }
 
     func subscribe(_ id: String, quiet: Bool = false) async {
-        guard connected, !subscribed.contains(id), subscribing.insert(id).inserted else { return }
+        let origin = sessionManager.origin(for: id)
+        guard connected, origin.platform == .codex, sessionManager.owns(origin),
+              !subscribed.contains(id), subscribing.insert(id).inserted else { return }
         let connection = connectionRevision
         defer {
             if connection == connectionRevision { subscribing.remove(id) }
         }
         do {
-            let result = try await rpc.request("thread/resume", ["threadId": id, "excludeTurns": true])
+            let result = try await sessionManager.codex.resume(id)
             guard connected, connection == connectionRevision else { return }
             if let thread = result.object("thread") { upsert(thread) }
             subscribed.insert(id)
             if sessionIssues[id]?.title == "Couldn’t resume session" { recordSessionIssue(nil, thread: id) }
             if sessions[id]?.status == "active", liveTurns[id] == nil,
-               let page = try? await rpc.request("thread/turns/list", ["threadId": id, "itemsView": "notLoaded"]),
+               let page = try? await sessionManager.codex.turns(["threadId": id, "itemsView": "notLoaded"]),
                connected, connection == connectionRevision, sessions[id]?.status == "active",
                let active = page.objects("data").first(where: { $0.string("status") == "inProgress" }),
                let turn = active.string("id"), turns[turn]?.finished == nil,
@@ -2145,8 +2189,15 @@ final class Workspace: ObservableObject {
     }
 
     @discardableResult
-    func newSession(cwd: String, prompt: String, input: SessionInput = .task, evidence: Set<UUID> = [],
-                    options: SessionLaunchOptions = .init(), slashSelections: [CodexSlashCommand] = []) async -> Bool {
+    func newSession(platform: AgentPlatform = .codex, cwd: String, prompt: String, input: SessionInput = .task,
+                    evidence: Set<UUID> = [], options: SessionLaunchOptions = .init(),
+                    slashSelections: [CodexSlashCommand] = []) async -> Bool {
+        await sessionManager.create(platform: platform, cwd: cwd, prompt: prompt, input: input,
+                                    evidence: evidence, options: options, skills: slashSelections)
+    }
+
+    func createCodexSession(cwd: String, prompt: String, input: SessionInput, evidence: Set<UUID>,
+                            options: SessionLaunchOptions, slashSelections: [CodexSlashCommand]) async -> Bool {
         guard !startingSession else { return false }
         let submission = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         error = nil
@@ -2165,9 +2216,7 @@ final class Workspace: ObservableObject {
             let startsGoal = command == .goal || input == .goal
             let skills = startsGoal ? [] : try await selectedSlashSkills(text, cwd: cwd, leading: command,
                                                                         selections: slashSelections)
-            var settings: JSONObject = [:]
-            if let model = options.model { settings["model"] = model }
-            if let effort = options.effort { settings["config"] = ["model_reasoning_effort": effort] }
+            let settings = CodexSessionAdapter.settings(for: options)
             let launch = try await startSession(cwd: cwd, settings: settings, executionTemplate: nil, evidence: evidence)
             let id = launch.id
             created = true
@@ -2305,7 +2354,7 @@ final class Workspace: ObservableObject {
 
     func createRunSession(template: RunTemplate, settings: JSONObject) async throws -> (id: String, profile: AgentProfileLaunch?) {
         let (route, fallbackReason) = try await resolveModelRoute(template.profile)
-        let overrides = template.profile?.threadSettings(route: route) ?? [:]
+        let overrides = template.profile.map { CodexSessionAdapter.settings(for: $0, route: route) } ?? [:]
         let launch = try await startSession(cwd: template.directory, settings: settings.merging(overrides) { _, profile in profile },
                                             executionTemplate: template.id, evidence: [])
         let profile = try template.profile.map {
@@ -2331,16 +2380,18 @@ final class Workspace: ObservableObject {
         try await configuredModels(provider: provider, includeHidden: true)
     }
 
-    func sessionLaunchModels(cwd: String, useClaude: Bool) async throws -> [AgentModelChoice] {
-        if useClaude {
-            let result = try await claude.call("models/list", ["cwd": cwd])
-            guard let rows = result as? [JSONObject] else { throw RPCError.rejected("Claude Code returned no model catalog.") }
-            return rows.compactMap { row in
-                guard let id = row.string("value"), let name = row.string("displayName") else { return nil }
-                return AgentModelChoice(id: id, name: name, efforts: row["supportedEffortLevels"] as? [String] ?? [],
-                                        isDefault: id == "default")
-            }
-        }
+    @Published private(set) var claudeConnectionRevision = UUID()
+
+    func saveClaudeConnection(_ connection: ClaudeConnection) throws {
+        try ClaudeConnectionStore.save(connection)
+        claudeConnectionRevision = UUID()
+    }
+
+    func sessionLaunchModels(cwd: String, platform: AgentPlatform) async throws -> [AgentModelChoice] {
+        try await sessionManager.modelCatalog(platform: platform, cwd: cwd)
+    }
+
+    func codexLaunchModels(cwd: String) async throws -> [AgentModelChoice] {
         guard connected else { throw RPCError.offline }
         let connection = connectionRevision
         let defaults = try await rpc.request("config/read", ["cwd": cwd]).object("config")
@@ -2421,7 +2472,7 @@ final class Workspace: ObservableObject {
         if operationsObserver?.wantsExecutionResponses(template: executionTemplate) == true {
             params["experimentalRawEvents"] = true
         }
-        let result = try await rpc.request("thread/start", params)
+        let result = try await sessionManager.codex.start(params)
         guard let thread = result.object("thread"), let id = thread.string("id") else {
             throw RPCError.rejected("Codex did not return the new session.")
         }
@@ -2432,6 +2483,8 @@ final class Workspace: ObservableObject {
         subscribed.insert(id)
         if operationsObserver != nil { freshExecutionThreads.insert(id) }
         upsert(thread)
+        let receipt = sessionManager.codex.launchReceipt(result).fillingMissing(from: sessions[id]?.launchReceipt)
+        sessions[id]?.launchReceipt = receipt
         return (id, result)
     }
 
@@ -2442,12 +2495,15 @@ final class Workspace: ObservableObject {
               skills: [CodexSlashCommand] = []) async throws -> String? {
         let cleaned = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty || !skills.isEmpty else { return nil }
-        if ClaudeCode.contains(thread) {
-            guard sessions[thread]?.claudeManaged == true, active == nil, !requiresCurrentTurn, workflowContext == nil else {
-                throw RPCError.rejected("Claude Code does not support this Codex turn action.")
-            }
-            return try await startClaudeTurn(thread: thread, prompt: cleaned, resume: true)
-        }
+        return try await sessionManager.send(cleaned, id: thread, active: active, clientMessageID: clientMessageID,
+                                             effort: effort, workflowContext: workflowContext,
+                                             requiresCurrentTurn: requiresCurrentTurn, requiresIdle: requiresIdle,
+                                             skills: skills)
+    }
+
+    func sendCodexTurn(_ cleaned: String, thread: String, active: String?, clientMessageID: String?,
+                       effort: String?, workflowContext: String?, requiresCurrentTurn: Bool,
+                       requiresIdle: Bool, skills: [CodexSlashCommand]) async throws -> String? {
         if requiresCurrentTurn {
             guard connected, let active, liveTurns[thread] == active, turns[active]?.finished == nil else {
                 throw RPCError.rejected("The original turn is no longer active.")
@@ -2463,11 +2519,8 @@ final class Workspace: ObservableObject {
         if let workflowContext, active == nil { texts.append(workflowContext) }
         var items: [JSONObject] = texts.map { ["type": "text", "text": $0, "text_elements": []] }
         items += skills.compactMap(\.skillInput)
-        var params: JSONObject = ["threadId": thread, "input": items]
-        if let active { params["expectedTurnId"] = active }
-        if let clientMessageID { params["clientUserMessageId"] = clientMessageID }
-        if let effort, active == nil { params["effort"] = effort }
-        let result = try await rpc.request(active == nil ? "turn/start" : "turn/steer", params)
+        let result = try await sessionManager.codex.send(sessionManager.origin(for: thread).nativeID, input: items,
+                                                        active: active, clientMessageID: clientMessageID, effort: effort)
         if let turn = result.object("turn"), let id = turn.string("id"), turn.string("status") == "inProgress" {
             if turns[id]?.finished == nil { liveTurns[thread] = id }
         }
@@ -2480,12 +2533,12 @@ final class Workspace: ObservableObject {
 
     func sessionChatAction(for thread: String) -> SessionChatAction {
         guard let session = sessions[thread] else { return .unavailable("This session is unavailable.") }
-        if ClaudeCode.contains(thread) {
+        if sessionManager.origin(for: thread).platform == .claudeCode {
             guard session.claudeManaged == true else { return .unavailable("This Claude Code transcript is read-only.") }
             guard ClaudeCode.available else { return .unavailable("Claude Code is unavailable.") }
             return liveTurns[thread] == nil ? .send : .unavailable("Send another message when the Claude Code turn ends.")
         }
-        guard connected else { return .unavailable("Connect to Codex to send a message.") }
+        guard sessionControlsAvailable(for: thread) else { return .unavailable("Connect to Codex to send a message.") }
         if let turn = liveTurns[thread], turns[turn]?.finished == nil { return .steer(turn) }
         if session.status == "active" { return .unavailable("Waiting for the active turn to become available.") }
         return .send
@@ -2496,10 +2549,10 @@ final class Workspace: ObservableObject {
         guard sessionChatAction(for: thread) == action else {
             throw RPCError.rejected("The session changed. Review the draft before sending again.")
         }
-        let command = ClaudeCode.contains(thread) ? nil :
+        let command = sessionManager.origin(for: thread).platform == .claudeCode ? nil :
             try await resolveCodexSlash(text, cwd: sessions[thread]?.cwd ?? "", selections: slashSelections)
         let argument = try slashArgument(command, submission: text)
-        let skills = ClaudeCode.contains(thread) || command == .goal ? [] :
+        let skills = sessionManager.origin(for: thread).platform == .claudeCode || command == .goal ? [] :
             try await selectedSlashSkills(argument, cwd: sessions[thread]?.cwd ?? "", leading: command,
                                           selections: slashSelections)
         guard sessionChatAction(for: thread) == action else {
@@ -2526,7 +2579,7 @@ final class Workspace: ObservableObject {
         repeat {
             var params: JSONObject = ["threadId": thread, "itemsView": turn == nil ? "full" : "notLoaded"]
             if let cursor { params["cursor"] = cursor }
-            let page = try await rpc.request("thread/turns/list", params)
+            let page = try await sessionManager.codex.turns(params)
             for record in page.objects("data") {
                 guard let id = record.string("id") else { continue }
                 let matchesMessage = turn == nil && record.objects("items").contains {
@@ -2637,12 +2690,8 @@ final class Workspace: ObservableObject {
 
     func stop(_ thread: String) async {
         guard let turn = liveTurns[thread] else { return }
-        if ClaudeCode.contains(thread) {
-            do { _ = try await claude.call("turn/stop", ["sessionId": ClaudeCode.providerID(thread), "turnId": turn]) }
-            catch { self.error = error.localizedDescription }
-            return
-        }
-        await perform("turn/interrupt", ["threadId": thread, "turnId": turn])
+        do { try await sessionManager.stop(thread, turn: turn) }
+        catch { self.error = error.localizedDescription }
     }
 
     func applyExecutionAction(_ action: ExecutionRule.Action, thread: String, turn: String,
@@ -2687,6 +2736,7 @@ final class Workspace: ObservableObject {
     }
 
     func fork(_ thread: String) async {
+        guard supports(.fork, for: thread), sessionControlsAvailable(for: thread) else { return }
         do {
             let result = try await rpc.request("thread/fork", ["threadId": thread])
             if let record = result.object("thread"), let id = record.string("id") {
@@ -2711,12 +2761,25 @@ final class Workspace: ObservableObject {
     @discardableResult
     func reply(_ request: HumanRequest, result: JSONObject) -> Bool {
         guard canReply(to: request) else { return false }
-        if ClaudeCode.contains(request.thread) { return replyToClaude(request, result: result) }
         do {
-            try rpc.reply(id: request.wireID, result: result)
+            guard let submission = try sessionManager.reply(request, result: result) else { return false }
             awaitingAcknowledgement.insert(request.id)
-            approvalReminders?.clear(request.receipt)
-            operationsObserver?.recordSecurityEvent(SecurityAuditEvent(request, phase: .submitted, time: .now, response: result))
+            switch submission {
+            case .sent:
+                approvalReminders?.clear(request.receipt)
+                operationsObserver?.recordSecurityEvent(SecurityAuditEvent(request, phase: .submitted, time: .now, response: result))
+            case .pending(let dispatch):
+                Task {
+                    do {
+                        try await dispatch.value
+                        operationsObserver?.recordSecurityEvent(SecurityAuditEvent(request, phase: .submitted, time: .now, response: result))
+                    } catch {
+                        guard requests[request.id]?.receipt == request.receipt else { return }
+                        awaitingAcknowledgement.remove(request.id)
+                        self.error = error.localizedDescription
+                    }
+                }
+            }
             return true
         } catch {
             self.error = error.localizedDescription
@@ -2755,7 +2818,8 @@ final class Workspace: ObservableObject {
 
     func canReply(to request: HumanRequest) -> Bool {
         guard let live = requests[request.id], live.finished == nil else { return false }
-        guard ClaudeCode.contains(request.thread) ? liveTurns[request.thread] == request.turn : connected else { return false }
+        guard request.origin == sessionManager.origin(for: request.thread),
+              request.platform == .claudeCode ? liveTurns[request.thread] == request.turn : connected else { return false }
         return live.receipt == request.receipt && !awaitingAcknowledgement.contains(request.id) &&
             !queuingDenialGuidance.contains(request.receipt)
     }
@@ -2766,7 +2830,7 @@ final class Workspace: ObservableObject {
         guard ClaudeCode.available else { return }
         refreshingClaude = true
         defer { refreshingClaude = false }
-        guard let records = try? await claude.call("sessions/list") as? [JSONObject] else { return }
+        guard let records = try? await sessionManager.claude.listSessions() else { return }
         if !claudeConnected { claudeConnected = true }
         for record in records {
             guard let rawID = record.string("sessionId"), UUID(uuidString: rawID) != nil else { continue }
@@ -2776,20 +2840,39 @@ final class Workspace: ObservableObject {
             session.title = record.string("customTitle") ?? record.string("summary") ?? session.title
             session.cwd = record.string("cwd") ?? session.cwd
             if let updated = dateFromMilliseconds(record.number("lastModified")), updated != session.updated {
-                if liveTurns[id] == nil { claudeHistory[id] = nil }
+                if liveTurns[id] == nil { loadedClaudeHistory.remove(id) }
                 session.updated = updated
             }
             if existing != session { sessions[id] = session }
         }
     }
 
-    private func readClaudeHistory(_ thread: String) async {
-        guard claudeHistory[thread] == nil else { return }
+    func readClaudeHistory(_ thread: String) async {
+        guard !loadedClaudeHistory.contains(thread), liveTurns[thread] == nil,
+              refreshingHistory.insert(thread).inserted else { return }
+        defer { refreshingHistory.remove(thread) }
+        let version = sessions[thread]?.updated
         do {
-            var params: JSONObject = ["sessionId": ClaudeCode.providerID(thread)]
-            if let cwd = sessions[thread]?.cwd, !cwd.isEmpty { params["cwd"] = cwd }
-            guard let messages = try await claude.call("sessions/read", params) as? [JSONObject] else { return }
-            claudeHistory[thread] = messages
+            let origin = sessionManager.origin(for: thread)
+            guard let messages = try await sessionManager.claude.history(origin.nativeID, cwd: sessions[thread]?.cwd),
+                  !Task.isCancelled, sessions[thread]?.updated == version, liveTurns[thread] == nil
+            else { return }
+            loadedClaudeHistory.insert(thread)
+            if let latest = turns.values.filter({ $0.thread == thread }).max(by: {
+                ($0.finished ?? $0.started ?? .distantPast) < ($1.finished ?? $1.started ?? .distantPast)
+            }), latest.status == "failed", latest.errorMessage == "success",
+               let diagnostic = ClaudeSessionAdapter.savedFailure(in: messages) {
+                turns[latest.id]?.errorMessage = diagnostic
+                scheduleCacheWrite(history: thread)
+            }
+            if sessions[thread]?.claudeManaged != true || !hasActivities(in: thread) {
+                let history = sessionManager.claude.savedHistory(messages, thread: thread)
+                for turn in history.turns where turns[turn.id] != turn { turns[turn.id] = turn }
+                for activity in history.activities {
+                    updateActivity(activity)
+                }
+                if !history.activities.isEmpty { scheduleCacheWrite(history: thread) }
+            }
             var inputIDs: Set<String> = []
             var total: Double = 0
             for row in messages where row.string("type") == "assistant" {
@@ -2802,7 +2885,7 @@ final class Workspace: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    func newClaudeSession(cwd: String, prompt: String, options: SessionLaunchOptions = .init()) async -> Bool {
+    func createClaudeSession(cwd: String, prompt: String, options: SessionLaunchOptions) async -> Bool {
         guard !startingSession else { return false }
         startingSession = true
         defer { startingSession = false }
@@ -2826,7 +2909,7 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func startClaudeTurn(thread: String, prompt: String, resume: Bool) async throws -> String {
+    func startClaudeTurn(thread: String, prompt: String, resume: Bool) async throws -> String {
         guard liveTurns[thread] == nil, let cwd = sessions[thread]?.cwd, !cwd.isEmpty else {
             throw RPCError.rejected("This Claude Code session cannot start another turn.")
         }
@@ -2837,11 +2920,9 @@ final class Workspace: ObservableObject {
         add(["id": turn + "-prompt", "type": "userMessage", "content": [["type": "text", "text": prompt]]],
             thread: thread, turn: turn, start: .now, end: .now)
         do {
-            var params: JSONObject = ["sessionId": ClaudeCode.providerID(thread), "turnId": turn,
-                                      "cwd": cwd, "text": prompt, "resume": resume]
-            if let model = sessions[thread]?.claudeLaunchOptions?.model { params["model"] = model }
-            if let effort = sessions[thread]?.claudeLaunchOptions?.effort { params["effort"] = effort }
-            _ = try await claude.call("turn/start", params)
+            let origin = sessionManager.origin(for: thread)
+            try await sessionManager.claude.send(origin.nativeID, turn: turn, cwd: cwd, text: prompt,
+                                                 resume: resume, options: sessions[thread]?.claudeLaunchOptions)
             if !claudeConnected { claudeConnected = true }
             return turn
         } catch {
@@ -2850,118 +2931,73 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func consumeClaude(_ event: JSONObject) {
-        guard let rawID = event.string("sessionId"), let turn = event.string("turnId") else { return }
-        let thread = ClaudeCode.prefix + rawID
-        if event.string("event") == "turn/ended" { closeClaudeTasks(thread: thread, turn: turn) }
-        if event.string("event") == "turn/message", let message = event.object("message"),
-           message.string("type") == "system", let id = message.string("task_id"),
-           liveTurns[thread] == turn || claudeTasks[thread + ":agent:" + id]?.turn == turn {
-            consumeClaudeTask(message, thread: thread, turn: turn)
+    private func consumeClaude(_ event: ClaudeSessionAdapter.Event) {
+        let thread = event.sessionID
+        let turn = event.turn
+        if case .ended = event.update { closeClaudeTasks(thread: thread, turn: turn) }
+        if case .task(let message, let id) = event.update {
+            if liveTurns[thread] == turn || claudeTasks[thread + ":agent:" + id]?.turn == turn {
+                consumeClaudeTask(message, thread: thread, turn: turn)
+            }
             return
         }
         guard liveTurns[thread] == turn else { return }
-        switch event.string("event") {
-        case "request/pending":
-            guard let id = event.string("requestId"), let tool = event.string("name") else { return }
-            let input = event.object("input") ?? [:]
-            let method = tool == "AskUserQuestion" ? "item/tool/requestUserInput"
-                : input.string("file_path") != nil ? "item/fileChange/requestApproval" : "item/commandExecution/requestApproval"
-            var params: JSONObject = ["threadId": thread, "turnId": turn, "itemId": id, "claudeTool": tool]
-            if tool == "AskUserQuestion" {
-                params["questions"] = input.objects("questions").compactMap { question -> JSONObject? in
-                    guard let title = question.string("question") else { return nil }
-                    return question.merging(["id": title]) { _, id in id }
-                }
-            } else {
-                params["command"] = EvaluationPrivacy.redact(input.formattedJSON)
-            }
-            guard let request = HumanRequest(message: ["id": id, "method": method, "params": params]),
-                  requests[request.id] == nil else { return }
+        switch event.update {
+        case .approval(let request):
+            guard requests[request.id] == nil else { return }
             requests[request.id] = request
             operationsObserver?.recordSecurityEvent(SecurityAuditEvent(request, phase: .received, time: .now))
             approvalReminders?.remind(request)
-        case "request/cancelled":
-            settleClaudeRequest(thread: thread, turn: turn, toolID: event.string("requestId"), resolved: false)
-        case "turn/message":
-            guard let message = event.object("message") else { return }
+        case .approvalCancelled(let id):
+            settleClaudeRequest(thread: thread, turn: turn, toolID: id, resolved: false)
+        case .task: break
+        case .initialized(let receipt):
+            sessions[thread]?.launchReceipt = receipt
+        case .message(let message):
             consumeClaudeMessage(message, thread: thread, turn: turn)
-        case "turn/ended":
-            let status = event["interrupted"] as? Bool == true ? "interrupted" : "failed"
-            finishClaudeTurn(thread: thread, turn: turn, status: status, message: event.string("error"))
-        default: break
+        case .ended(let interrupted, let error):
+            finishClaudeTurn(thread: thread, turn: turn, status: interrupted ? "interrupted" : "failed", message: error)
         }
     }
 
-    private func consumeClaudeMessage(_ message: JSONObject, thread: String, turn: String) {
-        let blocks = message.object("message")?.objects("content") ?? []
+    private func consumeClaudeMessage(_ message: ClaudeSessionAdapter.Message, thread: String, turn: String) {
         let origin: String
-        if message.string("parent_tool_use_id") != nil {
-            guard let id = message.string("agent_id"), let task = claudeTasks[thread + ":agent:" + id],
+        if message.isSubagent {
+            guard let id = message.agentID, let task = claudeTasks[thread + ":agent:" + id],
                   task.turn == turn else { return }
             origin = task.child
         } else {
             origin = thread
         }
-        switch message.string("type") {
-        case "assistant":
-            for (index, block) in blocks.enumerated() {
-                if let text = block.string("text"), let id = message.string("uuid") {
-                    add(["id": id + "-\(index)", "type": "agentMessage", "text": text],
-                        thread: origin, turn: turn, start: .now, end: .now)
-                } else if block.string("type") == "tool_use", let id = block.string("id") {
-                    let tool = block.string("name") ?? "Tool"
-                    if ["Write", "Edit", "MultiEdit"].contains(tool), let path = block.object("input")?.string("file_path") {
-                        claudeFileEdits[origin + "/" + turn + "/" + id] = path
-                    }
-                    var item: JSONObject = ["id": id, "type": "dynamicToolCall", "tool": tool]
-                    item["arguments"] = block["input"]
-                    add(item,
-                        thread: origin, turn: turn, start: .now, end: nil)
+        switch message.content {
+        case .activities(let updates):
+            for update in updates {
+                if let path = update.editPath, let id = update.item.string("id") {
+                    claudeFileEdits[origin + "/" + turn + "/" + id] = path
                 }
+                add(update.item, thread: origin, turn: turn, start: .now, end: update.finished ? .now : nil)
             }
-        case "user":
-            for block in blocks where block.string("type") == "tool_result" {
-                guard let id = block.string("tool_use_id") else { continue }
-                settleClaudeRequest(thread: thread, turn: turn, toolID: id, resolved: true)
-                let key = origin + "/" + turn + "/" + id
+        case .toolResults(let results):
+            for result in results {
+                settleClaudeRequest(thread: thread, turn: turn, toolID: result.id, resolved: true)
+                let key = origin + "/" + turn + "/" + result.id
                 let path = claudeFileEdits.removeValue(forKey: key)
                 if let previous = activities[key] {
-                    let failed = block["is_error"] as? Bool == true
-                    var item: JSONObject = ["id": id, "type": "dynamicToolCall", "tool": previous.title,
-                                            "status": failed ? "failed" : "completed"]
-                    item["result"] = block["content"]
-                    if let path, !failed {
+                    var item: JSONObject = ["id": result.id, "type": "dynamicToolCall", "tool": previous.title,
+                                            "status": result.failed ? "failed" : "completed"]
+                    item["result"] = result.content
+                    if let path, !result.failed {
                         item["type"] = "fileChange"
                         item["changes"] = [["path": path]]
                     }
                     add(item, thread: origin, turn: turn, start: previous.started, end: .now)
                 }
             }
-        case "system":
-            guard let subtype = message.string("subtype"), ["hook_started", "hook_response"].contains(subtype),
-                  let id = message.string("hook_id"), let event = message.string("hook_event") else { return }
-            let isStart = subtype == "hook_started"
-            let status: String = switch message.string("outcome") {
-            case "success": "completed"
-            case "cancelled": "stopped"
-            default: isStart ? "running" : "failed"
-            }
-            let output = message.string("stderr").flatMap { $0.isEmpty ? nil : $0 }
-                ?? message.string("stdout").flatMap { $0.isEmpty ? nil : $0 } ?? message.string("output")
-            var run: JSONObject = ["id": id, "eventName": event, "status": status]
-            run["handlerName"] = message["hook_name"]
-            run["handlerId"] = message["hook_name"]
-            run["exitCode"] = message["exit_code"]
-            if let output, !output.isEmpty {
-                run["entries"] = [["kind": status == "failed" ? "error" : "output", "text": output]]
-            }
-            observeHook(run, thread: origin, turn: turn, isStart: isStart, received: .now)
-        case "result":
-            if let count = claudeTokens(message.object("usage")) { usage[thread] = ["total": ["totalTokens": count]] }
-            let status = message.string("subtype") == "success" && message["is_error"] as? Bool != true ? "completed" : "failed"
-            finishClaudeTurn(thread: thread, turn: turn, status: status, message: message.string("subtype"))
-        default: break
+        case .hook(let run, let started):
+            observeHook(run, thread: origin, turn: turn, isStart: started, received: .now)
+        case .result(let status, let diagnostic, let reportedUsage):
+            if let count = claudeTokens(reportedUsage) { usage[thread] = ["total": ["totalTokens": count]] }
+            finishClaudeTurn(thread: thread, turn: turn, status: status, message: diagnostic)
         }
     }
 
@@ -3042,7 +3078,7 @@ final class Workspace: ObservableObject {
             claudeFileEdits.removeValue(forKey: value.id)
             updateActivity(value.ending(at: .now))
         }
-        claudeHistory[thread] = nil
+        loadedClaudeHistory.remove(thread)
     }
 
     private func settleClaudeRequest(thread: String, turn: String, toolID: String?, resolved: Bool, endedWithTurn: Bool = false) {
@@ -3061,40 +3097,9 @@ final class Workspace: ObservableObject {
         for task in claudeTasks.values {
             closeClaudeTasks(thread: task.root, turn: task.turn)
         }
-        for (thread, turn) in liveTurns where ClaudeCode.contains(thread) {
+        for (thread, turn) in liveTurns where sessionManager.origin(for: thread).platform == .claudeCode {
             finishClaudeTurn(thread: thread, turn: turn, status: "failed", message: "Claude Code bridge disconnected.")
         }
-    }
-
-    private func replyToClaude(_ request: HumanRequest, result: JSONObject) -> Bool {
-        guard let turn = request.turn, let toolID = request.item else { return false }
-        var answers: JSONObject?
-        if let submitted = result.object("answers") {
-            answers = [:]
-            for question in request.questions {
-                guard let id = question.string("id"), let values = submitted.object(id)?["answers"] as? [String],
-                      let first = values.first else { return false }
-                if question["multiSelect"] as? Bool == true { answers?[id] = values }
-                else if values.count == 1 { answers?[id] = first }
-                else { return false }
-            }
-        }
-        let decision = result.string("decision") == "decline" ? "deny" : "allow"
-        guard answers != nil || result.string("decision") == "accept" || decision == "deny" else { return false }
-        var params: JSONObject = ["sessionId": ClaudeCode.providerID(request.thread), "turnId": turn,
-                                  "requestId": toolID, "decision": decision]
-        if let answers { params["answers"] = answers }
-        awaitingAcknowledgement.insert(request.id)
-        Task {
-            do {
-                _ = try await claude.call("request/reply", params)
-                operationsObserver?.recordSecurityEvent(SecurityAuditEvent(request, phase: .submitted, time: .now, response: result))
-            } catch {
-                awaitingAcknowledgement.remove(request.id)
-                self.error = error.localizedDescription
-            }
-        }
-        return true
     }
 
     func openApprovalReminder(_ receipt: UUID) {
@@ -3278,6 +3283,9 @@ final class Workspace: ObservableObject {
 
     private func upsert(_ record: JSONObject, knownParent: String? = nil, historical: Bool = false) {
         guard var session = Session(record) else { return }
+        let origin = SessionOrigin(platform: .codex, connection: codexSessionConnection, nativeID: session.id)
+        if let saved = sessions[session.id]?.origin, saved != origin { return }
+        session.origin = origin
         if let version = session.updated {
             if serverVersions[session.id] != version {
                 loadedHistory.remove(session.id)
@@ -3288,6 +3296,8 @@ final class Workspace: ObservableObject {
         if let previous = sessions[session.id] {
             if session.title == "Untitled session" { session.title = previous.title }
             if session.cwd.isEmpty { session.cwd = previous.cwd }
+            session.launchReceipt = session.launchReceipt?.fillingMissing(from: previous.launchReceipt)
+                ?? previous.launchReceipt
             session.alias = session.alias ?? previous.alias
             session.parent = session.parent ?? previous.parent
             session.guardianReview = previous.guardianReview == true ? true : session.guardianReview ?? previous.guardianReview
@@ -3320,18 +3330,25 @@ final class Workspace: ObservableObject {
     }
 
     private func ensure(_ id: String) {
-        if sessions[id] == nil { sessions[id] = Session(id: id, title: "Untitled session", cwd: "") }
+        guard sessions[id] == nil else { return }
+        var session = Session(id: id, title: "Untitled session", cwd: "")
+        session.origin = sessionManager.origin(for: id)
+        sessions[id] = session
     }
 
     func consume(_ message: JSONObject, received: Date = .now) {
-        guard let method = message.string("method"), let params = message.object("params") else { return }
+        guard let event = sessionManager.codex.event(message, received: received, connection: codexSessionConnection) else { return }
+        let method = event.method
+        let params = event.parameters
         observedMethods.insert(method)
+        if let thread = params.string("threadId"), let origin = sessions[thread]?.origin,
+           origin.platform != .codex || !sessionManager.owns(origin) { return }
         if method == "item/tool/call", params.string("tool") == EvidenceTool.name,
-           params.string("namespace") == nil, let wireID = message["id"] {
+           params.string("namespace") == nil, let wireID = event.wireID {
             receiveEvidenceRequest(params, wireID: wireID)
             return
         }
-        if let request = HumanRequest(message: message, received: received) {
+        if let request = event.approval {
             ensure(request.thread)
             if let turn = request.turn { liveTurns[request.thread] = turn }
             if requests[request.id] == nil || requests[request.id]?.finished != nil {
@@ -3443,7 +3460,7 @@ final class Workspace: ObservableObject {
             if let id = params["requestId"] {
                 let thread = params.string("threadId")
                 let matches = pending.filter {
-                    !ClaudeCode.contains($0.thread) && HumanRequest.key($0.wireID) == HumanRequest.key(id) && (thread == nil || $0.thread == thread)
+                    self.sessionManager.origin(for: $0.thread).platform == .codex && HumanRequest.key($0.wireID) == HumanRequest.key(id) && (thread == nil || $0.thread == thread)
                 }
                 if matches.count == 1, let request = matches.first {
                     requests[request.id]?.finished = received
@@ -3644,7 +3661,10 @@ final class Workspace: ObservableObject {
             guard handoff.tool.createsChild || sessions[peer]?.parent == thread else { continue }
             guard sessions[peer]?.parent == nil || sessions[peer]?.parent == thread,
                   !isInSession(thread, peer) else { continue }
+            let origin = sessionManager.origin(for: peer)
+            guard sessionManager.owns(origin) else { continue }
             var child = sessions[peer] ?? Session(id: peer, title: "Subagent", cwd: sessions[thread]?.cwd ?? "", parent: thread)
+            child.origin = origin
             child.parent = child.parent ?? thread
             if let status = receiver.status, liveTurns[peer] == nil { child.status = status == "running" ? "active" : status }
             let info = item.object("agentsStates")?.object(peer)

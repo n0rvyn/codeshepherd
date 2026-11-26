@@ -1,10 +1,11 @@
 import Foundation
+import Security
 
 @MainActor
 final class ClaudeCode {
-    static let prefix = "claude:"
-    static func contains(_ id: String) -> Bool { id.hasPrefix(prefix) }
-    static func providerID(_ id: String) -> String { String(id.dropFirst(prefix.count)) }
+    nonisolated static let prefix = "claude:"
+    nonisolated static func contains(_ id: String) -> Bool { id.hasPrefix(prefix) }
+    nonisolated static func providerID(_ id: String) -> String { String(id.dropFirst(prefix.count)) }
 
     var onEvent: ((JSONObject) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -102,6 +103,98 @@ final class ClaudeCode {
             guard let id = message.string("id"), let continuation = pending.removeValue(forKey: id) else { continue }
             if let detail = message.string("error") { continuation.resume(throwing: RPCError.rejected(detail)) }
             else { continuation.resume(returning: message["result"] ?? NSNull()) }
+        }
+    }
+}
+
+struct ClaudeConnection: Codable, Equatable {
+    enum Authentication: String, Codable, CaseIterable {
+        case bearer = "Bearer token"
+        case apiKey = "API key"
+
+        var environmentKey: String {
+            switch self {
+            case .bearer: "ANTHROPIC_AUTH_TOKEN"
+            case .apiKey: "ANTHROPIC_API_KEY"
+            }
+        }
+    }
+
+    var usesGateway = true
+    var baseURL = ""
+    var authentication: Authentication = .bearer
+    var credential = ""
+    var customHeaders = ""
+    var gatewayHints = ""
+
+    func validated() throws -> Self {
+        guard usesGateway else { return self }
+        var value = self
+        value.baseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        value.credential = credential.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let endpoint = URLComponents(string: value.baseURL),
+              ["http", "https"].contains(endpoint.scheme?.lowercased() ?? ""),
+              let host = endpoint.host, !host.isEmpty, endpoint.user == nil, endpoint.password == nil,
+              endpoint.query == nil, endpoint.fragment == nil, endpoint.url != nil else {
+            throw RPCError.rejected("Enter an HTTP or HTTPS Base URL without embedded credentials.")
+        }
+        guard !value.credential.isEmpty, !value.credential.contains(where: \.isWhitespace) else {
+            throw RPCError.rejected("Enter a credential without spaces or line breaks.")
+        }
+        return value
+    }
+
+    var environment: [String: String]? {
+        guard usesGateway else { return nil }
+        var result = ["ANTHROPIC_BASE_URL": baseURL]
+        result[authentication.environmentKey] = credential
+        if !customHeaders.isEmpty { result["ANTHROPIC_CUSTOM_HEADERS"] = customHeaders }
+        if !gatewayHints.isEmpty { result["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] = gatewayHints }
+        return result
+    }
+}
+
+enum ClaudeConnectionStore {
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.norvyn.CodeShepherd.claude-connection",
+        kSecAttrAccount as String: "gateway"
+    ]
+
+    static func read() throws -> ClaudeConnection? {
+        var match = query
+        match[kSecReturnData as String] = true
+        var stored: CFTypeRef?
+        let status = SecItemCopyMatching(match as CFDictionary, &stored)
+        if status == errSecItemNotFound { return nil }
+        try check(status)
+        guard let data = stored as? Data else { throw RPCError.rejected("Couldn’t read the Claude Code connection.") }
+        return try JSONDecoder().decode(ClaudeConnection.self, from: data).validated()
+    }
+
+    static func save(_ connection: ClaudeConnection?) throws {
+        guard let connection else {
+            let status = SecItemDelete(query as CFDictionary)
+            if status != errSecItemNotFound { try check(status) }
+            return
+        }
+        let attributes = [kSecValueData as String: try JSONEncoder().encode(connection.validated())]
+        let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updated == errSecItemNotFound {
+            let inserted = SecItemAdd(query.merging(attributes) { _, value in value } as CFDictionary, nil)
+            if inserted == errSecDuplicateItem {
+                try check(SecItemUpdate(query as CFDictionary, attributes as CFDictionary))
+            } else {
+                try check(inserted)
+            }
+        } else {
+            try check(updated)
+        }
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status == errSecSuccess else {
+            throw RPCError.rejected((SecCopyErrorMessageString(status, nil) as String?) ?? "Couldn’t use Keychain.")
         }
     }
 }

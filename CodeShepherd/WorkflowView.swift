@@ -3109,7 +3109,7 @@ struct RequestDetails: View {
                 approvalButtons
             }
             if workspace.awaitingAcknowledgement.contains(request.id) {
-                Label(ClaudeCode.contains(request.thread) ? "Waiting for Claude Code to confirm" : "Waiting for Codex to confirm",
+                Label("Waiting for \(request.platform.title) to confirm",
                       systemImage: "clock").font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -3139,7 +3139,7 @@ struct RequestDetails: View {
                     .keyboardShortcut(.return, modifiers: .command)
                 }
             }
-            if !ClaudeCode.contains(request.thread), decisions.contains("decline"), let turn = request.turn,
+            if request.platform.supports(.declineWithGuidance), decisions.contains("decline"), let turn = request.turn,
                workspace.liveTurns[request.thread] == turn {
                 Button("Decline with Guidance…") { showingGuidance = true }
                     .keyboardShortcut(.delete, modifiers: .command)
@@ -3221,7 +3221,7 @@ struct RequestDetails: View {
     }
 
     private func isMultiple(_ question: JSONObject) -> Bool {
-        ClaudeCode.contains(request.thread) && question["multiSelect"] as? Bool == true
+        request.platform.supports(.multipleAnswers) && question["multiSelect"] as? Bool == true
     }
 
     private var answers: [String: [String]] {

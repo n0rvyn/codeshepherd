@@ -814,6 +814,35 @@ struct SessionTokenUsage {
     }
 }
 
+struct SessionRuntimeSummary: View {
+    let session: Session
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 16) {
+            Text("Runtime").font(.headline).accessibilityAddTraits(.isHeader)
+                .frame(minWidth: 100, alignment: .leading)
+            field("Platform", session.platform.title)
+            field("Model", session.launchReceipt?.model)
+            field("Reasoning effort", session.launchReceipt?.effort)
+            field(session.platform == .codex ? "Codex CLI" : "Claude Code CLI", session.launchReceipt?.runtimeVersion)
+        }
+        .sessionInsightCard()
+    }
+
+    private func field(_ label: String, _ value: String?) -> some View {
+        let reported = value.flatMap { $0.isEmpty ? nil : $0 }
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(reported ?? "Not reported")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(reported == nil ? Color.secondary : Color.primary)
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct SessionTokenBreakdown: View {
     let lanes: [Session]
     let root: String

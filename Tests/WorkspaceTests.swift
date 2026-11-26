@@ -4,6 +4,116 @@ import SQLite3
 
 final class WorkspaceTests: XCTestCase {
     @MainActor
+    func testCodexRuntimeUsesReportedValuesAndSurvivesSparseSessionUpdates() throws {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        func started(_ record: JSONObject) {
+            workspace.consume(["method": "thread/started", "params": ["thread": record]])
+        }
+
+        started(["id": "known", "model": "fixture-model", "cliVersion": "0.172.0"])
+        started(["id": "known", "reasoningEffort": "high"])
+        started(["id": "unknown", "model": ""])
+
+        let receipt = try XCTUnwrap(workspace.sessions["known"]?.launchReceipt)
+        XCTAssertEqual(receipt.model, "fixture-model")
+        XCTAssertEqual(receipt.effort, "high")
+        XCTAssertEqual(receipt.runtimeVersion, "0.172.0")
+        XCTAssertNil(workspace.sessions["unknown"]?.launchReceipt)
+    }
+
+    func testClaudeGatewaySelectsOneCredentialAndKeepsRouteSpecificHeaders() throws {
+        var connection = ClaudeConnection(baseURL: "http://127.0.0.1:8080", credential: "fixture-token",
+                                          gatewayHints: "fixture-hint")
+        XCTAssertEqual(try connection.validated().environment?["ANTHROPIC_AUTH_TOKEN"], "fixture-token")
+        XCTAssertNil(connection.environment?["ANTHROPIC_API_KEY"])
+        XCTAssertEqual(connection.environment?["CLAUDE_CODE_GATEWAY_HINT_HEADERS"], "fixture-hint")
+        connection.authentication = .apiKey
+        XCTAssertEqual(connection.environment?["ANTHROPIC_API_KEY"], "fixture-token")
+        XCTAssertNil(connection.environment?["ANTHROPIC_AUTH_TOKEN"])
+        connection.usesGateway = false
+        XCTAssertNil(try connection.validated().environment)
+    }
+
+    @MainActor
+    func testClaudeFailedSuccessEnvelopePreservesProviderDiagnostic() throws {
+        let detail = "Failed to authenticate: OAuth session expired and could not be refreshed"
+        let message = try XCTUnwrap(ClaudeSessionAdapter.Message([
+            "type": "result", "subtype": "success", "is_error": true, "result": detail
+        ]))
+        guard case .result(let status, let diagnostic, _) = message.content else { return XCTFail("Expected a result") }
+        XCTAssertEqual(status, "failed")
+        XCTAssertEqual(diagnostic, detail)
+        XCTAssertEqual(ClaudeSessionAdapter.savedFailure(in: [
+            ["type": "user", "message": ["content": "count swift file."]],
+            ["type": "assistant", "message": ["model": "<synthetic>", "content": [["type": "text", "text": detail]]]]
+        ]), detail)
+    }
+
+    @MainActor
+    func testSavedClaudeWorkflowKeepsBashOutputOnItsOriginalTool() throws {
+        func row(_ uuid: String, _ type: String, _ second: Int, _ message: JSONObject) -> JSONObject {
+            ["uuid": uuid, "type": type, "timestamp": "2026-11-26T01:36:0\(second).000Z", "message": message]
+        }
+        let rows = [
+            row("prompt", "user", 1, ["content": "Count the Swift files."]),
+            row("call", "assistant", 2, ["content": [
+                ["type": "tool_use", "id": "bash", "name": "Bash", "input": ["command": "printf 81"]]
+            ]]),
+            row("result", "user", 3, ["content": [
+                ["type": "tool_result", "tool_use_id": "bash", "content": "81"]
+            ]]),
+            row("reply", "assistant", 4, ["stop_reason": "end_turn", "content": [
+                ["type": "text", "text": "There are 81 Swift files."]
+            ]])
+        ]
+        let result = ClaudeSessionAdapter().savedHistory(rows, thread: "claude:example")
+        XCTAssertEqual(result.turns.count, 1)
+        XCTAssertEqual(result.turns.first?.status, "completed")
+        XCTAssertEqual(result.activities.map(\.kind), ["userMessage", "commandExecution", "agentMessage"])
+        let command = try XCTUnwrap(result.activities.first { $0.item == "bash" })
+        XCTAssertEqual(command.commandOutput, "81")
+        XCTAssertEqual(try XCTUnwrap(command.finished).timeIntervalSince(XCTUnwrap(command.started)), 1)
+    }
+
+    func testLegacySessionIDsRetainTheirOriginalPlatformAndPublicID() throws {
+        let decoder = JSONDecoder()
+        for (id, platform, nativeID) in [
+            ("codex-session", AgentPlatform.codex, "codex-session"),
+            ("claude:claude-session", .claudeCode, "claude-session")
+        ] {
+            let legacy = try JSONSerialization.data(withJSONObject: [
+                "id": id, "title": "Saved session", "cwd": "/tmp", "status": "notLoaded", "flags": []
+            ])
+            var session = try decoder.decode(Session.self, from: legacy)
+            XCTAssertEqual(session.platform, platform)
+            session.origin = .legacy(session.id)
+            let restored = try decoder.decode(Session.self, from: JSONEncoder().encode(session))
+            XCTAssertEqual(restored.id, id)
+            XCTAssertEqual(restored.origin, .local(platform, id: nativeID))
+        }
+    }
+
+    @MainActor
+    func testClaudeAdapterRoutesAnAnswerToItsOriginalSessionTurnAndRequest() throws {
+        let adapter = ClaudeSessionAdapter()
+        let event = try XCTUnwrap(adapter.event([
+            "event": "request/pending", "sessionId": "native", "turnId": "original-turn",
+            "requestId": "original-question", "name": "AskUserQuestion",
+            "input": ["questions": [["question": "Select sections", "multiSelect": true]]]
+        ]))
+        guard case .approval(let request) = event.update else { return XCTFail("Expected an approval event") }
+        XCTAssertEqual(request.platform, .claudeCode)
+        let reply = try XCTUnwrap(adapter.replyParameters(
+            request, result: request.response(selections: ["Select sections": ["A", "B"]])
+        ))
+        XCTAssertEqual(reply.string("sessionId"), "native")
+        XCTAssertEqual(reply.string("turnId"), "original-turn")
+        XCTAssertEqual(reply.string("requestId"), "original-question")
+        XCTAssertEqual(reply.object("answers")?["Select sections"] as? [String], ["A", "B"])
+        XCTAssertNil(adapter.replyParameters(request, result: ["answers": [:]]))
+    }
+
+    @MainActor
     func testSessionInsightChartsCountRecordedEvidenceAndDistinguishUnknownStages() throws {
         let at = Date(timeIntervalSince1970: 1_200)
         func activity(_ id: String, _ kind: String, _ status: String, extra: JSONObject = [:]) throws -> Activity {

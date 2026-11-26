@@ -40,17 +40,6 @@ struct AgentLaunchProfile: Codable, Equatable, Identifiable, Sendable {
         else { throw AgentLaunchProfileError.sensitive }
     }
 
-    func threadSettings(route: AgentModelRoute? = nil) -> JSONObject {
-        var settings: JSONObject = [:]
-        if !instructions.isEmpty { settings["developerInstructions"] = instructions }
-        if !model.isEmpty {
-            settings["model"] = route?.model ?? model
-            settings["modelProvider"] = route?.provider ?? provider
-            settings["allowProviderModelFallback"] = false
-        }
-        return settings
-    }
-
     func prompt(for task: String) -> String {
         prompt.isEmpty ? task : prompt + "\n\n" + task
     }

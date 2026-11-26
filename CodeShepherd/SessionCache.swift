@@ -67,6 +67,7 @@ actor SessionCache {
 
         struct ResolvedRequest: Codable {
             let message: Data
+            let origin: SessionOrigin?
             let started: Date
             let finished: Date
             let resolvedByServer: Bool?
@@ -78,6 +79,7 @@ actor SessionCache {
                         "method": request.method, "params": request.data, "id": request.wireID
                       ]) else { return nil }
                 self.finished = finished
+                origin = request.origin
                 resolvedByServer = request.resolvedByServer
                 endedWithTurn = request.endedWithTurn
                 started = request.started
@@ -86,7 +88,7 @@ actor SessionCache {
 
             func restore() throws -> HumanRequest? {
                 guard let wire = try JSONSerialization.jsonObject(with: message) as? JSONObject,
-                      var request = HumanRequest(message: wire, received: started) else { return nil }
+                      var request = HumanRequest(message: wire, received: started, origin: origin) else { return nil }
                 request.finished = finished
                 request.resolvedByServer = resolvedByServer ?? false
                 request.endedWithTurn = endedWithTurn

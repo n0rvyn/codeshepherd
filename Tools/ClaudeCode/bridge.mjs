@@ -37,12 +37,25 @@ function permission(session, name, toolInput, context) {
     });
 }
 
-async function run(session, { cwd, text, resume, model, effort }) {
+function connectionEnvironment(overrides) {
+    if (!overrides) return undefined;
+    const env = { ...process.env };
+    for (const key of [
+        'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS',
+        'CLAUDE_CODE_GATEWAY_HINT_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN'
+    ]) {
+        delete env[key];
+        if (typeof overrides[key] === 'string') env[key] = overrides[key];
+    }
+    return env;
+}
+
+async function run(session, { cwd, text, resume, model, effort, connection }) {
     try {
         const stream = query({
             prompt: prompt(session.id, text),
             options: {
-                cwd, model, effort, ...(resume ? { resume: session.id } : { sessionId: session.id }),
+                cwd, model, effort, env: connectionEnvironment(connection), ...(resume ? { resume: session.id } : { sessionId: session.id }),
                 pathToClaudeCodeExecutable: executable,
                 abortController: session.abort,
                 permissionMode: 'default',
@@ -51,6 +64,8 @@ async function run(session, { cwd, text, resume, model, effort }) {
         });
         for await (const message of stream) {
             if (message.session_id !== session.id) continue;
+            // After a requested stop, the bridge's end event is authoritative.
+            if (session.abort.signal.aborted && message.type === 'result') continue;
             session.event('turn/message', { message });
         }
         session.event('turn/ended', { interrupted: session.abort.signal.aborted });
@@ -80,7 +95,7 @@ async function request(method, params) {
         async function* noPrompt() {}
         const stream = query({
             prompt: noPrompt(),
-            options: { cwd, pathToClaudeCodeExecutable: executable, abortController, persistSession: false },
+            options: { cwd, env: connectionEnvironment(params.connectionEnvironment), pathToClaudeCodeExecutable: executable, abortController, persistSession: false },
         });
         try { return await stream.supportedModels(); }
         finally { clearTimeout(timeout); stream.close(); }
@@ -100,7 +115,8 @@ async function request(method, params) {
         const event = (event, data) => emit({ event, sessionId: id, turnId, ...data });
         const session = { id, turnId, event, requests: new Map(), abort: new AbortController() };
         sessions.set(id, session);
-        void run(session, { cwd, text, resume: params.resume === true, model: params.model, effort: params.effort });
+        void run(session, { cwd, text, resume: params.resume === true, model: params.model, effort: params.effort,
+                            connection: params.connectionEnvironment });
         return {};
     }
     case 'turn/stop':
