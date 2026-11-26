@@ -67,6 +67,11 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             do { try await verifySessionTiming(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
             catch { print(error.localizedDescription); exit(1) }
+        case "session-insight-profile":
+            guard args.count == 3 else { exit(2) }
+            do { try await profileSessionInsight(cache: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                output: URL(fileURLWithPath: args[2], isDirectory: true)) }
+            catch { puts(error.localizedDescription); exit(1) }
         case "workflow-stability":
             guard args.count == 2 else { exit(2) }
             do { try await verifyWorkflowStability(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
@@ -846,7 +851,114 @@ struct Verify {
             workspace.pane == .workflow && workspace.selectedRequest == requests.first?.id
         }
         try require(opened, "The evidence row did not reveal its original approval in Workflow.")
-        print("Verified duration order, tooltip values, the five-minute partition, and native sort and evidence navigation.")
+
+        emit("thread/started", ["thread": ["id": "reviewer", "name": "Guardian review", "parentThreadId": root,
+             "cwd": "/Projects/Exports", "status": ["type": "idle"], "threadSource": "guardian_review"]], at: 38)
+        turn("reviewer", "review", 38, 74)
+        workspace.pane = .insight
+        point = nil
+        WorkView.sessionInsightTarget = ("tool-calls:MCP", { point = $0 })
+        let charts = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1360, height: 1160), scheme: .dark)
+        defer { charts.close() }
+        charts.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        charts.orderFront(nil)
+        let toolRendered = await wait(.seconds(2)) { point != nil }
+        try require(toolRendered, "The Tool calls card did not mount.")
+        emit("item/completed", ["threadId": root, "turnId": "second", "item": [
+            "id": "chart-mcp", "type": "mcpToolCall", "server": "docs", "tool": "search", "status": "completed"
+        ]], at: 215)
+        await Task.yield()
+        capture(charts, path: directory.appending(path: "Session-Charts.png").path)
+        let toolPoint = point
+        point = nil
+        WorkView.sessionInsightTarget = ("insight-mcp:docs / search", { point = $0 })
+        try pressSessionRow(toolPoint, in: charts)
+        let mcpRendered = await wait(.seconds(2)) { point != nil && charts.attachedSheet != nil }
+        try require(mcpRendered, "The mounted Insight did not show the newly recorded MCP server and tool.")
+        let mcpSheet = try requireValue(charts.attachedSheet, "Missing MCP sheet.")
+        capture(mcpSheet, path: directory.appending(path: "MCP-Tool-Groups.png").path)
+        let chartItem = root + "/second/chart-mcp"
+        point = nil
+        WorkView.sessionInsightTarget = ("repeat-event:" + chartItem, { point = $0 })
+        try press(mcpSheet, fromTopLeft: CGPoint(x: 65, y: 63))
+        let mcpCallReady = await wait(.seconds(2)) { point != nil }
+        try require(mcpCallReady, "The MCP group did not expose its individual calls.")
+        capture(mcpSheet, path: directory.appending(path: "MCP-Call.png").path)
+        try press(mcpSheet, fromTopLeft: CGPoint(x: 65, y: 110))
+        let mcpOpened = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.activity?.id == chartItem }
+        try require(mcpOpened, "The MCP call did not open its exact Workflow activity.")
+
+        workspace.pane = .insight
+        point = nil
+        WorkView.sessionInsightTarget = ("insight-agent:" + worker, { point = $0 })
+        let agents = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1360, height: 1160), scheme: .dark)
+        defer { agents.close() }
+        agents.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        agents.orderFront(nil)
+        let agentRendered = await wait(.seconds(2)) { point != nil }
+        try require(agentRendered, "The Subagents card did not mount.")
+        try pressSessionRow(point, in: agents)
+        let agentOpened = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.selectedWorkflowAgent == worker }
+        try require(agentOpened, "The subagent card did not open its exact Workflow inspector.")
+        puts("Verified the time partition, live MCP chart refresh, and native navigation from timing, MCP, and subagent rows.")
+    }
+
+    @MainActor
+    static func profileSessionInsight(cache: URL, output: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: cache))
+        await workspace.restoreSavedData()
+        let root = try requireValue(workspace.selectedSession, "Missing fixture session.")
+        let activityCount = workspace.lanes(root).reduce(0) { $0 + workspace.activities(in: $1.session.id).count }
+        try require(activityCount == 3600 && workspace.turns.count == 120, "The profile fixture is incomplete.")
+        workspace.pane = .changes
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 850), scheme: .dark)
+        defer { window.close(); WorkView.sessionTabTarget = nil }
+        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.orderFront(nil)
+        var tabs: [Workspace.Pane: CGRect] = [:]
+        WorkView.sessionTabTarget = { tabs[$0] = $1 }
+        let host = try requireValue(window.contentView, "Missing profile window host.")
+        let bitmap = try requireValue(host.bitmapImageRepForCachingDisplay(in: host.bounds), "Missing bitmap.")
+        func render() {
+            host.layoutSubtreeIfNeeded()
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+        }
+        func tab(_ pane: Workspace.Pane) throws {
+            let rect = try requireValue(tabs[pane], "Missing tab: \(pane).")
+            try pressSessionRow(CGPoint(x: rect.midX, y: rect.midY), in: window)
+        }
+        func ms(_ start: ContinuousClock.Instant) -> Double {
+            let elapsed = start.duration(to: .now).components
+            return Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+        }
+        await Task.yield()
+        render()
+        puts("Fixed profile: \(activityCount) activities · \(workspace.turns.count) turns")
+        for trial in 0..<18 {
+            let start = ContinuousClock.now
+            try tab(.insight)
+            await Task.yield()
+            render()
+            try require(workspace.pane == .insight, "Insight click did not navigate.")
+            puts("open_ms \(ms(start))")
+            if trial == 0 {
+                let data = try requireValue(bitmap.representation(using: .png, properties: [:]), "Missing render.")
+                try data.write(to: output.appending(path: "Insight.png"))
+            }
+            let refresh = ContinuousClock.now
+            workspace.consume(["method": "thread/tokenUsage/updated", "params": [
+                "threadId": "unrelated-fixture", "tokenUsage": ["total": ["totalTokens": trial + 1]]
+            ]])
+            await Task.yield()
+            render()
+            puts("refresh_ms \(ms(refresh))")
+            try tab(.changes)
+            await Task.yield()
+            render()
+            try require(workspace.pane == .changes, "Changes click did not navigate.")
+        }
     }
 
     @MainActor
@@ -864,13 +976,14 @@ struct Verify {
         ]]])
         let now = Date.now
         func addCommand(_ id: String, command: String, cwd: String, paths: [String],
-                        exit: Int, shift: TimeInterval) {
+                        exit: Int, shift: TimeInterval, durationMilliseconds: Int? = nil) {
             let actions = paths.map { ["type": "read", "path": $0, "command": command,
                                        "name": ($0 as NSString).lastPathComponent] }
             let item: JSONObject = ["id": id, "type": "commandExecution", "status": "inProgress",
                                     "command": command, "cwd": cwd, "commandActions": actions]
-            let completed: JSONObject = ["id": id, "type": "commandExecution",
+            var completed: JSONObject = ["id": id, "type": "commandExecution",
                                          "status": exit == 0 ? "completed" : "failed", "exitCode": exit]
+            if let durationMilliseconds { completed["durationMs"] = durationMilliseconds }
             workspace.consume(["method": "item/started", "params": [
                 "threadId": root, "turnId": turn, "item": item
             ]], received: now.addingTimeInterval(shift))
@@ -878,9 +991,11 @@ struct Verify {
                 "threadId": root, "turnId": turn, "item": completed
             ]], received: now.addingTimeInterval(shift + 1))
         }
-        addCommand("first", command: command, cwd: cwd, paths: [file, "./ExportSettings.swift"], exit: 0, shift: -12)
+        addCommand("first", command: command, cwd: cwd, paths: [file, "./ExportSettings.swift"], exit: 0, shift: -12,
+                   durationMilliseconds: 250)
         addCommand("failed", command: command, cwd: cwd, paths: [file], exit: 1, shift: -10)
-        addCommand("second", command: command, cwd: cwd, paths: [file], exit: 0, shift: -8)
+        addCommand("second", command: command, cwd: cwd, paths: [file], exit: 0, shift: -8,
+                   durationMilliseconds: 1500)
         addCommand("other-directory", command: command, cwd: cwd + "/Sources",
                    paths: ["ExportSettings.swift"], exit: 0, shift: -6)
         addCommand("third", command: "head ExportSettings.swift", cwd: cwd, paths: [file], exit: 0, shift: -4)
@@ -944,7 +1059,27 @@ struct Verify {
         let selected = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.activity?.id == occurrence }
         try require(selected, "Clicking an occurrence did not reveal the exact Workflow activity.")
         capture(window, path: directory.appending(path: "Selected-Workflow.png").path)
-        print("Verified repeated commands, recorded file reads, compatible cache metadata, and exact native evidence navigation.")
+
+        workspace.pane = .insight
+        target("repeat:" + command)
+        let commandWindow = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 1100), scheme: .dark)
+        defer { commandWindow.close() }
+        commandWindow.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        commandWindow.orderFront(nil)
+        let commandReady = await wait(.seconds(2)) { point != nil }
+        try require(commandReady, "The repeated command row did not render.")
+        let commandRow = point
+        let firstRun = root + "/" + turn + "/first"
+        target("repeat-event:" + firstRun)
+        try pressSessionRow(commandRow, in: commandWindow)
+        let chartReady = await wait(.seconds(2)) { point != nil && commandWindow.attachedSheet != nil }
+        try require(chartReady, "The repeated command duration sheet did not open.")
+        let chart = try requireValue(commandWindow.attachedSheet, "Missing command duration sheet.")
+        capture(chart, path: directory.appending(path: "Command-Durations.png").path)
+        try press(chart, fromTopLeft: CGPoint(x: 65, y: 110))
+        let selectedCommand = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.activity?.id == firstRun }
+        try require(selectedCommand, "The first duration row did not reveal the earliest command run in Workflow.")
+        puts("Verified native duration chart, chronological command navigation, repeated file reads, and compatible cache metadata.")
     }
 
     @MainActor

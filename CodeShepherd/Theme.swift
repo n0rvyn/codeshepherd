@@ -53,6 +53,12 @@ enum Theme {
         static let timingValueWidth: CGFloat = 78
         static let timingShareWidth: CGFloat = 60
         static let timingMarkerSize: CGFloat = 7
+        static let timingSeparatorInset: CGFloat = 20
+        static let sessionChartHeight: CGFloat = 224
+        static let subagentLabelWidth: CGFloat = 122
+        static let subagentStatusWidth: CGFloat = 108
+        static let subagentAxisHeight: CGFloat = 20
+        static let subagentTurnTint = WorkflowPalette.color(0xA88AE1)
         static let timingOverlapTint = Color.purple
         static let timingOverlapOpacity = 0.15
         static let timingGapTint = Color.secondary.opacity(0.45)

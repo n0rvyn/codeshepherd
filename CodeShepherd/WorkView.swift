@@ -15,6 +15,7 @@ struct WorkView: View {
 
     @ObservedObject var workspace: Workspace
     @State private var workflowLayout = WorkflowView.LayoutCache()
+    @State private var sessionInsightProjection = SessionInsightView.ProjectionCache()
     @State private var showingNewSession = false
     @State private var chatSession: String?
     @State private var chatDrafts: [String: SessionChatDraft] = [:]
@@ -451,7 +452,8 @@ struct WorkView: View {
                     case .changes: changes(session.id)
                     case .review: review(session.id)
                     case .insight:
-                        SessionInsightView(workspace: workspace, judgments: sessionJudgments, session: session.id) { item in
+                        SessionInsightView(workspace: workspace, judgments: sessionJudgments, session: session.id,
+                                           cache: sessionInsightProjection) { item in
                             chatSession = nil
                             workspace.closeWorkflowTurn()
                             workspace.revealWorkflowActivity(item)
@@ -1895,7 +1897,7 @@ private struct WorkbenchStatusLayout: Layout {
 }
 
 private struct SessionInsightView: View {
-    private enum Evidence: String, CaseIterable {
+    fileprivate enum Evidence: String, CaseIterable {
         case prompts = "Prompts", skills = "Skills", hooks = "Hooks", results = "Results", commands = "Commands"
         case changes = "Changes", artifacts = "Artifacts"
 
@@ -1913,13 +1915,59 @@ private struct SessionInsightView: View {
     @ObservedObject var workspace: Workspace
     @ObservedObject var judgments: SessionTurnJudgments
     let session: String
+    let cache: ProjectionCache
     let open: (Activity) -> Void
     @State private var selectedEvent: String?
     @State private var inspecting: SessionInsightStatistics.Series?
     @State private var explaining: SessionChartExplanationRequest?
     @State private var showSessionActivity = false
 
-    private func evidence(for activities: [Activity]) -> [Evidence: [Activity]] {
+    fileprivate struct Projection {
+        let groups: [Evidence: [Activity]]
+        let choices: [Activity]
+        let turnNumbers: [String: Int]
+        let defaultEvent: Activity?
+        let statistics: SessionInsightStatistics
+        let repeated: SessionRepeatedActivity
+        let elapsed: SessionElapsedTiming?
+        let tools: [Activity]
+        let turns: [TurnSpan]
+    }
+
+    @MainActor
+    final class ProjectionCache {
+        private struct Thread: Equatable {
+            let id: String
+            let directory: String
+            let revision: UInt64
+        }
+
+        private weak var workspace: Workspace?
+        private var root: String?
+        private var structureRevision: UInt64?
+        private var members: [Thread] = []
+        private var latest: Projection?
+
+        fileprivate func resolve(workspace: Workspace, root: String, lanes: [Session],
+                                 build: () -> Projection) -> Projection {
+            let threads = lanes.map { Thread(id: $0.id, directory: $0.cwd,
+                                             revision: workspace.workflowActivityRevision(for: $0.id)) }
+            let revision = workspace.workflowStructureRevision
+            if self.workspace === workspace, self.root == root, structureRevision == revision,
+               members == threads, let latest {
+                return latest
+            }
+            let projection = build()
+            self.workspace = workspace
+            self.root = root
+            structureRevision = revision
+            members = threads
+            latest = projection
+            return projection
+        }
+    }
+
+    private static func evidence(for activities: [Activity]) -> [Evidence: [Activity]] {
         let order = activities.enumerated()
             .map { (index: $0.offset, date: $0.element.timelineDate, id: $0.element.id) }
             .sorted { ($0.date, $0.id) > ($1.date, $1.id) }
@@ -1943,12 +1991,11 @@ private struct SessionInsightView: View {
         return groups
     }
 
-    var body: some View {
-        let lanes = workspace.lanes(session)
-        let laneIDs = Set(lanes.map { $0.session.id })
-        let activities = lanes.flatMap { workspace.activities(in: $0.session.id) }
+    private func project(lanes: [Session]) -> Projection {
+        let laneIDs = Set(lanes.map(\.id))
+        let activities = lanes.flatMap { workspace.activities(in: $0.id) }
         let sessionTurns = workspace.turns.values.filter { laneIDs.contains($0.thread) }
-        let groups = evidence(for: activities)
+        let groups = Self.evidence(for: activities)
         let replies = groups[.results, default: []]
         let commands = groups[.commands, default: []]
         let allRecords = replies + groups.values.flatMap { $0 }
@@ -1963,18 +2010,28 @@ private struct SessionInsightView: View {
                     < ($1.started ?? $1.finished ?? .distantFuture, $1.id) }
                 for (offset, turn) in ordered.enumerated() { numbers[turn.id] = offset + 1 }
             }
-        let selected = selectedEvent.flatMap(workspace.workflowActivity)
-            ?? replies.first(where: { $0.thread == session && !$0.turn.isEmpty }) ?? choices.first
-        let directories = Dictionary(uniqueKeysWithValues: lanes.map { ($0.session.id, $0.session.cwd) })
+        let directories = Dictionary(uniqueKeysWithValues: lanes.map { ($0.id, $0.cwd) })
         let statistics = SessionInsightStatistics(hooks: groups[.hooks, default: []], commands: commands,
                                                    skillEvents: groups[.skills, default: []],
                                                    changes: groups[.changes, default: []],
                                                    generated: groups[.artifacts, default: []], directories: directories)
+        let tools = activities.filter(\.isToolCall)
+        let elapsed = SessionElapsedTiming(turns: sessionTurns, activities: tools,
+            requests: workspace.requests.values.filter { laneIDs.contains($0.thread) })
+        return Projection(groups: groups, choices: choices, turnNumbers: turnNumbers,
+                          defaultEvent: replies.first { $0.thread == session && !$0.turn.isEmpty } ?? choices.first,
+                          statistics: statistics, repeated: SessionRepeatedActivity(commands: commands),
+                          elapsed: elapsed, tools: tools, turns: sessionTurns)
+    }
+
+    var body: some View {
+        let lanes = workspace.lanes(session).map(\.session)
+        let projection = cache.resolve(workspace: workspace, root: session, lanes: lanes) { project(lanes: lanes) }
+        let selected = selectedEvent.flatMap(workspace.workflowActivity) ?? projection.defaultEvent
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
-                SessionTokenBreakdown(lanes: lanes.map(\.session), root: session, usage: workspace.usage)
-                SessionElapsedTimingCard(timing: SessionElapsedTiming(turns: sessionTurns, activities: activities,
-                    requests: workspace.requests.values.filter { laneIDs.contains($0.thread) })) { source in
+                SessionTokenBreakdown(lanes: lanes, root: session, usage: workspace.usage)
+                SessionElapsedTimingCard(timing: projection.elapsed) { source in
                     switch source {
                     case .tool(let activity): open(activity)
                     case .request(let request):
@@ -1982,21 +2039,23 @@ private struct SessionInsightView: View {
                         workspace.revealWorkflowRequest(request)
                     }
                 }
-                SessionInsightDashboard(workspace: workspace, statistics: statistics, open: open)
-                SessionRepeatedActivityCard(statistics: SessionRepeatedActivity(commands: commands), open: open)
+                SessionInsightDashboard(workspace: workspace, statistics: projection.statistics,
+                                        tools: projection.tools,
+                                        agents: Array(lanes.dropFirst()), turns: projection.turns, open: open)
+                SessionRepeatedActivityCard(statistics: projection.repeated, open: open)
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Turn review").font(.headline).accessibilityAddTraits(.isHeader)
                     if let selected {
-                        let title = turnTitle(selected, numbers: turnNumbers)
+                        let title = turnTitle(selected, numbers: projection.turnNumbers)
                         SessionTurnJudgePanel(workspace: workspace, judgments: judgments, event: selected,
                                               title: title, open: open,
-                                              turnPicker: AnyView(turnPicker(title, choices: choices, numbers: turnNumbers)),
-                                              activityChart: AnyView(activityChart(groups, turn: SessionInsightTurn(selected))))
+                                              turnPicker: AnyView(turnPicker(title, choices: projection.choices, numbers: projection.turnNumbers)),
+                                              activityChart: AnyView(activityChart(projection.groups, turn: SessionInsightTurn(selected))))
                             .id(SessionInsightTurn(selected))
                     } else {
                         VStack(alignment: .leading, spacing: 12) {
                             Label("No recorded turns", systemImage: "circle.dashed").foregroundStyle(.secondary)
-                            activityChart(groups, turn: nil)
+                            activityChart(projection.groups, turn: nil)
                         }
                     }
                 }

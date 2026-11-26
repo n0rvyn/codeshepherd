@@ -215,3 +215,16 @@ The baseline missed a Changes click between the label and underline. All four ta
 Most samples during the baseline probe were in AppKit bitmap capture, including Core Graphics transparency compositing. In an isolated native control, clipping the disabled buttons left the cost intact. Grouping the plain button labels before SwiftUI applied disabled opacity cut capture time from about 2.1 s to 0.73 s and produced identical pixels. The reported times measure mouse event to an offscreen bitmap. [CPU profile](../.build/tab-latency/baseline.sample.txt) · [Control experiment](../.build/tab-latency/composite-styles.log) · [Plain style with grouped labels](../.build/tab-latency/native-group.log)
 
 The first interaction run exceeded the 16 ms Workflow layout budget at 16.76 ms p95. The pre-change control met the layout budget at 15.83 ms and exceeded the zoom budget at 127.68 ms. The unchanged final executable passed all existing performance checks on the repeat, with a 325.41 ms cold-render median, 95.01 MiB peak RSS, 14.59 ms layout p95, and all 3,600 activity selections. All 87 macOS tests passed, and the project-local app opened a window in an isolated smoke launch. [Initial checks](../.build/tab-latency/gate/) · [Pre-change control](../.build/tab-latency/gate-control/) · [Passing repeat](../.build/tab-latency/gate-repeat/) · [Test summary](../.build/tab-latency/test-summary.json) · [Window readback](../.build/tab-latency/window-check.log)
+
+## Session Insight history refresh
+
+The native window CPU sample showed repeated command-label formatting and elapsed-time interval merging under the Insight view. Insight now reuses the selected session's aggregates until the relevant activity revisions or workspace structure change. Token usage still reads the live workspace.
+
+Three alternating Intel Debug runs per build restored the same 3,600 activities and 120 turns across six threads. Each process clicked from Changes to Insight and rendered an AppKit bitmap 18 times, then rendered again after each unrelated token update. The warm percentiles omit the first iteration in each process. All three paired first-render PNGs matched byte for byte.
+
+| Measurement | Median before | Median after | P95 before | P95 after |
+| --- | ---: | ---: | ---: | ---: |
+| Return to Insight | 448.31 ms | 271.96 ms | 470.66 ms | 306.95 ms |
+| Redraw after another session's token update | 337.46 ms | 157.04 ms | 429.69 ms | 225.77 ms |
+
+The first Insight mount measured 545.46 ms before and 517.47 ms after across three processes per build. This comparison measures offscreen rendering and has no release threshold. Run `CodeShepherdVerify session-insight-profile <fixture-cache-directory> <output-directory>` with the saved-session fixture. [Comparison and workload files](../.build/session-insight-profile/) · [Native window CPU sample](../.build/session-insight-profile/baseline-calibrated.sample)

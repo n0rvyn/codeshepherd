@@ -214,6 +214,14 @@ struct SessionRepeatedActivity {
     let missingReadMetadata: Bool
 
     init(commands activities: [Activity]) {
+        var commandLabels: [String: String] = [:]
+        func commandLabel(_ command: String) -> String {
+            if let known = commandLabels[command] { return known }
+            let label = WorkflowOverviewLabel.commandLabel(command)
+            commandLabels[command] = label
+            return label
+        }
+
         var occurrences: [Key: [Activity]] = [:]
         var missingReadMetadata = false
         for item in activities {
@@ -248,7 +256,7 @@ struct SessionRepeatedActivity {
             let subtitle: String?
             switch key.kind {
             case .commands:
-                title = WorkflowOverviewLabel.commandLabel(key.value)
+                title = commandLabel(key.value)
                 switch key.location {
                 case let .directory(directory): subtitle = directory
                 case .unrecorded: subtitle = "Working directory unavailable"
@@ -259,7 +267,7 @@ struct SessionRepeatedActivity {
                 subtitle = key.value
             }
             let rows = ordered.map { item in
-                let label = key.kind == .commands ? key.value : item.command.map(WorkflowOverviewLabel.commandLabel)
+                let label = key.kind == .commands ? key.value : item.command.map(commandLabel)
                 return SessionInsightStatistics.Row(activity: item, label: label)
             }
             let series = SessionInsightStatistics.Series(title: title, tint: key.kind.tint, evidence: rows)
@@ -344,7 +352,8 @@ struct SessionRepeatedActivityCard: View {
         }
         .sessionInsightCard()
         .sheet(item: $inspecting) { group in
-            SessionInsightEvidenceSheet(metric: group.series, context: group.subtitle, showsOccurrences: true) { activity in
+            SessionInsightEvidenceSheet(metric: group.series, context: group.subtitle, showsOccurrences: true,
+                                        comparesCommandDurations: group.id.kind == .commands) { activity in
                 inspecting = nil
                 open(activity)
             }
@@ -605,6 +614,10 @@ struct SessionElapsedTimingCard: View {
                         .background { WorkView.sessionInsightProbe("session-time:" + segment.rawValue) }
                     } else {
                         label.accessibilityElement(children: .combine)
+                    }
+                    if segment != segments.last {
+                        Divider().padding(.horizontal, Style.timingSeparatorInset)
+                            .accessibilityHidden(true)
                     }
                 }
             }
@@ -877,9 +890,221 @@ struct SessionTokenBreakdown: View {
     }
 }
 
+private struct SessionInsightToolCallsCard: View {
+    private enum Kind: String, CaseIterable, Identifiable {
+        case shell = "Shell", mcp = "MCP", other = "Other"
+
+        var id: Self { self }
+
+        init(_ activity: Activity) {
+            switch activity.kind {
+            case "commandExecution": self = .shell
+            case "mcpToolCall": self = .mcp
+            default: self = .other
+            }
+        }
+    }
+
+    let tools: [Activity]
+    let open: (Activity) -> Void
+    @State private var selected: Kind?
+    @State private var selectedMCP: SessionInsightStatistics.Series?
+
+    var body: some View {
+        let groups = Dictionary(grouping: tools, by: Kind.init)
+        VStack(alignment: .leading, spacing: Theme.Insight.sectionSpacing) {
+            HStack {
+                Text("Tool calls").font(.headline)
+                Spacer()
+                Text("\(tools.count.formatted()) \(tools.count == 1 ? "call" : "calls")")
+                    .font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
+            }
+            ForEach(Kind.allCases) { kind in
+                let count = groups[kind]?.count ?? 0
+                Button { selected = kind } label: {
+                    VStack(alignment: .leading, spacing: Theme.Insight.titleSpacing) {
+                        HStack {
+                            Text(kind.rawValue)
+                            Spacer()
+                            Text(count.formatted()).monospacedDigit()
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                                .opacity(count > 0 ? 1 : 0).accessibilityHidden(true)
+                        }
+                        SessionInsightBar(count: count, maximum: tools.count, tint: WorkflowCategory.tools.defaultColor)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .font(.callout)
+                .buttonStyle(.plain)
+                .sessionControlHover()
+                .disabled(count == 0)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint("Open recorded calls")
+                .background { WorkView.sessionInsightProbe("tool-calls:" + kind.rawValue) }
+            }
+        }
+        .sessionInsightCard(minHeight: Theme.Insight.sessionChartHeight)
+        .sheet(item: $selected, onDismiss: { selectedMCP = nil }) { kind in
+            let calls = groups[kind] ?? []
+            if kind == .mcp, selectedMCP == nil {
+                VStack(alignment: .leading, spacing: Theme.Insight.sectionSpacing) {
+                    Text("MCP").font(.title2.bold())
+                    ScrollView {
+                        SessionInsightMetricBars(series: mcpSeries(calls), probePrefix: "insight-mcp:") { selectedMCP = $0 }
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Done") { selected = nil }.keyboardShortcut(.cancelAction)
+                    }
+                }
+                .padding(Theme.Insight.evidenceInset)
+                .frame(width: Theme.Insight.evidenceWidth, height: Theme.Insight.evidenceHeight)
+            } else {
+                SessionInsightEvidenceSheet(metric: selectedMCP ?? series(kind.rawValue, calls: calls),
+                                            showsOccurrences: true, back: kind == .mcp ? { selectedMCP = nil } : nil) { item in
+                    selected = nil
+                    selectedMCP = nil
+                    open(item)
+                }
+            }
+        }
+    }
+
+    private func series(_ title: String, calls: [Activity]) -> SessionInsightStatistics.Series {
+        let rows = calls.sorted { ($0.timelineDate, $0.id) > ($1.timelineDate, $1.id) }
+            .map { SessionInsightStatistics.Row(activity: $0, label: $0.kind == "mcpToolCall" ? $0.title : nil) }
+        return .init(title: title, tint: WorkflowCategory.tools.defaultColor, evidence: rows)
+    }
+
+    private func mcpSeries(_ calls: [Activity]) -> [SessionInsightStatistics.Series] {
+        Dictionary(grouping: calls) { ($0.toolServer ?? "Server unavailable") + " / " + $0.title }
+            .map { series($0.key, calls: $0.value) }
+            .sorted { (($0.count ?? 0) * -1, $0.title) < (($1.count ?? 0) * -1, $1.title) }
+    }
+}
+
+private struct SessionInsightSubagentsCard: View {
+    private typealias Style = Theme.Insight
+
+    let workspace: Workspace
+    let agents: [Session]
+    let turns: [TurnSpan]
+
+    var body: some View {
+        let names = WorkflowAgentTiming.agentTitles(agents)
+        let byAgent = Dictionary(grouping: turns, by: \.thread)
+        let now = Date.now
+        let intervals = Dictionary(uniqueKeysWithValues: agents.map { agent in
+            let liveTurn = workspace.runtimeConnected(for: agent.id) ? workspace.liveTurns[agent.id] : nil
+            let spans = (byAgent[agent.id] ?? []).compactMap { turn -> DateInterval? in
+                guard let start = turn.started, let end = turn.finished ?? (turn.id == liveTurn ? now : nil),
+                      end >= start else { return nil }
+                return DateInterval(start: start, end: end)
+            }
+            return (agent.id, spans)
+        })
+        let start = intervals.values.joined().map(\.start).min()
+        let end = intervals.values.joined().map(\.end).max()
+        let range = start.flatMap { first in end.map { DateInterval(start: first, end: max($0, first.addingTimeInterval(1))) } }
+        VStack(alignment: .leading, spacing: Style.rowSpacing) {
+            HStack {
+                Text("Subagents").font(.headline)
+                Spacer()
+                Text("\(agents.count.formatted()) \(agents.count == 1 ? "agent" : "agents")")
+                    .font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
+            }
+            if agents.isEmpty {
+                Text("No subagents recorded").font(.callout).foregroundStyle(.secondary)
+            } else {
+                if let range { axis(range) }
+                ForEach(agents) { agent in
+                    let title = names[agent.id] ?? agent.titleForLane
+                    let last = byAgent[agent.id]?.max {
+                        ($0.started ?? $0.finished ?? .distantPast, $0.id) <
+                            ($1.started ?? $1.finished ?? .distantPast, $1.id)
+                    }
+                    let spans = intervals[agent.id] ?? []
+                    Button { workspace.showWorkflowAgent(agent.id) } label: {
+                        HStack(spacing: Style.rowSpacing) {
+                            Text(title).lineLimit(1).frame(width: Style.subagentLabelWidth, alignment: .leading)
+                            if let range, !spans.isEmpty {
+                                timeline(spans, in: range, tint: agent.isGuardianReview
+                                         ? WorkflowCategory.guardian.defaultColor : Style.subagentTurnTint)
+                            } else {
+                                Text("No timed turns").font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            HStack(spacing: Style.rowSpacing) {
+                                Text(status(agent, last: last)).lineLimit(1)
+                                Image(systemName: "chevron.right").font(.caption2).accessibilityHidden(true)
+                            }
+                            .font(.caption).foregroundStyle(.secondary)
+                            .frame(width: Style.subagentStatusWidth, alignment: .trailing)
+                        }
+                        .frame(minHeight: Style.timingBarHeight + Style.rowSpacing)
+                        .contentShape(Rectangle())
+                    }
+                    .font(.callout)
+                    .buttonStyle(.plain)
+                    .sessionControlHover()
+                    .help(title)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityHint("Open subagent in Workflow")
+                    .background { WorkView.sessionInsightProbe("insight-agent:" + agent.id) }
+                }
+            }
+        }
+        .sessionInsightCard(minHeight: Style.sessionChartHeight)
+    }
+
+    private func status(_ agent: Session, last: TurnSpan?) -> String {
+        let state = workspace.status(agent)
+        if state == "Idle" || state == "History", let last {
+            return workspace.turnStatus(last.id, thread: agent.id) ?? state
+        }
+        return state
+    }
+
+    private func axis(_ range: DateInterval) -> some View {
+        HStack {
+            ForEach([range.start, range.start.addingTimeInterval(range.duration / 2), range.end], id: \.self) { tick in
+                if tick != range.start { Spacer(minLength: 0) }
+                if range.duration < 120 {
+                    Text(tick, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute().second())
+                } else {
+                    Text(tick, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute())
+                }
+            }
+        }
+        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+        .padding(.leading, Style.subagentLabelWidth + Style.rowSpacing)
+        .padding(.trailing, Style.subagentStatusWidth + Style.rowSpacing)
+        .frame(height: Style.subagentAxisHeight)
+    }
+
+    private func timeline(_ spans: [DateInterval], in range: DateInterval, tint: Color) -> some View {
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            ZStack(alignment: .leading) {
+                Capsule().fill(.quaternary)
+                ForEach(Array(spans.enumerated()), id: \.offset) { _, span in
+                    let length = min(width, max(Style.minimumBarWidth, width * span.duration / range.duration))
+                    let start = width * span.start.timeIntervalSince(range.start) / range.duration
+                    Capsule().fill(tint).frame(width: length).offset(x: min(start, width - length))
+                }
+            }
+        }
+        .frame(height: Style.barHeight)
+        .accessibilityLabel("\(spans.count.formatted()) timed turns")
+    }
+}
+
 struct SessionInsightDashboard: View {
     let workspace: Workspace
     let statistics: SessionInsightStatistics
+    let tools: [Activity]
+    let agents: [Session]
+    let turns: [TurnSpan]
     let open: (Activity) -> Void
     @State private var explaining: SessionChartExplanationRequest?
     @State private var inspecting: SessionInsightStatistics.Series?
@@ -887,6 +1112,8 @@ struct SessionInsightDashboard: View {
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 2),
                   spacing: 12) {
+            SessionInsightToolCallsCard(tools: tools, open: open)
+            SessionInsightSubagentsCard(workspace: workspace, agents: agents, turns: turns)
             ForEach(SessionInsightStatistics.Panel.allCases) { panel in
                 let series = statistics.series(panel)
                 VStack(alignment: .leading, spacing: 12) {
@@ -912,7 +1139,7 @@ struct SessionInsightDashboard: View {
                         SessionInsightMetricBars(series: series) { inspecting = $0 }
                     }
                 }
-                .sessionInsightCard(minHeight: panel == .hooks || panel == .recovery ? 224 : 164)
+                .sessionInsightCard(minHeight: panel == .hooks || panel == .recovery ? Theme.Insight.sessionChartHeight : 164)
             }
         }
         .sheet(item: $explaining) { request in
@@ -1048,6 +1275,7 @@ struct SessionInsightDashboard: View {
 
 struct SessionInsightMetricBars: View {
     let series: [SessionInsightStatistics.Series]
+    var probePrefix: String? = nil
     let inspect: (SessionInsightStatistics.Series) -> Void
 
     var body: some View {
@@ -1075,6 +1303,9 @@ struct SessionInsightMetricBars: View {
                 .disabled((item.count ?? 0) == 0)
                 .accessibilityElement(children: .combine)
                 .accessibilityHint("Open contributing events")
+                .background {
+                    if let probePrefix { WorkView.sessionInsightProbe(probePrefix + item.title) }
+                }
             }
         }
         .padding(.top, 5)
@@ -1082,15 +1313,23 @@ struct SessionInsightMetricBars: View {
 }
 
 private struct SessionInsightBar: View {
-    let count: Int
-    let maximum: Int
+    let fraction: Double
     let tint: Color
+
+    init(count: Int, maximum: Int, tint: Color) {
+        self.init(fraction: Double(count) / Double(max(1, maximum)), tint: tint)
+    }
+
+    init(fraction: Double, tint: Color) {
+        self.fraction = fraction
+        self.tint = tint
+    }
 
     var body: some View {
         GeometryReader { proxy in
             Capsule().fill(.quaternary)
-            if count > 0 {
-                let width = proxy.size.width * CGFloat(count) / CGFloat(maximum)
+            if fraction > 0 {
+                let width = proxy.size.width * fraction
                 Capsule().fill(tint)
                     .frame(width: min(proxy.size.width, max(Theme.Insight.minimumBarWidth, width)))
             }
@@ -1104,10 +1343,26 @@ struct SessionInsightEvidenceSheet: View {
     let metric: SessionInsightStatistics.Series
     var context: String? = nil
     var showsOccurrences = false
+    var comparesCommandDurations = false
+    var back: (() -> Void)? = nil
     let open: (Activity) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        let evidence = metric.evidence ?? []
+        let rows = comparesCommandDurations ? evidence.sorted {
+            ($0.activity.timelineDate, $0.id) < ($1.activity.timelineDate, $1.id)
+        } : evidence
+        let durations = comparesCommandDurations ? Dictionary(uniqueKeysWithValues: rows.compactMap { row in
+            commandDuration(row.activity).map { (row.id, $0) }
+        }) : [:]
+        let longest = durations.values.max() ?? 0
+        let firstPass = comparesCommandDurations ? rows.compactMap { row -> (id: String, finished: Date)? in
+            let activity = row.activity
+            guard activity.result == "completed", activity.exitCode == 0,
+                  activity.finishedWithTurn != true, let finished = activity.finished else { return nil }
+            return (row.id, finished)
+        }.min { ($0.finished, $0.id) < ($1.finished, $1.id) } : nil
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: Theme.Insight.titleSpacing) {
                 Text(metric.title).font(.title2.bold())
@@ -1120,22 +1375,30 @@ struct SessionInsightEvidenceSheet: View {
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(metric.evidence ?? []) { row in
+                    ForEach(rows) { row in
                         Button { open(row.activity) } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(row.label).lineLimit(2)
-                                    if let time = row.activity.started ?? row.activity.finished {
-                                        Text(time, format: .dateTime.month(.abbreviated).day().hour().minute().second())
+                            VStack(alignment: .leading, spacing: Theme.Insight.titleSpacing) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: Theme.Insight.titleSpacing) {
+                                        Text(row.label).lineLimit(2)
+                                        if let time = row.activity.started ?? row.activity.finished {
+                                            Text(time, format: .dateTime.month(.abbreviated).day().hour().minute().second())
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if showsOccurrences {
+                                        Text(row.activity.statusLabel ?? "Status unavailable")
                                             .font(.caption).foregroundStyle(.secondary)
                                     }
+                                    Image(systemName: "arrow.up.right").foregroundStyle(.secondary)
                                 }
-                                Spacer()
-                                if showsOccurrences {
-                                    Text(row.activity.statusLabel ?? "Status unavailable")
-                                        .font(.caption).foregroundStyle(.secondary)
+                                if comparesCommandDurations {
+                                    let afterFirstPass = firstPass.map { pass in
+                                        row.id != pass.id && row.activity.started.map { $0 >= pass.finished } == true
+                                    } ?? false
+                                    commandTiming(durations[row.id], maximum: longest, afterFirstPass: afterFirstPass)
                                 }
-                                Image(systemName: "arrow.up.right").foregroundStyle(.secondary)
                             }
                             .padding(.vertical, 8).contentShape(Rectangle())
                         }
@@ -1148,12 +1411,38 @@ struct SessionInsightEvidenceSheet: View {
                 }
             }
             HStack {
+                if let back { Button("Back", action: back) }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
         .padding(Theme.Insight.evidenceInset)
         .frame(width: Theme.Insight.evidenceWidth, height: Theme.Insight.evidenceHeight)
+    }
+
+    private func commandDuration(_ activity: Activity) -> TimeInterval? {
+        guard activity.finished != nil, activity.finishedWithTurn != true else { return nil }
+        return activity.reportedDuration ?? activity.workflowToolInterval()?.duration
+    }
+
+    private func commandTiming(_ duration: TimeInterval?, maximum: TimeInterval, afterFirstPass: Bool) -> some View {
+        HStack(spacing: Theme.Insight.rowSpacing) {
+            if let duration {
+                let label = WorkflowAgentTiming.durationLabel(duration)
+                SessionInsightBar(fraction: maximum > 0 ? duration / maximum : 0,
+                                  tint: afterFirstPass ? metric.tint : Theme.Insight.timingGapTint)
+                    .help(afterFirstPass ? "Started after the first successful run" : label)
+                Text(label)
+                    .monospacedDigit()
+                    .frame(width: Theme.Insight.timingValueWidth, alignment: .trailing)
+                    .accessibilityLabel(afterFirstPass ? "Duration: \(label), after the first successful run" : "Duration: \(label)")
+            } else {
+                Spacer()
+                Text("Duration unavailable")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
     }
 }
 
