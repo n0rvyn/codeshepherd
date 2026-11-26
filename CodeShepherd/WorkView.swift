@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -18,11 +19,7 @@ struct WorkView: View {
     @State private var chatSession: String?
     @State private var chatDrafts: [String: SessionChatDraft] = [:]
     @State private var chatSending: Set<String> = []
-    @State private var prompt = ""
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
-    @State private var sessionInput: Workspace.SessionInput = .task
-    @State private var startWithClaude = false
-    @State private var choosingDirectory = false
     @State private var confirmStop = false
     @State private var reviewTarget = "Working tree"
     @State private var reviewReference = ""
@@ -38,8 +35,6 @@ struct WorkView: View {
         let id: String
         let records: [TelemetryRecord]
     }
-    @State private var availableEvidence: [SourceEvidence] = []
-    @State private var sharedEvidence: Set<UUID> = []
     @State private var insightSection: InsightSection = .overview
     @State private var insightPeriod: InsightPeriod = .week
     @State private var insightProject: String?
@@ -118,7 +113,7 @@ struct WorkView: View {
             }
         }
         .tint(Theme.accent)
-        .sheet(isPresented: $showingNewSession) { composeNewSession }
+        .sheet(isPresented: $showingNewSession) { NewSessionSheet(workspace: workspace, directory: $directory) }
         .onChange(of: inspectorSelection) { _, selection in
             if !selection.isEmpty { chatSession = nil }
         }
@@ -274,10 +269,6 @@ struct WorkView: View {
                 TextField("Find sessions", text: $workspace.query).textFieldStyle(.roundedBorder)
                 Button("New Session", systemImage: "plus") {
                     if let selected = workspace.selected, !selected.cwd.isEmpty { directory = selected.cwd }
-                    prompt = ""
-                    sessionInput = .task
-                    startWithClaude = false
-                    sharedEvidence.removeAll()
                     showingNewSession = true
                 }.labelStyle(.iconOnly).help("New Session").sessionControlHover().disabled(workspace.startingSession)
             }
@@ -625,16 +616,18 @@ struct WorkView: View {
             title: session.title, messages: chatMessages(thread), action: action, draft: storedDraft,
             sending: chatSending.contains(thread),
             close: { chatSession = nil },
-            reveal: { item in workspace.revealWorkflowActivity(item); chatSession = nil }
+            reveal: { item in workspace.revealWorkflowActivity(item); chatSession = nil },
+            slashContext: ClaudeCode.contains(thread) ? nil : .init(workspace: workspace, cwd: session.cwd)
         ) {
             guard chatSending.insert(thread).inserted else { return }
             let input = storedDraft.text
+            let commands = storedDraft.slashSelections
             storedDraft.error = nil
             Task {
                 defer { chatSending.remove(thread) }
                 do {
-                    try await workspace.sendSessionChat(input, thread: thread, action: action)
-                    if storedDraft.text == input { storedDraft.text = "" }
+                    try await workspace.sendSessionChat(input, thread: thread, action: action, slashSelections: commands)
+                    if storedDraft.text == input { storedDraft.edit("") }
                 } catch {
                     storedDraft.error = error.localizedDescription
                 }
@@ -810,74 +803,269 @@ struct WorkView: View {
         }.padding(23).frame(width: 390)
     }
 
-    private var composeNewSession: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("New Session").font(.title2.bold())
-            Picker("Runtime", selection: $startWithClaude) {
-                Text("Codex").tag(false)
-                Text("Claude Code").tag(true)
+}
+
+private struct NewSessionSheet: View {
+    @ObservedObject var workspace: Workspace
+    @Binding var directory: String
+
+    var body: some View {
+        NewSessionForm(workspace: workspace, directory: $directory, status: .init(
+            connected: workspace.connected, starting: workspace.startingSession,
+            skillCatalogRevision: workspace.codexSkillCatalogRevision
+        )).equatable()
+    }
+}
+
+@MainActor
+private final class NewSessionSelection: ObservableObject {
+    @Published var value = SessionLaunchOptions()
+}
+
+private struct NewSessionForm: View, Equatable {
+    struct Status: Equatable {
+        let connected: Bool
+        let starting: Bool
+        let skillCatalogRevision: UUID
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.workspace === rhs.workspace && lhs.status == rhs.status
+    }
+
+    private struct CatalogRequest: Equatable {
+        let cwd: String
+        let useClaude: Bool
+        let connected: Bool
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var editingPrompt: Bool
+    let workspace: Workspace
+    @Binding var directory: String
+    let status: Status
+    @State private var prompt = ""
+    @State private var slashSelections: [CodexSlashCommand] = []
+    @State private var input: Workspace.SessionInput = .task
+    @State private var useClaude = false
+    @State private var selection = NewSessionSelection()
+    @State private var models: [AgentModelChoice] = []
+    @State private var previousCatalogRequest: CatalogRequest?
+    @State private var catalogError = false
+    @State private var choosingDirectory = false
+    @State private var availableEvidence: [SourceEvidence] = []
+    @State private var sharedEvidence: Set<UUID> = []
+
+    private var cwd: String {
+        (directory.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+    }
+
+    private var placeholder: String {
+        if useClaude { return "Write a message…" }
+        return input == .goal ? "Describe the goal…" : "Describe the task…"
+    }
+
+    var body: some View {
+        let request = CatalogRequest(cwd: cwd, useClaude: useClaude, connected: useClaude || status.connected)
+        VStack(alignment: .leading, spacing: Theme.NewSession.sectionSpacing) {
+            Text("New Session").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            NewSessionConfiguration(useClaude: $useClaude, selection: selection, models: models,
+                                    catalogError: catalogError, disabled: status.starting)
+
+            VStack(alignment: .leading, spacing: Theme.NewSession.labelSpacing) {
+                Text("Project folder").font(.subheadline.weight(.medium))
+                HStack(spacing: Theme.NewSession.controlSpacing) {
+                    TextField("Project folder", text: $directory).textFieldStyle(.roundedBorder)
+                    Button("Choose Folder…") { choosingDirectory = true }
+                }
             }
-            HStack {
-                TextField("Project folder", text: $directory).textFieldStyle(.roundedBorder)
-                Button("Choose Folder…") { choosingDirectory = true }
-            }
-            if !startWithClaude {
-                Picker("Start with", selection: $sessionInput) {
-                    ForEach(Workspace.SessionInput.allCases, id: \.self) { input in
-                        Text(input.rawValue).tag(input)
+
+            if !useClaude {
+                Picker("Start with", selection: $input) {
+                    ForEach(Workspace.SessionInput.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
                     }
-                }.pickerStyle(.segmented)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
             }
-            if !startWithClaude && !availableEvidence.isEmpty {
-                Menu {
-                    ForEach(availableEvidence) { snapshot in
-                        Toggle(snapshot.label, isOn: Binding(
-                            get: { sharedEvidence.contains(snapshot.id) },
-                            set: { enabled in
-                                if enabled { sharedEvidence.insert(snapshot.id) }
-                                else { sharedEvidence.remove(snapshot.id) }
-                            }
-                        ))
-                    }
-                } label: {
-                    Label(sharedEvidence.isEmpty ? "Share source excerpts…" : "\(sharedEvidence.count) source excerpts shared",
-                          systemImage: "doc.text")
-                }.help("Selected excerpts are available to Codex in this session while connected.")
+
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $prompt)
+                    .font(.body)
+                    .scrollContentBackground(.hidden)
+                    .focused($editingPrompt)
+                    .accessibilityLabel(useClaude ? "Message" : input.rawValue)
+                    .modifier(CodexSlashCompletion(text: $prompt, selections: $slashSelections,
+                        context: useClaude ? nil : .init(workspace: workspace, cwd: cwd), focused: editingPrompt,
+                        goalOnly: input == .goal, above: false))
+                if prompt.isEmpty {
+                    Text(placeholder)
+                        .foregroundStyle(.secondary)
+                        .padding(Theme.Conversation.placeholderInset)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
-            Text(startWithClaude ? "Message" : sessionInput.rawValue)
-                .font(.subheadline).foregroundStyle(.secondary)
-            TextEditor(text: $prompt).font(.body).frame(minHeight: 105)
-                .padding(5).background(.background, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.quaternary))
-            HStack {
+            .padding(Theme.Conversation.composerInset)
+            .frame(minHeight: Theme.NewSession.editorHeight)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: Theme.Conversation.composerRadius))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Conversation.composerRadius).strokeBorder(.quaternary))
+
+            Divider()
+            HStack(spacing: Theme.NewSession.controlSpacing) {
+                if !useClaude && !availableEvidence.isEmpty { evidenceMenu }
                 Spacer()
-                Button("Cancel") { showingNewSession = false }.keyboardShortcut(.cancelAction)
-                    .disabled(workspace.startingSession)
-                Button("Start") {
-                    let input = prompt
-                    let cwd = (directory as NSString).expandingTildeInPath
-                    let submission = sessionInput
-                    let useClaude = startWithClaude
-                    let evidence = sharedEvidence
-                    Task {
-                        let started = useClaude
-                            ? await workspace.newClaudeSession(cwd: cwd, prompt: input)
-                            : await workspace.newSession(cwd: cwd, prompt: input, input: submission, evidence: evidence)
-                        if started { showingNewSession = false }
-                    }
-                }.keyboardShortcut(.defaultAction)
+                if status.starting { ProgressView().controlSize(.small) }
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(status.starting)
+                Button("Start", action: start)
+                    .keyboardShortcut(.defaultAction)
                     .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                              directory.isEmpty || workspace.startingSession)
-                if workspace.startingSession { ProgressView().controlSize(.small) }
+                              cwd.isEmpty || status.starting)
             }
-        }.padding(24).frame(width: 500)
-            .task {
-                do { availableEvidence = try await workspace.operations.evidenceSnapshots().filter(\.excerptIsIntact) }
-                catch { availableEvidence = [] }
+        }
+        .padding(Theme.NewSession.inset)
+        .frame(width: Theme.NewSession.width)
+        .task {
+            await Task.yield()
+            editingPrompt = true
+        }
+        .task(id: request) { await loadCatalog(request) }
+        .task {
+            do { availableEvidence = try await workspace.operations.evidenceSnapshots().filter(\.excerptIsIntact) }
+            catch { availableEvidence = [] }
+        }
+        .fileImporter(isPresented: $choosingDirectory, allowedContentTypes: [.folder]) { result in
+            if case .success(let folder) = result { directory = folder.path }
+        }
+    }
+
+    private var evidenceMenu: some View {
+        Menu {
+            ForEach(availableEvidence) { snapshot in
+                Toggle(snapshot.label, isOn: Binding(
+                    get: { sharedEvidence.contains(snapshot.id) },
+                    set: { enabled in
+                        if enabled { sharedEvidence.insert(snapshot.id) }
+                        else { sharedEvidence.remove(snapshot.id) }
+                    }
+                ))
             }
-            .fileImporter(isPresented: $choosingDirectory, allowedContentTypes: [.folder]) { result in
-                if case .success(let folder) = result { directory = folder.path }
+        } label: {
+            Label(sharedEvidence.isEmpty ? "Share source excerpts…" : "\(sharedEvidence.count) source excerpts shared",
+                  systemImage: "doc.text")
+        }
+        .help("Selected excerpts are available to Codex in this session while connected.")
+    }
+
+    private func loadCatalog(_ request: CatalogRequest) async {
+        let editingFolder = previousCatalogRequest.map {
+            $0.cwd != request.cwd && $0.useClaude == request.useClaude && $0.connected == request.connected
+        } ?? false
+        previousCatalogRequest = request
+        if selection.value != .init() { selection.value = .init() }
+        models = []
+        catalogError = false
+        guard !request.cwd.isEmpty else { return }
+        guard request.useClaude || request.connected else { catalogError = true; return }
+        do {
+            if editingFolder { try await Task.sleep(for: .milliseconds(250)) }
+            let available = try await workspace.sessionLaunchModels(cwd: request.cwd, useClaude: request.useClaude)
+            try Task.checkCancellation()
+            models = available
+            catalogError = available.isEmpty
+        } catch {
+            if !Task.isCancelled { catalogError = true }
+        }
+    }
+
+    private func start() {
+        let folder = cwd
+        let text = prompt
+        let mode = input
+        let launch = selection.value
+        let commands = slashSelections
+        let evidence = sharedEvidence
+        let claude = useClaude
+        Task {
+            let started = claude
+                ? await workspace.newClaudeSession(cwd: folder, prompt: text, options: launch)
+                : await workspace.newSession(cwd: folder, prompt: text, input: mode, evidence: evidence,
+                                             options: launch, slashSelections: commands)
+            if started { dismiss() }
+        }
+    }
+}
+
+private struct NewSessionConfiguration: View {
+    @Binding var useClaude: Bool
+    @ObservedObject var selection: NewSessionSelection
+    let models: [AgentModelChoice]
+    let catalogError: Bool
+    let disabled: Bool
+
+    var body: some View {
+        let supported = efforts(for: selection.value.model)
+        VStack(alignment: .leading, spacing: Theme.NewSession.labelSpacing) {
+            HStack(alignment: .top, spacing: Theme.NewSession.controlSpacing) {
+                field("Runtime") {
+                    Picker("Runtime", selection: $useClaude) {
+                        Text("Codex").tag(false)
+                        Text("Claude Code").tag(true)
+                    }
+                }
+                field("Model") {
+                    Picker("Model", selection: Binding(get: { selection.value.model ?? "" }, set: chooseModel)) {
+                        Text("Default").tag("")
+                        ForEach(models.filter { $0.id != "default" }) { model in
+                            Text(model.name).tag(model.id)
+                        }
+                    }
+                    .disabled(models.isEmpty)
+                }
+                field("Reasoning effort") {
+                    Picker("Reasoning effort", selection: Binding(get: { selection.value.effort ?? "" }, set: chooseEffort)) {
+                        Text("Default").tag("")
+                        ForEach(supported, id: \.self) { effort in
+                            Text(effort == "xhigh" ? "Extra high" : effort.capitalized).tag(effort)
+                        }
+                    }
+                    .disabled(supported.isEmpty)
+                }
             }
+            .disabled(disabled)
+            if catalogError {
+                Text("Model options are unavailable. Start will use the runtime defaults.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func efforts(for model: String?) -> [String] {
+        (model.flatMap { id in models.first { $0.id == id } }
+            ?? models.first(where: \.isDefault))?.efforts ?? []
+    }
+
+    private func chooseModel(_ id: String) {
+        var options = selection.value
+        options.model = id.isEmpty ? nil : id
+        if let effort = options.effort, !efforts(for: options.model).contains(effort) { options.effort = nil }
+        if options != selection.value { selection.value = options }
+    }
+
+    private func chooseEffort(_ id: String) {
+        let effort = id.isEmpty ? nil : id
+        if effort != selection.value.effort { selection.value.effort = effort }
+    }
+
+    private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: Theme.NewSession.labelSpacing) {
+            Text(label).font(.subheadline.weight(.medium)).accessibilityHidden(true)
+            content().labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -885,12 +1073,14 @@ struct WorkView: View {
 final class SessionChatDraft: ObservableObject {
     @Published var text: String
     @Published var error: String?
+    var slashSelections: [CodexSlashCommand] = []
 
     init(_ text: String = "") {
         self.text = text
     }
 
     func edit(_ value: String) {
+        slashSelections.removeAll { $0.ranges(in: value).isEmpty }
         text = value
         if error != nil { error = nil }
     }
@@ -969,6 +1159,7 @@ struct SessionChatPanel: View {
     let sending: Bool
     let close: () -> Void
     let reveal: (Activity) -> Void
+    var slashContext: CodexSlashContext? = nil
     let send: () -> Void
     @State private var followsLatest = true
 
@@ -995,7 +1186,7 @@ struct SessionChatPanel: View {
                 }
             }
             Divider()
-            SessionChatComposer(action: action, draft: draft, sending: sending, send: send)
+            SessionChatComposer(action: action, draft: draft, sending: sending, slashContext: slashContext, send: send)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -1092,6 +1283,7 @@ private struct SessionChatComposer: View {
     let action: Workspace.SessionChatAction
     @ObservedObject var draft: SessionChatDraft
     let sending: Bool
+    let slashContext: CodexSlashContext?
     let send: () -> Void
     @FocusState private var editing: Bool
     @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
@@ -1132,6 +1324,9 @@ private struct SessionChatComposer: View {
                         if press.phase == .down, canSend { send() }
                         return .handled
                     }
+                    .modifier(CodexSlashCompletion(text: Binding(get: { draft.text }, set: draft.edit),
+                        selections: Binding(get: { draft.slashSelections }, set: { draft.slashSelections = $0 }),
+                        context: slashContext, focused: editing && limitation == nil, above: true))
                 if draft.text.isEmpty {
                     Text("Message this session")
                         .foregroundStyle(.secondary)
@@ -1160,6 +1355,337 @@ private struct SessionChatComposer: View {
         }
         .padding(Style.transcriptInset)
         .onAppear { editing = true }
+    }
+}
+
+struct CodexSlashContext {
+    let workspace: Workspace
+    let cwd: String
+}
+
+private struct CodexSlashCompletion: ViewModifier {
+    private typealias Style = Theme.SlashCompletion
+
+    private struct CatalogKey: Equatable {
+        let cwd: String
+        let connected: Bool
+        let revision: UUID
+    }
+
+    @Binding var text: String
+    @Binding var selections: [CodexSlashCommand]
+    let context: CodexSlashContext?
+    let focused: Bool
+    var goalOnly = false
+    let above: Bool
+    @State private var inventory: [CodexSlashCommand] = []
+    @State private var loadedCatalog: CatalogKey?
+    @State private var dismissedMention: CodexSlashCommand.Mention?
+    @State private var insertionOffset: Int?
+    @State private var highlighted = 0
+
+    private var catalog: CatalogKey? {
+        context.map { CatalogKey(cwd: $0.cwd, connected: $0.workspace.connected,
+                                 revision: $0.workspace.codexSkillCatalogRevision) }
+    }
+
+    private var mention: CodexSlashCommand.Mention? {
+        guard context != nil, focused, text.contains("/") else { return nil }
+        return CodexSlashCommand.mention(in: text, at: insertionOffset ?? text.utf16.count)
+    }
+
+    private var matches: [CodexSlashCommand] {
+        suggestions(for: mention)
+    }
+
+    private func suggestions(for mention: CodexSlashCommand.Mention?) -> [CodexSlashCommand] {
+        guard let mention, mention != dismissedMention else { return [] }
+        let skills = !goalOnly && loadedCatalog == catalog ? inventory : []
+        return ((mention.leading ? [.goal] : []) + skills).filter { $0.matchesPrefix(mention.query) }
+    }
+
+    private var completedRanges: [NSRange] {
+        guard context != nil, !selections.isEmpty else { return [] }
+        return selections.flatMap { $0.ranges(in: text) }
+    }
+
+    func body(content: Content) -> some View {
+        let commands = matches
+        content
+            .background {
+                let ranges = completedRanges
+                if !ranges.isEmpty {
+                    SlashCommandTextStyle(ranges: ranges, text: text)
+                }
+                if focused && context != nil {
+                    SlashCompletionKeys(onSelection: { offset in
+                        if insertionOffset != offset { insertionOffset = offset }
+                    }, handle: handleKey)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if !commands.isEmpty {
+                    menu(commands)
+                        .offset(y: above
+                            ? -(menuHeight(for: commands.count) + 2 * Style.menuInset + Style.gap)
+                            : Style.editorLineHeight)
+                }
+            }
+            .onChange(of: mention) {
+                if dismissedMention != nil { dismissedMention = nil }
+                if highlighted != 0 { highlighted = 0 }
+            }
+            .onChange(of: focused) { if !focused { insertionOffset = nil } }
+            .onChange(of: catalog?.cwd) { selections = [] }
+            .onChange(of: text) {
+                if !selections.isEmpty { selections.removeAll { $0.ranges(in: text).isEmpty } }
+            }
+            .task(id: goalOnly ? nil : catalog) {
+                guard !goalOnly, let key = catalog, key.connected,
+                      loadedCatalog != key, let context else { return }
+                do {
+                    let skills = try await context.workspace.codexSlashSkills(cwd: key.cwd)
+                    try Task.checkCancellation()
+                    inventory = skills
+                    loadedCatalog = key
+                } catch { }
+            }
+    }
+
+    private func menu(_ commands: [CodexSlashCommand]) -> some View {
+        let current = commands[min(highlighted, commands.count - 1)].id
+        let duplicateNames = Set(Dictionary(grouping: commands, by: \.name).filter { $0.value.count > 1 }.keys)
+        return ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(commands) { command in
+                        let active = command.id == current
+                        Button {
+                            complete(command)
+                        } label: {
+                            VStack(alignment: .leading, spacing: Style.rowSpacing) {
+                                Text("/" + command.name).font(.system(.callout, design: .monospaced).weight(.medium))
+                                Text((duplicateNames.contains(command.name) ? command.skillPath : nil)
+                                    .map { ($0 as NSString).deletingLastPathComponent } ?? command.detail)
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            .lineLimit(1)
+                            .padding(.horizontal, Style.rowInset)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(height: Style.rowHeight)
+                            .background(active ? Theme.accent.opacity(0.48) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: Style.radius))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                        .id(command.id)
+                    }
+                }
+            }
+            .frame(height: menuHeight(for: commands.count))
+            .onChange(of: current) { _, id in reader.scrollTo(id) }
+        }
+        .padding(Style.menuInset)
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: Style.radius))
+        .overlay {
+            RoundedRectangle(cornerRadius: Style.radius).strokeBorder(.quaternary).allowsHitTesting(false)
+        }
+        .shadow(radius: Style.radius)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Codex command suggestions")
+    }
+
+    private func menuHeight(for count: Int) -> CGFloat {
+        min(Style.menuHeight, Style.rowHeight * CGFloat(count))
+    }
+
+    private func handleKey(_ code: UInt16, editor: NSTextView) -> Bool {
+        let key = Int(code)
+        guard key == kVK_UpArrow || key == kVK_DownArrow || key == kVK_Tab || key == kVK_Escape,
+              editor.selectedRange().length == 0,
+              let token = CodexSlashCommand.mention(in: editor.string, at: editor.selectedRange().location) else {
+            return false
+        }
+        let commands = suggestions(for: token)
+        guard !commands.isEmpty else { return false }
+        let index = min(highlighted, commands.count - 1)
+        switch key {
+        case kVK_UpArrow: highlighted = (index + commands.count - 1) % commands.count
+        case kVK_DownArrow: highlighted = (index + 1) % commands.count
+        case kVK_Tab: complete(commands[index], token: token, editor: editor)
+        default: dismissedMention = token
+        }
+        return true
+    }
+
+    private func complete(_ command: CodexSlashCommand) {
+        guard let mention else { return }
+        complete(command, token: mention, editor: NSApp.keyWindow?.firstResponder as? NSTextView)
+    }
+
+    private func complete(_ command: CodexSlashCommand, token: CodexSlashCommand.Mention, editor: NSTextView?) {
+        let draft = editor?.string ?? text
+        guard let range = Range(token.range, in: draft) else { return }
+        let followedBySpace = range.upperBound != draft.endIndex && draft[range.upperBound].isWhitespace
+        let replacement = "/" + command.name + (range.upperBound == draft.endIndex ? " " : "")
+        let completed = draft.replacingCharacters(in: range, with: replacement)
+        if let editor, editor.string == draft {
+            editor.insertText(replacement, replacementRange: token.range)
+            if followedBySpace {
+                let next = draft.index(after: range.upperBound)
+                let offset = NSRange(range.upperBound..<next, in: draft).length
+                editor.setSelectedRange(NSRange(location: token.range.location + replacement.utf16.count + offset, length: 0))
+            }
+        }
+        if text != completed { text = completed }
+        selections.removeAll { $0.name == command.name }
+        selections.append(command)
+    }
+}
+
+private struct SlashCommandTextStyle: NSViewRepresentable {
+    let ranges: [NSRange]
+    let text: String
+
+    final class Marker: NSView {
+        private weak var editor: NSTextView?
+        private var applied: [NSRange] = []
+        private var pending: ([NSRange], String)?
+        private var scheduled = false
+
+        func update(ranges: [NSRange], text: String) {
+            pending = (ranges, text)
+            schedule()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            schedule()
+        }
+
+        private func schedule() {
+            guard pending != nil, window != nil, !scheduled else { return }
+            scheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.scheduled = false
+                self.apply()
+            }
+        }
+
+        private func apply() {
+            guard let (ranges, text) = pending, let window else { return }
+            let target = editor ?? window.firstResponder as? NSTextView
+            guard let target, target.window === window, target.string == text,
+                  target.convert(target.visibleRect, to: nil).intersects(convert(bounds, to: nil)) else { return }
+            if applied != ranges { clear() }
+            editor = target
+            for range in ranges { render(range, color: Theme.SlashCompletion.commandColor, in: target) }
+            applied = ranges
+        }
+
+        func clear() {
+            if let editor { for range in applied { render(range, color: nil, in: editor) } }
+            applied = []
+        }
+
+        func detach() {
+            pending = nil
+            clear()
+        }
+
+        private func render(_ range: NSRange, color: NSColor?, in editor: NSTextView) {
+            let valid = NSIntersectionRange(range, NSRange(location: 0, length: editor.string.utf16.count))
+            guard valid.length > 0 else { return }
+            if let layout = editor.textLayoutManager, let content = layout.textContentManager {
+                guard let start = content.location(content.documentRange.location, offsetBy: valid.location),
+                      let end = content.location(start, offsetBy: valid.length),
+                      let span = NSTextRange(location: start, end: end) else { return }
+                if let color { layout.addRenderingAttribute(.foregroundColor, value: color, for: span) }
+                else { layout.removeRenderingAttribute(.foregroundColor, for: span) }
+            } else if let layout = editor.layoutManager {
+                if let color { layout.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: valid) }
+                else { layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: valid) }
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+
+    func updateNSView(_ view: Marker, context: Context) {
+        view.update(ranges: ranges, text: text)
+    }
+
+    static func dismantleNSView(_ view: Marker, coordinator: Void) {
+        view.detach()
+    }
+}
+
+private struct SlashCompletionKeys: NSViewRepresentable {
+    let onSelection: (Int?) -> Void
+    let handle: (UInt16, NSTextView) -> Bool
+
+    final class Monitor: NSView {
+        var token: Any?
+        var handle: ((UInt16, NSTextView) -> Bool)?
+        var onSelection: ((Int?) -> Void)?
+
+        func install() {
+            NotificationCenter.default.addObserver(self, selector: #selector(selectionChanged(_:)),
+                name: NSTextView.didChangeSelectionNotification, object: nil)
+            token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window = self.window, window === NSApp.keyWindow,
+                      let editor = window.firstResponder as? NSTextView, !editor.hasMarkedText(),
+                      event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty else {
+                    return event
+                }
+                return self.handle?(event.keyCode, editor) == true ? nil : event
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let editor = self.window?.firstResponder as? NSTextView else { return }
+                self.reportSelection(editor)
+            }
+        }
+
+        @objc private func selectionChanged(_ notification: Notification) {
+            if let editor = notification.object as? NSTextView { reportSelection(editor) }
+        }
+
+        private func reportSelection(_ editor: NSTextView) {
+            guard let window, editor === window.firstResponder,
+                  editor.convert(editor.visibleRect, to: nil).intersects(convert(bounds, to: nil)) else { return }
+            let selection = editor.selectedRange()
+            guard editor.string.contains("/") else { onSelection?(nil); return }
+            onSelection?(selection.length == 0 && selection.location != NSNotFound ? selection.location : -1)
+        }
+
+        func remove() {
+            NotificationCenter.default.removeObserver(self)
+            if let token { NSEvent.removeMonitor(token) }
+            token = nil
+            handle = nil
+            onSelection = nil
+        }
+    }
+
+    func makeNSView(context: Context) -> Monitor {
+        let view = Monitor()
+        view.install()
+        return view
+    }
+
+    func updateNSView(_ view: Monitor, context: Context) {
+        view.handle = handle
+        view.onSelection = onSelection
+    }
+
+    static func dismantleNSView(_ view: Monitor, coordinator: Void) {
+        view.remove()
     }
 }
 

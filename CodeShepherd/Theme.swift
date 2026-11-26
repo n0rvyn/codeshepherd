@@ -6,6 +6,27 @@ enum Theme {
     @MainActor static let disclosureGroup = FullWidthDisclosureGroupStyle()
     @MainActor static let timelineDisclosureGroup = FullWidthDisclosureGroupStyle(indentsContent: false, animatesExpansion: false)
 
+    enum NewSession {
+        static let width: CGFloat = 608
+        static let inset: CGFloat = 24
+        static let sectionSpacing: CGFloat = 16
+        static let controlSpacing: CGFloat = 10
+        static let labelSpacing: CGFloat = 5
+        static let editorHeight: CGFloat = 136
+    }
+
+    enum SlashCompletion {
+        static let commandColor = NSColor.systemTeal
+        static let rowHeight: CGFloat = 38
+        static let menuHeight: CGFloat = 210
+        static let menuInset: CGFloat = 4
+        static let rowInset: CGFloat = 8
+        static let rowSpacing: CGFloat = 2
+        static let radius: CGFloat = 7
+        static let editorLineHeight: CGFloat = 23
+        static let gap: CGFloat = 5
+    }
+
     enum StopIndicator {
         static let diameter: CGFloat = 18
         static let glyphSize: CGFloat = 9

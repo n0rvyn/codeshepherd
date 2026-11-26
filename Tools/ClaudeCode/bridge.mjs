@@ -37,12 +37,12 @@ function permission(session, name, toolInput, context) {
     });
 }
 
-async function run(session, { cwd, text, resume, model }) {
+async function run(session, { cwd, text, resume, model, effort }) {
     try {
         const stream = query({
             prompt: prompt(session.id, text),
             options: {
-                cwd, model, ...(resume ? { resume: session.id } : { sessionId: session.id }),
+                cwd, model, effort, ...(resume ? { resume: session.id } : { sessionId: session.id }),
                 pathToClaudeCodeExecutable: executable,
                 abortController: session.abort,
                 permissionMode: 'default',
@@ -72,6 +72,19 @@ function activeSession(params) {
 
 async function request(method, params) {
     switch (method) {
+    case 'models/list': {
+        const cwd = requireString(params.cwd, 'working directory');
+        if (!isAbsolute(cwd)) throw new Error('Expected an absolute working directory.');
+        const abortController = new AbortController();
+        const timeout = setTimeout(() => abortController.abort(), 8000);
+        async function* noPrompt() {}
+        const stream = query({
+            prompt: noPrompt(),
+            options: { cwd, pathToClaudeCodeExecutable: executable, abortController, persistSession: false },
+        });
+        try { return await stream.supportedModels(); }
+        finally { clearTimeout(timeout); stream.close(); }
+    }
     case 'sessions/list':
         return (await listSessions(params.cwd ? { dir: params.cwd } : {}))
             .map(({ sessionId, summary, customTitle, lastModified, cwd }) => ({ sessionId, summary, customTitle, lastModified, cwd }));
@@ -87,7 +100,7 @@ async function request(method, params) {
         const event = (event, data) => emit({ event, sessionId: id, turnId, ...data });
         const session = { id, turnId, event, requests: new Map(), abort: new AbortController() };
         sessions.set(id, session);
-        void run(session, { cwd, text, resume: params.resume === true, model: params.model });
+        void run(session, { cwd, text, resume: params.resume === true, model: params.model, effort: params.effort });
         return {};
     }
     case 'turn/stop':

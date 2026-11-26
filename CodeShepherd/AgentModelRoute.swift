@@ -70,6 +70,14 @@ struct AgentModelChoice: Identifiable {
     let id: String
     let name: String
     let efforts: [String]
+    let isDefault: Bool
+
+    init(id: String, name: String, efforts: [String], isDefault: Bool) {
+        self.id = id
+        self.name = name
+        self.efforts = efforts
+        self.isDefault = isDefault
+    }
 
     init?(_ row: JSONObject) {
         guard let model = row.string("model"), !model.isEmpty, EvaluationPrivacy.redact(model) == model else { return nil }
@@ -77,6 +85,7 @@ struct AgentModelChoice: Identifiable {
         name = EvaluationPrivacy.redact(row.string("displayName") ?? model)
         efforts = row.objects("supportedReasoningEfforts").compactMap { $0.string("reasoningEffort") }
             .filter { AgentLaunchProfile.efforts.contains($0) }
+        isDefault = row["isDefault"] as? Bool == true
     }
 }
 

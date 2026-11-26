@@ -1,6 +1,81 @@
 import Foundation
 import SwiftUI
 
+struct SessionLaunchOptions: Codable, Equatable {
+    var model: String?
+    var effort: String?
+}
+
+struct CodexSlashCommand: Identifiable, Equatable {
+    static let goal = Self(name: "goal", detail: "Set a Codex goal", skillPath: nil)
+
+    let name: String
+    let detail: String
+    let skillPath: String?
+
+    var id: String { skillPath ?? name }
+
+    var shortName: Substring? {
+        name.firstIndex(of: ":").map { name[name.index(after: $0)...] }
+    }
+
+    func matchesPrefix(_ prefix: String) -> Bool {
+        let skill = shortName ?? name[...]
+        return name.hasPrefix(prefix) || skill.hasPrefix(prefix) ||
+            (!prefix.contains(":") && skill.split(separator: "-").contains { $0.hasPrefix(prefix) })
+    }
+
+    var skillInput: JSONObject? {
+        skillPath.map { ["type": "skill", "name": name, "path": $0] }
+    }
+
+    static func token(in text: String) -> (name: String, rest: Substring)? {
+        let firstLine = text.drop(while: { $0 == " " || $0 == "\t" })
+        guard firstLine.first == "/" else { return nil }
+        let input = firstLine.dropFirst()
+        let name = input.prefix(while: { !$0.isWhitespace })
+        guard name.allSatisfy(isNameCharacter) else { return nil }
+        return (String(name), input.dropFirst(name.count))
+    }
+
+    struct Mention: Equatable {
+        let query: String
+        let range: NSRange
+        let leading: Bool
+    }
+
+    static func mention(in text: String, at offset: Int) -> Mention? {
+        guard offset >= 0, let caret = Range(NSRange(location: offset, length: 0), in: text)?.lowerBound else { return nil }
+        let run = text[..<caret].reversed().prefix { !$0.isWhitespace }
+        guard let slash = run.firstIndex(of: "/").map({ text.index(before: $0.base) }) else { return nil }
+        let prefix = text[text.index(after: slash)..<caret]
+        guard prefix.allSatisfy(isNameCharacter) else { return nil }
+        let startOfRun = run.endIndex.base
+        guard !text[startOfRun..<slash].contains("/") else { return nil }
+        let suffix = text[caret...].prefix(while: isNameCharacter)
+        guard suffix.endIndex == text.endIndex || text[suffix.endIndex] != "/" else { return nil }
+        return Mention(query: String(prefix), range: NSRange(slash..<suffix.endIndex, in: text),
+                       leading: text[..<slash].allSatisfy { $0 == " " || $0 == "\t" })
+    }
+
+    func ranges(in text: String) -> [NSRange] {
+        var matches: [NSRange] = []
+        var cursor = text.startIndex
+        while let range = text.range(of: "/" + name, range: cursor..<text.endIndex) {
+            if range.upperBound == text.endIndex ||
+                (!Self.isNameCharacter(text[range.upperBound]) && text[range.upperBound] != "/") {
+                matches.append(NSRange(range, in: text))
+            }
+            cursor = range.upperBound
+        }
+        return matches
+    }
+
+    private static func isNameCharacter(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber || "-_.:".contains(character)
+    }
+}
+
 struct Session: Identifiable, Codable, Equatable {
     private static let guardianTitle = "Guardian review"
 
@@ -14,6 +89,7 @@ struct Session: Identifiable, Codable, Equatable {
     var updated: Date?
     var conversationID: String?
     var claudeManaged: Bool?
+    var claudeLaunchOptions: SessionLaunchOptions?
     var guardianReview: Bool?
 
     init?(_ data: JSONObject) {
@@ -659,6 +735,8 @@ final class Workspace: ObservableObject {
     private var evidenceGrants: [String: Set<UUID>] = [:]
     @Published private var queuingDenialGuidance: Set<UUID> = []
     private var connectionRevision = UUID()
+    @Published private(set) var codexSkillCatalogRevision = UUID()
+    private var codexSkillCatalogs: [String: Task<[CodexSlashCommand], Error>] = [:]
     lazy var operations = OperationsCoordinator(
         workspace: self, store: OperationsStore(directory: TelemetryArchive.defaultDirectory)
     )
@@ -1138,6 +1216,7 @@ final class Workspace: ObservableObject {
     private func resetLiveConnection() {
         evidenceGrants.removeAll()
         connectionRevision = UUID()
+        invalidateCodexSkillCatalogs()
         let codexPending = pending.filter { !ClaudeCode.contains($0.thread) }
         for request in codexPending { approvalReminders?.clear(request.receipt) }
         freshExecutionThreads.removeAll()
@@ -1981,7 +2060,8 @@ final class Workspace: ObservableObject {
     }
 
     @discardableResult
-    func newSession(cwd: String, prompt: String, input: SessionInput = .task, evidence: Set<UUID> = []) async -> Bool {
+    func newSession(cwd: String, prompt: String, input: SessionInput = .task, evidence: Set<UUID> = [],
+                    options: SessionLaunchOptions = .init(), slashSelections: [CodexSlashCommand] = []) async -> Bool {
         guard !startingSession else { return false }
         let submission = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         error = nil
@@ -1994,25 +2074,136 @@ final class Workspace: ObservableObject {
         var created = false
         do {
             try await ensureRunConnection()
-            let id = try await createSession(cwd: cwd, evidence: evidence)
+            let command = try await resolveCodexSlash(submission, cwd: cwd, selections: slashSelections,
+                                                      goalOnly: input == .goal)
+            let text = try slashArgument(command, submission: submission)
+            let startsGoal = command == .goal || input == .goal
+            let skills = startsGoal ? [] : try await selectedSlashSkills(text, cwd: cwd, leading: command,
+                                                                        selections: slashSelections)
+            var settings: JSONObject = [:]
+            if let model = options.model { settings["model"] = model }
+            if let effort = options.effort { settings["config"] = ["model_reasoning_effort": effort] }
+            let launch = try await startSession(cwd: cwd, settings: settings, executionTemplate: nil, evidence: evidence)
+            let id = launch.id
             created = true
             selectedSession = id
             selectedRequest = nil
             selectedActivity = nil
             page = .work
             pane = .workflow
+            guard options.model.map({ $0 == launch.response.string("model") }) ?? true,
+                  options.effort.map({ $0 == launch.response.string("reasoningEffort") }) ?? true else {
+                throw RPCError.rejected("Codex did not apply the selected model or reasoning effort.")
+            }
             await historyLoaded(id)
-            if input == .goal {
-                _ = try await rpc.request("thread/goal/set", ["threadId": id, "objective": submission,
-                                                              "status": "active", "origin": "user"])
-                if liveTurns[id] == nil {
-                    try await send("Continue working toward the active goal.", thread: id)
-                }
-            } else if !submission.isEmpty {
-                try await send(submission, thread: id)
+            if startsGoal {
+                try await startCodexGoal(text, thread: id, effort: options.effort)
+            } else {
+                try await send(text, thread: id, effort: options.effort, skills: skills)
             }
         } catch { self.error = error.localizedDescription }
         return created
+    }
+
+    func codexSlashSkills(cwd: String) async throws -> [CodexSlashCommand] {
+        guard connected, cwd.hasPrefix("/") else { return [] }
+        let path = URL(fileURLWithPath: cwd).standardized.path
+        if let cached = codexSkillCatalogs[path] { return try await cached.value }
+        let revision = codexSkillCatalogRevision
+        let load = Task { [weak self] in
+            guard let self else { throw RPCError.offline }
+            do {
+                let skills = try await self.loadCodexSlashSkills(path: path)
+                guard revision == self.codexSkillCatalogRevision else { throw CancellationError() }
+                return skills
+            } catch {
+                if revision == self.codexSkillCatalogRevision { self.codexSkillCatalogs[path] = nil }
+                throw error
+            }
+        }
+        codexSkillCatalogs[path] = load
+        return try await load.value
+    }
+
+    private func invalidateCodexSkillCatalogs() {
+        codexSkillCatalogs.removeAll()
+        codexSkillCatalogRevision = UUID()
+    }
+
+    private func loadCodexSlashSkills(path: String) async throws -> [CodexSlashCommand] {
+        let connection = connectionRevision
+        let response = try await rpc.request("skills/list", ["cwds": [path]])
+        guard connected, connection == connectionRevision else { throw RPCError.offline }
+        var seen: Set<String> = []
+        return response.objects("data").filter {
+            $0.string("cwd").map { URL(fileURLWithPath: $0).standardized.path } == path
+        }.flatMap { $0.objects("skills") }.compactMap { skill in
+            guard skill["enabled"] as? Bool == true, let name = skill.string("name"),
+                  !name.isEmpty, name != CodexSlashCommand.goal.name,
+                  CodexSlashCommand.token(in: "/" + name)?.name == name,
+                  let file = skill.string("path"), file.hasPrefix("/"), seen.insert(file).inserted else { return nil }
+            let detail = skill.object("interface")?.string("shortDescription") ??
+                skill.string("shortDescription") ?? skill.string("description") ?? ""
+            return CodexSlashCommand(name: name, detail: detail, skillPath: file)
+        }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+    }
+
+    private func resolveCodexSlash(_ text: String, cwd: String, selections: [CodexSlashCommand],
+                                   goalOnly: Bool = false) async throws -> CodexSlashCommand? {
+        guard let token = CodexSlashCommand.token(in: text), !token.name.isEmpty else { return nil }
+        if token.name == CodexSlashCommand.goal.name { return .goal }
+        guard !goalOnly else { return nil }
+        let selected = selections.first { $0.name == token.name }
+        let skills: [CodexSlashCommand]
+        do { skills = try await codexSlashSkills(cwd: cwd) }
+        catch {
+            if selected != nil { throw error }
+            return nil
+        }
+        let exactMatches = skills.filter { $0.name == token.name }
+        if let selected {
+            guard let match = exactMatches.first(where: { $0.id == selected.id }) else {
+                throw RPCError.rejected("That skill is no longer enabled for this project.")
+            }
+            return match
+        }
+        let matches = exactMatches.isEmpty ? skills.filter { $0.shortName.map { $0 == token.name } == true } : exactMatches
+        guard matches.count < 2 else { throw RPCError.rejected("Choose the matching skill from the slash menu.") }
+        return matches.first
+    }
+
+    private func selectedSlashSkills(_ text: String, cwd: String, leading: CodexSlashCommand?,
+                                     selections: [CodexSlashCommand]) async throws -> [CodexSlashCommand] {
+        var result = leading.map { [$0] } ?? []
+        let inline = selections.filter { $0.skillPath != nil && $0.id != leading?.id && !$0.ranges(in: text).isEmpty }
+        guard !inline.isEmpty else { return result }
+        let catalog = try await codexSlashSkills(cwd: cwd)
+        for command in inline {
+            guard let current = catalog.first(where: { $0.id == command.id && $0.name == command.name }) else {
+                throw RPCError.rejected("That skill is no longer enabled for this project.")
+            }
+            result.append(current)
+        }
+        return result
+    }
+
+    private func slashArgument(_ command: CodexSlashCommand?, submission: String) throws -> String {
+        guard command != nil, let token = CodexSlashCommand.token(in: submission) else { return submission }
+        let argument = token.rest.trimmingCharacters(in: .whitespacesAndNewlines)
+        if command == .goal, argument.isEmpty { throw RPCError.rejected("Enter a Codex goal after /goal.") }
+        return argument
+    }
+
+    private func startCodexGoal(_ objective: String, thread: String, effort: String? = nil) async throws {
+        if !subscribed.contains(thread) {
+            await subscribe(thread)
+            guard subscribed.contains(thread) else { throw RPCError.rejected("Codex could not resume this session.") }
+        }
+        _ = try await rpc.request("thread/goal/set", ["threadId": thread, "objective": objective,
+                                                     "status": "active", "origin": "user"])
+        if liveTurns[thread] == nil, sessions[thread]?.status != "active" {
+            try await send("Continue working toward the active goal.", thread: thread, effort: effort, requiresIdle: true)
+        }
     }
 
     func ensureRunConnection() async throws {
@@ -2052,23 +2243,50 @@ final class Workspace: ObservableObject {
     }
 
     func configuredModels(provider: String) async throws -> [AgentModelChoice] {
+        try await configuredModels(provider: provider, includeHidden: true)
+    }
+
+    func sessionLaunchModels(cwd: String, useClaude: Bool) async throws -> [AgentModelChoice] {
+        if useClaude {
+            let result = try await claude.call("models/list", ["cwd": cwd])
+            guard let rows = result as? [JSONObject] else { throw RPCError.rejected("Claude Code returned no model catalog.") }
+            return rows.compactMap { row in
+                guard let id = row.string("value"), let name = row.string("displayName") else { return nil }
+                return AgentModelChoice(id: id, name: name, efforts: row["supportedEffortLevels"] as? [String] ?? [],
+                                        isDefault: id == "default")
+            }
+        }
         guard connected else { throw RPCError.offline }
         let connection = connectionRevision
-        var params: JSONObject = ["modelProvider": provider, "includeHidden": true]
+        let defaults = try await rpc.request("config/read", ["cwd": cwd]).object("config")
+        guard connected, connection == connectionRevision else { throw RPCError.offline }
+        let models = try await configuredModels(provider: defaults?.string("model_provider"), includeHidden: false)
+        guard let configured = defaults?.string("model"), models.contains(where: { $0.id == configured }) else {
+            return models
+        }
+        return models.map { .init(id: $0.id, name: $0.name, efforts: $0.efforts, isDefault: $0.id == configured) }
+    }
+
+    private func configuredModels(provider: String?, includeHidden: Bool) async throws -> [AgentModelChoice] {
+        guard connected else { throw RPCError.offline }
+        let connection = connectionRevision
+        let error = AgentModelRouteError.modelListUnavailable(provider ?? "default provider")
+        var params: JSONObject = ["includeHidden": includeHidden]
+        if let provider { params["modelProvider"] = provider }
         var seen: Set<String> = []
         var models: [AgentModelChoice] = []
         repeat {
             let result: JSONObject
             do { result = try await rpc.request("model/list", params) }
-            catch { throw AgentModelRouteError.modelListUnavailable(provider) }
+            catch { throw error }
             guard connected, connection == connectionRevision else { throw RPCError.offline }
-            guard let rows = result["data"] as? [JSONObject] else { throw AgentModelRouteError.modelListUnavailable(provider) }
+            guard let rows = result["data"] as? [JSONObject] else { throw error }
             models += rows.compactMap(AgentModelChoice.init)
             guard let cursor = result.string("nextCursor") else { break }
-            guard seen.insert(cursor).inserted else { throw AgentModelRouteError.modelListUnavailable(provider) }
+            guard seen.insert(cursor).inserted else { throw error }
             params["cursor"] = cursor
         } while true
-        guard Set(models.map(\.id)).count == models.count else { throw AgentModelRouteError.modelListUnavailable(provider) }
+        guard Set(models.map(\.id)).count == models.count else { throw error }
         return models.sorted { $0.id < $1.id }
     }
 
@@ -2135,9 +2353,10 @@ final class Workspace: ObservableObject {
     @discardableResult
     func send(_ input: String, thread: String, active: String? = nil,
               clientMessageID: String? = nil, effort: String? = nil, workflowContext: String? = nil,
-              requiresCurrentTurn: Bool = false, requiresIdle: Bool = false) async throws -> String? {
+              requiresCurrentTurn: Bool = false, requiresIdle: Bool = false,
+              skills: [CodexSlashCommand] = []) async throws -> String? {
         let cleaned = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
+        guard !cleaned.isEmpty || !skills.isEmpty else { return nil }
         if ClaudeCode.contains(thread) {
             guard sessions[thread]?.claudeManaged == true, active == nil, !requiresCurrentTurn, workflowContext == nil else {
                 throw RPCError.rejected("Claude Code does not support this Codex turn action.")
@@ -2155,9 +2374,10 @@ final class Workspace: ObservableObject {
         if requiresIdle, liveTurns[thread] != nil || sessions[thread]?.status == "active" {
             throw RPCError.rejected("A turn is already running. Review the draft before steering it.")
         }
-        var texts = [cleaned]
+        var texts = cleaned.isEmpty ? [] : [cleaned]
         if let workflowContext, active == nil { texts.append(workflowContext) }
-        let items: [JSONObject] = texts.map { ["type": "text", "text": $0, "text_elements": []] }
+        var items: [JSONObject] = texts.map { ["type": "text", "text": $0, "text_elements": []] }
+        items += skills.compactMap(\.skillInput)
         var params: JSONObject = ["threadId": thread, "input": items]
         if let active { params["expectedTurnId"] = active }
         if let clientMessageID { params["clientUserMessageId"] = clientMessageID }
@@ -2186,17 +2406,31 @@ final class Workspace: ObservableObject {
         return .send
     }
 
-    func sendSessionChat(_ text: String, thread: String, action: SessionChatAction) async throws {
+    func sendSessionChat(_ text: String, thread: String, action: SessionChatAction,
+                         slashSelections: [CodexSlashCommand] = []) async throws {
         guard sessionChatAction(for: thread) == action else {
             throw RPCError.rejected("The session changed. Review the draft before sending again.")
         }
+        let command = ClaudeCode.contains(thread) ? nil :
+            try await resolveCodexSlash(text, cwd: sessions[thread]?.cwd ?? "", selections: slashSelections)
+        let argument = try slashArgument(command, submission: text)
+        let skills = ClaudeCode.contains(thread) || command == .goal ? [] :
+            try await selectedSlashSkills(argument, cwd: sessions[thread]?.cwd ?? "", leading: command,
+                                          selections: slashSelections)
+        guard sessionChatAction(for: thread) == action else {
+            throw RPCError.rejected("The session changed. Review the draft before sending again.")
+        }
+        if command == .goal {
+            try await startCodexGoal(argument, thread: thread)
+            return
+        }
         switch action {
         case .send:
-            try await send(text, thread: thread, requiresIdle: true)
+            try await send(argument, thread: thread, requiresIdle: true, skills: skills)
         case .steer(let turn):
-            try await send(text, thread: thread, active: turn,
+            try await send(argument, thread: thread, active: turn,
                            clientMessageID: Activity.steeredMessagePrefix + UUID().uuidString,
-                           requiresCurrentTurn: true)
+                           requiresCurrentTurn: true, skills: skills)
         case .unavailable(let reason):
             throw RPCError.rejected(reason)
         }
@@ -2483,7 +2717,7 @@ final class Workspace: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    func newClaudeSession(cwd: String, prompt: String) async -> Bool {
+    func newClaudeSession(cwd: String, prompt: String, options: SessionLaunchOptions = .init()) async -> Bool {
         guard !startingSession else { return false }
         startingSession = true
         defer { startingSession = false }
@@ -2491,6 +2725,7 @@ final class Workspace: ObservableObject {
         let title = prompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Claude Code"
         sessions[thread] = Session(id: thread, title: title, cwd: cwd)
         sessions[thread]?.claudeManaged = true
+        if options.model != nil || options.effort != nil { sessions[thread]?.claudeLaunchOptions = options }
         do {
             _ = try await startClaudeTurn(thread: thread, prompt: prompt, resume: false)
             selectedSession = thread
@@ -2517,8 +2752,11 @@ final class Workspace: ObservableObject {
         add(["id": turn + "-prompt", "type": "userMessage", "content": [["type": "text", "text": prompt]]],
             thread: thread, turn: turn, start: .now, end: .now)
         do {
-            _ = try await claude.call("turn/start", ["sessionId": ClaudeCode.providerID(thread), "turnId": turn,
-                                                    "cwd": cwd, "text": prompt, "resume": resume])
+            var params: JSONObject = ["sessionId": ClaudeCode.providerID(thread), "turnId": turn,
+                                      "cwd": cwd, "text": prompt, "resume": resume]
+            if let model = sessions[thread]?.claudeLaunchOptions?.model { params["model"] = model }
+            if let effort = sessions[thread]?.claudeLaunchOptions?.effort { params["effort"] = effort }
+            _ = try await claude.call("turn/start", params)
             if !claudeConnected { claudeConnected = true }
             return turn
         } catch {
@@ -3019,6 +3257,8 @@ final class Workspace: ObservableObject {
             return
         }
         switch method {
+        case "skills/changed":
+            invalidateCodexSkillCatalogs()
         case "thread/started":
             if let thread = params.object("thread") {
                 upsert(thread)
