@@ -2,6 +2,14 @@
 
 ## Planned
 
+### Shared platform adapters for Runs, Evaluation, and usage
+
+**Deferred.** Route Runs and scheduled workflows through the session adapters for launch and recovery. Reuse those adapters for isolated Evaluation runs with a recorded effective configuration. Associate SDK usage and OTLP signals with the same platform-scoped session identity, preserving native units and counting overlapping reports only once where the evidence identifies the same work.
+
+### Project workspace
+
+**Deferred.** Add a single top-level **Project** tab for the existing project inspection tools. Choose a project folder and inspect the Skills, Hooks, and MCP connections reported for it. Show whether MCP status comes from a connected session or the server configuration. Keep project inventory out of Agent Configuration.
+
 ### Evaluation refactor
 
 [Design proposal and reference images](06-plans/2026-11-23-session-insight-evaluation-ui.md)
