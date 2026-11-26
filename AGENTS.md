@@ -1,6 +1,6 @@
 # CodeShepherd
 
-For session continuation, read the [latest handoff](docs/06-plans/HANDOFF-2026-11-20-1405.md) first.
+For session continuation, read the [latest handoff](docs/06-plans/HANDOFF-2026-11-25-2120.md) first.
 
 CodeShepherd is a native SwiftUI app for macOS 15 and later. It observes local Codex sessions, lets the user answer pending requests, and displays exported telemetry.
 
