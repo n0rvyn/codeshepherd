@@ -274,14 +274,16 @@ struct WorkflowView: View {
                         WorkflowTurnPanel(workspace: workspace, scope: .range(detail), colors: colors) { inspectedRange = nil }
                             .id(interval)
                     } else if let id = workspace.focusedWorkflowTurn, let turn = workspace.turns[id] {
-                        if live, turn.finished == nil, workspace.liveTurns[turn.thread] == turn.id {
+                        let detail = workspace.workflowTurnDetail(turn)
+                        if live, turn.finished == nil, workspace.liveTurns[turn.thread] == turn.id,
+                           workspace.runtimeConnected(for: turn.thread) {
                             TimelineView(.periodic(from: .now, by: 1)) { clock in
-                                WorkflowTurnPanel(workspace: workspace, scope: .turn(workspace.workflowTurnDetail(turn, liveEnd: clock.date)),
+                                WorkflowTurnPanel(workspace: workspace, scope: .turn(detail.updatingLiveEnd(clock.date)),
                                                   colors: colors, close: workspace.closeWorkflowTurn)
                             }
                             .id(id)
                         } else {
-                            WorkflowTurnPanel(workspace: workspace, scope: .turn(workspace.workflowTurnDetail(turn)),
+                            WorkflowTurnPanel(workspace: workspace, scope: .turn(detail),
                                               colors: colors, close: workspace.closeWorkflowTurn)
                                 .id(id)
                         }
@@ -3278,7 +3280,7 @@ struct WorkflowOverviewLabel: Hashable {
     }
 
     static func commandLabel(_ command: String) -> String {
-        let line = command.split(whereSeparator: \.isNewline).first.map(String.init) ?? command
+        let line = firstLine(in: command) ?? command
         let words = line.split(separator: " ", maxSplits: 2)
         guard words.count == 3 else { return line }
         let shell = words[0].split(separator: "/").last ?? words[0]
@@ -3289,13 +3291,19 @@ struct WorkflowOverviewLabel: Hashable {
     }
 
     static func executable(in command: String) -> String? {
-        guard let token = commandLabel(command).split(whereSeparator: \.isWhitespace).first,
+        let token = commandLabel(command).drop(while: \.isWhitespace).prefix(while: { !$0.isWhitespace })
+        guard !token.isEmpty,
               !token.contains(where: { "=$<>|&;".contains($0) }),
               let executable = token.split(separator: "/").last?
             .trimmingCharacters(in: CharacterSet(charactersIn: "'\"")),
               !executable.isEmpty, executable.count <= 32,
               executable.allSatisfy({ $0.isLetter || $0.isNumber || ".-_".contains($0) }) else { return nil }
         return executable
+    }
+
+    static func firstLine(in text: String) -> String? {
+        let line = text.drop(while: \.isNewline).prefix(while: { !$0.isNewline })
+        return line.isEmpty ? nil : String(line)
     }
 
     static func summarize(_ labels: [Self]) -> String {
@@ -3755,7 +3763,7 @@ private struct WorkflowLiveActivity: View {
                     let text = commandTitle
                         ?? item.detail.flatMap { detail in
                             item.kind == "agentMessage" || item.kind == "userMessage"
-                                ? detail.split(whereSeparator: \.isNewline).first.map(String.init) : nil
+                                ? WorkflowOverviewLabel.firstLine(in: detail) : nil
                         } ?? item.diagnosticTitle
                     let showState = failed || item.isRunning || item.kind == "hookRun" || item.isToolCall
                         || item.kind == "skillRequest" || item.kind == "runtimeIssue"

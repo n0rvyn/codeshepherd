@@ -4003,25 +4003,22 @@ struct WorkflowTurnDetail {
     }
 
     let turn: TurnSpan
-    let interval: DateInterval?
-    let recordedToolTime: TimeInterval?
-    let timedTools: Int
     let tools: [Activity]
     let hooks: [Activity]
     let handoffs: [Activity]
     let requests: [HumanRequest]
     let prompt: Activity?
     let reply: Activity?
-    let longestCalls: [(activity: Activity, duration: TimeInterval)]
     let evidence: [Evidence]
+    private let finishedTools: [(Activity, DateInterval)]
+    private let runningTools: [Activity]
+    private(set) var interval: DateInterval?
+    private(set) var recordedToolTime: TimeInterval?
+    private(set) var longestCalls: [(activity: Activity, duration: TimeInterval)] = []
+    var timedTools: Int { longestCalls.count }
 
     init(turn: TurnSpan, activities: [Activity], requests: [HumanRequest], liveEnd: Date? = nil) {
         self.turn = turn
-        let end = turn.finished ?? liveEnd
-        let bounds: DateInterval? = if let start = turn.started, let end, end >= start {
-            DateInterval(start: start, end: end)
-        } else { nil }
-        interval = bounds
         let ordered = activities.sorted { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }
         tools = ordered.filter(\.isToolCall)
         hooks = ordered.filter { $0.kind == "hookRun" }
@@ -4029,16 +4026,33 @@ struct WorkflowTurnDetail {
         self.requests = requests.sorted { $0.started < $1.started }
         prompt = ordered.first { $0.kind == "userMessage" }
         reply = ordered.last { $0.kind == "agentMessage" && $0.messagePhase == "final_answer" }
-        let timed = tools.compactMap { activity in
+        finishedTools = tools.compactMap { activity in
+            activity.workflowToolInterval().map { (activity, $0) }
+        }
+        runningTools = tools.filter { $0.isRunning && $0.finishedWithTurn != true }
+        evidence = Self.verification(in: tools)
+        updateTiming(liveEnd: liveEnd)
+    }
+
+    func updatingLiveEnd(_ end: Date) -> Self {
+        var detail = self
+        detail.updateTiming(liveEnd: end)
+        return detail
+    }
+
+    private mutating func updateTiming(liveEnd: Date?) {
+        let end = turn.finished ?? liveEnd
+        interval = if let start = turn.started, let end, end >= start {
+            DateInterval(start: start, end: end)
+        } else { nil }
+        let timed = finishedTools + runningTools.compactMap { activity in
             activity.workflowToolInterval(liveEnd: liveEnd).map { (activity, $0) }
         }
-        timedTools = timed.count
-        recordedToolTime = bounds.flatMap { bounds in
+        recordedToolTime = interval.flatMap { bounds in
             WorkflowAgentTiming.coveredTime(timed.compactMap { _, interval in bounds.intersection(with: interval) })
         }
         longestCalls = timed.map { (activity: $0.0, duration: $0.1.duration) }
             .sorted { ($0.duration, $0.activity.id) > ($1.duration, $1.activity.id) }
-        evidence = Self.verification(in: tools)
     }
 
     private static func verification(in tools: [Activity]) -> [Evidence] {
@@ -4047,7 +4061,8 @@ struct WorkflowTurnDetail {
         let summary = /Executed ([0-9]+) tests?, with 0 failures/
         for item in tools where item.kind == "commandExecution" {
             guard let command = item.command, let output = item.commandOutput else { continue }
-            if item.exitCode == 0, output.contains(/(?m)^[ \t]*(?:[0-9]+:)?\*\* TEST SUCCEEDED \*\*[ \t]*$/),
+            if item.exitCode == 0, output.range(of: "** TEST SUCCEEDED **", options: .literal) != nil,
+               output.contains(/(?m)^[ \t]*(?:[0-9]+:)?\*\* TEST SUCCEEDED \*\*[ \t]*$/),
                let result = output.matches(of: summary).last, let count = Int(result.1), count > 0 {
                 tests = Evidence(id: "tests", title: "\(count.formatted()) tests passed", activity: item)
             }

@@ -1687,6 +1687,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(WorkflowOverviewLabel.summarize([command, command, reply]), "2 commands → Final reply")
         XCTAssertEqual(WorkflowOverviewLabel.summarize([command, hook, command, reply]), "Final reply · 2 commands · Run hook")
         XCTAssertEqual(WorkflowOverviewLabel.executable(in: "/bin/zsh -lc 'xcodebuild test'"), "xcodebuild")
+        XCTAssertEqual(WorkflowOverviewLabel.executable(in: "\r\n  /bin/zsh -lc 'xcodebuild test'\nnext"), "xcodebuild")
+        XCTAssertNil(WorkflowOverviewLabel.firstLine(in: "\r\n\n"))
         XCTAssertNil(WorkflowOverviewLabel.executable(in: #"shot="$PWD/Findings-Live""#))
     }
 
@@ -1985,6 +1987,21 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(detail.evidence.map(\.title), ["73 tests passed", "App window opened"])
         let failed = try command("fake", "root", "turn", 20, 10_000, "xcodebuild test", "Executed 12 tests, with 0 failures")
         XCTAssertTrue(WorkflowTurnDetail(turn: turn, activities: [failed], requests: []).evidence.isEmpty)
+
+        let active = TurnSpan(id: "turn", thread: "root", started: base, finished: nil, status: "inProgress")
+        let running = try XCTUnwrap(Activity(item: ["type": "commandExecution", "id": "running",
+            "command": "sleep", "status": "inProgress"], thread: "root", turn: "turn",
+            started: base.addingTimeInterval(15), finished: nil))
+        let snapshot = WorkflowTurnDetail(turn: active, activities: [test, render, running], requests: [])
+        let early = snapshot.updatingLiveEnd(base.addingTimeInterval(28))
+        let later = snapshot.updatingLiveEnd(base.addingTimeInterval(35))
+        XCTAssertNil(snapshot.interval)
+        XCTAssertEqual(early.interval?.duration, 28)
+        XCTAssertEqual(early.recordedToolTime, 18)
+        XCTAssertEqual(later.recordedToolTime, 25)
+        XCTAssertEqual(later.timedTools, 3)
+        XCTAssertEqual(later.longestCalls.first?.activity.id, running.id)
+        XCTAssertEqual(later.evidence.map(\.id), detail.evidence.map(\.id))
     }
 
     @MainActor
