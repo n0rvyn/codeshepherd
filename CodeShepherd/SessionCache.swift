@@ -134,6 +134,16 @@ actor SessionCache {
 
     func index() throws -> Index? { try read(Index.self, from: directory.appending(path: "index.json")) }
 
+    func chatShellCommands(for id: String) throws -> [SessionShellCommand] {
+        try read([SessionShellCommand].self, from: file(for: id).appendingPathExtension("shell")) ?? []
+    }
+
+    func saveChatShellCommands(_ commands: [SessionShellCommand], for id: String) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try encoder.encode(commands).write(to: file(for: id).appendingPathExtension("shell"), options: .atomic)
+    }
+
     func insightSignals(for id: String) throws -> [SessionInsightSignal] {
         let file = file(for: id)
         let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate

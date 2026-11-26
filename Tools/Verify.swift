@@ -454,7 +454,11 @@ struct Verify {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let rpc = RPC()
-        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        let cache = SessionCache(directory: directory.appending(path: "cache"))
+        let claude = Session(id: "claude:chat-shell", title: "Claude Code shell fixture", cwd: directory.path)
+        try await cache.save(index: .init(sessions: [claude], selected: nil, lastRefreshed: nil), histories: [:], removing: [])
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        await workspace.restoreSavedData()
         guard workspace.executable == ProcessInfo.processInfo.environment["AGENTTRACTER_CODEX"] else {
             throw RPCError.rejected("The isolated chat test requires the fixture executable.")
         }
@@ -483,6 +487,7 @@ struct Verify {
         try await verifyChatComposer(prompts, directory: directory)
         try await verifyChatScrolling(directory: directory)
         try await verifyWorkbenchTyping(workspace, thread: thread, directory: directory)
+        try await verifyConversationShell(workspace, threads: [thread, claude.id], cache: cache, directory: directory)
         workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
                            "turn": ["id": "chat-live", "status": "completed"]]])
         do {
@@ -492,6 +497,41 @@ struct Verify {
             try require(detail.contains("session changed"), detail)
         }
         print("Session chat transport verified turn/start, exact turn/steer and stale-turn rejection.")
+    }
+
+    @MainActor
+    private static func verifyConversationShell(_ workspace: Workspace, threads: [String],
+                                                cache: SessionCache, directory: URL) async throws {
+        for (thread, platform) in zip(threads, [AgentPlatform.codex, .claudeCode]) {
+            let session = try requireValue(workspace.sessions[thread], "Missing shell fixture session.")
+            try require(session.platform == platform, "The shell fixture used the wrong runtime.")
+            let originalTurn = workspace.liveTurns[thread]
+            let originalCount = workspace.activities(in: thread).count
+            try await workspace.sendSessionChat("!pwd; printf 'shell stdout\\n'; printf 'shell stderr\\n' >&2; exit 7",
+                                                thread: thread, action: workspace.sessionChatAction(for: thread))
+            let command = try requireValue(workspace.chatShellCommands[thread]?.last, "Missing shell transcript.")
+            let result = try requireValue(command.result, command.launchError ?? "Shell did not finish.")
+            let expected = URL(fileURLWithPath: session.cwd, isDirectory: true).resolvingSymlinksInPath().path
+            try require(result.exitStatus == 7 && result.output == expected + "\nshell stdout\nshell stderr\n",
+                        "The shell working folder, output, or exit status did not match.")
+            try require(workspace.liveTurns[thread] == originalTurn && workspace.activities(in: thread).count == originalCount,
+                        "Shell output or command text appeared in agent history.")
+            let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+            try await reopened.loadChatShellCommands(for: thread)
+            try require(reopened.chatShellCommands[thread]?.last?.result?.output == result.output,
+                        "The shell output was absent after reopening.")
+
+            let message = SessionChatMessage(id: command.id.uuidString, fromUser: true, text: "!" + command.command,
+                                             activity: nil, shell: command)
+            let panel = SessionChatPanel(title: session.title, messages: [message], action: .send,
+                                         draft: SessionChatDraft("!pwd"), sending: false, close: {}, reveal: { _ in },
+                                         shellDirectory: session.cwd, send: {})
+            let window = makeRenderWindow(panel, size: CGSize(width: 350, height: 440), scheme: .dark)
+            defer { window.close() }
+            await Task.yield()
+            capture(window, path: directory.appending(path: "Shell-" + platform.rawValue + ".png").path)
+        }
+        puts("Both conversation runtimes ran local shell commands, captured stdout and stderr, and restored results.")
     }
 
     @MainActor
@@ -685,7 +725,7 @@ struct Verify {
             }
             let editor = try requireValue(window.contentView.flatMap(findEditor), "Could not find the editable message view.")
             try require(window.makeFirstResponder(editor), "The message editor did not receive focus.")
-            if enterSends { capture(window, path: directory.appending(path: "Conversation.png").path) }
+            capture(window, path: directory.appending(path: enterSends ? "Conversation.png" : "Conversation-Command-Enter.png").path)
             func returnKey(_ modifiers: NSEvent.ModifierFlags = []) throws {
                 let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,

@@ -6,6 +6,53 @@ struct SessionLaunchOptions: Codable, Equatable {
     var effort: String?
 }
 
+struct SessionShellCommand: Codable, Identifiable, Sendable {
+    struct Result: Codable, Sendable {
+        let output: String
+        let exitStatus: Int32
+        let signal: Bool
+    }
+
+    let id: UUID
+    let command: String
+    let started: Date
+    var result: Result?
+    var launchError: String?
+
+    static func run(_ command: String, directory: String) async throws -> Result {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Swift.Result { try runProcess(command, directory: directory) })
+            }
+        }
+    }
+
+    private static func runProcess(_ command: String, directory: String) throws -> Result {
+        let files = FileManager.default
+        let temporary = files.temporaryDirectory.appending(path: UUID().uuidString)
+        try files.createDirectory(at: temporary, withIntermediateDirectories: false,
+                                  attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: temporary) }
+        let output = temporary.appending(path: "output")
+        try Data().write(to: output)
+        let handle = try FileHandle(forWritingTo: output)
+        defer { try? handle.close() }
+
+        let process = Process()
+        let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { $0.hasPrefix("/") ? $0 : nil } ?? "/bin/zsh"
+        process.executableURL = URL(fileURLWithPath: shell)
+        process.arguments = ["-c", command]
+        process.currentDirectoryURL = URL(fileURLWithPath: directory, isDirectory: true)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = handle
+        process.standardError = handle
+        try process.run()
+        process.waitUntilExit()
+        return try Result(output: String(decoding: Data(contentsOf: output), as: UTF8.self),
+                          exitStatus: process.terminationStatus, signal: process.terminationReason == .uncaughtSignal)
+    }
+}
+
 struct CodexSlashCommand: Identifiable, Equatable {
     static let goal = Self(name: "goal", detail: "Set a Codex goal", skillPath: nil)
 
@@ -826,6 +873,9 @@ final class Workspace: ObservableObject {
     private var observationTask: Task<Void, Never>?
     private var connectionTask: Task<Void, Never>?
     private let cache: SessionCache?
+    @Published private(set) var chatShellCommands: [String: [SessionShellCommand]] = [:]
+    private var loadedChatShells: Set<String> = []
+    private var runningChatShells: Set<String> = []
     private var cacheReady = false
     private var restoreTask: Task<Void, Never>?
     private var cacheTask: Task<Void, Never>?
@@ -2531,6 +2581,38 @@ final class Workspace: ObservableObject {
         case send, steer(String), unavailable(String)
     }
 
+    func loadChatShellCommands(for thread: String) async throws {
+        guard !loadedChatShells.contains(thread) else { return }
+        let saved = try await cache?.chatShellCommands(for: thread) ?? []
+        if loadedChatShells.insert(thread).inserted, !saved.isEmpty { chatShellCommands[thread] = saved }
+    }
+
+    private func runChatShellCommand(_ command: String, thread: String, directory: String) async throws {
+        guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw RPCError.rejected("Enter a shell command after !.")
+        }
+        guard directory.hasPrefix("/"), !directory.utf8.contains(0) else {
+            throw RPCError.rejected("This session has no working folder.")
+        }
+        guard !command.utf8.contains(0) else {
+            throw RPCError.rejected("Remove the null character from the shell command.")
+        }
+        guard runningChatShells.insert(thread).inserted else {
+            throw RPCError.rejected("A shell command is already running in this session.")
+        }
+        defer { runningChatShells.remove(thread) }
+        try await loadChatShellCommands(for: thread)
+        var entry = SessionShellCommand(id: UUID(), command: command, started: .now)
+        var entries = chatShellCommands[thread, default: []]
+        chatShellCommands[thread] = entries + [entry]
+        do { entry.result = try await SessionShellCommand.run(command, directory: directory) }
+        catch { entry.launchError = error.localizedDescription }
+        entries.append(entry)
+        chatShellCommands[thread] = entries
+        do { try await cache?.saveChatShellCommands(entries, for: thread) }
+        catch { cacheError = "Couldn’t save Conversation shell output. " + error.localizedDescription }
+    }
+
     func sessionChatAction(for thread: String) -> SessionChatAction {
         guard let session = sessions[thread] else { return .unavailable("This session is unavailable.") }
         if sessionManager.origin(for: thread).platform == .claudeCode {
@@ -2546,6 +2628,10 @@ final class Workspace: ObservableObject {
 
     func sendSessionChat(_ text: String, thread: String, action: SessionChatAction,
                          slashSelections: [CodexSlashCommand] = []) async throws {
+        if text.hasPrefix("!") {
+            try await runChatShellCommand(String(text.dropFirst()), thread: thread, directory: sessions[thread]?.cwd ?? "")
+            return
+        }
         guard sessionChatAction(for: thread) == action else {
             throw RPCError.rejected("The session changed. Review the draft before sending again.")
         }

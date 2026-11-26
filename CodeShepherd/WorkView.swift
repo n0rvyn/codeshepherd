@@ -619,6 +619,7 @@ struct WorkView: View {
             sending: chatSending.contains(thread),
             close: { chatSession = nil },
             reveal: { item in workspace.revealWorkflowActivity(item); chatSession = nil },
+            shellDirectory: session.cwd,
             slashContext: workspace.supports(.slashCompletion, for: thread) ? .init(workspace: workspace, cwd: session.cwd) : nil
         ) {
             guard chatSending.insert(thread).inserted else { return }
@@ -636,6 +637,10 @@ struct WorkView: View {
             }
         }
         .id(thread)
+        .task {
+            do { try await workspace.loadChatShellCommands(for: thread) }
+            catch { storedDraft.error = "Couldn’t read Conversation shell output. " + error.localizedDescription }
+        }
     }
 
     private func chatMessages(_ thread: String) -> [SessionChatMessage] {
@@ -645,9 +650,11 @@ struct WorkView: View {
                   let text = item.detail, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             return SessionChatMessage(id: item.id, fromUser: item.kind == "userMessage", text: text, activity: item)
         }
-        return live.sorted {
-            ($0.activity?.timelineDate ?? .distantPast, $0.id) < ($1.activity?.timelineDate ?? .distantPast, $1.id)
+        let commands = workspace.chatShellCommands[thread, default: []].map { entry in
+            SessionChatMessage(id: entry.id.uuidString, fromUser: true, text: "!" + entry.command,
+                               activity: nil, shell: entry)
         }
+        return (live + commands).sorted { ($0.date, $0.id) < ($1.date, $1.id) }
     }
 
     private func tabs(_ session: Session) -> some View {
@@ -1059,6 +1066,8 @@ struct SessionChatMessage: Identifiable {
     let fromUser: Bool
     let text: String
     let activity: Activity?
+    var shell: SessionShellCommand? = nil
+    var date: Date { shell?.started ?? activity?.timelineDate ?? .distantPast }
 }
 
 struct SessionMessageButton: View {
@@ -1127,6 +1136,7 @@ struct SessionChatPanel: View {
     let sending: Bool
     let close: () -> Void
     let reveal: (Activity) -> Void
+    var shellDirectory: String? = nil
     var slashContext: CodexSlashContext? = nil
     let send: () -> Void
     @State private var followsLatest = true
@@ -1154,7 +1164,8 @@ struct SessionChatPanel: View {
                 }
             }
             Divider()
-            SessionChatComposer(action: action, draft: draft, sending: sending, slashContext: slashContext, send: send)
+            SessionChatComposer(action: action, draft: draft, sending: sending,
+                                shellDirectory: shellDirectory, slashContext: slashContext, send: send)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -1211,7 +1222,17 @@ struct SessionChatPanel: View {
                 ?? AttributedString(message.text)
         return VStack(alignment: .leading, spacing: Style.bubbleContentSpacing) {
             HStack(spacing: Style.controlSpacing) {
-                Text(message.fromUser ? "You" : "Agent").font(.caption.weight(.semibold))
+                Text(message.shell != nil ? "Shell" : message.fromUser ? "You" : "Agent").font(.caption.weight(.semibold))
+                if let command = message.shell {
+                    if let result = command.result {
+                        Text(result.signal ? "Signal \(result.exitStatus)" : "Exit \(result.exitStatus)")
+                            .font(.caption.monospacedDigit()).foregroundStyle(result.exitStatus == 0 ? .secondary : Color.red)
+                    } else if command.launchError != nil {
+                        Text("Command error").font(.caption).foregroundStyle(.red)
+                    } else {
+                        ProgressView().controlSize(.small).accessibilityLabel("Running")
+                    }
+                }
                 if message.activity?.isSteeredUserMessage == true {
                     Label("Steered", systemImage: "arrow.turn.down.right")
                         .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
@@ -1237,6 +1258,11 @@ struct SessionChatPanel: View {
             Text(body).font(.callout).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if let output = message.shell?.result?.output ?? message.shell?.launchError, !output.isEmpty {
+                Text(verbatim: output).font(.callout.monospaced()).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .padding(Style.bubbleInset)
         .background(Color.primary.opacity(message.fromUser ? Style.userBubbleOpacity : Style.agentBubbleOpacity),
@@ -1251,6 +1277,7 @@ private struct SessionChatComposer: View {
     let action: Workspace.SessionChatAction
     @ObservedObject var draft: SessionChatDraft
     let sending: Bool
+    let shellDirectory: String?
     let slashContext: CodexSlashContext?
     let send: () -> Void
     @FocusState private var editing: Bool
@@ -1261,6 +1288,9 @@ private struct SessionChatComposer: View {
     }
 
     private var limitation: String? {
+        if sendsShellCommand {
+            return shellDirectory?.hasPrefix("/") == true ? nil : "This session has no working folder."
+        }
         if case .unavailable(let reason) = action { return reason }
         return nil
     }
@@ -1269,6 +1299,9 @@ private struct SessionChatComposer: View {
         if case .steer = action { return true }
         return false
     }
+
+    private var sendsShellCommand: Bool { draft.text.hasPrefix("!") }
+    private var sendTitle: String { sendsShellCommand ? "Run command" : isSteering ? "Steer turn" : "Send" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Style.controlSpacing) {
@@ -1294,7 +1327,7 @@ private struct SessionChatComposer: View {
                     }
                     .modifier(CodexSlashCompletion(text: Binding(get: { draft.text }, set: draft.edit),
                         selections: Binding(get: { draft.slashSelections }, set: { draft.slashSelections = $0 }),
-                        context: slashContext, focused: editing && limitation == nil, above: true))
+                        context: sendsShellCommand ? nil : slashContext, focused: editing && limitation == nil, above: true))
                 if draft.text.isEmpty {
                     Text("Message this session")
                         .foregroundStyle(.secondary)
@@ -1311,10 +1344,16 @@ private struct SessionChatComposer: View {
             HStack(spacing: Style.itemSpacing) {
                 if sending { ProgressView().controlSize(.small).accessibilityLabel("Sending") }
                 else if limitation == nil {
-                    Text(isSteering ? "Current turn" : "New turn").font(.caption).foregroundStyle(.secondary)
+                    Text(sendsShellCommand ? "Local shell" : isSteering ? "Current turn" : "New turn")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(isSteering ? "Steer turn" : "Send", systemImage: "arrow.up", action: send)
+                Button(action: send) {
+                    HStack(spacing: Style.captionSpacing) {
+                        Text(sendTitle)
+                        Text(enterSends ? "↩" : "⌘↩").accessibilityHidden(true)
+                    }
+                }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: [.command])
                     .sessionControlHover()
