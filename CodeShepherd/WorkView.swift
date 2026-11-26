@@ -282,15 +282,22 @@ struct WorkView: View {
             LazyVStack(alignment: .leading, spacing: 3) {
                 ForEach(workspace.workbenchTasks, id: \.session.id) { task in
                     let measuresRow = Self.sessionRowTarget?.id == task.session.id
+                    let favorite = workspace.favoriteSessions.contains(task.session.id)
                     sideRow(task.session.title, detail: task.session.platform == .claudeCode ? "Claude Code · " + task.status : task.status,
                             summary: task.turn.flatMap(workspace.taskProgress),
                             icon: task.status == "Failed" ? "exclamationmark.circle" :
                                 task.status == "Running" ? "circle.fill" : "text.alignleft",
                             selected: workspace.selectedSession == task.session.id,
                             attention: task.status == "Needs you" || task.status == "Failed",
-                            active: task.status == "Running") {
+                            active: task.status == "Running", favorite: favorite) {
                         Task { await workspace.selectTask(task.session.id,
                                                           failedTurn: task.status == "Failed" ? task.turn : nil) }
+                    }
+                    .contextMenu {
+                        Button(favorite ? "Remove from Favorites" : "Add to Favorites",
+                               systemImage: favorite ? "star.slash" : "star") {
+                            Task { await workspace.setSessionFavorite(!favorite, for: task.session.id) }
+                        }
                     }
                     .onGeometryChange(for: CGRect.self) { proxy in
                         measuresRow ? proxy.frame(in: .global) : .zero
@@ -372,7 +379,7 @@ struct WorkView: View {
 
     private func sideRow(_ title: String, detail: String? = nil, summary: String? = nil, icon: String,
                          selected: Bool, attention: Bool = false, active: Bool = false, showArrow: Bool = false,
-                         notice: Int = 0,
+                         notice: Int = 0, favorite: Bool = false,
                          action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 9) {
@@ -385,6 +392,13 @@ struct WorkView: View {
                     if let summary { Text(summary).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(summary) }
                 }
                 Spacer(minLength: 0)
+                if favorite {
+                    Image(systemName: "star.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Color.yellow)
+                        .accessibilityLabel("Favorite")
+                        .help("Favorite")
+                }
                 if notice > 0 {
                     Text(notice, format: .number)
                         .font(.caption.monospacedDigit().bold())

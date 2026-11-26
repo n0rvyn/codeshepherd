@@ -876,6 +876,9 @@ final class Workspace: ObservableObject {
     @Published private(set) var chatShellCommands: [String: [SessionShellCommand]] = [:]
     private var loadedChatShells: Set<String> = []
     private var runningChatShells: Set<String> = []
+    @Published private(set) var favoriteSessions: Set<String> = [] {
+        didSet { cachedWorkbenchTasks = nil }
+    }
     private var cacheReady = false
     private var restoreTask: Task<Void, Never>?
     private var cacheTask: Task<Void, Never>?
@@ -949,6 +952,7 @@ final class Workspace: ObservableObject {
                     return (saved.id, saved)
                 }, uniquingKeysWith: { _, newer in newer })
                 self.lastRefreshed = index.lastRefreshed
+                self.favoriteSessions = index.favorites ?? []
                 self.selectedSession = index.selected.flatMap { self.sessions[$0]?.id }
                 if let selectedSession = self.selectedSession { await self.restoreCachedHistory(selectedSession) }
             } catch { self.cacheError = "Couldn’t read saved sessions. " + error.localizedDescription }
@@ -1035,7 +1039,7 @@ final class Workspace: ObservableObject {
         dirtyHistory.removeAll()
         removedHistory.removeAll()
         let index = SessionCache.Index(sessions: Array(sessions.values), selected: selectedSession,
-                                       lastRefreshed: lastRefreshed)
+                                       lastRefreshed: lastRefreshed, favorites: favoriteSessions)
         do {
             let histories = try Dictionary(uniqueKeysWithValues: dirty.subtracting(removed).map { id in
                 let values = turns.values.filter { $0.thread == id }
@@ -1136,20 +1140,30 @@ final class Workspace: ObservableObject {
             let status = waiting.contains(session.id) ? "Needs you" : workbenchStatus(turn: turn, state: sessionStatus(session))
             return (session: session, turn: turn, status: status)
         }
-        let keys = tasks.map { task -> (priority: Int, updated: Date, id: String) in
+        let keys = tasks.map { task -> (favorite: Bool, priority: Int, updated: Date, id: String) in
             let priority: Int
             if task.status == "Needs you" || task.status.hasPrefix("Awaiting") { priority = 0 }
             else if rules.contains(task.session.id) || task.status == "Failed" { priority = 1 }
             else { priority = task.status == "Running" ? 2 : 3 }
-            return (priority, task.session.updated ?? .distantPast, task.session.id)
+            return (favoriteSessions.contains(task.session.id), priority, task.session.updated ?? .distantPast, task.session.id)
         }
         let ordered = keys.indices.sorted {
             let a = keys[$0], b = keys[$1]
+            if a.favorite != b.favorite { return a.favorite }
             if a.priority != b.priority { return a.priority < b.priority }
             return (a.updated, a.id) > (b.updated, b.id)
         }.map { tasks[$0] }
         cachedWorkbenchTasks = ordered
         return ordered
+    }
+
+    func setSessionFavorite(_ favorite: Bool, for id: String) async {
+        await restoreSavedData()
+        guard let session = sessions[id], session.parent == nil, !session.isGuardianReview,
+              favoriteSessions.contains(id) != favorite else { return }
+        if favorite { favoriteSessions.insert(id) }
+        else { favoriteSessions.remove(id) }
+        scheduleCacheWrite()
     }
 
     func workbenchStatus(_ session: Session) -> String {

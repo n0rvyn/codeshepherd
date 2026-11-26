@@ -496,7 +496,37 @@ struct Verify {
         } catch RPCError.rejected(let detail) {
             try require(detail.contains("session changed"), detail)
         }
+        try await verifySessionFavorite(workspace, second: claude.id, cache: cache, directory: directory)
         print("Session chat transport verified turn/start, exact turn/steer and stale-turn rejection.")
+    }
+
+    @MainActor
+    private static func verifySessionFavorite(_ workspace: Workspace, second: String,
+                                              cache: SessionCache, directory: URL) async throws {
+        let originalOrder = workspace.workbenchTasks.map(\.session.id)
+        try require(originalOrder.first != second && originalOrder.contains(second), "Missing favorite order control.")
+        let selected = workspace.selectedSession
+        await workspace.setSessionFavorite(true, for: second)
+        try require(workspace.workbenchTasks.first?.session.id == second &&
+                    workspace.workbenchTasks.dropFirst().map(\.session.id) == originalOrder.filter { $0 != second } &&
+                    workspace.selectedSession == selected, "Favoriting must move only the chosen row to the top.")
+        await workspace.flushCache()
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await reopened.restoreSavedData()
+        try require(reopened.favoriteSessions == [second] && reopened.workbenchTasks.first?.session.id == second,
+                    "The favorite did not survive reopening.")
+
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1300, height: 750), scheme: .dark)
+        defer { window.close() }
+        await Task.yield()
+        capture(window, path: directory.appending(path: "Favorite-Session.png").path)
+        await workspace.setSessionFavorite(false, for: second)
+        try require(workspace.workbenchTasks.map(\.session.id) == originalOrder,
+                    "Removing the favorite did not restore the original order.")
+        await workspace.flushCache()
+        let saved = try await cache.index()
+        try require(saved?.favorites?.isEmpty == true, "The removed favorite remained in the saved index.")
+        puts("Favorite sessions moved to the top, persisted across reopening and returned to their prior sort on removal.")
     }
 
     @MainActor

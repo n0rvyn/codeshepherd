@@ -7,6 +7,7 @@ actor SessionCache {
         let sessions: [Session]
         let selected: String?
         let lastRefreshed: Date?
+        var favorites: Set<String>? = nil
     }
 
     struct History: Codable {
