@@ -39,6 +39,91 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testTitleJobsDoNotReappearFromSparseEventsOrEnterTheCache() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        func emit(_ method: String, _ params: JSONObject) {
+            workspace.consume(["method": method, "params": params])
+        }
+        emit("thread/status/changed", ["threadId": "title", "status": ["type": "active"]])
+        emit("thread/started", ["thread": ["id": "title", "ephemeral": true, "threadSource": "thread_title"]])
+        emit("turn/completed", ["threadId": "title", "turn": ["id": "title-turn", "status": "completed"]])
+        emit("thread/closed", ["threadId": "title"])
+        emit("thread/status/changed", ["threadId": "title", "status": ["type": "notLoaded"]])
+        emit("thread/started", ["thread": ["id": "side-chat", "ephemeral": true]])
+        emit("thread/started", ["thread": ["id": "ordinary", "ephemeral": false]])
+        XCTAssertNil(workspace.sessions["title"])
+        XCTAssertNil(workspace.turns["title-turn"])
+        XCTAssertFalse(workspace.unreadSessions.contains("title"))
+        await workspace.flushCache()
+        let index = try await cache.index()
+        XCTAssertEqual(Set(index?.sessions.map(\.id) ?? []), ["ordinary", "side-chat"])
+    }
+
+    @MainActor
+    func testAttachmentHidesOnlyConfirmedEmptyLegacyRowsAndPreservesTheirCache() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let ids = ["gone", "available", "with-history", "other-error"]
+        let records = ids.map { Session(id: $0, title: "Untitled session", cwd: "/fixture") }
+        let histories = Dictionary(uniqueKeysWithValues: ids.map { id in
+            (id, SessionCache.History(activities: [], turns: [], requests: [],
+                diffs: id == "with-history" ? ["turn": "saved change"] : [:], usage: nil, reviewTurns: [],
+                version: nil, complete: false, includesPrompts: false,
+                sessionIssue: .init(title: "Couldn’t resume session", message: "no rollout found for thread id " + id, turn: nil)))
+        })
+        try await cache.save(index: .init(sessions: records, selected: "gone", lastRefreshed: nil),
+                             histories: histories, removing: [])
+        let executable = directory.appending(path: "app-server")
+        try #"""
+        #!/usr/bin/python3
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request["method"]
+            thread = request.get("params", {}).get("threadId")
+            reply = {"id": request["id"], "result": {"data": []}}
+            if method == "thread/loaded/list":
+                reply["result"]["data"] = ["background-title"]
+            if method == "thread/read" and thread in ("available", "background-title"):
+                reply["result"]["thread"] = {"id": thread, "ephemeral": thread == "background-title",
+                                             "threadSource": "thread_title" if thread == "background-title" else None}
+            elif method == "thread/read":
+                message = "temporary service error" if thread == "other-error" else "thread not loaded: " + thread
+                reply = {"id": request["id"], "error": {"code": -32600, "message": message}}
+            print(json.dumps(reply), flush=True)
+        """#.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let rpc = RPC()
+        var resumed: [String] = []
+        rpc.onRequest = { method, params in
+            if method == "thread/resume", let thread = params.string("threadId") { resumed.append(thread) }
+        }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        let originalExecutable = UserDefaults.standard.object(forKey: "codexExecutable")
+        defer { rpc.close(); UserDefaults.standard.set(originalExecutable, forKey: "codexExecutable") }
+        workspace.executable = executable.path
+        await workspace.restoreSavedData()
+        await workspace.connect(.managed)
+        XCTAssertTrue(workspace.connected, workspace.error ?? "")
+        XCTAssertNil(workspace.selectedSession)
+        XCTAssertNil(workspace.error)
+        XCTAssertEqual(Set(workspace.sessions.keys), ["available", "with-history", "other-error"])
+        XCTAssertTrue(resumed.isEmpty)
+        await workspace.flushCache()
+        let index = try await cache.index()
+        XCTAssertEqual(Set(index?.sessions.map(\.id) ?? []), Set(ids))
+        let saved = try await cache.histories(["gone"])
+        XCTAssertEqual(saved["gone"]?.sessionIssue?.message, histories["gone"]?.sessionIssue?.message)
+    }
+
+    @MainActor
     func testUnreadTurnCompletionPersistsUntilItsSessionIsOpened() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

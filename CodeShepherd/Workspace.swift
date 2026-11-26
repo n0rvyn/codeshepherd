@@ -910,6 +910,8 @@ final class Workspace: ObservableObject {
     private var grpcStartup: Task<GRPCTelemetryReceiver.Endpoint, Error>?
     private var subscribed: Set<String> = []
     private var subscribing: Set<String> = []
+    private var titleJobs: Set<String> = []
+    private var hiddenCachedSessions: [String: Session] = [:]
     private var loadedHistory: Set<String> = []
     private var delegationBackfills: Set<String> = []
     private var refreshTask: Task<Void, Never>?
@@ -923,6 +925,7 @@ final class Workspace: ObservableObject {
         didSet { cachedWorkbenchTasks = nil }
     }
     private var cacheReady = false
+    private var restoredSessionIDs: Set<String> = []
     private var restoreTask: Task<Void, Never>?
     private var cacheTask: Task<Void, Never>?
     private var cacheHistoryReads: Set<String> = []
@@ -988,6 +991,7 @@ final class Workspace: ObservableObject {
             defer { self.cacheReady = true }
             do {
                 guard let index = try await cache.index() else { return }
+                restoredSessionIDs = Set(index.sessions.map(\.id))
                 self.sessions = Dictionary(index.sessions.map { session in
                     var saved = session
                     saved.status = "notLoaded"
@@ -1082,7 +1086,8 @@ final class Workspace: ObservableObject {
         let removed = removedHistory
         dirtyHistory.removeAll()
         removedHistory.removeAll()
-        let index = SessionCache.Index(sessions: Array(sessions.values), selected: selectedSession,
+        let savedSessions = sessions.merging(hiddenCachedSessions) { visible, _ in visible }
+        let index = SessionCache.Index(sessions: Array(savedSessions.values), selected: selectedSession,
                                        lastRefreshed: lastRefreshed, unread: unreadSessions, favorites: favoriteSessions)
         do {
             let histories = try Dictionary(uniqueKeysWithValues: dirty.subtracting(removed).map { id in
@@ -1434,13 +1439,13 @@ final class Workspace: ObservableObject {
                 telemetryStatus = "Receiving Codex telemetry on this Mac."
             }
             await loadSessions(quietly: quietly)
-            await discoverLoaded()
+            if let loaded = await discoverLoaded() { await hideUnavailableCachedSessions(loaded: loaded) }
             if let selectedSession { await history(selectedSession) }
             refreshTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(3))
                     guard let self, !Task.isCancelled else { break }
-                    await self.discoverLoaded()
+                    _ = await self.discoverLoaded()
                 }
             }
         } catch {
@@ -1479,6 +1484,7 @@ final class Workspace: ObservableObject {
         queuingDenialGuidance.removeAll()
         subscribed.removeAll()
         subscribing.removeAll()
+        titleJobs.removeAll()
         loadedHistory.removeAll()
         delegationBackfills.removeAll()
         serverVersions.removeAll()
@@ -1686,13 +1692,54 @@ final class Workspace: ObservableObject {
         return record
     }
 
-    private func discoverLoaded() async {
-        guard connected, !discovering else { return }
+    private func discoverLoaded() async -> Set<String>? {
+        guard connected, !discovering else { return nil }
         discovering = true
         defer { discovering = false }
-        guard let result = try? await rpc.request("thread/loaded/list") else { return }
-        for id in result["data"] as? [String] ?? [] where !subscribed.contains(id) {
-            await subscribe(id, quiet: true)
+        let connection = connectionRevision
+        guard let result = try? await rpc.request("thread/loaded/list"), connection == connectionRevision,
+              let ids = result["data"] as? [String] else { return nil }
+        for id in ids where !subscribed.contains(id) && !titleJobs.contains(id) {
+            guard connection == connectionRevision else { return nil }
+            await subscribe(id, quiet: true, inspectBeforeResume: true)
+        }
+        return connection == connectionRevision ? Set(ids) : nil
+    }
+
+    private func hideUnavailableCachedSessions(loaded: Set<String>) async {
+        guard let cache, cacheReady else { return }
+        let connection = connectionRevision
+        let candidateIDs = sessions.values.filter { session in
+            restoredSessionIDs.contains(session.id) && session.platform == .codex && session.title == "Untitled session" &&
+            session.status == "notLoaded" && !loaded.contains(session.id) &&
+            sessionManager.owns(sessionManager.origin(for: session.id))
+        }.map(\.id)
+        for id in candidateIDs {
+            guard connection == connectionRevision, !Task.isCancelled else { return }
+            guard let history = try? await cache.histories([id])[id],
+                  history.sessionIssue?.message == "no rollout found for thread id \(id)",
+                  !history.complete, history.activities.isEmpty, history.turns.isEmpty,
+                  history.requests.isEmpty, history.diffs.isEmpty, history.usage == nil,
+                  history.reviewTurns.isEmpty, let candidate = sessions[id],
+                  candidate.status == "notLoaded", candidate.title == "Untitled session" else { continue }
+            guard connection == connectionRevision else { return }
+            do {
+                _ = try await sessionManager.codex.read(id, includeTurns: false)
+            } catch RPCError.rejected(let message) where message == "thread not loaded: \(id)" {
+                guard connection == connectionRevision, sessions[id] == candidate,
+                      !subscribed.contains(id), !subscribing.contains(id), liveTurns[id] == nil,
+                      !dirtyHistory.contains(id), !unreadSessions.contains(id), !hasActivities(in: id),
+                      !turns.values.contains(where: { $0.thread == id }),
+                      !requests.values.contains(where: { $0.thread == id }),
+                      !sessions.values.contains(where: { $0.parent == id }) else { continue }
+                hiddenCachedSessions[id] = sessions.removeValue(forKey: id)
+                if selectedSession == id { selectedSession = nil; selectedRequest = nil; selectedActivity = nil }
+                if error == message { error = nil }
+            } catch RPCError.timedOut(_), RPCError.offline {
+                return
+            } catch {
+                continue
+            }
         }
     }
 
@@ -2180,7 +2227,7 @@ final class Workspace: ObservableObject {
                 upsert(record, historical: true)
                 await historyLoaded(thread, verifiedVersion: version, completedDelegationBackfill: full)
             } catch {
-                if historicalIssues.insert(thread).inserted { self.error = error.localizedDescription }
+                if sessions[thread] != nil, historicalIssues.insert(thread).inserted { self.error = error.localizedDescription }
             }
         }
     }
@@ -2275,18 +2322,24 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func subscribe(_ id: String, quiet: Bool = false) async {
+    func subscribe(_ id: String, quiet: Bool = false, inspectBeforeResume: Bool = false) async {
         let origin = sessionManager.origin(for: id)
         guard connected, origin.platform == .codex, sessionManager.owns(origin),
-              !subscribed.contains(id), subscribing.insert(id).inserted else { return }
+              !titleJobs.contains(id), !subscribed.contains(id), subscribing.insert(id).inserted else { return }
         let connection = connectionRevision
         defer {
             if connection == connectionRevision { subscribing.remove(id) }
         }
         do {
+            if inspectBeforeResume {
+                let metadata = try? await sessionManager.codex.read(id, includeTurns: false)
+                guard connected, connection == connectionRevision, !titleJobs.contains(id) else { return }
+                if let thread = metadata?.object("thread"), thread.string("id") == id, ignoreTitleJob(thread) { return }
+            }
             let result = try await sessionManager.codex.resume(id)
-            guard connected, connection == connectionRevision else { return }
+            guard connected, connection == connectionRevision, !titleJobs.contains(id) else { return }
             if let thread = result.object("thread") { upsert(thread) }
+            guard !titleJobs.contains(id) else { return }
             subscribed.insert(id)
             if sessionIssues[id]?.title == "Couldn’t resume session" { recordSessionIssue(nil, thread: id) }
             if sessions[id]?.status == "active", liveTurns[id] == nil,
@@ -2300,10 +2353,11 @@ final class Workspace: ObservableObject {
                 operationsObserver?.observeExecutionStart(thread: id, turn: turn, fresh: false)
             }
         } catch {
-            if connection == connectionRevision, sessions[id] != nil {
+            guard connection == connectionRevision, !titleJobs.contains(id) else { return }
+            if sessions[id] != nil {
                 recordSessionIssue(.init(title: "Couldn’t resume session", message: error.localizedDescription, turn: nil),
                                    thread: id)
-            } else if !quiet, connection == connectionRevision {
+            } else if !quiet {
                 self.error = error.localizedDescription
             }
         }
@@ -3440,9 +3494,10 @@ final class Workspace: ObservableObject {
     }
 
     private func upsert(_ record: JSONObject, knownParent: String? = nil, historical: Bool = false) {
-        guard var session = Session(record) else { return }
+        guard !ignoreTitleJob(record), var session = Session(record) else { return }
         let origin = SessionOrigin(platform: .codex, connection: codexSessionConnection, nativeID: session.id)
         if let saved = sessions[session.id]?.origin, saved != origin { return }
+        hiddenCachedSessions.removeValue(forKey: session.id)
         session.origin = origin
         if let version = session.updated {
             if serverVersions[session.id] != version {
@@ -3487,8 +3542,26 @@ final class Workspace: ObservableObject {
         scheduleCacheWrite(history: thread, checkpoint: false)
     }
 
+    private func ignoreTitleJob(_ record: JSONObject) -> Bool {
+        guard let id = record.string("id") else { return false }
+        if titleJobs.contains(id) { return true }
+        guard record["ephemeral"] as? Bool == true, record.string("threadSource") == "thread_title" else { return false }
+        titleJobs.insert(id)
+        let saved = sessions.removeValue(forKey: id)
+        if restoredSessionIDs.contains(id), let saved { hiddenCachedSessions[id] = saved }
+        dirtyHistory.remove(id)
+        liveTurns.removeValue(forKey: id)
+        if unreadSessions.contains(id) { unreadSessions.remove(id) }
+        if selectedSession == id { selectedSession = nil; selectedRequest = nil; selectedActivity = nil }
+        return true
+    }
+
     private func ensure(_ id: String) {
         guard sessions[id] == nil else { return }
+        if let saved = hiddenCachedSessions.removeValue(forKey: id) {
+            sessions[id] = saved
+            return
+        }
         var session = Session(id: id, title: "Untitled session", cwd: "")
         session.origin = sessionManager.origin(for: id)
         sessions[id] = session
@@ -3499,6 +3572,7 @@ final class Workspace: ObservableObject {
         let method = event.method
         let params = event.parameters
         observedMethods.insert(method)
+        if let thread = params.string("threadId"), titleJobs.contains(thread) { return }
         if let thread = params.string("threadId"), let origin = sessions[thread]?.origin,
            origin.platform != .codex || !sessionManager.owns(origin) { return }
         if method == "item/tool/call", params.string("tool") == EvidenceTool.name,
@@ -3540,7 +3614,7 @@ final class Workspace: ObservableObject {
                 let connection = connectionRevision
                 Task { [weak self] in
                     guard let self, connectionRevision == connection, sessions[thread]?.status == "active" else { return }
-                    await subscribe(thread, quiet: true)
+                    await subscribe(thread, quiet: true, inspectBeforeResume: true)
                 }
             }
         case "thread/name/updated":
@@ -3694,6 +3768,7 @@ final class Workspace: ObservableObject {
             if let thread = params.string("threadId") {
                 evidenceGrants.removeValue(forKey: thread)
                 sessions.removeValue(forKey: thread)
+                hiddenCachedSessions.removeValue(forKey: thread)
                 if unreadSessions.contains(thread) { unreadSessions.remove(thread) }
                 sessionIssues.removeValue(forKey: thread)
                 if cacheReady {
