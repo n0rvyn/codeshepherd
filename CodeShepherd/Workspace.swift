@@ -598,6 +598,7 @@ final class Workspace: ObservableObject {
 
     @Published var page: Page = .work {
         didSet {
+            if page == .work { markSelectedSessionRead() }
             if page != .insights, traceFocus != nil { traceFocus = nil }
             if page != .workflows, workflowFocus != nil { workflowFocus = nil }
             if page != .topology, agentFocus != nil { agentFocus = nil }
@@ -611,16 +612,57 @@ final class Workspace: ObservableObject {
     @Published var selectedSession: String? {
         didSet {
             if oldValue != selectedSession {
-                workflowSelection = []
-                focusedWorkflowTurn = nil
-                selectedWorkflowAgent = nil
+                if let oldValue { sessionDestinations[oldValue] = SessionDestination(self) }
+                let saved = selectedSession.flatMap { sessionDestinations[$0] }
+                pane = saved?.pane ?? .workflow
+                selectedRequest = saved?.request.flatMap { requests[$0] == nil ? nil : $0 }
+                selectedActivity = saved?.activity.flatMap { activities[$0] == nil ? nil : $0 }
+                workflowSelection = saved?.nearby ?? []
+                workflowBlockSelectionID = saved?.block
+                focusedWorkflowTurn = saved?.focusedTurn
+                selectedWorkflowAgent = saved?.agent
                 workflowReveal = nil
-                selectedTurn = nil
-                selectedSessionIssue = nil
-                selectedRuleHit = nil
+                selectedTurn = saved?.turn
+                selectedSessionIssue = saved?.issue
+                selectedRuleHit = saved?.rule
+                if page == .work { markSelectedSessionRead() }
                 scheduleCacheWrite()
             }
         }
+    }
+    private struct SessionDestination {
+        let pane: Pane
+        let request: String?
+        let activity: String?
+        let nearby: [WorkflowSelection]
+        let block: UUID?
+        let focusedTurn: String?
+        let agent: String?
+        let turn: String?
+        let issue: String?
+        let rule: ExecutionRuleHit?
+
+        @MainActor init(_ workspace: Workspace) {
+            pane = workspace.pane
+            request = workspace.selectedRequest
+            activity = workspace.selectedActivity
+            nearby = workspace.workflowSelection
+            block = workspace.workflowBlockSelectionID
+            focusedTurn = workspace.focusedWorkflowTurn
+            agent = workspace.selectedWorkflowAgent
+            turn = workspace.selectedTurn
+            issue = workspace.selectedSessionIssue
+            rule = workspace.selectedRuleHit
+        }
+    }
+    private var sessionDestinations: [String: SessionDestination] = [:]
+    private var sessionViewStates: [String: SessionViewState] = [:]
+
+    func sessionViewState(for id: String) -> SessionViewState {
+        if let saved = sessionViewStates[id] { return saved }
+        let state = SessionViewState()
+        sessionViewStates[id] = state
+        return state
     }
     @Published var selectedRequest: String?
     @Published var selectedActivity: String?
@@ -661,6 +703,7 @@ final class Workspace: ObservableObject {
         didSet { scheduleCacheWrite() }
     }
     @Published private(set) var cacheError: String?
+    @Published private(set) var unreadSessions: Set<String> = []
     @Published private(set) var sessions: [String: Session] = [:] {
         didSet {
             cachedWorkbenchTasks = nil
@@ -952,6 +995,7 @@ final class Workspace: ObservableObject {
                     return (saved.id, saved)
                 }, uniquingKeysWith: { _, newer in newer })
                 self.lastRefreshed = index.lastRefreshed
+                self.unreadSessions.formUnion(index.unread ?? [])
                 self.favoriteSessions = index.favorites ?? []
                 self.selectedSession = index.selected.flatMap { self.sessions[$0]?.id }
                 if let selectedSession = self.selectedSession { await self.restoreCachedHistory(selectedSession) }
@@ -1039,7 +1083,7 @@ final class Workspace: ObservableObject {
         dirtyHistory.removeAll()
         removedHistory.removeAll()
         let index = SessionCache.Index(sessions: Array(sessions.values), selected: selectedSession,
-                                       lastRefreshed: lastRefreshed, favorites: favoriteSessions)
+                                       lastRefreshed: lastRefreshed, unread: unreadSessions, favorites: favoriteSessions)
         do {
             let histories = try Dictionary(uniqueKeysWithValues: dirty.subtracting(removed).map { id in
                 let values = turns.values.filter { $0.thread == id }
@@ -1109,6 +1153,19 @@ final class Workspace: ObservableObject {
         return origin.platform == .claudeCode ? claudeConnected : connected
     }
     var selected: Session? { selectedSession.flatMap { sessions[$0] } }
+
+    private func markSelectedSessionRead() {
+        guard let id = selectedSession, unreadSessions.contains(id) else { return }
+        unreadSessions.remove(id)
+        scheduleCacheWrite()
+    }
+
+    private func markSessionUnread(_ id: String) {
+        guard sessions[id]?.parent == nil, page != .work || selectedSession != id,
+              !unreadSessions.contains(id) else { return }
+        unreadSessions.insert(id)
+        scheduleCacheWrite()
+    }
     var request: HumanRequest? { selectedRequest.flatMap { requests[$0] } }
     var activity: Activity? { selectedActivity.flatMap { activities[$0] } }
 
@@ -1645,21 +1702,21 @@ final class Workspace: ObservableObject {
 
     private func select(_ session: String, activity: Activity?, failedTurn: TurnSpan? = nil) async {
         let root = root(for: session)
+        let returning = selectedSession == root || sessionDestinations[root] != nil
         selectedSession = root
-        selectedWorkflowAgent = nil
-        selectedRequest = nil
-        workflowSelection = []
-        selectedActivity = activity?.id
-        selectedTurn = failedTurn?.id
-        selectedSessionIssue = nil
-        focusedWorkflowTurn = failedTurn?.id
-        selectedRuleHit = nil
         page = .work
-        pane = .workflow
-        if let failedTurn { selectFailedActivity(failedTurn) }
+        let openFailure = returning && activity == nil ? nil : failedTurn
+        if activity != nil || openFailure != nil {
+            clearInspectorSelection()
+            pane = .workflow
+            selectedActivity = activity?.id
+            selectedTurn = openFailure?.id
+            focusedWorkflowTurn = openFailure?.id
+            if let openFailure { selectFailedActivity(openFailure) }
+        }
         await restoreCachedHistory(root)
         await history(root)
-        if let failedTurn, page == .work, selectedSession == root,
+        if let failedTurn = openFailure, page == .work, selectedSession == root,
            selectedTurn == failedTurn.id, selectedActivity == nil {
             selectFailedActivity(failedTurn)
         }
@@ -3173,6 +3230,7 @@ final class Workspace: ObservableObject {
         sessions[thread]?.updated = .now
         recordTurn(["id": turn, "status": status, "error": ["message": message ?? "Claude Code ended before returning a result."]],
                    thread: thread, ended: .now)
+        markSessionUnread(thread)
         settleClaudeRequest(thread: thread, turn: turn, toolID: nil, resolved: false, endedWithTurn: true)
         for value in activities(in: thread) where value.turn == turn && value.finished == nil && value.delegation == nil {
             claudeFileEdits.removeValue(forKey: value.id)
@@ -3493,6 +3551,7 @@ final class Workspace: ObservableObject {
         case "turn/started", "turn/completed":
             guard let thread = params.string("threadId"), let turn = params.object("turn"), let id = turn.string("id") else { return }
             ensure(thread)
+            let alreadyFinished = turns[id]?.finished != nil
             recordTurn(turn, thread: thread, began: method == "turn/started" ? received : nil,
                        ended: method == "turn/completed" ? received : nil)
             if method == "turn/started" {
@@ -3506,6 +3565,7 @@ final class Workspace: ObservableObject {
                     serverVersions[thread] = Date(timeIntervalSince1970: started)
                 }
             } else {
+                if !alreadyFinished { markSessionUnread(thread) }
                 operationsObserver?.observeExecutionEnd(thread: thread, turn: id)
                 if liveTurns[thread] == id { liveTurns.removeValue(forKey: thread) }
                 sessions[thread]?.status = turn.string("status") == "failed" ? "systemError" : "idle"
@@ -3634,12 +3694,15 @@ final class Workspace: ObservableObject {
             if let thread = params.string("threadId") {
                 evidenceGrants.removeValue(forKey: thread)
                 sessions.removeValue(forKey: thread)
+                if unreadSessions.contains(thread) { unreadSessions.remove(thread) }
                 sessionIssues.removeValue(forKey: thread)
                 if cacheReady {
                     removedHistory.insert(thread)
                     scheduleCacheWrite()
                 }
                 if selectedSession == thread { selectedSession = nil; selectedRequest = nil; selectedActivity = nil }
+                sessionDestinations.removeValue(forKey: thread)
+                sessionViewStates.removeValue(forKey: thread)
             }
         case "thread/closed":
             if let thread = params.string("threadId") {

@@ -126,6 +126,7 @@ struct SessionTurnJudgePanel: View {
     @State private var pending: Review?
     @State private var preparationError: String?
     @State private var showingConversation = false
+    @SessionRemembered("insight.turnEvidenceOpen") private var turnEvidenceOpen = false
 
     private var turn: SessionInsightTurn { SessionInsightTurn(event) }
     var body: some View {
@@ -256,7 +257,7 @@ struct SessionTurnJudgePanel: View {
                 }
                 .foregroundStyle(color)
             }
-            DisclosureGroup("View evidence") {
+            DisclosureGroup("View evidence", isExpanded: $turnEvidenceOpen) {
                 VStack(alignment: .leading, spacing: 7) {
                     if hasClaim { Text(result.claim).textSelection(.enabled) }
                     if let missing = result.missingEvidence { Text(missing).textSelection(.enabled) }

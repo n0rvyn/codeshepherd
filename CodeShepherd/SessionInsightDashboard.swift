@@ -288,7 +288,7 @@ struct SessionRepeatedActivity {
 struct SessionRepeatedActivityCard: View {
     let statistics: SessionRepeatedActivity
     let open: (Activity) -> Void
-    @State private var kind: SessionRepeatedActivity.Kind = .commands
+    @SessionRemembered("insight.repeatedKind") private var kind: SessionRepeatedActivity.Kind = .commands
     @State private var inspecting: SessionRepeatedActivity.Group?
 
     var body: some View {
@@ -535,7 +535,7 @@ struct SessionElapsedTimingCard: View {
     let timing: SessionElapsedTiming?
     let open: (SessionInsightTurnTiming.Source) -> Void
     @State private var selection: Selection?
-    @State private var order = SessionElapsedTiming.Order.longestFirst
+    @SessionRemembered("insight.elapsedOrder") private var order = SessionElapsedTiming.Order.longestFirst
 
     var body: some View {
         VStack(alignment: .leading, spacing: Style.sectionSpacing) {
@@ -847,7 +847,7 @@ struct SessionTokenBreakdown: View {
     let lanes: [Session]
     let root: String
     let usage: [String: JSONObject]
-    @State private var selectedThread: String?
+    @SessionRemembered("insight.tokenThread") private var selectedThread: String? = nil
 
     var body: some View {
         let available = lanes.filter { $0.id == root || SessionTokenUsage(usage[$0.id]).total != nil }

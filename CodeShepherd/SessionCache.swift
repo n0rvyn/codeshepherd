@@ -7,6 +7,7 @@ actor SessionCache {
         let sessions: [Session]
         let selected: String?
         let lastRefreshed: Date?
+        var unread: Set<String>? = nil
         var favorites: Set<String>? = nil
     }
 

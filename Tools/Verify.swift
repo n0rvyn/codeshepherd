@@ -5,6 +5,7 @@ import SwiftUI
 struct Verify {
     @MainActor
     static func main() async {
+        setlinebuf(stdout)
         let args = Array(CommandLine.arguments.dropFirst())
         switch args.first {
         case "render":
@@ -487,6 +488,7 @@ struct Verify {
         try await verifyChatComposer(prompts, directory: directory)
         try await verifyChatScrolling(directory: directory)
         try await verifyWorkbenchTyping(workspace, thread: thread, directory: directory)
+        try await verifySessionSwitching(workspace, thread: thread, directory: directory)
         try await verifyConversationShell(workspace, threads: [thread, claude.id], cache: cache, directory: directory)
         workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
                            "turn": ["id": "chat-live", "status": "completed"]]])
@@ -562,6 +564,121 @@ struct Verify {
             capture(window, path: directory.appending(path: "Shell-" + platform.rawValue + ".png").path)
         }
         puts("Both conversation runtimes ran local shell commands, captured stdout and stderr, and restored results.")
+    }
+
+    @MainActor
+    private static func verifySessionSwitching(_ workspace: Workspace, thread: String, directory: URL) async throws {
+        let other = "second-session"
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": other, "name": "Second session"]]])
+        workspace.consume(["method": "turn/completed", "params": [
+            "threadId": other, "turn": ["id": "second-completion", "status": "completed"]
+        ]])
+        let defaults = try requireValue(UserDefaults(suiteName: "CodeShepherd.SessionProbe." + UUID().uuidString),
+                                        "Could not isolate Workflow preferences.")
+        let key = WorkflowSettingsView.followLiveKey
+        defer { defaults.removeObject(forKey: key) }
+        var row: CGPoint?
+        var message: CGRect?
+        var filters: CGPoint?
+        var tabs: [Workspace.Pane: CGRect] = [:]
+        WorkView.sessionRowTarget = (other, { row = $0 })
+        SessionMessageButton.interactionTarget = { message = $0 }
+        WorkflowView.filterTarget = { filters = $0 }
+        WorkView.sessionTabTarget = { tabs[$0] = $1 }
+        defer {
+            WorkView.sessionRowTarget = nil
+            SessionMessageButton.interactionTarget = nil
+            WorkflowView.filterTarget = nil
+            WorkView.sessionTabTarget = nil
+        }
+        let size = CGSize(width: 1360, height: 800)
+        let view = WorkView(workspace: workspace).defaultAppStorage(defaults)
+        let window = makeRenderWindow(view, size: size, scheme: .dark)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let ready = await wait(.seconds(3)) { row != nil && message != nil && filters != nil }
+        try require(ready && workspace.unreadSessions.contains(other), "The unread session or running Workflow did not render.")
+        capture(window, path: directory.appending(path: "Follow-Live-and-Unread.png").path)
+
+        let host = try requireValue(window.contentView, "Missing Workbench host.")
+        let filter = try requireValue(filters, "Missing Workflow toolbar.")
+        let inset = window.frame.height - host.bounds.height
+        let togglePoint = CGPoint(x: size.width - 29, y: host.bounds.height - filter.y + inset)
+        func isFollowing() -> Bool? {
+            switch host.hitTest(togglePoint) {
+            case let control as NSSwitch: control.state == .on
+            case let button as NSButton: button.state == .on
+            default: nil
+            }
+        }
+        try require(isFollowing() == true, "Follow Live did not start enabled.")
+        defaults.set(false, forKey: key)
+        let defaultDisabled = await wait(.seconds(3)) { isFollowing() == false }
+        try require(defaultDisabled, "Turning off the Workflow preference did not disable the default.")
+        let aState = workspace.sessionViewState(for: thread)
+        let frame = try requireValue(message, "Missing message sidebar button.")
+        try pressSessionRow(CGPoint(x: frame.midX, y: frame.midY), in: window)
+        let opened = await wait(.seconds(3)) { (filters?.x ?? filter.x) < filter.x - 200 }
+        try require(opened, "The message sidebar did not open.")
+        func transcript(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.bounds.height > 200,
+               scroll.convert(scroll.bounds, to: host).minX > size.width - 380 {
+                return scroll
+            }
+            return view.subviews.lazy.compactMap { transcript(in: $0) }.first
+        }
+        let chat = try requireValue(transcript(in: host), "No Conversation transcript.")
+        chat.contentView.scroll(to: CGPoint(x: 0, y: 190))
+        chat.reflectScrolledClipView(chat.contentView)
+        let readingHistory = await wait(.seconds(3)) {
+            !aState.value("/conversation.follow", initial: true).current &&
+                aState.value("/scroll/conversation", initial: SessionScrollOffset()).current.point
+                    .map { abs($0.y - chat.contentView.bounds.minY) < 1 } == true
+        }
+        try require(readingHistory, "Scrolling to older messages did not store the reading position.")
+        let previousOffset = chat.contentView.bounds.minY
+        let memoryBeforeSwitch = aState.value("/scroll/conversation", initial: SessionScrollOffset()).current.point
+
+        try pressSessionRow(row, in: window)
+        let away = await wait(.seconds(3)) { workspace.selectedSession == other }
+        try require(away && !workspace.unreadSessions.contains(other), "Opening the second session did not clear its unread dot.")
+        let changes = try requireValue(tabs[.changes], "Missing Changes tab.")
+        try pressSessionRow(CGPoint(x: changes.midX, y: changes.midY), in: window)
+        let openedChanges = await wait(.seconds(3)) { workspace.pane == .changes }
+        try require(openedChanges, "The second session did not open Changes.")
+
+        func switchTo(_ id: String) async throws {
+            row = nil
+            WorkView.sessionRowTarget = (id, { row = $0 })
+            let query = workspace.query
+            workspace.query = query
+            let ready = await wait(.seconds(3)) { row != nil }
+            try require(ready, "The destination session row did not render.")
+            try pressSessionRow(row, in: window)
+        }
+        filters = nil
+        try await switchTo(thread)
+        let returned = await wait(.seconds(3)) {
+            workspace.selectedSession == thread && workspace.pane == .workflow &&
+                (filters?.x ?? filter.x) < filter.x - 200 &&
+                transcript(in: host).map { abs($0.contentView.bounds.minY - previousOffset) < 24 } == true
+        }
+        if !returned {
+            let actual = transcript(in: host).map { $0.contentView.bounds.minY }
+            let memory = aState.value("/scroll/conversation", initial: SessionScrollOffset()).current.point
+            capture(window, path: directory.appending(path: "Conversation-Restoration-Failure.png").path)
+            throw RPCError.rejected("Conversation restoration expected \(previousOffset), actual \(String(describing: actual)), saved before \(String(describing: memoryBeforeSwitch)), saved after \(String(describing: memory)), following \(aState.value("/conversation.follow", initial: true).current).")
+        }
+        capture(window, path: directory.appending(path: "Restored-Message-Sidebar.png").path)
+        try await switchTo(other)
+        let restoredChanges = await wait(.seconds(3)) { workspace.selectedSession == other && workspace.pane == .changes }
+        try require(restoredChanges, "The second session did not restore its Changes tab.")
+        try await switchTo(thread)
+        let backInWorkflow = await wait(.seconds(3)) { workspace.selectedSession == thread && workspace.pane == .workflow }
+        try require(backInWorkflow, "The original session did not restore Workflow.")
+        renderView(WorkflowSettingsView().defaultAppStorage(defaults),
+                   path: directory.appending(path: "Workflow-Settings.png").path)
+        puts("Verified independent session tabs and Conversation scroll, plus the Follow Live default and unread dot.")
     }
 
     @MainActor
@@ -2205,6 +2322,7 @@ struct Verify {
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(origin: .zero, size: size)
         let window = ProbeWindow(contentRect: hosting.frame, styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
         window.contentView = hosting
         window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         hosting.layoutSubtreeIfNeeded()

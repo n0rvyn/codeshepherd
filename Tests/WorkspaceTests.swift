@@ -4,6 +4,73 @@ import SQLite3
 
 final class WorkspaceTests: XCTestCase {
     @MainActor
+    func testSessionSwitchRestoresTabAndInspectorWithoutOverwritingOtherSessions() async throws {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        for id in ["a", "b"] {
+            workspace.consume(["method": "thread/started", "params": ["thread": ["id": id]]])
+            workspace.consume(["method": "item/completed", "params": ["threadId": id, "turnId": id + "-turn",
+                "item": ["id": "step", "type": "commandExecution", "command": "pwd", "status": "completed"]]])
+        }
+        await workspace.select("a")
+        let activity = try XCTUnwrap(workspace.activities(in: "a").first)
+        workspace.selectWorkflowBlock(.activity(activity.id), nearby: [])
+        let block = workspace.workflowBlockSelectionID
+        workspace.pane = .insight
+        workspace.sessionViewState(for: "a").value("/workflow.filtersOpen", initial: false).current = true
+        await workspace.select("b")
+        XCTAssertEqual(workspace.pane, .workflow)
+        XCTAssertNil(workspace.workflowInspectorDestination)
+        XCTAssertFalse(workspace.sessionViewState(for: "b").value("/workflow.filtersOpen", initial: false).current)
+        workspace.pane = .changes
+
+        await workspace.select("a")
+        XCTAssertEqual(workspace.pane, .insight)
+        XCTAssertEqual(workspace.workflowInspectorDestination, .activity(activity.id))
+        XCTAssertEqual(workspace.workflowBlockSelectionID, block)
+        XCTAssertTrue(workspace.sessionViewState(for: "a").value("/workflow.filtersOpen", initial: false).current)
+        await workspace.select("b")
+        XCTAssertEqual(workspace.pane, .changes)
+        XCTAssertNil(workspace.workflowInspectorDestination)
+        workspace.revealWorkflowActivity(activity)
+        XCTAssertEqual(workspace.selectedSession, "a")
+        XCTAssertEqual(workspace.pane, .workflow)
+        XCTAssertEqual(workspace.workflowInspectorDestination, .activity(activity.id))
+        XCTAssertNotNil(workspace.workflowReveal)
+    }
+
+    @MainActor
+    func testUnreadTurnCompletionPersistsUntilItsSessionIsOpened() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        for thread in ["viewing", "away"] {
+            workspace.consume(["method": "thread/started", "params": ["thread": ["id": thread]]])
+        }
+        await workspace.select("viewing")
+        func complete(_ thread: String, on target: Workspace) {
+            target.consume(["method": "turn/completed", "params": [
+                "threadId": thread, "turn": ["id": thread + "-turn", "status": "completed"]
+            ]])
+        }
+        complete("viewing", on: workspace)
+        complete("away", on: workspace)
+        XCTAssertEqual(workspace.unreadSessions, ["away"])
+        await workspace.flushCache()
+
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await reopened.restoreSavedData()
+        XCTAssertEqual(reopened.unreadSessions, ["away"])
+        await reopened.select("away")
+        complete("away", on: reopened)
+        XCTAssertTrue(reopened.unreadSessions.isEmpty)
+        await reopened.flushCache()
+        let index = try await cache.index()
+        XCTAssertEqual(index?.unread, [])
+    }
+
+    @MainActor
     func testCodexRuntimeUsesReportedValuesAndSurvivesSparseSessionUpdates() throws {
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
         func started(_ record: JSONObject) {

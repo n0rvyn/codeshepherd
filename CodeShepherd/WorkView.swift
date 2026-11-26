@@ -2,6 +2,156 @@ import Carbon.HIToolbox
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+final class SessionViewState {
+    @Observable final class Value<T> {
+        var current: T
+        init(_ current: T) { self.current = current }
+    }
+
+    private var values: [String: Any] = [:]
+
+    func value<T>(_ key: String, initial: @autoclosure () -> T) -> Value<T> {
+        if let saved = values[key] as? Value<T> { return saved }
+        let saved = Value(initial())
+        values[key] = saved
+        return saved
+    }
+
+    func disclosure(_ key: String, initiallyExpanded: Bool = false) -> Binding<Bool> {
+        let value = value(key, initial: initiallyExpanded)
+        return Binding(get: { value.current }, set: { value.current = $0 })
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var sessionViewState: SessionViewState? = nil
+    @Entry var sessionViewScope = ""
+}
+
+@MainActor
+@propertyWrapper
+struct SessionRemembered<Value>: DynamicProperty {
+    @Environment(\.sessionViewState) private var session
+    @Environment(\.sessionViewScope) private var scope
+    @State private var fallback: Value
+    private let key: String
+
+    init(wrappedValue: Value, _ key: String) {
+        self.key = key
+        _fallback = State(initialValue: wrappedValue)
+    }
+
+    var wrappedValue: Value {
+        get {
+            guard let session else { return fallback }
+            return session.value(scope + "/" + key, initial: fallback).current
+        }
+        nonmutating set {
+            if let session { session.value(scope + "/" + key, initial: fallback).current = newValue }
+            else { fallback = newValue }
+        }
+    }
+
+    var projectedValue: Binding<Value> { Binding(get: { wrappedValue }, set: { wrappedValue = $0 }) }
+}
+
+@MainActor
+final class SessionScrollOffset {
+    var point: CGPoint?
+}
+
+// Place this marker inside the scroll content so it binds to the nearest scroll view.
+private struct SessionScrollMemory: NSViewRepresentable {
+    let saved: SessionScrollOffset
+    let restore: Bool
+
+    func makeNSView(context: Context) -> Marker { Marker(saved: saved, restore: restore) }
+
+    func updateNSView(_ view: Marker, context: Context) {
+        view.connect()
+    }
+
+    final class Marker: NSView {
+        private let saved: SessionScrollOffset
+        private let restore: Bool
+        private weak var clip: NSClipView?
+        private var ready = false
+
+        init(saved: SessionScrollOffset, restore: Bool) {
+            self.saved = saved
+            self.restore = restore
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            connect()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            connect()
+        }
+
+        func connect() {
+            let scroll = enclosingScrollView
+            let nextClip = window == nil ? nil : scroll?.contentView
+            guard clip !== nextClip else { return }
+            NotificationCenter.default.removeObserver(self)
+            clip = nextClip
+            ready = false
+            guard let nextClip else { return }
+
+            nextClip.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(storeOffset),
+                                                   name: NSView.boundsDidChangeNotification, object: nextClip)
+            // Wait for AppKit to lay out the new document before replaying its offset.
+            DispatchQueue.main.async { [weak self, weak scroll, weak nextClip] in
+                guard let self, let nextClip, self.clip === nextClip,
+                      let scroll, self.enclosingScrollView === scroll else { return }
+                scroll.layoutSubtreeIfNeeded()
+                if self.restore, let point = self.saved.point {
+                    nextClip.scroll(to: point)
+                    scroll.reflectScrolledClipView(nextClip)
+                }
+                self.ready = true
+                self.storeOffset()
+            }
+        }
+
+        @objc private func storeOffset() {
+            if ready, let clip { saved.point = clip.bounds.origin }
+        }
+    }
+}
+
+private struct RememberSessionScroll: ViewModifier {
+    @Environment(\.sessionViewState) private var session
+    @Environment(\.sessionViewScope) private var scope
+    let key: String
+    let restore: Bool
+
+    func body(content: Content) -> some View {
+        content.background {
+            if let session {
+                SessionScrollMemory(saved: session.value(scope + "/scroll/" + key, initial: SessionScrollOffset()).current,
+                                    restore: restore)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+extension View {
+    func rememberSessionScroll(_ key: String, when restore: Bool = true) -> some View {
+        modifier(RememberSessionScroll(key: key, restore: restore))
+    }
+}
+
 struct WorkView: View {
     @MainActor static var sessionRowTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var sessionIssueTarget: ((CGPoint) -> Void)?
@@ -18,13 +168,11 @@ struct WorkView: View {
     @State private var sessionInsightProjection = SessionInsightView.ProjectionCache()
     @State private var showingNewSession = false
     @State private var showingLaunchProfiles = false
-    @State private var chatSession: String?
+    @State private var openChats: Set<String> = []
     @State private var chatDrafts: [String: SessionChatDraft] = [:]
     @State private var chatSending: Set<String> = []
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var confirmStop = false
-    @State private var reviewTarget = "Working tree"
-    @State private var reviewReference = ""
     @State private var showReviewSheet = false
     @State private var runTab: RunsView.Tab = .templates
     @State private var selectedRunRecord: UUID?
@@ -122,10 +270,7 @@ struct WorkView: View {
             }
         }
         .onChange(of: inspectorSelection) { _, selection in
-            if !selection.isEmpty { chatSession = nil }
-        }
-        .onChange(of: workspace.selectedSession) { _, session in
-            if chatSession != session { chatSession = nil }
+            if !selection.isEmpty, let session = workspace.selectedSession { openChats.remove(session) }
         }
         .sheet(isPresented: $showReviewSheet) { reviewSheet }
         .sheet(item: $sessionTraces) { traces in
@@ -289,9 +434,10 @@ struct WorkView: View {
                                 task.status == "Running" ? "circle.fill" : "text.alignleft",
                             selected: workspace.selectedSession == task.session.id,
                             attention: task.status == "Needs you" || task.status == "Failed",
-                            active: task.status == "Running", favorite: favorite) {
-                        Task { await workspace.selectTask(task.session.id,
-                                                          failedTurn: task.status == "Failed" ? task.turn : nil) }
+                            active: task.status == "Running", unread: workspace.unreadSessions.contains(task.session.id),
+                            favorite: favorite) {
+                        let failedTurn = task.status == "Failed" && !openChats.contains(task.session.id) ? task.turn : nil
+                        Task { await workspace.selectTask(task.session.id, failedTurn: failedTurn) }
                     }
                     .contextMenu {
                         Button(favorite ? "Remove from Favorites" : "Add to Favorites",
@@ -379,7 +525,7 @@ struct WorkView: View {
 
     private func sideRow(_ title: String, detail: String? = nil, summary: String? = nil, icon: String,
                          selected: Bool, attention: Bool = false, active: Bool = false, showArrow: Bool = false,
-                         notice: Int = 0, favorite: Bool = false,
+                         notice: Int = 0, unread: Bool = false, favorite: Bool = false,
                          action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 9) {
@@ -398,6 +544,13 @@ struct WorkView: View {
                         .foregroundStyle(Color.yellow)
                         .accessibilityLabel("Favorite")
                         .help("Favorite")
+                }
+                if unread {
+                    Image(systemName: "circle.fill")
+                        .font(.system(size: 7))
+                        .foregroundStyle(Color(nsColor: .systemBlue))
+                        .accessibilityLabel("Unread")
+                        .help("Unread")
                 }
                 if notice > 0 {
                     Text(notice, format: .number)
@@ -444,7 +597,7 @@ struct WorkView: View {
     @ViewBuilder
     private var sessionDetail: some View {
         if let session = workspace.selected {
-            let showsChat = workspace.pane == .workflow && chatSession == session.id
+            let showsChat = workspace.pane == .workflow && openChats.contains(session.id)
             let showsInspector = workspace.pane == .workflow && !showsChat && !inspectorSelection.isEmpty
             let detailLayout = showsInspector || showsChat ? AnyLayout(WorkbenchSidebarLayout(
                 sidebar: .inspector,
@@ -465,7 +618,7 @@ struct WorkView: View {
                     case .insight:
                         SessionInsightView(workspace: workspace, judgments: sessionJudgments, session: session.id,
                                            cache: sessionInsightProjection) { item in
-                            chatSession = nil
+                            openChats.remove(session.id)
                             workspace.closeWorkflowTurn()
                             workspace.revealWorkflowActivity(item)
                         }
@@ -485,6 +638,8 @@ struct WorkView: View {
                            maxWidth: WorkbenchSidebarLayout.inspectorPreferred)
                 }
             }
+            .environment(\.sessionViewState, workspace.sessionViewState(for: session.id))
+            .id(session.id)
         } else {
             ContentUnavailableView {
                 Label(workspace.sessions.isEmpty ? "No sessions yet" : "Choose a session",
@@ -524,7 +679,7 @@ struct WorkView: View {
             HStack(spacing: 8) {
                 if workspace.sessionIssue(for: session.id) != nil {
                     Button("Session error", systemImage: "exclamationmark.triangle.fill") {
-                        chatSession = nil
+                        openChats.remove(session.id)
                         workspace.revealSessionIssue(session.id)
                     }
                     .labelStyle(.iconOnly)
@@ -618,7 +773,7 @@ struct WorkView: View {
         workspace.clearInspectorSelection()
         workspace.pane = .workflow
         if chatDrafts[thread] == nil { chatDrafts[thread] = SessionChatDraft() }
-        chatSession = thread
+        openChats.insert(thread)
     }
 
     private func explainEvent(_ selection: Workspace.WorkflowSelection) {
@@ -631,8 +786,8 @@ struct WorkView: View {
         return SessionChatPanel(
             title: session.title, messages: chatMessages(thread), action: action, draft: storedDraft,
             sending: chatSending.contains(thread),
-            close: { chatSession = nil },
-            reveal: { item in workspace.revealWorkflowActivity(item); chatSession = nil },
+            close: { openChats.remove(thread) },
+            reveal: { item in workspace.revealWorkflowActivity(item); openChats.remove(thread) },
             shellDirectory: session.cwd,
             slashContext: workspace.supports(.slashCompletion, for: thread) ? .init(workspace: workspace, cwd: session.cwd) : nil
         ) {
@@ -726,8 +881,9 @@ struct WorkView: View {
                     ContentUnavailableView("No changes reported", systemImage: "doc.badge.ellipsis")
                 }
                 ForEach(items) { activity in
-                    ForEach(Array(activity.changes.enumerated()), id: \.offset) { _, change in
-                        DisclosureGroup {
+                    ForEach(Array(activity.changes.enumerated()), id: \.offset) { index, change in
+                        DisclosureGroup(isExpanded: workspace.sessionViewState(for: id)
+                            .disclosure("changes/\(activity.id)/\(index)")) {
                             code(change.string("diff") ?? "Diff unavailable")
                                 .padding(.top, 8)
                         } label: {
@@ -737,9 +893,12 @@ struct WorkView: View {
                     }
                 }
                 ForEach(combined.keys.sorted(), id: \.self) { key in
-                    DisclosureGroup("Combined diff") { code(combined[key] ?? "") }
+                    DisclosureGroup("Combined diff", isExpanded: workspace.sessionViewState(for: id).disclosure("combined-diff/" + key)) {
+                        code(combined[key] ?? "")
+                    }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
+            .rememberSessionScroll("changes")
         }
     }
 
@@ -764,32 +923,38 @@ struct WorkView: View {
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
+            .rememberSessionScroll("review")
         }
     }
 
     private var reviewSheet: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        let session = workspace.selectedSession
+        let state = workspace.sessionViewState(for: session ?? "")
+        @Bindable var reviewTarget = state.value("review/target", initial: "Working tree")
+        @Bindable var reviewReference = state.value("review/reference", initial: "")
+        return VStack(alignment: .leading, spacing: 15) {
             Text("Start review").font(.title2.bold())
-            Picker("Review", selection: $reviewTarget) {
+            Picker("Review", selection: $reviewTarget.current) {
                 ForEach(["Working tree", "Base branch", "Commit"], id: \.self) { Text($0) }
             }
-            if reviewTarget != "Working tree" {
-                TextField(reviewTarget == "Base branch" ? "Branch name" : "Commit SHA", text: $reviewReference)
+            if reviewTarget.current != "Working tree" {
+                TextField(reviewTarget.current == "Base branch" ? "Branch name" : "Commit SHA", text: $reviewReference.current)
                     .textFieldStyle(.roundedBorder)
             }
             HStack {
                 Spacer()
                 Button("Cancel") { showReviewSheet = false }.keyboardShortcut(.cancelAction)
                 Button("Start review") {
-                    let value = reviewReference.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let target: JSONObject = reviewTarget == "Working tree" ? ["type": "uncommittedChanges"]
-                        : reviewTarget == "Base branch" ? ["type": "baseBranch", "branch": value]
+                    let value = reviewReference.current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let target: JSONObject = reviewTarget.current == "Working tree" ? ["type": "uncommittedChanges"]
+                        : reviewTarget.current == "Base branch" ? ["type": "baseBranch", "branch": value]
                         : ["type": "commit", "sha": value]
-                    if let id = workspace.selectedSession { Task { await workspace.review(id, target: target) } }
+                    if let session { Task { await workspace.review(session, target: target) } }
                     showReviewSheet = false
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(reviewTarget != "Working tree" && reviewReference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(reviewTarget.current != "Working tree" &&
+                          reviewReference.current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }.padding(23).frame(width: 390)
     }
@@ -1153,7 +1318,7 @@ struct SessionChatPanel: View {
     var shellDirectory: String? = nil
     var slashContext: CodexSlashContext? = nil
     let send: () -> Void
-    @State private var followsLatest = true
+    @SessionRemembered("conversation.follow") private var followsLatest = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1201,8 +1366,9 @@ struct SessionChatPanel: View {
                     Color.clear.frame(height: 0).id(ScrollAnchor.latest).accessibilityHidden(true)
                 }
                 .padding(Style.transcriptInset)
+                .rememberSessionScroll("conversation", when: !followsLatest)
             }
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(followsLatest ? .bottom : .top, for: .initialOffset)
             .onScrollGeometryChange(for: ScrollMetrics.self, of: ScrollMetrics.init) { old, new in
                 // Revealing older lazy rows can change the estimated content height while scrolling up.
                 let movedTowardHistory = new.viewportHeight == old.viewportHeight && new.offsetY < old.offsetY
@@ -1936,10 +2102,10 @@ private struct SessionInsightView: View {
     let session: String
     let cache: ProjectionCache
     let open: (Activity) -> Void
-    @State private var selectedEvent: String?
+    @SessionRemembered("insight.turn") private var selectedEvent: String? = nil
     @State private var inspecting: SessionInsightStatistics.Series?
     @State private var explaining: SessionChartExplanationRequest?
-    @State private var showSessionActivity = false
+    @SessionRemembered("insight.sessionActivity") private var showSessionActivity = false
 
     fileprivate struct Projection {
         let groups: [Evidence: [Activity]]
@@ -2073,6 +2239,7 @@ private struct SessionInsightView: View {
                                               title: title, open: open,
                                               turnPicker: AnyView(turnPicker(title, choices: projection.choices, numbers: projection.turnNumbers)),
                                               activityChart: AnyView(activityChart(projection.groups, turn: SessionInsightTurn(selected))))
+                            .environment(\.sessionViewScope, "insight/turn/" + selected.turn)
                             .id(SessionInsightTurn(selected))
                     } else {
                         VStack(alignment: .leading, spacing: 12) {
@@ -2082,6 +2249,7 @@ private struct SessionInsightView: View {
                     }
                 }
             }
+            .rememberSessionScroll("insight")
         }
         .padding(16)
         .sheet(item: $explaining) { request in

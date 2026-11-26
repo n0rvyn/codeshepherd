@@ -21,24 +21,35 @@ struct WorkflowView: View {
     }
 
     @ObservedObject var workspace: Workspace
+    @Environment(\.sessionViewState) private var sessionViewState
     let root: String
     let layoutCache: LayoutCache
     var chatOpen = false
     var openChat: (() -> Void)?
     var explain: ((Workspace.WorkflowSelection) -> Void)?
     @State private var hover = WorkflowBlockHover()
-    @State private var zoom: DateInterval?
-    @State private var hidden: Set<WorkflowCategory> = []
-    @State private var showingFilters = false
-    @State private var following = false
-    @State private var subagentsExpanded = false
-    @State private var frozen: DateInterval?
+    @SessionRemembered("workflow.zoom") private var zoom: DateInterval? = nil
+    @SessionRemembered("workflow.hiddenCategories") private var hidden: Set<WorkflowCategory> = []
+    @SessionRemembered("workflow.filtersOpen") private var showingFilters = false
+    @SessionRemembered("workflow.follow") private var followOverride: Bool? = nil
+    @SessionRemembered("workflow.subagentsExpanded") private var subagentsExpanded = false
+    @SessionRemembered("workflow.frozen") private var frozen: DateInterval? = nil
     @State private var related: Set<String> = []
     @State private var rangeBrush = WorkflowRangeBrush()
-    @State private var inspectedRange: DateInterval?
+    @SessionRemembered("workflow.inspectedRange") private var inspectedRange: DateInterval? = nil
+    @SessionRemembered("workflow.lastReveal") private var lastReveal: UUID? = nil
     @AppStorage(WorkflowPalette.key) private var colorData = Data()
+    @AppStorage(WorkflowSettingsView.followLiveKey) private var followLiveByDefault = true
     @GestureState private var pinch: MagnifyGesture.Value?
     private let recentDuration: TimeInterval = 240
+
+    private var following: Bool {
+        followOverride ?? followLiveByDefault
+    }
+
+    private func setFollowing(_ value: Bool) {
+        followOverride = value
+    }
 
     var body: some View {
         layoutCache.content(for: self)
@@ -81,7 +92,7 @@ struct WorkflowView: View {
                     } action: { frame in
                         if !frame.isEmpty { Self.filterTarget?(CGPoint(x: frame.midX, y: frame.midY)) }
                     }
-                    Toggle("Follow Live", isOn: $following)
+                    Toggle("Follow Live", isOn: Binding(get: { live && following }, set: setFollowing))
                         .toggleStyle(.switch)
                         .fixedSize()
                         .disabled(!live)
@@ -101,7 +112,7 @@ struct WorkflowView: View {
             .onChange(of: root) {
                 zoom = nil
                 frozen = defaultRange(in: full)
-                following = false
+                followOverride = nil
                 subagentsExpanded = false
                 inspectedRange = nil
                 rangeBrush.clear()
@@ -115,7 +126,8 @@ struct WorkflowView: View {
             .onChange(of: workspace.selectedActivity, initial: true) { refreshRelations() }
             .onChange(of: workspace.workflowHandoffRevision) { refreshRelations() }
             .onChange(of: workspace.workflowReveal, initial: true) {
-                guard workspace.workflowReveal != nil else { return }
+                guard let reveal = workspace.workflowReveal, lastReveal != reveal else { return }
+                lastReveal = reveal
                 let thread = workspace.activity?.thread ?? workspace.request?.thread
                     ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread } ?? workspace.selectedWorkflowAgent
                 if let item = workspace.activity, let session = workspace.sessions[item.thread] {
@@ -147,7 +159,6 @@ struct WorkflowView: View {
                 } else {
                     zoom = nil
                     frozen = defaultRange(in: full)
-                    following = false
                 }
             }
         }
@@ -196,7 +207,7 @@ struct WorkflowView: View {
                 if live {
                     zoom = nil
                     frozen = nil
-                    following = true
+                    setFollowing(true)
                 } else {
                     setRange(recentRange(in: full, duration: recentDuration), in: full, live: live)
                 }
@@ -251,10 +262,13 @@ struct WorkflowView: View {
                 ScrollView(.vertical) {
                     timelineChart(layout, rows: rows, history: history, latest: latest, live: live, colors: colors)
                         .frame(height: fullHeight)
+                        .rememberSessionScroll("workflow-chart")
                 }
                 .scrollDisabled(chartHeight >= fullHeight)
                 .accessibilityIdentifier("workflow-chart-scroll")
-                .onChange(of: inspectedAgentThread, initial: true) { _, thread in
+                .onChange(of: inspectedAgentThread, initial: true) { old, thread in
+                    if old == thread, workspace.workflowReveal == nil,
+                       sessionViewState?.value("/scroll/workflow-chart", initial: SessionScrollOffset()).current.point != nil { return }
                     if let thread, thread == root || (rows.expanded && layout.agentSpans[thread] != nil) {
                         proxy.scrollTo(thread)
                     }
@@ -267,27 +281,33 @@ struct WorkflowView: View {
             }
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 ScrollView {
-                    if let interval = inspectedRange {
-                        let detail = layout.rangeDetail(interval, liveTurns: workspace.liveTurns.filter {
-                            layout.threads.contains($0.key) && workspace.runtimeConnected(for: $0.key)
-                        })
-                        WorkflowTurnPanel(workspace: workspace, scope: .range(detail), colors: colors) { inspectedRange = nil }
-                            .id(interval)
-                    } else if let id = workspace.focusedWorkflowTurn, let turn = workspace.turns[id] {
-                        let detail = workspace.workflowTurnDetail(turn)
-                        if live, turn.finished == nil, workspace.liveTurns[turn.thread] == turn.id,
-                           workspace.runtimeConnected(for: turn.thread) {
-                            TimelineView(.periodic(from: .now, by: 1)) { clock in
-                                WorkflowTurnPanel(workspace: workspace, scope: .turn(detail.updatingLiveEnd(clock.date)),
-                                                  colors: colors, close: workspace.closeWorkflowTurn)
-                            }
-                            .id(id)
-                        } else {
-                            WorkflowTurnPanel(workspace: workspace, scope: .turn(detail),
-                                              colors: colors, close: workspace.closeWorkflowTurn)
+                    Group {
+                        if let interval = inspectedRange {
+                            let detail = layout.rangeDetail(interval, liveTurns: workspace.liveTurns.filter {
+                                layout.threads.contains($0.key) && workspace.runtimeConnected(for: $0.key)
+                            })
+                            WorkflowTurnPanel(workspace: workspace, scope: .range(detail), colors: colors) { inspectedRange = nil }
+                                .environment(\.sessionViewScope, "workflow/range/" + String(describing: interval))
+                                .id(interval)
+                        } else if let id = workspace.focusedWorkflowTurn, let turn = workspace.turns[id] {
+                            let detail = workspace.workflowTurnDetail(turn)
+                            if live, turn.finished == nil, workspace.liveTurns[turn.thread] == turn.id,
+                               workspace.runtimeConnected(for: turn.thread) {
+                                TimelineView(.periodic(from: .now, by: 1)) { clock in
+                                    WorkflowTurnPanel(workspace: workspace, scope: .turn(detail.updatingLiveEnd(clock.date)),
+                                                      colors: colors, close: workspace.closeWorkflowTurn)
+                                        .environment(\.sessionViewScope, "workflow/turn/" + id)
+                                }
                                 .id(id)
+                            } else {
+                                WorkflowTurnPanel(workspace: workspace, scope: .turn(detail),
+                                                  colors: colors, close: workspace.closeWorkflowTurn)
+                                    .environment(\.sessionViewScope, "workflow/turn/" + id)
+                                    .id(id)
+                            }
                         }
                     }
+                    .rememberSessionScroll("workflow-turn-detail")
                 }
                 .padding(.horizontal, 12)
             } else {
@@ -565,17 +585,16 @@ struct WorkflowView: View {
                 }
                 Button("Show Entire Session") { setRange(domain, in: domain, live: now != nil) }
             }
-            .onChange(of: following) { wasFollowing, isFollowing in
+            .onChange(of: following && now != nil) { wasFollowing, isFollowing in
                 if wasFollowing, !isFollowing, now != nil, zoom == nil, frozen == nil {
                     frozen = recentRange(in: domain, duration: recentDuration)
                 }
                 if isFollowing { frozen = nil }
             }
             .onChange(of: now != nil, initial: true) { _, isLive in
-                if !following, frozen == nil, zoom == nil {
+                if (!isLive || !following), frozen == nil, zoom == nil {
                     frozen = defaultRange(in: domain)
                 }
-                if !isLive { following = false }
             }
             .onChange(of: geometry.size) { _, _ in locateInteractionTarget(tracks, rows: rows, width: width, geometry: geometry) }
             .onChange(of: range) { locateInteractionTarget(tracks, rows: rows, width: width, geometry: geometry) }
@@ -709,7 +728,7 @@ struct WorkflowView: View {
     private func setRange(_ range: DateInterval, in domain: DateInterval, live: Bool) {
         zoom = range == defaultRange(in: domain) ? nil : range
         frozen = zoom == nil ? range : nil
-        following = false
+        if live { setFollowing(false) }
     }
 
     private struct Rows {
@@ -1836,11 +1855,18 @@ private final class FilterCell: NSButtonCell {
 }
 
 struct WorkflowSettingsView: View {
+    static let followLiveKey = "workflowFollowLiveByDefault"
+
     @AppStorage(WorkflowPalette.key) private var colorData = Data()
+    @AppStorage(WorkflowSettingsView.followLiveKey) private var followLiveByDefault = true
 
     var body: some View {
         let colors = WorkflowPalette.colors(from: colorData)
         Form {
+            Section {
+                Toggle("Follow Live by default", isOn: $followLiveByDefault)
+                    .accessibilityIdentifier("workflow-follow-default")
+            }
             Section("Activity Colors") {
                 ForEach(WorkflowCategory.allCases) { category in
                     let color = colors[category, default: category.defaultColor]
@@ -2191,14 +2217,16 @@ private struct InspectorPages: View {
     }
 
     @ObservedObject var workspace: Workspace
+    @Environment(\.sessionViewScope) private var scope
     let entry: InspectorView.Entry
     let close: (() -> Void)?
     let explain: ((Workspace.WorkflowSelection) -> Void)?
-    @State private var path: [HistoryEntry] = []
+    @SessionRemembered("inspector.path") private var path: [HistoryEntry] = []
+    @SessionRemembered("inspector.source") private var rememberedSource: InspectorView.Entry.Source? = nil
     @State private var expectedEntry: InspectorView.Entry?
-    @State private var nearbyHooksExpanded = false
+    @SessionRemembered("inspector.nearbyHooks") private var nearbyHooksExpanded = false
     @State private var scrollPosition = ScrollPosition(edge: .top)
-    @State private var returnToHooks = false
+    @SessionRemembered("inspector.returnToHooks") private var returnToHooks = false
 
     private var destination: Destination? { entry.destination }
 
@@ -2217,6 +2245,7 @@ private struct InspectorPages: View {
                 } else if case .request(let id) = destination, let request = workspace.requests[id] {
                     explainButton(for: .request(id))
                     RequestDetails(workspace: workspace, request: request)
+                        .environment(\.sessionViewScope, "request/" + request.id)
                         .id(request.receipt)
                 } else if case .rule = destination, let hit = workspace.selectedRuleHit {
                     InspectorHeading(hit.rule.name, icon: "bell.badge", tint: .orange)
@@ -2285,7 +2314,9 @@ private struct InspectorPages: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Style.pagePadding)
+            .environment(\.sessionViewScope, scope + "/inspector/" + String(describing: destination))
             .id(destination)
+            .rememberSessionScroll("inspector")
         }
         .scrollPosition($scrollPosition)
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -2310,15 +2341,21 @@ private struct InspectorPages: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.45))
+        .onChange(of: entry.source, initial: true) {
+            if let rememberedSource, rememberedSource != entry.source { resetInspectorNavigation() }
+            rememberedSource = entry.source
+        }
         .onChange(of: entry) {
-            if entry != expectedEntry {
-                path.removeAll()
-                nearbyHooksExpanded = false
-                returnToHooks = false
-                scrollPosition.scrollTo(edge: .top)
-            }
+            if entry != expectedEntry { resetInspectorNavigation() }
             expectedEntry = nil
         }
+    }
+
+    private func resetInspectorNavigation() {
+        path.removeAll()
+        nearbyHooksExpanded = false
+        returnToHooks = false
+        scrollPosition.scrollTo(edge: .top)
     }
 
     private func open(_ entry: Destination, fromNearbyHooks: Bool = false) {
@@ -2500,7 +2537,7 @@ private struct InspectorPages: View {
                                                expansion: Binding<Bool>? = nil, probe: InspectorView.InspectorTarget? = nil,
                                                @ViewBuilder content: () -> Content) -> some View {
         inspectorSurface {
-            InspectorDisclosure(expansion: expansion, content: content) {
+            InspectorDisclosure(key: "list/" + String(describing: title), expansion: expansion, content: content) {
                 HStack {
                     Label(title, systemImage: icon).font(Style.sectionFont)
                     Spacer()
@@ -2811,7 +2848,7 @@ private struct InspectorPages: View {
     private func activityContent(_ item: Activity) -> some View {
         if item.kind == "hookRun" {
             if let source = item.detail, !source.isEmpty {
-                InspectorDisclosure {
+                InspectorDisclosure(key: "hook-source") {
                     code(source, wrap: true)
                 } label: {
                     Text("Hook source").font(Style.sectionFont)
@@ -2903,8 +2940,9 @@ private struct InspectorPages: View {
 
     private func toolSection<Content: View>(_ title: LocalizedStringKey, expanded: Bool,
                                            @ViewBuilder content: () -> Content) -> some View {
-        InspectorDisclosure(initiallyExpanded: expanded) {
+        InspectorDisclosure(key: "tool/" + String(describing: title), initiallyExpanded: expanded) {
             inspectorSurface(content: content)
+                .environment(\.sessionViewScope, scope + "/inspector/" + String(describing: destination) + "/" + String(describing: title))
         } label: {
             Text(title).font(Style.sectionFont)
         }
@@ -2926,21 +2964,27 @@ private struct InspectorPages: View {
 }
 
 private struct InspectorDisclosure<Content: View, Title: View>: View {
+    @Environment(\.sessionViewState) private var state
+    @Environment(\.sessionViewScope) private var scope
     let title: Title
     let content: Content
     let expansion: Binding<Bool>?
+    let key: String
+    let initiallyExpanded: Bool
     @State private var expanded: Bool
 
-    init(initiallyExpanded: Bool = false, expansion: Binding<Bool>? = nil,
+    init(key: String, initiallyExpanded: Bool = false, expansion: Binding<Bool>? = nil,
          @ViewBuilder content: () -> Content, @ViewBuilder label: () -> Title) {
         title = label()
         self.content = content()
         self.expansion = expansion
+        self.key = key
+        self.initiallyExpanded = initiallyExpanded
         _expanded = State(initialValue: initiallyExpanded)
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: expansion ?? $expanded) {
+        DisclosureGroup(isExpanded: expansion ?? state?.disclosure(scope + "/" + key, initiallyExpanded: initiallyExpanded) ?? $expanded) {
             content.padding(.top, Theme.Inspector.listSpacing)
         } label: {
             title
@@ -3035,12 +3079,13 @@ private struct InspectorLinkSurface: ViewModifier {
 struct RequestDetails: View {
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
-    @State private var selected: [String: String] = [:]
-    @State private var multiple: [String: Set<String>] = [:]
-    @State private var custom: [String: String] = [:]
-    @State private var elicitationJSON = "{}"
+    @SessionRemembered("request.selected") private var selected: [String: String] = [:]
+    @SessionRemembered("request.multiple") private var multiple: [String: Set<String>] = [:]
+    @SessionRemembered("request.custom") private var custom: [String: String] = [:]
+    @SessionRemembered("request.elicitation") private var elicitationJSON = "{}"
     @State private var showingGuidance = false
-    @State private var guidance = ""
+    @SessionRemembered("request.guidance") private var guidance = ""
+    @SessionRemembered("request.turnContextOpen") private var turnContextOpen = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -3091,7 +3136,7 @@ struct RequestDetails: View {
                     .filter { $0.turn == turn && ["userMessage", "plan"].contains($0.kind) }
                     .sorted { $0.timelineDate < $1.timelineDate }
                 if !messages.isEmpty {
-                    DisclosureGroup("Turn Context") {
+                    DisclosureGroup("Turn Context", isExpanded: $turnContextOpen) {
                         ForEach(messages) { message in
                             if let detail = message.detail, !detail.isEmpty {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -3404,8 +3449,10 @@ private struct WorkflowTurnPanel: View {
     let scope: WorkflowDetailScope
     let colors: [WorkflowCategory: Color]
     let close: () -> Void
-    @State private var selectedHooks: Date?
-    @State private var hookWindow: Date?
+    @SessionRemembered("workflow.selectedHooks") private var selectedHooks: Date? = nil
+    @SessionRemembered("workflow.hookWindow") private var hookWindow: Date? = nil
+    @SessionRemembered("workflow.untimedOpen") private var untimedOpen = false
+    @SessionRemembered("workflow.otherCallsOpen") private var otherCallsOpen = false
     @State private var graphWidth: CGFloat = 520
 
     private struct Mark: Identifiable {
@@ -3626,7 +3673,7 @@ private struct WorkflowTurnPanel: View {
     private var untimedEvents: some View {
         let items = (scope.tools + scope.handoffs + scope.hooks).filter { $0.started == nil && $0.finished == nil }
         if !items.isEmpty {
-            DisclosureGroup("Time not recorded (\(items.count))") {
+            DisclosureGroup("Time not recorded (\(items.count))", isExpanded: $untimedOpen) {
                 ForEach(items) { evidenceLink($0, title: eventTitle($0), icon: "clock.badge.questionmark") }
             }.padding(12)
         }
@@ -3655,7 +3702,7 @@ private struct WorkflowTurnPanel: View {
                              title: "Longest: " + eventTitle(longest.activity) + " · " + WorkflowAgentTiming.durationLabel(longest.duration),
                              icon: "clock")
                 if detail.longestCalls.count > 1 {
-                    DisclosureGroup("Other timed calls") {
+                    DisclosureGroup("Other timed calls", isExpanded: $otherCallsOpen) {
                         ForEach(detail.longestCalls.dropFirst(), id: \.activity.id) { call in
                             evidenceLink(call.activity, title: eventTitle(call.activity) + " · " +
                                          WorkflowAgentTiming.durationLabel(call.duration), icon: "terminal")
@@ -3958,6 +4005,7 @@ private struct InspectorContent: View {
     let markdown: Bool
     var monospaced = false
     var framedCode = true
+    @SessionRemembered("inspector.rawOutputOpen") private var rawOutputOpen = false
 
     var body: some View {
         if let sections = InspectorDocument.sections(raw) {
@@ -3969,7 +4017,7 @@ private struct InspectorContent: View {
                         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { plain(text) }
                     }
                 }
-                DisclosureGroup("Raw output") {
+                DisclosureGroup("Raw output", isExpanded: $rawOutputOpen) {
                     code(raw, wrap: true).padding(.top, 6)
                 }.font(.caption)
             }
