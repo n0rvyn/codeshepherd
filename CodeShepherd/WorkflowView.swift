@@ -610,7 +610,7 @@ struct WorkflowView: View {
         }
         let selected = workspace.activity
         let recovery = selected.flatMap { item in
-            WorkflowCommandRecovery.matching(item, in: layout.commandsByTurn[item.turn] ?? [])
+            layout.threads.contains(item.thread) ? workspace.workflowCommandRecovery(for: item) : nil
         }
         let connectionColor = colors[.agents, default: WorkflowCategory.agents.defaultColor]
         return ZStack(alignment: .topLeading) {
@@ -1168,7 +1168,9 @@ struct WorkflowView: View {
         }
     }
 
-    private func buildLayout() -> Layout {
+    private typealias SpanBuilder = ([Entry], [HumanRequest], Session, Bool) -> [Span]
+
+    private func buildLayout(spansForLane: SpanBuilder) -> Layout {
         let requests = Dictionary(grouping: workspace.requests.values, by: \.thread)
         let turns = Dictionary(grouping: workspace.turns.values, by: \.thread)
         var firstStart: Date?
@@ -1209,7 +1211,7 @@ struct WorkflowView: View {
             let laneTurns = turns[id] ?? []
             for request in waits { include(start: request.started, finish: request.finished) }
             for turn in laneTurns { include(start: turn.started, finish: turn.finished) }
-            let layout = spans(items, requests: waits, session: lane.session, child: lane.depth > 0)
+            let layout = spansForLane(items, waits, lane.session, lane.depth > 0)
             return Lane(session: lane.session, depth: lane.depth, items: items, requests: waits,
                         turns: laneTurns, spans: layout)
         }
@@ -1228,7 +1230,6 @@ struct WorkflowView: View {
     @MainActor private final class Layout {
         lazy var agentTitles = WorkflowAgentTiming.agentTitles(lanes.filter { !$0.isUser }.map(\.session))
         lazy var longestMainTurn = WorkflowLongestTurn.longest(in: lanes.first { !$0.isUser && $0.depth == 0 }?.turns ?? [])
-        lazy var commandsByTurn = Dictionary(grouping: lanes.flatMap { $0.items.map(\.item).filter { $0.kind == "commandExecution" } }, by: \.turn)
         let lanes: [Lane]
         let waits: [HumanRequest]
         let earliest: Date?
@@ -1283,11 +1284,38 @@ struct WorkflowView: View {
         private struct Member: Equatable {
             let session: Session
             let depth: Int
+            let liveTurn: String?
+            let connected: Bool
+
+            @MainActor init(session: Session, depth: Int, workspace: Workspace) {
+                self.session = session
+                self.depth = depth
+                liveTurn = workspace.liveTurns[session.id]
+                connected = workspace.runtimeConnected(for: session.id)
+            }
         }
 
         private struct RequestVersion: Equatable {
             let receipt: UUID
             let finished: Date?
+            let resolvedByServer: Bool
+            let endedWithTurn: Bool?
+
+            init(_ request: HumanRequest) {
+                receipt = request.receipt
+                finished = request.finished
+                resolvedByServer = request.resolvedByServer
+                endedWithTurn = request.endedWithTurn
+            }
+        }
+
+        private struct SpanVersion: Equatable {
+            let revision: UInt64
+            let session: Session
+            let child: Bool
+            let liveTurn: String?
+            let connected: Bool
+            let requests: [String: RequestVersion]
         }
 
         private struct Structure: Equatable {
@@ -1300,7 +1328,7 @@ struct WorkflowView: View {
                 self.members = members
                 self.turns = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
                 self.requests = Dictionary(uniqueKeysWithValues: requests.map {
-                    ($0.id, RequestVersion(receipt: $0.receipt, finished: $0.finished))
+                    ($0.id, RequestVersion($0))
                 })
             }
         }
@@ -1311,16 +1339,19 @@ struct WorkflowView: View {
         private var structure: Structure?
         private var activityRevisions: [String: UInt64] = [:]
         private var cached: Layout?
+        private var spansByLane: [String: (version: SpanVersion, spans: [Span])] = [:]
 
         fileprivate func content(for view: WorkflowView) -> some View {
-            view.content(layout(workspace: view.workspace, root: view.root, build: view.buildLayout))
+            view.content(layout(for: view))
         }
 
-        private func layout(workspace: Workspace, root: String, build: () -> Layout) -> Layout {
+        private func layout(for view: WorkflowView) -> Layout {
+            let workspace = view.workspace
+            let root = view.root
             if self.workspace === workspace, self.root == root,
                let cached, activityRevisions.allSatisfy({ workspace.workflowActivityRevision(for: $0.key) == $0.value }) {
                 if structureRevision == workspace.workflowStructureRevision { return cached }
-                let members = workspace.lanes(root).map { Member(session: $0.session, depth: $0.depth) }
+                let members = workspace.lanes(root).map { Member(session: $0.session, depth: $0.depth, workspace: workspace) }
                 let ids = Set(members.map(\.session.id))
                 let current = Structure(members: members,
                     turns: workspace.turns.values.lazy.filter { ids.contains($0.thread) },
@@ -1332,14 +1363,28 @@ struct WorkflowView: View {
             }
             let measurement = WorkflowView.measurement
             let start = measurement.map { _ in ContinuousClock.now }
-            let layout = build()
+            if self.workspace !== workspace || self.root != root { spansByLane.removeAll() }
+            let layout = view.buildLayout { items, requests, session, child in
+                let id = session.id
+                let version = SpanVersion(revision: workspace.workflowActivityRevision(for: id),
+                                          session: session, child: child,
+                                          liveTurn: workspace.liveTurns[id], connected: workspace.runtimeConnected(for: id),
+                                          requests: Dictionary(uniqueKeysWithValues: requests.map { ($0.id, RequestVersion($0)) }))
+                if let entry = spansByLane[id], entry.version == version { return entry.spans }
+                let spans = view.spans(items, requests: requests, session: session, child: child)
+                spansByLane[id] = (version, spans)
+                return spans
+            }
             self.workspace = workspace
             self.root = root
             structureRevision = workspace.workflowStructureRevision
-            let members = layout.lanes.filter { !$0.isUser }.map { Member(session: $0.session, depth: $0.depth) }
+            let members = layout.lanes.filter { !$0.isUser }.map {
+                Member(session: $0.session, depth: $0.depth, workspace: workspace)
+            }
             structure = Structure(members: members,
                                   turns: layout.lanes.lazy.flatMap(\.turns), requests: layout.waits)
             let threads = Set(members.map(\.session.id))
+            spansByLane = spansByLane.filter { threads.contains($0.key) }
             activityRevisions = Dictionary(uniqueKeysWithValues: threads.map { ($0, workspace.workflowActivityRevision(for: $0)) })
             cached = layout
             if let start {
@@ -2800,8 +2845,7 @@ private struct InspectorPages: View {
         if let handoff = item.delegation, !handoff.recipients.isEmpty {
             handoffDetails(handoff)
         }
-        if close != nil, item.kind == "commandExecution",
-           let recovery = WorkflowCommandRecovery.matching(item, in: workspace.activities(in: item.thread)) {
+        if close != nil, let recovery = workspace.workflowCommandRecovery(for: item) {
             let isFailure = recovery.failure.id == item.id
             inspectorLink(isFailure ? "Show successful attempt" : "Show earlier failure", icon: "arrow.turn.up.right") {
                 open(.activity(isFailure ? recovery.success.id : recovery.failure.id))

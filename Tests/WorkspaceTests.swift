@@ -144,8 +144,11 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.page, .approvals)
         XCTAssertEqual(workspace.request?.receipt, pending.receipt)
         XCTAssertNil(workspace.selectedTurn)
+        XCTAssertEqual(workspace.workbenchTasks.first?.status, "Needs you")
         emit("serverRequest/resolved", ["threadId": "approval", "requestId": 1])
         XCTAssertEqual(workspace.request?.resolvedByServer, true)
+        XCTAssertEqual(workspace.workbenchTasks.first?.session.id, "failed")
+        XCTAssertEqual(workspace.workbenchTasks.first { $0.session.id == "approval" }?.status, "Running")
         emit("turn/completed", ["threadId": "approval", "turn": ["id": "approval-turn", "status": "completed"]])
         XCTAssertEqual(workspace.turnStatus("approval-turn", thread: "approval"), "Completed")
     }
@@ -1293,12 +1296,16 @@ final class WorkspaceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let cache = SessionCache(directory: directory)
         let thread = "root"
-        let line = #"Unicode 你好 🧪, "activities": [{"text":"\\\""}], trailing slash \"# + "\n"
+        let line = #"Unicode 你好 🧪 /tmp/log, "activities": [{"text":"\\\""}], trailing slash \"# + "\n"
         let output = String(repeating: line, count: 1_400)
         let items = try (0..<64).map { index in
+            let original: JSONObject = ["id": "item-\(index)", "type": "commandExecution",
+                                        "aggregatedOutput": output + "\(index)"]
+            let wire = try JSONSerialization.data(withJSONObject: original)
+            let item = try XCTUnwrap(JSONSerialization.jsonObject(with: wire) as? JSONObject)
             let activity = try XCTUnwrap(Activity(
-                item: ["id": "item-\(index)", "type": "commandExecution", "aggregatedOutput": output + "\(index)"],
-                thread: thread, turn: "turn", started: .distantPast, finished: .distantPast))
+                item: item, thread: thread, turn: "turn", started: .distantPast, finished: .distantPast))
+            XCTAssertEqual(activity.commandOutput, output + "\(index)")
             return try SessionCache.History.Item(activity)
         }
         let history = SessionCache.History(activities: items, turns: [], requests: [], diffs: ["turn": "diff"],
@@ -1734,11 +1741,14 @@ final class WorkspaceTests: XCTestCase {
         let before = workspace.activities(in: "root")
         let item = try XCTUnwrap(before.first { $0.item == "failure" })
         XCTAssertNil(WorkflowCommandRecovery.matching(item, in: before))
+        XCTAssertNil(workspace.workflowCommandRecovery(for: item))
         emit("verified-retry", turn: "first", status: "completed", code: 0, command: "build", end: 14)
         let commands = workspace.activities(in: "root")
         let success = try XCTUnwrap(commands.first { $0.item == "verified-retry" })
         XCTAssertEqual(WorkflowCommandRecovery.matching(item, in: commands)?.success.id, success.id)
         XCTAssertEqual(WorkflowCommandRecovery.matching(success, in: commands)?.failure.id, item.id)
+        XCTAssertEqual(workspace.workflowCommandRecovery(for: item)?.success.id, success.id)
+        XCTAssertEqual(workspace.workflowCommandRecovery(for: success)?.failure.id, item.id)
     }
 
     func testLongestWorkflowTurnUsesTheRecordedCompletedCoverage() throws {
@@ -1877,9 +1887,10 @@ final class WorkspaceTests: XCTestCase {
         let epoch = 1_800_000_000.0
         let start = Date(timeIntervalSince1970: epoch)
         let received = start.addingTimeInterval(550)
-        func emit(_ method: String, startAt: Double, duration: Int? = nil) {
+        func emit(_ method: String, startAt: Double, duration: Int? = nil, linkedItem: String? = nil) {
             var run: JSONObject = ["id": "shared-handler", "eventName": "userPromptSubmit",
                                    "startedAt": startAt, "status": duration == nil ? "running" : "completed"]
+            run["toolUseId"] = linkedItem
             if let duration {
                 run["durationMs"] = duration
                 run["completedAt"] = startAt
@@ -1887,11 +1898,21 @@ final class WorkspaceTests: XCTestCase {
             workspace.consume(["method": method, "params": ["threadId": "root", "turnId": "turn", "run": run]],
                               received: received)
         }
-        emit("hook/started", startAt: epoch)
-        emit("hook/completed", startAt: epoch, duration: 85)
+        for id in ["first", "second"] {
+            workspace.consume(["method": "item/completed", "params": ["threadId": "root", "turnId": "turn",
+                "item": ["id": id, "type": "commandExecution"]]], received: received)
+        }
+        let first = try XCTUnwrap(workspace.workflowActivity("root/turn/first"))
+        let second = try XCTUnwrap(workspace.workflowActivity("root/turn/second"))
+        emit("hook/started", startAt: epoch, linkedItem: first.item)
+        let hook = try XCTUnwrap(workspace.linkedHooks(for: first).first)
+        emit("hook/completed", startAt: epoch, duration: 85, linkedItem: second.item)
+        XCTAssertTrue(workspace.linkedHooks(for: first).isEmpty)
+        XCTAssertEqual(workspace.linkedHooks(for: second).map(\.id), [hook.id])
         emit("hook/started", startAt: epoch + 3)
         emit("hook/completed", startAt: epoch + 3, duration: 148)
-        let hooks = workspace.activities(in: "root").sorted { $0.timelineDate < $1.timelineDate }
+        let hooks = workspace.activities(in: "root", turn: "turn").filter { $0.kind == "hookRun" }
+            .sorted { $0.timelineDate < $1.timelineDate }
         XCTAssertEqual(hooks.count, 2)
         XCTAssertEqual(hooks.map(\.started), [start, start.addingTimeInterval(3)])
         for (hook, duration) in zip(hooks, [0.085, 0.148]) {

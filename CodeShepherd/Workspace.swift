@@ -212,7 +212,12 @@ struct Activity: Identifiable {
     let result: String?
     let changes: [JSONObject]
     fileprivate(set) var delegation: AgentHandoff?
-    var failed: Bool { ["failed", "declined", "errored", "interrupted", "blocked", "stopped"].contains(result ?? "") }
+    var failed: Bool {
+        switch result {
+        case "failed", "declined", "errored", "interrupted", "blocked", "stopped": true
+        default: false
+        }
+    }
     var diagnosticTitle: String {
         if kind == "hookRun" {
             return ActivityDiagnostics.hookTitle(title, source: detail, label: diagnostics?.label,
@@ -259,7 +264,16 @@ struct Activity: Identifiable {
                 }
                 return path
             } ?? previous?.fileReadPaths : nil
-        commandOutput = kind == "commandExecution" ? value.string("aggregatedOutput") : nil
+        if kind == "commandExecution", let output = value.string("aggregatedOutput") {
+            // Wire JSON strings can be backed by NSString. Convert once before cache checkpoints.
+            if !output.isContiguousUTF8, let bytes = (output as NSString).data(using: String.Encoding.utf8.rawValue) {
+                commandOutput = String(decoding: bytes, as: UTF8.self)
+            } else {
+                commandOutput = output
+            }
+        } else {
+            commandOutput = nil
+        }
         exitCode = kind == "commandExecution" || kind == "hookRun"
             ? value.number("exitCode").flatMap { Int(exactly: $0) } : nil
         reportedDuration = value.number("durationMs").flatMap { $0.isFinite && $0 >= 0 ? $0 / 1000 : nil }
@@ -571,8 +585,12 @@ final class Workspace: ObservableObject {
     @Published private var sessionIssues: [String: SessionIssue] = [:]
     @Published private(set) var focusedWorkflowTurn: String?
     @Published private(set) var selectedRuleHit: ExecutionRuleHit?
-    @Published private(set) var attentionRuleHits: [ExecutionRuleHit] = []
-    @Published var query = ""
+    @Published private(set) var attentionRuleHits: [ExecutionRuleHit] = [] {
+        didSet { cachedWorkbenchTasks = nil }
+    }
+    @Published var query = "" {
+        didSet { cachedWorkbenchTasks = nil }
+    }
     @Published var error: String?
     @Published var attachmentMessage: String?
     @Published var executable = UserDefaults.standard.string(forKey: "codexExecutable") ?? RPC.executable {
@@ -588,11 +606,39 @@ final class Workspace: ObservableObject {
     }
     @Published private(set) var cacheError: String?
     @Published private(set) var sessions: [String: Session] = [:] {
-        didSet { workflowStructureRevision &+= 1; scheduleCacheWrite() }
+        didSet {
+            cachedWorkbenchTasks = nil
+            childrenByParent = nil
+            workflowStructureRevision &+= 1
+            scheduleCacheWrite()
+        }
     }
+    private var cachedWorkbenchTasks: [(session: Session, turn: TurnSpan?, status: String)]?
+    private var childrenByParent: [String: [Session]]?
+    private var latestTurnsByThread: [String: TurnSpan]?
     private var activities: [String: Activity] = [:]
     private var pendingHookItems: [String: [String]] = [:]
     private var activityIDsByThread: [String: Set<String>] = [:]
+    private var activityIDsByTurn: [String: [String: Set<String>]] = [:]
+    private struct ToolLink: Hashable {
+        let thread: String
+        let turn: String
+        let item: String
+
+        init(_ activity: Activity, item: String) {
+            thread = activity.thread
+            turn = activity.turn
+            self.item = item
+        }
+
+        init?(hook: Activity) {
+            guard hook.kind == "hookRun", !hook.turn.isEmpty, let item = hook.diagnostics?.linkedItem else {
+                return nil
+            }
+            self.init(hook, item: item)
+        }
+    }
+    private var hookIDsByTool: [ToolLink: Set<String>] = [:]
     private struct TurnProgress {
         var activityCount = 0
         var changeCount = 0
@@ -608,18 +654,32 @@ final class Workspace: ObservableObject {
     private(set) var workflowStructureRevision: UInt64 = 0
     private var activityRevisionsByThread: [String: UInt64] = [:]
     @Published private(set) var requests: [String: HumanRequest] = [:] {
-        didSet { workflowStructureRevision &+= 1 }
+        didSet {
+            cachedWorkbenchTasks = nil
+            workflowStructureRevision &+= 1
+        }
     }
     @Published private(set) var awaitingAcknowledgement: Set<String> = []
-    @Published private(set) var liveTurns: [String: String] = [:]
+    @Published private(set) var liveTurns: [String: String] = [:] {
+        didSet {
+            cachedWorkbenchTasks = nil
+            workflowStructureRevision &+= 1
+        }
+    }
     @Published private(set) var turns: [String: TurnSpan] = [:] {
-        didSet { workflowStructureRevision &+= 1 }
+        didSet {
+            cachedWorkbenchTasks = nil
+            latestTurnsByThread = nil
+            workflowStructureRevision &+= 1
+        }
     }
     @Published private var turnPlanProgress: [String: String] = [:]
     @Published private(set) var diffs: [String: [String: String]] = [:]
     @Published private(set) var usage: [String: JSONObject] = [:]
     @Published private(set) var claudeHistory: [String: [JSONObject]] = [:]
-    @Published private(set) var claudeConnected = false
+    @Published private(set) var claudeConnected = false {
+        didSet { workflowStructureRevision &+= 1 }
+    }
     private lazy var claude: ClaudeCode = {
         let client = ClaudeCode()
         client.onEvent = { [weak self] in self?.consumeClaude($0) }
@@ -975,41 +1035,51 @@ final class Workspace: ObservableObject {
     }
 
     var workbenchTasks: [(session: Session, turn: TurnSpan?, status: String)] {
+        if let cachedWorkbenchTasks { return cachedWorkbenchTasks }
         let roots = matchingRoots
-        let historicalRoots = Set(roots.lazy.map(\.id).filter { self.liveTurns[$0].flatMap { self.turns[$0] } == nil })
-        var latest: [String: TurnSpan] = [:]
-        for turn in turns.values where historicalRoots.contains(turn.thread) {
-            if let current = latest[turn.thread], turnOrder(current) >= turnOrder(turn) { continue }
-            latest[turn.thread] = turn
-        }
-        let waiting = Set(pending.map { root(for: $0.thread) })
+        let waiting = Set(requests.values.lazy.filter { $0.finished == nil }.map { self.root(for: $0.thread) })
         let rules = Set(attentionRuleHits.map { root(for: $0.thread) })
-        func priority(_ task: (session: Session, turn: TurnSpan?, status: String)) -> Int {
-            if task.status == "Needs you" || task.status.hasPrefix("Awaiting") { return 0 }
-            if rules.contains(task.session.id) || task.status == "Failed" { return 1 }
-            return task.status == "Running" ? 2 : 3
+        let tasks = roots.map { session in
+            let turn = workbenchTurn(for: session.id)
+            let status = waiting.contains(session.id) ? "Needs you" : workbenchStatus(turn: turn, state: sessionStatus(session))
+            return (session: session, turn: turn, status: status)
         }
-        return roots.map { session in
-            let turn = liveTurns[session.id].flatMap { turns[$0] } ?? latest[session.id]
-            return (session: session, turn: turn,
-                    status: workbenchStatus(session, turn: turn, waiting: waiting.contains(session.id)))
-        }.sorted { a, b in
-            let first = priority(a), second = priority(b)
-            if first != second { return first < second }
-            return (a.session.updated ?? .distantPast, a.session.id) > (b.session.updated ?? .distantPast, b.session.id)
+        let keys = tasks.map { task -> (priority: Int, updated: Date, id: String) in
+            let priority: Int
+            if task.status == "Needs you" || task.status.hasPrefix("Awaiting") { priority = 0 }
+            else if rules.contains(task.session.id) || task.status == "Failed" { priority = 1 }
+            else { priority = task.status == "Running" ? 2 : 3 }
+            return (priority, task.session.updated ?? .distantPast, task.session.id)
         }
+        let ordered = keys.indices.sorted {
+            let a = keys[$0], b = keys[$1]
+            if a.priority != b.priority { return a.priority < b.priority }
+            return (a.updated, a.id) > (b.updated, b.id)
+        }.map { tasks[$0] }
+        cachedWorkbenchTasks = ordered
+        return ordered
     }
 
     func workbenchStatus(_ session: Session) -> String {
-        let latest = liveTurns[session.id].flatMap { turns[$0] } ?? turns.values.lazy
-            .filter { $0.thread == session.id }.max { turnOrder($0) < turnOrder($1) }
-        return workbenchStatus(session, turn: latest,
-                               waiting: requests.values.contains { $0.finished == nil && root(for: $0.thread) == session.id })
+        if requests.values.contains(where: { $0.finished == nil && root(for: $0.thread) == session.id }) {
+            return "Needs you"
+        }
+        return workbenchStatus(turn: workbenchTurn(for: session.id), state: status(session))
     }
 
-    private func workbenchStatus(_ session: Session, turn: TurnSpan?, waiting: Bool) -> String {
-        if waiting { return "Needs you" }
-        let state = status(session)
+    private func workbenchTurn(for thread: String) -> TurnSpan? {
+        if let turn = liveTurns[thread].flatMap({ turns[$0] }) { return turn }
+        if let latestTurnsByThread { return latestTurnsByThread[thread] }
+        var latest: [String: TurnSpan] = [:]
+        for turn in turns.values {
+            if let current = latest[turn.thread], turnOrder(current) >= turnOrder(turn) { continue }
+            latest[turn.thread] = turn
+        }
+        latestTurnsByThread = latest
+        return latest[thread]
+    }
+
+    private func workbenchStatus(turn: TurnSpan?, state: String) -> String {
         if state == "Running" || state.hasPrefix("Awaiting") { return state }
         if turn?.status == "failed" { return "Failed" }
         if turn?.status == "interrupted" { return "Interrupted" }
@@ -1073,10 +1143,19 @@ final class Workspace: ObservableObject {
     }
 
     func lanes(_ root: String) -> [(session: Session, depth: Int)] {
+        if childrenByParent == nil {
+            var children: [String: [Session]] = [:]
+            for session in sessions.values {
+                if let parent = session.parent { children[parent, default: []].append(session) }
+            }
+            childrenByParent = children.mapValues { siblings in
+                siblings.sorted { ($0.updated ?? .distantPast, $0.id) < ($1.updated ?? .distantPast, $1.id) }
+            }
+        }
         var seen: Set<String> = []
         func walk(_ id: String, _ level: Int) -> [(Session, Int)] {
             guard seen.insert(id).inserted, let row = sessions[id] else { return [] }
-            let children = sessions.values.filter { $0.parent == id }.sorted { ($0.updated ?? .distantPast, $0.id) < ($1.updated ?? .distantPast, $1.id) }
+            let children = childrenByParent?[id] ?? []
             return [(row, level)] + children.flatMap { walk($0.id, level + 1) }
         }
         return walk(root, 0)
@@ -1091,6 +1170,10 @@ final class Workspace: ObservableObject {
 
     func status(_ session: Session) -> String {
         if requests.values.contains(where: { $0.finished == nil && $0.thread == session.id }) { return "Needs you" }
+        return sessionStatus(session)
+    }
+
+    private func sessionStatus(_ session: Session) -> String {
         switch session.status {
         case "active":
             if session.flags.contains("waitingOnApproval") { return "Awaiting approval" }
@@ -1113,10 +1196,7 @@ final class Workspace: ObservableObject {
     }
 
     func activities(in thread: String, turn: String) -> [Activity] {
-        activityIDsByThread[thread]?.compactMap {
-            guard let activity = activities[$0], activity.turn == turn else { return nil }
-            return activity
-        } ?? []
+        activityIDsByTurn[thread]?[turn]?.compactMap { activities[$0] } ?? []
     }
 
     func hasActivities(in thread: String) -> Bool { activityIDsByThread[thread]?.isEmpty == false }
@@ -1485,7 +1565,7 @@ final class Workspace: ObservableObject {
     }
 
     private func selectFailedActivity(_ turn: TurnSpan) {
-        selectedActivity = activities(in: turn.thread).filter { $0.turn == turn.id && $0.failed }
+        selectedActivity = activities(in: turn.thread, turn: turn.id).filter(\.failed)
             .max { $0.timelineDate < $1.timelineDate }?.id
     }
 
@@ -1589,9 +1669,14 @@ final class Workspace: ObservableObject {
 
     func linkedHooks(for tool: Activity) -> [Activity] {
         guard !tool.turn.isEmpty else { return [] }
-        return activities(in: tool.thread, turn: tool.turn).filter {
-            $0.kind == "hookRun" && $0.diagnostics?.linkedItem == tool.item
-        }.sorted { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }
+        let ids = hookIDsByTool[ToolLink(tool, item: tool.item)] ?? []
+        return ids.compactMap { activities[$0] }.sorted { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }
+    }
+
+    func workflowCommandRecovery(for item: Activity) -> WorkflowCommandRecovery? {
+        guard item.kind == "commandExecution", item.command?.isEmpty == false,
+              item.finishedWithTurn != true, item.finished != nil else { return nil }
+        return WorkflowCommandRecovery.matching(item, in: activities(in: item.thread, turn: item.turn))
     }
 
     func workflowRelatedActivity(to destination: WorkflowInspectorDestination?) -> [WorkflowSelection] {
@@ -1675,7 +1760,7 @@ final class Workspace: ObservableObject {
     }
 
     func workflowTurnDetail(_ turn: TurnSpan, liveEnd: Date? = nil) -> WorkflowTurnDetail {
-        WorkflowTurnDetail(turn: turn, activities: activities(in: turn.thread).filter { $0.turn == turn.id },
+        WorkflowTurnDetail(turn: turn, activities: activities(in: turn.thread, turn: turn.id),
             requests: requests.values.filter { $0.thread == turn.thread && $0.turn == turn.id },
             liveEnd: runtimeConnected(for: turn.thread) && liveTurns[turn.thread] == turn.id ? liveEnd : nil)
     }
@@ -2464,8 +2549,8 @@ final class Workspace: ObservableObject {
     }
 
     func operationResponses(thread: String, turn: String) -> [RunResponse] {
-        activities(in: thread).filter {
-            $0.turn == turn && $0.messagePhase == "final_answer" && $0.finished != nil
+        activities(in: thread, turn: turn).filter {
+            $0.messagePhase == "final_answer" && $0.finished != nil
         }.sorted { ($0.finished ?? .distantPast, $0.item) < ($1.finished ?? .distantPast, $1.item) }
             .compactMap { activity in
                 activity.detail.map { RunResponse(id: activity.item, thread: thread, turn: turn, text: $0) }
@@ -2919,7 +3004,7 @@ final class Workspace: ObservableObject {
             thread: task.sender, turn: turn, start: .now, end: status == "running" ? nil : .now)
         if status != "running", message["summary_is_report"] as? Bool == true,
            let report = message.string("summary"), !report.isEmpty,
-           !activities(in: child).contains(where: { $0.turn == turn && $0.detail == report }) {
+           !activities(in: child, turn: turn).contains(where: { $0.detail == report }) {
             add(["id": task.activity + ":report", "type": "agentMessage", "text": report],
                 thread: child, turn: turn, start: .now, end: .now)
         }
@@ -3608,6 +3693,15 @@ final class Workspace: ObservableObject {
         if previous?.delegation != activity.delegation { workflowHandoffRevision &+= 1 }
         if previous == nil {
             activityIDsByThread[activity.thread, default: []].insert(activity.id)
+            activityIDsByTurn[activity.thread, default: [:]][activity.turn, default: []].insert(activity.id)
+        }
+        if activity.kind == "hookRun" || previous?.kind == "hookRun" {
+            let earlierLink = previous.flatMap(ToolLink.init(hook:))
+            let currentLink = ToolLink(hook: activity)
+            if earlierLink != currentLink {
+                if let earlierLink { hookIDsByTool[earlierLink]?.remove(activity.id) }
+                if let currentLink { hookIDsByTool[currentLink, default: []].insert(activity.id) }
+            }
         }
         updateTaskProgress(for: activity, replacing: previous)
         if !activity.changes.isEmpty {

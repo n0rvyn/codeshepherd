@@ -228,3 +228,21 @@ Three alternating Intel Debug runs per build restored the same 3,600 activities 
 | Redraw after another session's token update | 337.46 ms | 157.04 ms | 429.69 ms | 225.77 ms |
 
 The first Insight mount measured 545.46 ms before and 517.47 ms after across three processes per build. This comparison measures offscreen rendering and has no release threshold. Run `CodeShepherdVerify session-insight-profile <fixture-cache-directory> <output-directory>` with the saved-session fixture. [Comparison and workload files](../.build/session-insight-profile/) · [Native window CPU sample](../.build/session-insight-profile/baseline-calibrated.sample)
+
+## November 26, 2026 live sample
+
+The sampled Debug process spent 353 main-thread samples sorting Sessions sidebar rows and 335 building Workflow layout. The inspector spent 86 samples looking for linked hooks in the thread's history. On the cache worker, 380 samples were in JSON encoding of history.
+
+Sessions reuse their sidebar ordering until its inputs change. Workflow reuses spans for unchanged lanes, and the inspector reads linked hooks by command and recovery candidates by turn. Command output from wire JSON is converted to native UTF-8 on ingestion so later checkpoints can encode the same text without repeating the conversion.
+
+| Fixed Intel workload | Before | After |
+| --- | ---: | ---: |
+| 200 sidebar refreshes with 24,000 activities | 223.01–256.16 ms | 10.23–10.97 ms |
+| Workflow layout rebuild p95 with 3,600 activities | 14.68 ms | 12.96 ms in the passing gate |
+| Isolated JSON encoding of 2,400 bridged command outputs | 498–514 ms | 45–47 ms, with 69 ms of conversion once |
+
+The sidebar comparison used two alternating runs per build with identical counts. The isolated JSON probe held command-output text constant. A single paired full-stream replay took 534 ms before and 577 ms after, with identical event and ignored-delta counts. [Paired readings](../.build/sample-performance/comparison.log)
+
+Early runs crossed the cold-render or zoom threshold on both the control and the fixed executable. The final unchanged benchmark passed all four checks after the old app exited and a macOS sync process settled. Cold-render median was 349.60 ms, peak RSS was 96.84 MiB, zoom p95 was 115.56 ms, and saved-session restore p95 was 106.43 ms. The native check resolved all 3,600 activities and the cold Workflow bitmap matched the pre-change image byte for byte. The rebuilt project-local Debug app opened its main window with the normal configuration. [Pre-change gate](../.build/sample-performance/control-gate/) · [Initial fixed gate](../.build/sample-performance/gate/) · [Passing gate](../.build/sample-performance/gate-steady/) · [Window readback](../.build/sample-performance/window.log)
+
+The 92-test macOS suite passed with an isolated test home. It verified sidebar priority after request resolution, hook link replacement, command recovery within the same turn, and round-tripping escaped Unicode command output. The temporary SQLite vnode warning also reproduced on the pre-change test binary. [Final tests](../.build/sample-performance/final-tests.log) · [Pre-change test log](../.build/sample-performance/control-tests.log)

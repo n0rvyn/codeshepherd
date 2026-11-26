@@ -114,7 +114,11 @@ actor SessionCache {
     }
 
     private let directory: URL
-    private let encoder = JSONEncoder()
+    private let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return encoder
+    }()
     private let decoder = JSONDecoder()
     private var insightCache: [String: (Date, [SessionInsightSignal])] = [:]
 
