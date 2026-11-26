@@ -388,7 +388,10 @@ struct WorkView: View {
                                 workspace.sessions[workspace.root(for: request.thread)]?.title ?? "Codex session",
                                 detail: request.title, icon: request.questions.isEmpty ? "exclamationmark.triangle" : "text.bubble",
                                 selected: workspace.selectedRequest == request.id, attention: true,
-                                showArrow: true) { workspace.select(request) }
+                                showArrow: true) {
+                            if request.questions.isEmpty { workspace.select(request) }
+                            else { workspace.selectWorkflowRequest(request) }
+                        }
                     }
                     ForEach(ruleHits.reversed()) { hit in
                         sideRow(workspace.sessions[hit.thread]?.title ?? "Codex session",

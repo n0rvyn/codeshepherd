@@ -3217,7 +3217,8 @@ struct RequestDetails: View {
 
     private var questions: some View {
         VStack(alignment: .leading, spacing: 13) {
-            ForEach(request.questions, id: \.formattedJSON) { question in
+            let visible = request.finished == nil ? request.unansweredQuestions : request.questions
+            ForEach(visible, id: \.formattedJSON) { question in
                 if let id = question.string("id") {
                     Text(question.string("question") ?? "Question").font(.headline)
                     let options = question.objects("options")
@@ -3262,7 +3263,7 @@ struct RequestDetails: View {
             if request.finished == nil {
                 Button("Send answer") { workspace.reply(request, result: request.response(selections: answers)) }
                     .buttonStyle(PrimaryButtonStyle())
-                    .disabled(answers.count != request.questions.count)
+                    .disabled(answers.count != request.unansweredQuestions.count)
             }
         }.disabled(request.finished != nil)
     }
@@ -3273,7 +3274,7 @@ struct RequestDetails: View {
 
     private var answers: [String: [String]] {
         var result: [String: [String]] = [:]
-        for question in request.questions {
+        for question in request.unansweredQuestions {
             guard let id = question.string("id") else { continue }
             let options = question.objects("options")
             if isMultiple(question), !options.isEmpty {

@@ -156,6 +156,49 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testAsyncQuestionStaysOpenAcrossTurnsAndMatchesPartialExternalRepliesByID() throws {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        func item(_ payload: JSONObject, on thread: String, turn: String) {
+            workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": turn, "item": payload]])
+        }
+        let question: JSONObject = ["id": "question", "type": "agentMessage", "delivery": "async", "text": "Two choices",
+                                    "questions": [["title": "Which build?", "options": ["Debug", "Release"]],
+                                                  ["title": "What destination?"]]]
+        item(question, on: "root", turn: "first")
+        workspace.consume(["method": "turn/completed", "params": [
+            "threadId": "root", "turn": ["id": "first", "status": "completed"]
+        ]])
+        let request = try XCTUnwrap(workspace.pending.first)
+        let questionIDs = request.questions.compactMap { $0.string("id") }
+        XCTAssertEqual(questionIDs, [#"["request_user_input_async","question",0]"#, #"["request_user_input_async","question",1]"#])
+        XCTAssertEqual(request.questions[0].objects("options").compactMap { $0.string("label") }, ["Debug", "Release"])
+        workspace.selectWorkflowRequest(request)
+        XCTAssertEqual(workspace.page, .work)
+        XCTAssertEqual(workspace.selectedRequest, request.id)
+
+        func answer(_ id: String, value: String, on thread: String, itemID: String) throws {
+            let replies = [["questionItemId": id, "answer": value, "question": "fixture"]]
+            let json = try JSONSerialization.data(withJSONObject: replies)
+            let text = HumanRequest.questionReplyStart + "\n" + String(decoding: json, as: UTF8.self) + "\n" + HumanRequest.questionReplyEnd
+            item(["id": itemID, "type": "userMessage", "content": [["type": "text", "text": text]]],
+                 on: thread, turn: "later")
+        }
+        try answer(questionIDs[0], value: "Debug", on: "different-thread", itemID: "irrelevant")
+        XCTAssertEqual(workspace.pending.first?.unansweredQuestions.count, 2)
+        try answer(questionIDs[0], value: "Debug", on: "root", itemID: "partial")
+        let partial = try XCTUnwrap(workspace.pending.first)
+        XCTAssertEqual(partial.unansweredQuestions.compactMap { $0.string("id") }, [questionIDs[1]])
+        XCTAssertThrowsError(try partial.asyncAnswerMessage(request.response(answers: [questionIDs[0]: "Again"])))
+        let result = try partial.asyncAnswerMessage(request.response(answers: [questionIDs[1]: "Local"]))
+        XCTAssertEqual(HumanRequest.asyncAnswers(in: result).first?["questionItemId"], questionIDs[1])
+        try answer(questionIDs[1], value: "Local", on: "root", itemID: "remainder")
+        item(question, on: "root", turn: "first")
+        XCTAssertTrue(workspace.pending.isEmpty)
+        XCTAssertEqual(workspace.requests[request.id]?.resolvedByServer, true)
+        XCTAssertTrue(workspace.activities(in: "root").contains { $0.kind == "userMessage" && $0.detail == "Local" })
+    }
+
+    @MainActor
     func testCodexRuntimeUsesReportedValuesAndSurvivesSparseSessionUpdates() throws {
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
         func started(_ record: JSONObject) {

@@ -30,6 +30,22 @@ for line in sys.stdin:
     elif method in ("turn/start","turn/steer"):
         text = params.get("input",[{}])[0].get("text")
         client_id = params.get("clientUserMessageId")
+        if text and text.startswith("<send_user_message_question_reply>\n"):
+            _, payload, close = text.splitlines()
+            item_id = "live-question" if method == "turn/steer" else "idle-question"
+            expected_replies = [{"questionItemId":json.dumps(["request_user_input_async",item_id,0],separators=(",",":")),
+                                 "question":"Which build?", "answer":"Debug"}]
+            if close != "</send_user_message_question_reply>" or json.loads(payload) != expected_replies or not client_id or params.get("threadId") != root or params.get("expectedTurnId") != ("chat-live" if method == "turn/steer" else None):
+                emit({"id":i,"error":{"code":-32602,"message":"Unexpected async question reply"}})
+                continue
+            turn_id = "chat-live" if method == "turn/steer" else "answer-followup"
+            if method == "turn/start":
+                emit({"method":"turn/started","params":{"threadId":root,"turn":{"id":turn_id,"status":"inProgress"}}})
+            emit({"method":"item/completed","params":{"threadId":root,"turnId":turn_id,
+                "item":{"id":item_id+"-answer","type":"userMessage","clientId":client_id,
+                "content":[{"type":"text","text":text}]}}})
+            emit({"id":i,"result":{"turn":{"id":turn_id,"status":"inProgress"}} if method == "turn/start" else {"turnId":turn_id}})
+            continue
         expected = "Start the isolated verification" if method == "turn/start" else "Keep the verification scoped"
         expected_id = client_id is None if method == "turn/start" else (client_id or "").startswith("codeshepherd-steer:")
         if not expected_id or text != expected or params.get("threadId") != root or params.get("expectedTurnId") != (None if method=="turn/start" else "chat-live"):

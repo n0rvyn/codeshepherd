@@ -490,6 +490,45 @@ struct Verify {
         try await verifyWorkbenchTyping(workspace, thread: thread, directory: directory)
         try await verifySessionSwitching(workspace, thread: thread, directory: directory)
         try await verifyConversationShell(workspace, threads: [thread, claude.id], cache: cache, directory: directory)
+        func question(_ id: String) throws -> HumanRequest {
+            workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": "chat-live",
+                "item": ["id": id, "type": "agentMessage", "delivery": "async", "text": "Which build?",
+                         "questions": [["title": "Which build?", "options": ["Debug", "Release"]]]]]])
+            return try requireValue(workspace.pending.first(where: { $0.item == id }), "The async question did not reach Needs you.")
+        }
+        func answer(_ request: HumanRequest) async throws {
+            let id = try requireValue(request.questions.first?.string("id"), "The question has no reply ID.")
+            try require(workspace.reply(request, result: request.response(answers: [id: "Debug"])),
+                        "The question was not ready to answer.")
+            let received = await wait(.seconds(3)) {
+                workspace.requests[request.id]?.resolvedByServer == true && !workspace.awaitingAcknowledgement.contains(request.id)
+            }
+            try require(received, workspace.error ?? "The fixture did not confirm the exact question reply.")
+        }
+        let runningQuestion = try question("live-question")
+        var toolbar: CGPoint?
+        WorkflowView.filterTarget = { toolbar = $0 }
+        defer { WorkflowView.filterTarget = nil }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1500, height: 800), scheme: .dark)
+        defer { window.close() }
+        let toolbarReady = await wait(.seconds(2)) { toolbar != nil }
+        try require(toolbarReady, "The question's Workflow toolbar did not render.")
+        let originalToolbar = try requireValue(toolbar, "Missing Workflow toolbar.")
+        try press(window, fromTopLeft: CGPoint(x: 98, y: 110))
+        let inspectorOpened = await wait(.seconds(2)) {
+            workspace.page == .work && workspace.selectedRequest == runningQuestion.id &&
+                (toolbar?.x ?? originalToolbar.x) < originalToolbar.x - 200
+        }
+        try require(inspectorOpened, "Needs you did not open the question in its session inspector.")
+        await workspace.select("second-session")
+        await workspace.select(thread)
+        let inspectorRestored = await wait(.seconds(2)) {
+            workspace.selectedRequest == runningQuestion.id && (toolbar?.x ?? originalToolbar.x) < originalToolbar.x - 200
+        }
+        try require(inspectorRestored, "Returning to the original session did not restore its open question inspector.")
+        capture(window, path: directory.appending(path: "Async-Question.png").path)
+        try await answer(runningQuestion)
+        let idleQuestion = try question("idle-question")
         workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
                            "turn": ["id": "chat-live", "status": "completed"]]])
         do {
@@ -498,7 +537,9 @@ struct Verify {
         } catch RPCError.rejected(let detail) {
             try require(detail.contains("session changed"), detail)
         }
+        try await answer(idleQuestion)
         try await verifySessionFavorite(workspace, second: claude.id, cache: cache, directory: directory)
+        puts("Verified async question placement, exact turn/steer, and turn/start after the original turn finished.")
         print("Session chat transport verified turn/start, exact turn/steer and stale-turn rejection.")
     }
 

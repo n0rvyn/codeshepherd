@@ -467,6 +467,7 @@ struct HumanRequest: Identifiable {
     var finished: Date?
     var resolvedByServer = false
     var endedWithTurn: Bool?
+    var answeredQuestionIDs: Set<String> = []
 
     init?(message: JSONObject, received: Date = .now, origin: SessionOrigin? = nil) {
         guard let method = message.string("method"), let data = message.object("params"),
@@ -486,8 +487,12 @@ struct HumanRequest: Identifiable {
 
     static let methods: Set<String> = [
         "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-        "item/permissions/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request"
+        "item/permissions/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request",
+        asyncQuestionMethod
     ]
+    static let asyncQuestionMethod = "request_user_input_async"
+    static let questionReplyStart = "<send_user_message_question_reply>"
+    static let questionReplyEnd = "</send_user_message_question_reply>"
 
     static func key(_ id: Any) -> String {
         if let text = id as? String { return "string:" + text }
@@ -496,6 +501,50 @@ struct HumanRequest: Identifiable {
 
     var host: String? { data.object("networkApprovalContext")?.string("host") }
     var questions: [JSONObject] { data.objects("questions") }
+    var isAsyncQuestion: Bool { method == Self.asyncQuestionMethod }
+    var unansweredQuestions: [JSONObject] {
+        questions.filter { $0.string("id").map(answeredQuestionIDs.contains) != true }
+    }
+
+    static func asyncQuestion(item: JSONObject, thread: String, turn: String,
+                              received: Date, origin: SessionOrigin) -> HumanRequest? {
+        guard item.string("type") == "agentMessage", let id = item.string("id") else { return nil }
+        let questions = item.objects("questions").enumerated().compactMap { index, question -> JSONObject? in
+            guard let title = question.string("title"), !title.isEmpty,
+                  let encodedID = try? JSONSerialization.data(withJSONObject: [asyncQuestionMethod, id, index],
+                                                               options: .withoutEscapingSlashes) else { return nil }
+            let options = question["options"] as? [String] ?? []
+            return ["id": String(decoding: encodedID, as: UTF8.self), "question": title,
+                    "options": options.map { ["label": $0] }, "isOther": !options.isEmpty]
+        }
+        guard !questions.isEmpty else { return nil }
+        return HumanRequest(message: ["id": id, "method": asyncQuestionMethod, "params": [
+            "threadId": thread, "turnId": turn, "itemId": id, "questions": questions
+        ]], received: received, origin: origin)
+    }
+
+    func asyncAnswerMessage(_ result: JSONObject) throws -> String {
+        let answers = result.object("answers") ?? [:]
+        guard answers.count == unansweredQuestions.count, !answers.isEmpty else {
+            throw RPCError.rejected("Review the remaining questions before sending.")
+        }
+        let replies = try unansweredQuestions.map { question -> [String: String] in
+            guard let id = question.string("id"), let title = question.string("question"),
+                  let values = answers.object(id)?["answers"] as? [String], values.count == 1,
+                  let answer = values.first, !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw RPCError.rejected("Answer each remaining question before sending.")
+            }
+            return ["questionItemId": id, "question": title, "answer": answer]
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: replies, options: .withoutEscapingSlashes)
+        return Self.questionReplyStart + "\n" + String(decoding: encoded, as: UTF8.self) + "\n" + Self.questionReplyEnd
+    }
+
+    static func asyncAnswers(in text: String) -> [[String: String]] {
+        guard text.hasPrefix(questionReplyStart), text.hasSuffix(questionReplyEnd) else { return [] }
+        let json = text.dropFirst(questionReplyStart.count).dropLast(questionReplyEnd.count)
+        return (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: String]] ?? []
+    }
     var details: String? {
         if let command = data.string("command") { return command }
         if let grant = data.string("grantRoot") { return grant }
@@ -911,6 +960,7 @@ final class Workspace: ObservableObject {
     private var subscribed: Set<String> = []
     private var subscribing: Set<String> = []
     private var titleJobs: Set<String> = []
+    private var observedQuestionAnswers: [String: [String: Date]] = [:]
     private var hiddenCachedSessions: [String: Session] = [:]
     private var loadedHistory: Set<String> = []
     private var delegationBackfills: Set<String> = []
@@ -1465,7 +1515,7 @@ final class Workspace: ObservableObject {
         evidenceGrants.removeAll()
         connectionRevision = UUID()
         invalidateCodexSkillCatalogs()
-        let codexPending = pending.filter { self.sessionManager.origin(for: $0.thread).platform == .codex }
+        let codexPending = pending.filter { $0.platform == .codex && !$0.isAsyncQuestion }
         for request in codexPending { approvalReminders?.clear(request.receipt) }
         freshExecutionThreads.removeAll()
         operationsObserver?.resetExecutionConnection()
@@ -2971,8 +3021,35 @@ final class Workspace: ObservableObject {
 
     @discardableResult
     func reply(_ request: HumanRequest, result: JSONObject) -> Bool {
-        guard canReply(to: request) else { return false }
+        guard canReply(to: request), let current = requests[request.id] else { return false }
         do {
+            if current.isAsyncQuestion {
+                let text = try current.asyncAnswerMessage(result)
+                let action = sessionChatAction(for: current.thread)
+                let connection = connectionRevision
+                awaitingAcknowledgement.insert(current.id)
+                Task {
+                    defer { awaitingAcknowledgement.remove(current.id) }
+                    guard connection == connectionRevision,
+                          let pending = requests[current.id], pending.finished == nil,
+                          pending.answeredQuestionIDs == current.answeredQuestionIDs,
+                          sessionChatAction(for: current.thread) == action else { return }
+                    do {
+                        let active: String?
+                        if case .steer(let turn) = action { active = turn } else { active = nil }
+                        guard try await send(text, thread: current.thread, active: active,
+                                             clientMessageID: UUID().uuidString,
+                                             requiresCurrentTurn: active != nil, requiresIdle: active == nil) != nil
+                        else { throw RPCError.rejected("Codex didn’t confirm the answer.") }
+                        if connection == connectionRevision {
+                            acceptAsyncAnswers(HumanRequest.asyncAnswers(in: text), thread: current.thread, at: .now)
+                        }
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
+                }
+                return true
+            }
             guard let submission = try sessionManager.reply(request, result: result) else { return false }
             awaitingAcknowledgement.insert(request.id)
             switch submission {
@@ -2999,7 +3076,7 @@ final class Workspace: ObservableObject {
     }
 
     func decline(_ request: HumanRequest, guidance: String) async -> Bool {
-        guard request.method != "item/tool/requestUserInput", request.method != "mcpServer/elicitation/request",
+        guard !request.isAsyncQuestion, request.method != "item/tool/requestUserInput", request.method != "mcpServer/elicitation/request",
               request.approvalDecisions.contains("decline"), canReply(to: request) else { return false }
         guard let turn = request.turn, liveTurns[request.thread] == turn, turns[turn]?.finished == nil else {
             error = "The original turn is no longer active."
@@ -3029,6 +3106,7 @@ final class Workspace: ObservableObject {
 
     func canReply(to request: HumanRequest) -> Bool {
         guard let live = requests[request.id], live.finished == nil else { return false }
+        if request.isAsyncQuestion, case .unavailable = sessionChatAction(for: request.thread) { return false }
         guard request.origin == sessionManager.origin(for: request.thread),
               request.platform == .claudeCode ? liveTurns[request.thread] == request.turn : connected else { return false }
         return live.receipt == request.receipt && !awaitingAcknowledgement.contains(request.id) &&
@@ -3643,7 +3721,7 @@ final class Workspace: ObservableObject {
                 operationsObserver?.observeExecutionEnd(thread: thread, turn: id)
                 if liveTurns[thread] == id { liveTurns.removeValue(forKey: thread) }
                 sessions[thread]?.status = turn.string("status") == "failed" ? "systemError" : "idle"
-                for request in pending where request.thread == thread && request.turn == id {
+                for request in pending where request.thread == thread && request.turn == id && !request.isAsyncQuestion {
                     requests[request.id]?.finished = received
                     requests[request.id]?.endedWithTurn = true
                     awaitingAcknowledgement.remove(request.id)
@@ -3694,7 +3772,8 @@ final class Workspace: ObservableObject {
             if let id = params["requestId"] {
                 let thread = params.string("threadId")
                 let matches = pending.filter {
-                    self.sessionManager.origin(for: $0.thread).platform == .codex && HumanRequest.key($0.wireID) == HumanRequest.key(id) && (thread == nil || $0.thread == thread)
+                    $0.platform == .codex && !$0.isAsyncQuestion &&
+                    HumanRequest.key($0.wireID) == HumanRequest.key(id) && (thread == nil || $0.thread == thread)
                 }
                 if matches.count == 1, let request = matches.first {
                     requests[request.id]?.finished = received
@@ -3769,6 +3848,11 @@ final class Workspace: ObservableObject {
                 evidenceGrants.removeValue(forKey: thread)
                 sessions.removeValue(forKey: thread)
                 hiddenCachedSessions.removeValue(forKey: thread)
+                observedQuestionAnswers.removeValue(forKey: thread)
+                for request in pending where request.thread == thread && request.isAsyncQuestion {
+                    requests.removeValue(forKey: request.id)
+                    awaitingAcknowledgement.remove(request.id)
+                }
                 if unreadSessions.contains(thread) { unreadSessions.remove(thread) }
                 sessionIssues.removeValue(forKey: thread)
                 if cacheReady {
@@ -3858,6 +3942,24 @@ final class Workspace: ObservableObject {
 
     private func add(_ item: JSONObject, thread: String, turn: String, start: Date?, end: Date?) {
         guard let id = item.string("id") else { return }
+        var value = item
+        let kind = item.string("type")
+        if (kind == "agentMessage" || kind == "userMessage"), sessionManager.origin(for: thread).platform == .codex {
+            let received = end ?? start ?? .now
+            if let request = HumanRequest.asyncQuestion(item: item, thread: thread, turn: turn, received: received,
+                                                        origin: sessionManager.origin(for: thread)),
+               requests[request.id] == nil {
+                requests[request.id] = request
+                reconcileAsyncQuestion(request)
+            }
+            if kind == "userMessage" {
+                let replies = item.objects("content").flatMap { HumanRequest.asyncAnswers(in: $0.string("text") ?? "") }
+                if !replies.isEmpty {
+                    acceptAsyncAnswers(replies, thread: thread, at: received)
+                    value["content"] = replies.compactMap { $0["answer"].map { ["type": "text", "text": $0] } }
+                }
+            }
+        }
         let previous = activities[thread + "/" + turn + "/" + id]
         // History can arrive while a live subscription is delivering a newer snapshot.
         if end == nil, var previous, previous.finished != nil {
@@ -3870,7 +3972,6 @@ final class Workspace: ObservableObject {
         let inferredStart = end.flatMap { date in
             item.number("durationMs").flatMap { $0.isFinite && $0 >= 0 ? date.addingTimeInterval(-$0 / 1000) : nil }
         }
-        var value = item
         if item.string("type") == "dynamicToolCall" || item.string("type") == "mcpToolCall",
            value["arguments"] == nil || value["arguments"] is NSNull {
             value["savedDiagnosticInput"] = previous?.diagnostics?.input
@@ -3890,6 +3991,27 @@ final class Workspace: ObservableObject {
         }
         if activity.kind == "enteredReviewMode" { reviewTurns.insert(turn) }
         if let handoff = activity.delegation { applyHandoff(handoff, item: item) }
+    }
+
+    private func acceptAsyncAnswers(_ replies: [[String: String]], thread: String, at date: Date) {
+        for reply in replies {
+            guard let id = reply["questionItemId"], reply["answer"] != nil else { continue }
+            if observedQuestionAnswers[thread]?[id] == nil { observedQuestionAnswers[thread, default: [:]][id] = date }
+        }
+        for request in pending where request.thread == thread && request.isAsyncQuestion { reconcileAsyncQuestion(request) }
+    }
+
+    private func reconcileAsyncQuestion(_ request: HumanRequest) {
+        let timestamps = observedQuestionAnswers[request.thread] ?? [:]
+        let questionIDs = request.questions.compactMap { $0.string("id") }
+        let answered = Set(questionIDs.filter { timestamps[$0] != nil })
+        if answered != request.answeredQuestionIDs { requests[request.id]?.answeredQuestionIDs = answered }
+        if answered.count == questionIDs.count, let finished = answered.compactMap({ timestamps[$0] }).max() {
+            requests[request.id]?.finished = max(request.started, finished)
+            requests[request.id]?.resolvedByServer = true
+            awaitingAcknowledgement.remove(request.id)
+            scheduleCacheWrite(history: request.thread)
+        }
     }
 
     private func applyHandoff(_ handoff: AgentHandoff, item: JSONObject) {
