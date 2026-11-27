@@ -91,7 +91,7 @@ struct CommandPaletteShortcutSettings: View {
 
     var body: some View {
         Form {
-            Section("Conversation") {
+            Section("Live activity") {
                 Picker("Enter key", selection: $enterSendsChat) {
                     Text("New line").tag(false)
                     Text("Send message").tag(true)

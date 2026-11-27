@@ -176,7 +176,7 @@ benchmark="$PWD/.build/performance/Xcode/Build/Products/Release/CodeShepherdPerf
 
 ### Switching sessions
 
-The native switch probe clicks a saved session with 3,600 activities across six lanes, returns to a one-activity session, and repeats with Conversation open. Each trial starts with a fresh copy of the saved data. It reports click-to-selection, history readiness, and click-to-bitmap. This fixture reopens local history offline.
+The native switch probe clicks a saved session with 3,600 activities across six lanes, returns to a one-activity session, and repeats with an activity Inspector open. Each trial starts with a fresh copy of the saved data. It reports click-to-selection, history readiness, and click-to-bitmap. This fixture reopens local history offline. The historical comparison below used the Conversation sidebar before the composer moved into Live activity.
 
 Removing the duplicate identity modifier from Live activity rows lets SwiftUI use the existing identity supplied by `ForEach`. Two Debug runs per build, five trials per run, measured these median click-to-bitmap times on the reference Intel Mac.
 

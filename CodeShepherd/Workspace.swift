@@ -2886,7 +2886,7 @@ final class Workspace: ObservableObject {
         entries.append(entry)
         chatShellCommands[thread] = entries
         do { try await cache?.saveChatShellCommands(entries, for: thread) }
-        catch { cacheError = "Couldn’t save Conversation shell output. " + error.localizedDescription }
+        catch { cacheError = "Couldn’t save local shell output. " + error.localizedDescription }
     }
 
     func sessionChatAction(for thread: String) -> SessionChatAction {

@@ -390,64 +390,34 @@ struct Verify {
                 $0.detail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         }
         try require(!records.isEmpty, "The copied session had no conversation messages.")
-        var row: CGRect?
-        SessionMessageButton.interactionTarget = { row = $0 }
         let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 822), scheme: .dark)
-        defer { SessionMessageButton.interactionTarget = nil; window.close() }
-        let ready = await wait(.seconds(2)) { row != nil }
-        try require(ready, "The conversation opener did not render.")
-        let opener = try requireValue(row, "The conversation opener had no frame.")
-        let openedAt = ContinuousClock.now
-        try pressSessionRow(CGPoint(x: opener.midX, y: opener.midY), in: window)
-
+        defer { window.close() }
         let host = try requireValue(window.contentView, "The workspace has no native host.")
-        func scrollViews(in view: NSView) -> [NSScrollView] {
-            let nested = view.subviews.flatMap(scrollViews)
+        let ready = await wait(.seconds(3)) { activityViewport(in: host) != nil }
+        try require(ready && messageEditor(in: host) != nil, "Live activity did not render its feed and composer.")
+        capture(window, path: output)
+    }
+
+    @MainActor
+    private static func messageEditor(in host: NSView) -> NSTextView? {
+        if let editor = host as? NSTextView, editor.isEditable,
+           let scroll = editor.enclosingScrollView, scroll.bounds.width > 320 { return editor }
+        return host.subviews.lazy.compactMap(messageEditor).first
+    }
+
+    @MainActor
+    private static func activityViewport(in host: NSView) -> NSScrollView? {
+        guard let editor = messageEditor(in: host), let editorScroll = editor.enclosingScrollView else { return nil }
+        let editorFrame = editorScroll.convert(editorScroll.bounds, to: nil)
+        func scrollers(_ view: NSView) -> [NSScrollView] {
+            let nested = view.subviews.flatMap(scrollers)
             return (view as? NSScrollView).map { [$0] + nested } ?? nested
         }
-        let url = URL(fileURLWithPath: output)
-        let initial = url.deletingPathExtension().path + "-Initial.png"
-        func checkVisible(at path: String) throws {
-            capture(window, path: path)
-            let scroll = try requireValue(scrollViews(in: host).max {
-                let a = $0.convert($0.bounds, to: host)
-                let b = $1.convert($1.bounds, to: host)
-                return (a.maxX, a.height) < (b.maxX, b.height)
-            }, "The conversation scroller did not render.")
-            let document = try requireValue(scroll.documentView, "The conversation document did not render.")
-            let clip = scroll.contentView.bounds
-            let bottomGap = document.bounds.maxY - clip.maxY
-            print("First conversation open: \(records.count) messages, \(openedAt.duration(to: .now)) since click, offset \(clip.minY), height \(document.bounds.height)")
-            try require(clip.maxY <= document.bounds.maxY.rounded(.up) && bottomGap < SessionChatPanel.latestProximity,
-                        "First open did not settle at the latest message.")
-            let bitmap = try requireValue(NSBitmapImageRep(data: Data(contentsOf: URL(fileURLWithPath: path))),
-                                          "The first-open screenshot has no bitmap.")
-            let sampleInset = Theme.Conversation.transcriptInset + Theme.Conversation.controlSpacing
-            let frame = scroll.convert(scroll.bounds, to: host).insetBy(dx: sampleInset, dy: sampleInset)
-            let top = host.isFlipped ? frame.minY : host.bounds.height - frame.maxY
-            let scaleX = CGFloat(bitmap.pixelsWide) / host.bounds.width
-            let scaleY = CGFloat(bitmap.pixelsHigh) / host.bounds.height
-            let pixelSampleStride = 3
-            let readableBrightness: CGFloat = 0.55
-            let xs = stride(from: Int(frame.minX * scaleX), to: Int(frame.maxX * scaleX), by: pixelSampleStride)
-            let ys = stride(from: Int(top * scaleY), to: Int((top + frame.height) * scaleY), by: pixelSampleStride)
-            func showsMessageText(in rows: some Sequence<Int>) -> Bool {
-                rows.contains { y in xs.contains { x in
-                    guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
-                    return min(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) > readableBrightness
-                } }
-            }
-            let middle = Int((top + frame.height / 2) * scaleY)
-            try require(showsMessageText(in: ys.prefix { $0 < middle }) &&
-                        showsMessageText(in: ys.drop { $0 < middle }),
-                        "Conversation did not render messages across the initial viewport.")
-        }
-        let initialLayoutInterval: Duration = .milliseconds(350)
-        let stabilityInterval: Duration = .seconds(3)
-        try await Task.sleep(for: initialLayoutInterval)
-        try checkVisible(at: initial)
-        try await Task.sleep(for: stabilityInterval)
-        try checkVisible(at: output)
+        return scrollers(host).filter { scroll in
+            let frame = scroll.convert(scroll.bounds, to: nil)
+            return scroll !== editorScroll && frame.width >= editorFrame.width - 12 &&
+                abs(frame.midX - editorFrame.midX) < 35 && frame.minY >= editorFrame.maxY
+        }.min { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }
     }
 
     @MainActor
@@ -472,24 +442,46 @@ struct Verify {
             workspace.activities(in: thread).contains { $0.kind == "userMessage" && $0.detail == text }
         }
         let draft = "Start the isolated verification"
+        func sendFromWorkflow(_ text: String) async throws {
+            let draft = workspace.sessionViewState(for: thread)
+                .value("workflow.draft", initial: SessionChatDraft()).current
+            draft.edit(text)
+            let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 780), scheme: .dark)
+            defer { window.close() }
+            let editor = try requireValue(window.contentView.flatMap(messageEditor), "The idle or live composer was missing.")
+            try require(window.makeFirstResponder(editor), "The Workflow composer could not receive focus.")
+            let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+                "Could not construct Workflow send shortcut.")
+            if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+            let sent = await wait(.seconds(3)) { draft.text.isEmpty && observed(text) }
+            try require(sent, draft.error ?? "The visible composer did not deliver the message.")
+        }
         try require(workspace.sessionChatAction(for: thread) == .send, "The idle session should start a turn.")
-        try await workspace.sendSessionChat(draft, thread: thread, action: .send)
+        try await sendFromWorkflow(draft)
         let started = await wait(.seconds(3)) {
             observed(draft) && workspace.sessionChatAction(for: thread) == .steer("chat-live")
         }
         try require(started, "Codex did not confirm the new turn and its user message.")
         let followup = "Keep the verification scoped"
-        try await workspace.sendSessionChat(followup, thread: thread, action: .steer("chat-live"))
+        try await sendFromWorkflow(followup)
         let steered = await wait(.seconds(3)) { observed(followup) }
         try require(steered, "Codex did not confirm the message on the expected turn.")
         let prompts = workspace.activities(in: thread).filter { $0.detail == draft || $0.detail == followup }
         try require(prompts.count == 2 && prompts.allSatisfy { $0.isSteeredUserMessage == ($0.detail == followup) },
                     "Only the server-correlated steer message should receive the badge.")
-        try await verifyChatComposer(prompts, workspace: workspace, thread: thread, directory: directory)
-        try await verifyChatScrolling(directory: directory)
+        try await verifyChatComposer(workspace: workspace, thread: thread, directory: directory)
+        var scrollFailure: (any Error)?
+        do { try await verifyChatScrolling(directory: directory) }
+        catch {
+            scrollFailure = error
+            print(error.localizedDescription)
+        }
         try await verifyWorkbenchTyping(workspace, thread: thread, directory: directory)
         try await verifySessionSwitching(workspace, thread: thread, directory: directory)
         try await verifyConversationShell(workspace, threads: [thread, claude.id], cache: cache, directory: directory)
+        await workspace.select(thread)
         func question(_ id: String) throws -> HumanRequest {
             workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": "chat-live",
                 "item": ["id": id, "type": "agentMessage", "delivery": "async", "text": "Which build?",
@@ -507,19 +499,28 @@ struct Verify {
         }
         let runningQuestion = try question("live-question")
         var toolbar: CGPoint?
+        var questionFrames: [String: CGRect] = [:]
         WorkflowView.filterTarget = { toolbar = $0 }
-        defer { WorkflowView.filterTarget = nil }
+        WorkflowView.questionTarget = { questionFrames[$0] = $1 }
+        defer { WorkflowView.filterTarget = nil; WorkflowView.questionTarget = nil }
         let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1500, height: 800), scheme: .dark)
         defer { window.close() }
-        let toolbarReady = await wait(.seconds(2)) { toolbar != nil }
-        try require(toolbarReady, "The question's Workflow toolbar did not render.")
+        let toolbarReady = await wait(.seconds(2)) { toolbar != nil && questionFrames[runningQuestion.id] != nil }
+        try require(toolbarReady, "The pending question did not appear next to the composer.")
         let originalToolbar = try requireValue(toolbar, "Missing Workflow toolbar.")
-        try press(window, fromTopLeft: CGPoint(x: 98, y: 110))
+        let frame = try requireValue(questionFrames[runningQuestion.id], "Missing question entry in Live activity.")
+        let host = try requireValue(window.contentView, "Missing native host.")
+        let draftState = workspace.sessionViewState(for: thread)
+            .value("workflow.draft", initial: SessionChatDraft()).current
+        draftState.edit("Draft preserved while answering")
+        try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window)
         let inspectorOpened = await wait(.seconds(2)) {
             workspace.page == .work && workspace.selectedRequest == runningQuestion.id &&
                 (toolbar?.x ?? originalToolbar.x) < originalToolbar.x - 200
         }
-        try require(inspectorOpened, "Needs you did not open the question in its session inspector.")
+        try require(inspectorOpened, "Live activity did not open the exact question in its session inspector.")
+        try require(messageEditor(in: host)?.string == "Draft preserved while answering",
+                    "Opening the question inspector hid the composer or lost its draft.")
         await workspace.select("second-session")
         await workspace.select(thread)
         let inspectorRestored = await wait(.seconds(2)) {
@@ -527,7 +528,14 @@ struct Verify {
         }
         try require(inspectorRestored, "Returning to the original session did not restore its open question inspector.")
         capture(window, path: directory.appending(path: "Async-Question.png").path)
+        questionFrames.removeAll()
         try await answer(runningQuestion)
+        workspace.clearInspectorSelection()
+        let inspectorClosed = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return workspace.selectedRequest == nil && (toolbar?.x ?? 0) >= originalToolbar.x - 2
+        }
+        try require(inspectorClosed, "The completed question did not close before the idle check.")
         let idleQuestion = try question("idle-question")
         workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
                            "turn": ["id": "chat-live", "status": "completed"]]])
@@ -537,8 +545,19 @@ struct Verify {
         } catch RPCError.rejected(let detail) {
             try require(detail.contains("session changed"), detail)
         }
+        let linkVisible = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return questionFrames[idleQuestion.id] != nil && workspace.liveTurns[thread] == nil
+        }
+        try require(linkVisible, "The idle session lost the pending question entry.")
+        capture(window, path: directory.appending(path: "Idle-Question-Entry.png").path)
+        let idleFrame = try requireValue(questionFrames[idleQuestion.id], "Missing idle question entry.")
+        try pressWorkflowControl(CGPoint(x: idleFrame.minX + 35, y: idleFrame.midY), in: window)
+        let idleOpened = await wait(.seconds(2)) { workspace.selectedRequest == idleQuestion.id }
+        try require(idleOpened, "The idle question selected a different request.")
         try await answer(idleQuestion)
         try await verifySessionFavorite(workspace, second: claude.id, cache: cache, directory: directory)
+        if let scrollFailure { throw scrollFailure }
         puts("Verified async question placement, exact turn/steer, and turn/start after the original turn finished.")
         print("Session chat transport verified turn/start, exact turn/steer and stale-turn rejection.")
     }
@@ -594,15 +613,29 @@ struct Verify {
             try require(reopened.chatShellCommands[thread]?.last?.result?.output == result.output,
                         "The shell output was absent after reopening.")
 
-            let message = SessionChatMessage(id: command.id.uuidString, fromUser: true, text: "!" + command.command,
-                                             activity: nil, shell: command)
-            let panel = SessionChatPanel(title: session.title, messages: [message], action: .send,
-                                         draft: SessionChatDraft("!pwd"), sending: false, close: {}, reveal: { _ in },
-                                         shellDirectory: session.cwd, send: {})
-            let window = makeRenderWindow(panel, size: CGSize(width: 350, height: 440), scheme: .dark)
-            defer { window.close() }
-            await Task.yield()
+            await workspace.select(thread)
+            var shellRow: CGPoint?
+            var openedShell: SessionShellCommand?
+            WorkflowView.liveActivityTarget = (command.id.uuidString, { shellRow = $0 })
+            WorkView.shellInspectorTarget = { openedShell = $0 }
+            let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 780), scheme: .dark)
+            defer { window.close(); WorkflowView.liveActivityTarget = nil; WorkView.shellInspectorTarget = nil }
+            let host = try requireValue(window.contentView, "Missing shell workflow host.")
+            let ready = await wait(.seconds(2)) { activityViewport(in: host) != nil }
+            try require(ready, "The shell feed was missing.")
+            let scroll = try requireValue(activityViewport(in: host), "Missing shell activity viewport.")
+            let bottom = (scroll.documentView?.bounds.maxY ?? 0) - scroll.contentView.bounds.height
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: max(0, bottom)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            let rendered = await wait(.seconds(2)) { shellRow != nil }
+            try require(rendered, "The saved shell output did not appear in Live activity.")
             capture(window, path: directory.appending(path: "Shell-" + platform.rawValue + ".png").path)
+            try pressSessionRow(shellRow, in: window)
+            let detailsVisible = await wait(.seconds(2)) {
+                openedShell?.id == command.id && openedShell?.result?.output == result.output
+            }
+            try require(detailsVisible, "The shell row did not open its output.")
+            capture(window, path: directory.appending(path: "Shell-Output-" + platform.rawValue + ".png").path)
         }
         puts("Both conversation runtimes ran local shell commands, captured stdout and stderr, and restored results.")
     }
@@ -619,16 +652,13 @@ struct Verify {
         let key = WorkflowSettingsView.followLiveKey
         defer { defaults.removeObject(forKey: key) }
         var row: CGPoint?
-        var message: CGRect?
         var filters: CGPoint?
         var tabs: [Workspace.Pane: CGRect] = [:]
         WorkView.sessionRowTarget = (other, { row = $0 })
-        SessionMessageButton.interactionTarget = { message = $0 }
         WorkflowView.filterTarget = { filters = $0 }
         WorkView.sessionTabTarget = { tabs[$0] = $1 }
         defer {
             WorkView.sessionRowTarget = nil
-            SessionMessageButton.interactionTarget = nil
             WorkflowView.filterTarget = nil
             WorkView.sessionTabTarget = nil
         }
@@ -637,7 +667,7 @@ struct Verify {
         let window = makeRenderWindow(view, size: size, scheme: .dark)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        let ready = await wait(.seconds(3)) { row != nil && message != nil && filters != nil }
+        let ready = await wait(.seconds(3)) { row != nil && filters != nil }
         try require(ready && workspace.unreadSessions.contains(other), "The unread session or running Workflow did not render.")
         capture(window, path: directory.appending(path: "Follow-Live-and-Unread.png").path)
 
@@ -657,28 +687,19 @@ struct Verify {
         let defaultDisabled = await wait(.seconds(3)) { isFollowing() == false }
         try require(defaultDisabled, "Turning off the Workflow preference did not disable the default.")
         let aState = workspace.sessionViewState(for: thread)
-        let frame = try requireValue(message, "Missing message sidebar button.")
-        try pressSessionRow(CGPoint(x: frame.midX, y: frame.midY), in: window)
-        let opened = await wait(.seconds(3)) { (filters?.x ?? filter.x) < filter.x - 200 }
-        try require(opened, "The message sidebar did not open.")
-        func transcript(in view: NSView) -> NSScrollView? {
-            if let scroll = view as? NSScrollView, scroll.bounds.height > 200,
-               scroll.convert(scroll.bounds, to: host).minX > size.width - 380 {
-                return scroll
-            }
-            return view.subviews.lazy.compactMap { transcript(in: $0) }.first
-        }
-        let chat = try requireValue(transcript(in: host), "No Conversation transcript.")
+        let chat = try requireValue(activityViewport(in: host), "No Live activity viewport.")
+        let draft = aState.value("workflow.draft", initial: SessionChatDraft()).current
+        draft.edit("First session draft")
         chat.contentView.scroll(to: CGPoint(x: 0, y: 190))
         chat.reflectScrolledClipView(chat.contentView)
         let readingHistory = await wait(.seconds(3)) {
-            !aState.value("/conversation.follow", initial: true).current &&
-                aState.value("/scroll/conversation", initial: SessionScrollOffset()).current.point
+            !aState.value("/workflow.activity.follow", initial: true).current &&
+                aState.value("/scroll/workflow-activity", initial: SessionScrollOffset()).current.point
                     .map { abs($0.y - chat.contentView.bounds.minY) < 1 } == true
         }
         try require(readingHistory, "Scrolling to older messages did not store the reading position.")
         let previousOffset = chat.contentView.bounds.minY
-        let memoryBeforeSwitch = aState.value("/scroll/conversation", initial: SessionScrollOffset()).current.point
+        let memoryBeforeSwitch = aState.value("/scroll/workflow-activity", initial: SessionScrollOffset()).current.point
 
         try pressSessionRow(row, in: window)
         let away = await wait(.seconds(3)) { workspace.selectedSession == other }
@@ -701,16 +722,16 @@ struct Verify {
         try await switchTo(thread)
         let returned = await wait(.seconds(3)) {
             workspace.selectedSession == thread && workspace.pane == .workflow &&
-                (filters?.x ?? filter.x) < filter.x - 200 &&
-                transcript(in: host).map { abs($0.contentView.bounds.minY - previousOffset) < 24 } == true
+                filters != nil && messageEditor(in: host)?.string == "First session draft" &&
+                activityViewport(in: host).map { abs($0.contentView.bounds.minY - previousOffset) < 24 } == true
         }
         if !returned {
-            let actual = transcript(in: host).map { $0.contentView.bounds.minY }
-            let memory = aState.value("/scroll/conversation", initial: SessionScrollOffset()).current.point
+            let actual = activityViewport(in: host).map { $0.contentView.bounds.minY }
+            let memory = aState.value("/scroll/workflow-activity", initial: SessionScrollOffset()).current.point
             capture(window, path: directory.appending(path: "Conversation-Restoration-Failure.png").path)
-            throw RPCError.rejected("Conversation restoration expected \(previousOffset), actual \(String(describing: actual)), saved before \(String(describing: memoryBeforeSwitch)), saved after \(String(describing: memory)), following \(aState.value("/conversation.follow", initial: true).current).")
+            throw RPCError.rejected("Conversation restoration expected \(previousOffset), actual \(String(describing: actual)), saved before \(String(describing: memoryBeforeSwitch)), saved after \(String(describing: memory)), following \(aState.value("/workflow.activity.follow", initial: true).current).")
         }
-        capture(window, path: directory.appending(path: "Restored-Message-Sidebar.png").path)
+        capture(window, path: directory.appending(path: "Restored-Workflow-Composer.png").path)
         try await switchTo(other)
         let restoredChanges = await wait(.seconds(3)) { workspace.selectedSession == other && workspace.pane == .changes }
         try require(restoredChanges, "The second session did not restore its Changes tab.")
@@ -723,89 +744,90 @@ struct Verify {
     }
 
     @MainActor
-    private final class ChatScrollFixture: ObservableObject {
-        @Published var messages = (1...28).map(ChatScrollFixture.message)
-
-        static func message(_ number: Int) -> SessionChatMessage {
-            SessionChatMessage(id: String(number), fromUser: number.isMultiple(of: 2),
-                               text: "Message \(number)", activity: nil)
-        }
-    }
-
-    private struct ChatScrollProbe: View {
-        @ObservedObject var fixture: ChatScrollFixture
-        @State private var draft = SessionChatDraft()
-
-        var body: some View {
-            SessionChatPanel(title: "Live conversation", messages: fixture.messages, action: .send,
-                             draft: draft, sending: false,
-                             close: {}, reveal: { _ in }, send: {})
-        }
-    }
-
-    @MainActor
     private static func verifyChatScrolling(directory: URL) async throws {
-        let fixture = ChatScrollFixture()
-        let session = SessionViewState()
-        let window = makeRenderWindow(ChatScrollProbe(fixture: fixture).environment(\.sessionViewState, session),
-                                      size: CGSize(width: 304, height: 440), scheme: .dark)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let thread = "scroll-fixture"
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": thread, "name": "Scroll fixture"]]])
+        workspace.selectedSession = thread
+        let now = Date.now
+        func append(_ range: ClosedRange<Int>) {
+            for n in range {
+                workspace.consume(["method": "item/completed", "params": [
+                    "threadId": thread, "turnId": "scroll-turn", "item": [
+                        "id": String(n), "type": "agentMessage", "text": "Message \(n)"
+                    ]
+                ]], received: now.addingTimeInterval(Double(n - 200)))
+            }
+        }
+        append(1...80)
+        var filterFrame: CGRect?
+        WorkflowView.messageFilterTarget = { filterFrame = $0 }
+        defer { WorkflowView.messageFilterTarget = nil; WorkflowView.liveActivityTarget = nil }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 730), scheme: .dark)
         defer { window.close() }
-        let follow = session.value("/conversation.follow", initial: true)
-        func scrollView(_ view: NSView) -> NSScrollView? {
-            if let scroll = view as? NSScrollView, scroll.bounds.height > 200 { return scroll }
-            return view.subviews.lazy.compactMap(scrollView).first
-        }
-        let scroll = try requireValue(window.contentView.flatMap(scrollView), "Could not find the conversation scroll view.")
+        let host = try requireValue(window.contentView, "Missing Live activity host.")
+        let ready = await wait(.seconds(2)) { activityViewport(in: host) != nil }
+        try require(ready, "The Live activity feed was not ready.")
+        let scroll = try requireValue(activityViewport(in: host), "Missing Live activity scroll view.")
+        let follow = workspace.sessionViewState(for: thread).value("/workflow.activity.follow", initial: true)
         func atBottom() -> Bool {
-            window.contentView?.layoutSubtreeIfNeeded()
-            let clip = scroll.contentView
-            guard let document = scroll.documentView, document.isFlipped,
-                  document.bounds.height > clip.bounds.height else { return false }
-            return document.bounds.maxY - clip.bounds.maxY < 24
+            host.layoutSubtreeIfNeeded()
+            // The lazy stack can report one trailing row spacing after the final visible row.
+            return (scroll.documentView?.bounds.maxY ?? 0) - scroll.contentView.bounds.maxY <= 4
         }
-        let openedAtBottom = await wait(.seconds(2), for: atBottom)
-        try require(openedAtBottom, "Opening the conversation should show the latest message.")
-        let startingHeight = scroll.documentView?.bounds.height ?? 0
-        fixture.messages.append(ChatScrollFixture.message(29))
+        let initiallyLatest = await wait(.seconds(3), for: atBottom)
+        try require(initiallyLatest, "Live activity did not initially show its latest row.")
+        func move(to y: CGFloat) {
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        move(to: 0)
+        let reading = await wait(.seconds(2)) { !follow.current && scroll.contentView.bounds.minY < 2 }
+        try require(reading, "Scrolling up did not pause following.")
+        append(81...85)
+        try await Task.sleep(for: .milliseconds(200))
+        try require(scroll.contentView.bounds.minY < 2, "New activity moved the historical reading position.")
+        let height = try requireValue(scroll.documentView, "Missing activity document.").bounds.height
+        move(to: height - scroll.contentView.bounds.height)
+        let resumed = await wait(.seconds(2)) { atBottom() && follow.current }
+        if !resumed {
+            capture(window, path: directory.appending(path: "Workflow-Scroll-Failure.png").path)
+            throw RPCError.rejected("Manual return did not resume following. Target height \(height), viewport \(scroll.contentView.bounds), document \(String(describing: scroll.documentView?.bounds)), following \(follow.current).")
+        }
+        append(86...90)
         let followed = await wait(.seconds(2)) {
-            atBottom() && (scroll.documentView?.bounds.height ?? 0) > startingHeight
+            atBottom() && (scroll.documentView?.bounds.height ?? 0) > height
         }
-        try require(followed, "New messages should stay in view while following the latest.")
-
-        scroll.contentView.scroll(to: .zero)
-        scroll.reflectScrolledClipView(scroll.contentView)
-        let movedAway = await wait(.seconds(2)) {
-            !atBottom() && !follow.current && scroll.contentView.bounds.minY < SessionChatPanel.latestProximity
+        try require(followed, "The feed did not continue following new activity.")
+        let userID = thread + "/scroll-turn/mine"
+        var userRow: CGPoint?
+        WorkflowView.liveActivityTarget = (userID, { userRow = $0 })
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": thread, "turnId": "scroll-turn",
+            "item": ["id": "mine", "type": "userMessage", "content": [["type": "text", "text": "A full message\nwith two lines."]]]
+        ]], received: now)
+        let userVisible = await wait(.seconds(2)) { userRow != nil }
+        try require(userVisible, "The feed did not show the user's message.")
+        let fullHeight = try requireValue(scroll.documentView, "Missing feed with the user message.").bounds.height
+        let filter = try requireValue(filterFrame, "The Your messages filter did not render.")
+        try pressWorkflowControl(CGPoint(x: filter.minX + 6, y: filter.midY), in: window)
+        let showsMessages = workspace.sessionViewState(for: thread).value("/workflow.activity.myMessages", initial: true)
+        let hidden = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return !showsMessages.current && (scroll.documentView?.bounds.height ?? fullHeight) <= fullHeight - 12
         }
-        try require(movedAway, "Could not scroll up in the conversation.")
-        fixture.messages.append(ChatScrollFixture.message(30))
-        try? await Task.sleep(for: .milliseconds(150))
-        try require(!atBottom() && scroll.contentView.bounds.minY < 24, "New messages should preserve the reader's position.")
-        capture(window, path: directory.appending(path: "Jump-to-latest.png").path)
-
-        let scrollFrame = scroll.convert(scroll.bounds, to: nil)
-        let hit = window.contentView?.hitTest(NSPoint(x: scrollFrame.midX, y: scrollFrame.minY + 26))
-        let jumpButton = try requireValue(hit as? NSButton, "Could not find the native jump-to-latest button.")
-        jumpButton.performClick(nil)
-        let jumped = await wait(.seconds(2), for: atBottom)
-        try require(jumped, "The down arrow should return to the latest message.")
-
-        scroll.contentView.scroll(to: .zero)
-        scroll.reflectScrolledClipView(scroll.contentView)
-        let reading = await wait(.seconds(2)) { !follow.current }
-        try require(reading, "Scrolling up should pause following.")
-        let oldBottom = try requireValue(scroll.documentView, "Missing conversation document.").bounds.maxY
-        scroll.contentView.scroll(to: CGPoint(x: 0, y: oldBottom - scroll.contentView.bounds.height))
-        scroll.reflectScrolledClipView(scroll.contentView)
-        fixture.messages.append(contentsOf: (31...34).map(ChatScrollFixture.message))
-        let resumed = await wait(.seconds(2)) {
-            atBottom() && follow.current && (scroll.documentView?.bounds.maxY ?? 0) > oldBottom
+        try require(hidden, "Your messages did not filter the feed.")
+        let hiddenFilter = try requireValue(filterFrame, "The Your messages filter disappeared.")
+        try pressWorkflowControl(CGPoint(x: hiddenFilter.minX + 6, y: hiddenFilter.midY), in: window)
+        let shownAgain = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return showsMessages.current && (scroll.documentView?.bounds.height ?? 0) >= fullHeight - 4
         }
-        try require(resumed, "Returning manually to the latest should keep following when new messages arrive during the same layout pass.")
-        try await Task.sleep(for: .milliseconds(250))
-        try require(atBottom() && follow.current, "Conversation jumped away after returning manually to the latest.")
-        capture(window, path: directory.appending(path: "Conversation-Latest.png").path)
-        print("Conversation scroll verified initial position, live follow, history position, jump to latest, and manual return during new messages.")
+        try require(shownAgain, "The user's message did not return when the filter was enabled.")
+        try pressSessionRow(userRow, in: window)
+        try require(workspace.activity?.id == userID && workspace.activity?.detail?.contains("with two lines.") == true,
+                    "Opening a message did not select its full text.")
+        capture(window, path: directory.appending(path: "Workflow-Latest.png").path)
     }
 
     @MainActor
@@ -820,52 +842,24 @@ struct Verify {
                 ]
             ]], received: date.addingTimeInterval(Double(index)))
         }
-        var messageFrame: CGRect?
-        SessionMessageButton.interactionTarget = { messageFrame = $0 }
-        defer {
-            SessionMessageButton.interactionTarget = nil
-            WorkView.sessionChatTranscriptRead = nil
-        }
         let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1360, height: 800), scheme: .dark)
         defer { window.close() }
-        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
-        window.orderFront(nil)
-        let messageButtonReady = await wait(.seconds(2)) { messageFrame != nil }
-        try require(messageButtonReady, "The Workflow message button did not render.")
-        let frame = try requireValue(messageFrame, "Missing Workflow message button.")
-        try pressSessionRow(CGPoint(x: frame.midX, y: frame.midY), in: window)
-        func find<T: NSView>(_ type: T.Type, under view: NSView, where matches: (T) -> Bool) -> T? {
-            if let candidate = view as? T, matches(candidate) { return candidate }
-            for subview in view.subviews {
-                if let candidate = find(type, under: subview, where: matches) { return candidate }
-            }
-            return nil
-        }
         let host = try requireValue(window.contentView, "Missing workbench host.")
-        func findComposer() -> NSTextView? {
-            find(NSTextView.self, under: host) {
-                $0.isEditable && $0.convert($0.bounds, to: host).minX > host.bounds.midX
-            }
-        }
-        let mounted = await wait(.seconds(2)) { findComposer() != nil }
-        try require(mounted, "The real Conversation composer did not open.")
-        let editor = try requireValue(findComposer(), "Missing message editor.")
-        let editorFrame = editor.convert(editor.bounds, to: nil)
-        let transcript = try requireValue(find(NSScrollView.self, under: host) {
-            let frame = $0.convert($0.bounds, to: nil)
-            return $0.bounds.height > 200 && abs(frame.midX - editorFrame.midX) < 40
-        }, "Missing Conversation transcript.")
+        let mounted = await wait(.seconds(2)) { messageEditor(in: host) != nil && activityViewport(in: host) != nil }
+        try require(mounted, "Live activity did not render its feed and composer.")
+        let editor = try requireValue(messageEditor(in: host), "Missing message editor.")
+        let transcript = try requireValue(activityViewport(in: host), "Missing Live activity viewport.")
         try require(window.makeFirstResponder(editor), "The Conversation editor did not receive focus.")
         try await Task.sleep(for: .milliseconds(200))
-        var transcriptReads = 0
+        var activityReads = 0
         var workspaceUpdates = 0
+        WorkflowView.liveActivityRead = { activityReads += 1 }
+        defer { WorkflowView.liveActivityRead = nil }
         let publication = workspace.objectWillChange.sink { workspaceUpdates += 1 }
         defer { publication.cancel() }
-        WorkView.sessionChatTranscriptRead = { transcriptReads += 1 }
         let composerClip = try requireValue(editor.enclosingScrollView, "Missing message editor viewport.")
         try require(workspace.query.isEmpty, "The session search should start empty.")
         func type(_ sample: String, position: String) async throws {
-            let readsBeforeTyping = transcriptReads
             let existingText = editor.string
             var timings: [Double] = []
             var displacement: CGFloat = 0
@@ -893,10 +887,9 @@ struct Verify {
             }
             let sorted = timings.sorted()
             let p95 = sorted[Int(ceil(Double(sorted.count) * 0.95)) - 1]
-            let reads = transcriptReads - readsBeforeTyping
-            print(String(format: "Workbench typing (%@): %d keys, p50 %.2f ms, p95 %.2f ms, %d transcript reads, %.1f pt movement, %d workspace publications.",
-                         position, sorted.count, sorted[sorted.count / 2], p95, reads, displacement, workspaceUpdates))
-            try require(reads == 0 && displacement <= 1,
+            print(String(format: "Workbench typing (%@): %d keys, p50 %.2f ms, p95 %.2f ms, %.1f pt movement, %d workspace publications.",
+                         position, sorted.count, sorted[sorted.count / 2], p95, displacement, workspaceUpdates))
+            try require(activityReads == 0 && workspaceUpdates == 0 && displacement <= 1,
                         "Draft typing should not rebuild or move the transcript or composer.")
         }
         try await type("typing should stay smooth while reading older messages ", position: "latest")
@@ -904,30 +897,26 @@ struct Verify {
         transcript.contentView.scroll(to: .zero)
         transcript.reflectScrolledClipView(transcript.contentView)
         try await Task.sleep(for: .milliseconds(200))
-        try require(transcript.contentView.bounds.minY < SessionChatPanel.latestProximity,
+        try require(transcript.contentView.bounds.minY < 24,
                     "Could not move to older messages before typing.")
         try await type("without moving the view", position: "history")
         capture(window, path: directory.appending(path: "Conversation-Typing-History.png").path)
     }
 
     @MainActor
-    private static func verifyChatComposer(_ prompts: [Activity], workspace: Workspace, thread: String,
+    private static func verifyChatComposer(workspace: Workspace, thread: String,
                                            directory: URL) async throws {
         let defaults = try requireValue(UserDefaults(suiteName: "CodeShepherd.ChatProbe." + UUID().uuidString),
                                         "Could not isolate chat preferences.")
         let key = CommandPaletteShortcutSettings.enterSendsChatKey
         defer { defaults.removeObject(forKey: key) }
-        let messages = prompts.sorted { !$0.isSteeredUserMessage && $1.isSteeredUserMessage }.map {
-            SessionChatMessage(id: $0.id, fromUser: true, text: $0.detail ?? "", activity: $0)
-        }
         for enterSends in [true, false] {
             defaults.set(enterSends, forKey: key)
             let draft = SessionChatDraft("Draft")
             var sends = 0
-            let panel = SessionChatPanel(title: "Verify export settings", messages: messages, action: .steer("chat-live"),
-                                         draft: draft, sending: false,
-                                         close: {}, reveal: { _ in }, shellDirectory: workspace.sessions[thread]?.cwd,
-                                         send: { sends += 1 })
+            let panel = SessionChatComposer(action: .steer("chat-live"), draft: draft, sending: false,
+                                            shellDirectory: workspace.sessions[thread]?.cwd, slashContext: nil,
+                                            focusRequest: UUID(), send: { sends += 1 })
                 .defaultAppStorage(defaults)
             let window = makeRenderWindow(panel, size: CGSize(width: 304, height: 440), scheme: .dark)
             defer { window.close() }
@@ -1483,37 +1472,6 @@ struct Verify {
             WorkflowView.interactionTarget = nil
         }
         let size = CGSize(width: 1600, height: 900)
-        for region in ["title", "blank space", "plus"] {
-            filter = nil
-            var row: CGRect?
-            SessionMessageButton.interactionTarget = { row = $0 }
-            let chatWindow = makeRenderWindow(WorkView(workspace: workspace), size: size, scheme: .dark)
-            chatWindow.isReleasedWhenClosed = false
-            defer {
-                SessionMessageButton.interactionTarget = nil
-                chatWindow.close()
-            }
-            let rowVisible = await wait(.seconds(2)) { row != nil && filter != nil }
-            try require(rowVisible, "The Your messages row did not render.")
-            let frame = try requireValue(row, "Missing Your messages row.")
-            let before = try requireValue(filter, "Missing Workflow toolbar.")
-            let host = try requireValue(chatWindow.contentView, "Missing native host.")
-            let inset = chatWindow.frame.height - host.bounds.height
-            let point: CGPoint
-            switch region {
-            case "title": point = CGPoint(x: frame.minX + 40, y: frame.midY)
-            case "blank space": point = CGPoint(x: frame.midX, y: frame.minY + 4)
-            default: point = CGPoint(x: frame.maxX - 23, y: frame.midY)
-            }
-            try press(chatWindow, fromTopLeft: CGPoint(x: point.x, y: point.y - inset))
-            let opened = await wait(.seconds(2)) { (filter?.x ?? before.x) < before.x - 200 }
-            try require(opened, "Clicking the Your messages \(region) did not open the conversation sidebar.")
-            print("Verified Your messages \(region) opens the conversation sidebar.")
-            fflush(stdout)
-            if region == "blank space" {
-                capture(chatWindow, path: directory.appending(path: "Your-Messages-Conversation.png").path)
-            }
-        }
         filter = nil
         let window = makeRenderWindow(WorkView(workspace: workspace), size: size, scheme: .dark)
         defer { window.close() }
@@ -2465,6 +2423,18 @@ struct Verify {
         }
         do { try data.write(to: URL(fileURLWithPath: path)); print("Rendered \(path)") }
         catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    private static func pressWorkflowControl(_ point: CGPoint, in window: NSWindow) throws {
+        let host = try requireValue(window.contentView, "Missing native Workflow host.")
+        let titleBarHeight = window.frame.height - host.bounds.height
+        let location = CGPoint(x: point.x, y: host.bounds.height - point.y + titleBarHeight)
+        if let button = host.hitTest(location) as? NSButton {
+            button.performClick(nil)
+        } else {
+            try pressSessionRow(point, in: window)
+        }
     }
 
     @MainActor

@@ -1,6 +1,5 @@
 import Carbon.HIToolbox
 import SwiftUI
-import UniformTypeIdentifiers
 
 @MainActor
 final class SessionViewState {
@@ -158,8 +157,8 @@ struct WorkView: View {
     @MainActor static var sessionIssueTarget: ((CGPoint) -> Void)?
     @MainActor static var sessionInsightTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var sessionTabTarget: ((Workspace.Pane, CGRect) -> Void)?
+    @MainActor static var shellInspectorTarget: ((SessionShellCommand) -> Void)?
     @MainActor static var stopButtonTarget: ((Bool) -> Void)?
-    @MainActor static var sessionChatTranscriptRead: (() -> Void)?
 
     private static let moduleSidebarWidth: CGFloat = 231
     private static let inspectorSplitPreferredWidth = WorkbenchSidebarLayout.inspectorPreferred * 2
@@ -169,8 +168,8 @@ struct WorkView: View {
     @State private var sessionInsightProjection = SessionInsightView.ProjectionCache()
     @State private var showingNewSession = false
     @State private var showingLaunchProfiles = false
-    @State private var openChats: Set<String> = []
-    @State private var chatDrafts: [String: SessionChatDraft] = [:]
+    @State private var inspectedShells: [String: UUID] = [:]
+    @State private var composerFocus: (thread: String, request: UUID)?
     @State private var chatSending: Set<String> = []
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var confirmStop = false
@@ -276,7 +275,9 @@ struct WorkView: View {
             }
         }
         .onChange(of: inspectorSelection) { _, selection in
-            if !selection.isEmpty, let session = workspace.selectedSession { openChats.remove(session) }
+            if !selection.isEmpty, let thread = workspace.selectedSession {
+                inspectedShells.removeValue(forKey: thread)
+            }
         }
         .sheet(isPresented: $showReviewSheet) { reviewSheet }
         .sheet(item: $sessionTraces) { traces in
@@ -449,7 +450,7 @@ struct WorkView: View {
                             removeFavorite: favorite ? {
                                 Task { await workspace.setSessionFavorite(false, for: task.session.id) }
                             } : nil) {
-                        let failedTurn = task.status == "Failed" && !openChats.contains(task.session.id) ? task.turn : nil
+                        let failedTurn = task.status == "Failed" ? task.turn : nil
                         Task { await workspace.selectTask(task.session.id, failedTurn: failedTurn) }
                     }
                     .contextMenu {
@@ -652,9 +653,11 @@ struct WorkView: View {
     @ViewBuilder
     private var sessionDetail: some View {
         if let session = workspace.selected {
-            let showsChat = workspace.pane == .workflow && openChats.contains(session.id)
-            let showsInspector = workspace.pane == .workflow && !showsChat && !inspectorSelection.isEmpty
-            let detailLayout = showsInspector || showsChat ? AnyLayout(WorkbenchSidebarLayout(
+            let shell = inspectedShells[session.id].flatMap { id in
+                inspectorSelection.isEmpty ? workspace.chatShellCommands[session.id]?.first { $0.id == id } : nil
+            }
+            let showsInspector = workspace.pane == .workflow && (shell != nil || !inspectorSelection.isEmpty)
+            let detailLayout = showsInspector ? AnyLayout(WorkbenchSidebarLayout(
                 sidebar: .inspector,
                 minimumFillPaneWidth: WorkbenchSidebarLayout.inspectorPreferred))
                 : AnyLayout(HStackLayout(spacing: 0))
@@ -666,14 +669,15 @@ struct WorkView: View {
                     switch workspace.pane {
                     case .workflow:
                         WorkflowView(workspace: workspace, root: session.id, layoutCache: workflowLayout,
-                                     chatOpen: showsChat,
-                                     openChat: { openChat(session.id) }, explain: explainEvent)
+                                     composer: composer(for: session), openShell: { command in
+                            workspace.clearInspectorSelection()
+                            inspectedShells[session.id] = command.id
+                        }, explain: explainEvent)
                     case .changes: changes(session.id)
                     case .review: review(session.id)
                     case .insight:
                         SessionInsightView(workspace: workspace, judgments: sessionJudgments, session: session.id,
                                            cache: sessionInsightProjection) { item in
-                            openChats.remove(session.id)
                             workspace.closeWorkflowTurn()
                             workspace.revealWorkflowActivity(item)
                         }
@@ -681,12 +685,14 @@ struct WorkView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                if showsChat || showsInspector {
+                if showsInspector {
                     Divider()
                     Group {
-                        if showsChat, let draft = chatDrafts[session.id] { chat(session, storedDraft: draft) }
-                        else { InspectorView(workspace: workspace, close: workspace.clearInspectorSelection,
-                                             explain: explainEvent) }
+                        if let shell {
+                            WorkflowShellInspector(command: shell) { inspectedShells.removeValue(forKey: session.id) }
+                        } else {
+                            InspectorView(workspace: workspace, close: workspace.clearInspectorSelection, explain: explainEvent)
+                        }
                     }
                     .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
                            idealWidth: WorkbenchSidebarLayout.inspectorPreferred,
@@ -734,7 +740,6 @@ struct WorkView: View {
             HStack(spacing: 8) {
                 if workspace.sessionIssue(for: session.id) != nil {
                     Button("Session error", systemImage: "exclamationmark.triangle.fill") {
-                        openChats.remove(session.id)
                         workspace.revealSessionIssue(session.id)
                     }
                     .labelStyle(.iconOnly)
@@ -785,7 +790,10 @@ struct WorkView: View {
         HStack(spacing: 8) {
             if workspace.liveTurns[session.id] != nil {
                 if workspace.supports(.steer, for: session.id) {
-                    Button("Steer", systemImage: "slider.horizontal.3") { openChat(session.id) }
+                    Button("Steer", systemImage: "slider.horizontal.3") {
+                        workspace.pane = .workflow
+                        composerFocus = (session.id, UUID())
+                    }
                         .buttonStyle(.bordered)
                         .sessionControlHover()
                 }
@@ -819,61 +827,34 @@ struct WorkView: View {
         .disabled(!workspace.sessionControlsAvailable(for: session.id))
     }
 
-    private func openChat(_ thread: String) {
-        workspace.clearInspectorSelection()
-        workspace.pane = .workflow
-        if chatDrafts[thread] == nil { chatDrafts[thread] = SessionChatDraft() }
-        openChats.insert(thread)
-    }
-
     private func explainEvent(_ selection: Workspace.WorkflowSelection) {
         eventExplanation = WorkflowEventExplanation(workspace: workspace, selection: selection)
     }
 
-    private func chat(_ session: Session, storedDraft: SessionChatDraft) -> some View {
+    private func composer(for session: Session) -> SessionChatComposer {
         let thread = session.id
+        let draft = workspace.sessionViewState(for: thread)
+            .value("workflow.draft", initial: SessionChatDraft()).current
         let action = workspace.sessionChatAction(for: thread)
-        return SessionChatPanel(
-            title: session.title, messages: chatMessages(thread), action: action, draft: storedDraft,
-            sending: chatSending.contains(thread),
-            close: { openChats.remove(thread) },
-            reveal: { item in workspace.revealWorkflowActivity(item); openChats.remove(thread) },
-            shellDirectory: session.cwd,
-            slashContext: workspace.supports(.slashCompletion, for: thread) ? .init(workspace: workspace, cwd: session.cwd) : nil
-        ) {
+        return SessionChatComposer(action: action, draft: draft, sending: chatSending.contains(thread),
+                                   shellDirectory: session.cwd,
+                                   slashContext: workspace.supports(.slashCompletion, for: thread)
+                                       ? .init(workspace: workspace, cwd: session.cwd) : nil,
+                                   focusRequest: composerFocus?.thread == thread ? composerFocus?.request : nil) {
             guard chatSending.insert(thread).inserted else { return }
-            let input = storedDraft.text
-            let commands = storedDraft.slashSelections
-            storedDraft.error = nil
+            let input = draft.text
+            let commands = draft.slashSelections
+            draft.error = nil
             Task {
                 defer { chatSending.remove(thread) }
                 do {
                     try await workspace.sendSessionChat(input, thread: thread, action: action, slashSelections: commands)
-                    if storedDraft.text == input { storedDraft.edit("") }
+                    if draft.text == input { draft.edit("") }
                 } catch {
-                    storedDraft.error = error.localizedDescription
+                    draft.error = error.localizedDescription
                 }
             }
         }
-        .id(thread)
-        .task {
-            do { try await workspace.loadChatShellCommands(for: thread) }
-            catch { storedDraft.error = "Couldn’t read Conversation shell output. " + error.localizedDescription }
-        }
-    }
-
-    private func chatMessages(_ thread: String) -> [SessionChatMessage] {
-        Self.sessionChatTranscriptRead?()
-        let live = workspace.activities(in: thread).compactMap { item -> SessionChatMessage? in
-            guard item.kind == "userMessage" || item.kind == "agentMessage",
-                  let text = item.detail, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return SessionChatMessage(id: item.id, fromUser: item.kind == "userMessage", text: text, activity: item)
-        }
-        let commands = workspace.chatShellCommands[thread, default: []].map { entry in
-            SessionChatMessage(id: entry.id.uuidString, fromUser: true, text: "!" + entry.command,
-                               activity: nil, shell: entry)
-        }
-        return (live + commands).sorted { ($0.date, $0.id) < ($1.date, $1.id) }
     }
 
     private func tabs(_ session: Session) -> some View {
@@ -1570,238 +1551,40 @@ final class SessionChatDraft: ObservableObject {
     }
 }
 
-struct SessionChatMessage: Identifiable {
-    let id: String
-    let fromUser: Bool
-    let text: String
-    let activity: Activity?
-    var shell: SessionShellCommand? = nil
-    var date: Date { shell?.started ?? activity?.timelineDate ?? .distantPast }
-}
-
-struct SessionMessageButton: View {
-    @MainActor static var interactionTarget: ((CGRect) -> Void)?
-
-    let height: CGFloat
-    let isOpen: Bool
-    let action: () -> Void
-
-    var body: some View {
-        let measuresTarget = Self.interactionTarget != nil
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Text("Your messages").lineLimit(1)
-                Spacer(minLength: 0)
-                Image(systemName: "plus").font(.caption.weight(.semibold))
-                    .foregroundStyle(isOpen ? Color.primary : Color.secondary)
-                    .frame(width: 22, height: 22)
-            }
-            .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .sessionControlHover()
-        .help("Message this session")
-        .accessibilityLabel("Message this session")
-        .accessibilityAddTraits(isOpen ? .isSelected : [])
-        .onGeometryChange(for: CGRect.self) { proxy in
-            measuresTarget ? proxy.frame(in: .global) : .zero
-        } action: { frame in
-            if !frame.isEmpty { Self.interactionTarget?(frame) }
-        }
-    }
-}
-
-struct SessionChatPanel: View {
-    private typealias Style = Theme.Conversation
-    private enum ScrollAnchor { case latest }
-    static let latestProximity: CGFloat = 24
-
-    private struct InitialScrollAnchor: ViewModifier {
-        @State private var anchor: UnitPoint
-
-        init(followsLatest: Bool) {
-            _anchor = State(initialValue: followsLatest ? .bottom : .top)
-        }
-
-        func body(content: Content) -> some View {
-            // Changing the initial anchor on a mounted scroll view can replay its previous offset.
-            content.defaultScrollAnchor(anchor, for: .initialOffset)
-        }
-    }
-
-    private struct ScrollMetrics: Equatable {
-        let contentHeight: CGFloat
-        let viewportHeight: CGFloat
-        let offsetY: CGFloat
-        let isNearLatest: Bool
-
-        init(_ geometry: ScrollGeometry) {
-            contentHeight = geometry.contentSize.height
-            viewportHeight = geometry.containerSize.height
-            offsetY = geometry.contentOffset.y
-            isNearLatest = contentHeight + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= SessionChatPanel.latestProximity
-        }
-
-        func hasSameSize(as other: Self) -> Bool {
-            contentHeight == other.contentHeight && viewportHeight == other.viewportHeight
-        }
-    }
-
-    let title: String
-    let messages: [SessionChatMessage]
-    let action: Workspace.SessionChatAction
-    let draft: SessionChatDraft
-    let sending: Bool
+private struct WorkflowShellInspector: View {
+    let command: SessionShellCommand
     let close: () -> Void
-    let reveal: (Activity) -> Void
-    var shellDirectory: String? = nil
-    var slashContext: CodexSlashContext? = nil
-    let send: () -> Void
-    @SessionRemembered("conversation.follow") private var followsLatest = true
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: Style.itemSpacing) {
-                VStack(alignment: .leading, spacing: Style.captionSpacing) {
-                    Text("Conversation").font(.headline)
-                    Text(title).font(.callout).foregroundStyle(.secondary).lineLimit(2).help(title)
-                }
-                Spacer(minLength: Style.captionSpacing)
-                Button("Close conversation", systemImage: "xmark", action: close)
-                    .labelStyle(.iconOnly).buttonStyle(.borderless)
-                    .sessionControlHover()
-            }
-            .padding(Style.headerInset)
-            Divider()
-            if messages.isEmpty {
-                ContentUnavailableView("No messages yet", systemImage: "bubble.left.and.bubble.right")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                GeometryReader { geometry in
-                    transcript(viewportHeight: geometry.size.height)
-                }
-            }
-            Divider()
-            SessionChatComposer(action: action, draft: draft, sending: sending,
-                                shellDirectory: shellDirectory, slashContext: slashContext, send: send)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private func transcript(viewportHeight: CGFloat) -> some View {
-        let recentCount = max(1, Int(ceil(viewportHeight / Style.minimumMessageFootprint)))
-        let recent = messages.suffix(recentCount)
-        return ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: Style.messageSpacing) {
-                    if messages.count > recent.count {
-                        LazyVStack(spacing: Style.messageSpacing) {
-                            ForEach(messages.dropLast(recent.count)) { message in bubble(message) }
-                        }
-                    }
-                    // Keep the first viewport measured while the older rows remain lazy.
-                    ForEach(recent) { message in bubble(message) }
-                    Color.clear.frame(height: 0).id(ScrollAnchor.latest).accessibilityHidden(true)
-                }
-                .padding(Style.transcriptInset)
-                .rememberSessionScroll("conversation", when: !followsLatest)
-            }
-            .modifier(InitialScrollAnchor(followsLatest: followsLatest))
-            .onScrollGeometryChange(for: ScrollMetrics.self, of: ScrollMetrics.init) { old, new in
-                // Revealing older lazy rows can change the estimated content height while scrolling up.
-                let movedTowardHistory = new.viewportHeight == old.viewportHeight && new.offsetY < old.offsetY
-                if new.hasSameSize(as: old) || movedTowardHistory {
-                    followsLatest = new.isNearLatest
-                } else if followsLatest && !new.isNearLatest {
-                    proxy.scrollTo(ScrollAnchor.latest, anchor: .bottom)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if !followsLatest {
-                    Button("Jump to latest message", systemImage: "arrow.down") {
-                        followsLatest = true
-                        proxy.scrollTo(ScrollAnchor.latest, anchor: .bottom)
-                    }
+        VStack(alignment: .leading, spacing: Theme.Inspector.pageSpacing) {
+            HStack {
+                Label("Local shell", systemImage: "terminal").font(Theme.Inspector.titleFont)
+                Spacer()
+                Button("Close shell output", systemImage: "xmark", action: close)
                     .labelStyle(.iconOnly)
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.circle)
-                    .controlSize(.large)
-                    .sessionControlHover()
-                    .help("Jump to latest message")
-                    .padding(.bottom, Style.jumpButtonInset)
-                }
+                    .buttonStyle(.borderless)
             }
+            Text(command.command).font(.body.monospaced()).textSelection(.enabled)
+            if let error = command.launchError {
+                Text(error).foregroundStyle(.red).textSelection(.enabled)
+            } else if let result = command.result {
+                Text(result.signal ? "Signal \(result.exitStatus)" : "Exit \(result.exitStatus)")
+                    .foregroundStyle(.secondary)
+                ScrollView {
+                    Text(verbatim: result.output).font(.body.monospaced()).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                ProgressView("Running")
+            }
+            Spacer(minLength: 0)
         }
-    }
-
-    private func bubble(_ message: SessionChatMessage) -> some View {
-        let body = message.fromUser ? AttributedString(message.text)
-            : (try? AttributedString(markdown: message.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-                ?? AttributedString(message.text)
-        return VStack(alignment: .leading, spacing: Style.bubbleContentSpacing) {
-            HStack(spacing: Style.controlSpacing) {
-                Text(message.shell != nil ? "Shell" : message.fromUser ? "You" : "Agent").font(.caption.weight(.semibold))
-                if let command = message.shell {
-                    if let result = command.result {
-                        Text(result.signal ? "Signal \(result.exitStatus)" : "Exit \(result.exitStatus)")
-                            .font(.caption.monospacedDigit()).foregroundStyle(result.exitStatus == 0 ? .secondary : Color.red)
-                    } else if command.launchError != nil {
-                        Text("Command error").font(.caption).foregroundStyle(.red)
-                    } else {
-                        ProgressView().controlSize(.small).accessibilityLabel("Running")
-                    }
-                }
-                if message.activity?.isSteeredUserMessage == true {
-                    Label("Steered", systemImage: "arrow.turn.down.right")
-                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: Style.captionSpacing)
-                if let item = message.activity {
-                    Button { reveal(item) } label: {
-                        HStack(spacing: Style.timelineLinkSpacing) {
-                            if item.timelineDate != .distantPast {
-                                Text(item.timelineDate.formatted(date: .omitted, time: .shortened)).monospacedDigit()
-                            }
-                            Image(systemName: "arrow.up.right")
-                        }
-                        .font(.caption2.weight(.medium))
-                        .padding(Style.timelineLinkInset)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .sessionControlHover()
-                    .help("Locate in timeline").accessibilityLabel("Locate in timeline")
-                }
-            }
-            Text(body).font(.callout).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .environment(\.openURL, OpenURLAction { url in
-                    guard url.scheme == nil, url.host == nil, url.path.hasPrefix("/"),
-                          UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true else {
-                        return .systemAction
-                    }
-                    return .systemAction(URL(fileURLWithPath: url.path, isDirectory: false))
-                })
-            if let output = message.shell?.result?.output ?? message.shell?.launchError, !output.isEmpty {
-                Text(verbatim: output).font(.callout.monospaced()).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(Style.bubbleInset)
-        .background(Color.primary.opacity(message.fromUser ? Style.userBubbleOpacity : Style.agentBubbleOpacity),
-                    in: RoundedRectangle(cornerRadius: Style.bubbleRadius))
-        .padding(message.fromUser ? .leading : .trailing, Style.bubbleIndent)
+        .padding(Theme.Inspector.pagePadding)
+        .onAppear { WorkView.shellInspectorTarget?(command) }
     }
 }
 
-private struct SessionChatComposer: View {
+struct SessionChatComposer: View {
     private typealias Style = Theme.Conversation
 
     let action: Workspace.SessionChatAction
@@ -1809,6 +1592,7 @@ private struct SessionChatComposer: View {
     let sending: Bool
     let shellDirectory: String?
     let slashContext: CodexSlashContext?
+    var focusRequest: UUID? = nil
     let send: () -> Void
     @FocusState private var editing: Bool
     @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
@@ -1842,31 +1626,38 @@ private struct SessionChatComposer: View {
             if let limitation {
                 Text(limitation).font(.caption).foregroundStyle(.secondary)
             }
-            ZStack(alignment: .topLeading) {
-                TextEditor(text: Binding(get: { draft.text }, set: draft.edit)).font(.body)
-                    .scrollContentBackground(.hidden)
-                    .focused($editing)
-                    .accessibilityLabel("Message")
-                    .background { LiteralDashInput().allowsHitTesting(false) }
-                    .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
-                        guard enterSends, press.modifiers.isEmpty,
-                              (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
-                            return .ignored
+            HStack(alignment: .top, spacing: Style.captionSpacing) {
+                Image(systemName: "chevron.right")
+                    .font(.callout.monospaced().weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, Style.transcriptInset / 2)
+                    .accessibilityHidden(true)
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: Binding(get: { draft.text }, set: draft.edit)).font(.body.monospaced())
+                        .scrollContentBackground(.hidden)
+                        .focused($editing)
+                        .accessibilityLabel("Message")
+                        .background { LiteralDashInput().allowsHitTesting(false) }
+                        .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                            guard enterSends, press.modifiers.isEmpty,
+                                  (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
+                                return .ignored
+                            }
+                            if press.phase == .down, canSend { send() }
+                            return .handled
                         }
-                        if press.phase == .down, canSend { send() }
-                        return .handled
+                        .modifier(CodexSlashCompletion(text: Binding(get: { draft.text }, set: draft.edit),
+                            selections: Binding(get: { draft.slashSelections }, set: { draft.slashSelections = $0 }),
+                            context: sendsShellCommand ? nil : slashContext, focused: editing && limitation == nil, above: true))
+                    if draft.text.isEmpty {
+                        Text("Message this session")
+                            .foregroundStyle(.secondary)
+                            .padding(Style.placeholderInset)
+                            .allowsHitTesting(false).accessibilityHidden(true)
                     }
-                    .modifier(CodexSlashCompletion(text: Binding(get: { draft.text }, set: draft.edit),
-                        selections: Binding(get: { draft.slashSelections }, set: { draft.slashSelections = $0 }),
-                        context: sendsShellCommand ? nil : slashContext, focused: editing && limitation == nil, above: true))
-                if draft.text.isEmpty {
-                    Text("Message this session")
-                        .foregroundStyle(.secondary)
-                        .padding(Style.placeholderInset)
-                        .allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
-            .frame(height: Style.composerHeight)
+            .frame(height: draft.text.contains(where: \.isNewline) ? Style.composerHeight : Style.promptLineHeight)
             .padding(Style.composerInset)
             .background(.background, in: RoundedRectangle(cornerRadius: Style.composerRadius))
             .overlay {
@@ -1892,7 +1683,9 @@ private struct SessionChatComposer: View {
             }
         }
         .padding(Style.transcriptInset)
-        .onAppear { editing = true }
+        .onChange(of: focusRequest, initial: true) { _, request in
+            if request != nil { editing = true }
+        }
     }
 }
 

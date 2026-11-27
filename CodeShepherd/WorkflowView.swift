@@ -1,6 +1,7 @@
 import AppKit
 import CoreFoundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct WorkflowView: View {
     @MainActor static var measurement: ((Measurement) -> Void)?
@@ -9,6 +10,9 @@ struct WorkflowView: View {
     @MainActor static var plotBlockFrames: (([String: CGRect]) -> Void)?
     @MainActor static var renderedInspectorFocus: ((Workspace.WorkflowInspectorDestination?) -> Void)?
     @MainActor static var navigatorRange: ((DateInterval, Bool) -> Void)?
+    @MainActor static var questionTarget: ((String, CGRect) -> Void)?
+    @MainActor static var messageFilterTarget: ((CGRect) -> Void)?
+    @MainActor static var liveActivityRead: (() -> Void)?
     @MainActor static var liveActivityTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var subagentsTarget: ((Bool, CGPoint) -> Void)?
 
@@ -24,8 +28,8 @@ struct WorkflowView: View {
     @Environment(\.sessionViewState) private var sessionViewState
     let root: String
     let layoutCache: LayoutCache
-    var chatOpen = false
-    var openChat: (() -> Void)?
+    var composer: SessionChatComposer?
+    var openShell: ((SessionShellCommand) -> Void)?
     var explain: ((Workspace.WorkflowSelection) -> Void)?
     @State private var hover = WorkflowBlockHover()
     @SessionRemembered("workflow.zoom") private var zoom: DateInterval? = nil
@@ -58,10 +62,9 @@ struct WorkflowView: View {
     @ViewBuilder
     private func content(_ layout: Layout) -> some View {
         if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
-            ContentUnavailableView {
-                Label("No activity yet", systemImage: "point.3.connected.trianglepath.dotted")
-            } actions: {
-                if let openChat { Button("Message this session", action: openChat) }
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                liveActivity(colors: WorkflowPalette.colors(from: colorData), live: false)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -274,9 +277,7 @@ struct WorkflowView: View {
                 }
             }
             .frame(height: chartHeight)
-            WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
-                                 isLive: live, following: live && following)
-                .padding(.horizontal, 12).padding(.bottom, 8)
+            liveActivity(colors: colors, live: live)
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 ScrollView {
                     Group {
@@ -320,6 +321,13 @@ struct WorkflowView: View {
                 sessionNavigator(layout, full: history, live: false)
             }
         }
+    }
+
+    private func liveActivity(colors: [WorkflowCategory: Color], live: Bool) -> some View {
+        WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
+                             isLive: live, following: following, composer: composer, openShell: openShell)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
     }
 
     private func timelineChart(_ layout: Layout, rows: Rows, history: DateInterval, latest: Date,
@@ -401,12 +409,7 @@ struct WorkflowView: View {
     private func laneHeaders(_ layout: Layout, rows: Rows, colors: [WorkflowCategory: Color]) -> some View {
         return VStack(alignment: .leading, spacing: 0) {
             laneHeader(rows.ruler) { Text("Time") }.id(root)
-            if let openChat {
-                SessionMessageButton(height: rows.height(0), isOpen: chatOpen, action: openChat)
-                    .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
-            } else {
-                laneHeader(rows.height(0)) { Text("Your messages").lineLimit(1) }
-            }
+            laneHeader(rows.height(0)) { Text("Your messages").lineLimit(1) }
             laneHeader(rows.height(1)) {
                 Button {
                     workspace.showWorkflowAgent(root, reveal: false)
@@ -2405,7 +2408,7 @@ private struct InspectorPages: View {
             switch entry {
             case .activity(let id):
                 if workspace.page == .approvals, let item = workspace.workflowActivity(id) {
-                    workspace.revealWorkflowActivity(item)
+                    workspace.select(item)
                 } else {
                     workspace.locateWorkflowEntry(.activity(id))
                 }
@@ -3826,6 +3829,10 @@ private struct WorkflowLiveActivity: View {
     let colors: [WorkflowCategory: Color]
     let isLive: Bool
     let following: Bool
+    let composer: SessionChatComposer?
+    let openShell: ((SessionShellCommand) -> Void)?
+    @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
+    @SessionRemembered("workflow.activity.follow") private var followsLatest = true
     @State private var pausedEntries: [Entry]?
     @ScaledMetric(relativeTo: .caption) private var rowHeight: CGFloat = 16
     private let rowSpacing: CGFloat = 4
@@ -3836,10 +3843,12 @@ private struct WorkflowLiveActivity: View {
         let title: () -> Text
         let category: WorkflowCategory
         let failed: Bool
+        var userMessage = false
         let action: () -> Void
     }
 
     private var entries: [Entry] {
+        WorkflowView.liveActivityRead?()
         let sessions = workspace.lanes(root).map(\.session)
         let byThread = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
         let activities = sessions.flatMap { session in
@@ -3872,7 +3881,7 @@ private struct WorkflowLiveActivity: View {
                     }
                     let showState = failed || item.isRunning || item.kind == "hookRun" || item.isToolCall
                         || item.kind == "skillRequest" || item.kind == "runtimeIssue"
-                    let status = showState ? item.statusLabel : nil
+                    let status = item.isSteeredUserMessage ? "Steered" : showState ? item.statusLabel : nil
                     let prefix = laneTitle + " · "
                     guard message != nil || keyword != nil || (failed && status != nil) else {
                         return Text(verbatim: prefix + text + (status.map { " · " + $0 } ?? ""))
@@ -3894,7 +3903,9 @@ private struct WorkflowLiveActivity: View {
                     }
                     return Text(label)
                 },
-                             category: category, failed: failed) { workspace.select(item) }
+                             category: category, failed: failed, userMessage: item.kind == "userMessage") {
+                    workspace.revealWorkflowActivity(item)
+                }
             }
         }
         let requests = workspace.requests.values.compactMap { request -> Entry? in
@@ -3905,7 +3916,14 @@ private struct WorkflowLiveActivity: View {
                          title: { Text(verbatim: session.titleForLane + " · " + state + " · " + request.title) },
                          category: .requests, failed: false) { workspace.selectWorkflowRequest(request) }
         }
-        return (activities + requests).sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+        let shell = workspace.chatShellCommands[root, default: []].map { command in
+            let failed = command.launchError != nil || (command.result?.exitStatus ?? 0) != 0
+            return Entry(id: command.id.uuidString, date: command.started,
+                         title: { Text(verbatim: "! " + command.command) }, category: .tools, failed: failed) {
+                openShell?(command)
+            }
+        }
+        return (activities + requests + shell).sorted { ($0.date, $0.id) < ($1.date, $1.id) }
     }
 
     private static func highlighted(_ text: String, color: Color) -> AttributedString {
@@ -3917,18 +3935,37 @@ private struct WorkflowLiveActivity: View {
 
     var body: some View {
         let paused = isLive && !following
-        let entries = (paused ? pausedEntries : nil) ?? entries
+        let displayed = (paused ? pausedEntries : nil) ?? entries
+        let visible = showsMyMessages ? displayed : displayed.filter { !$0.userMessage }
+        let measuresFilter = WorkflowView.messageFilterTarget != nil
+        let measuresQuestions = WorkflowView.questionTarget != nil
+        let questions = workspace.pending.filter {
+            $0.platform == .codex && !$0.unansweredQuestions.isEmpty && workspace.root(for: $0.thread) == root
+        }
         VStack(alignment: .leading, spacing: 5) {
-            Label("Live activity", systemImage: "dot.radiowaves.left.and.right").font(.caption.weight(.semibold))
-            if entries.isEmpty {
+            HStack {
+                Label("Live activity", systemImage: "dot.radiowaves.left.and.right").font(.caption.weight(.semibold))
+                Spacer()
+                Toggle("Your messages", isOn: $showsMyMessages)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("workflow-your-messages")
+                    .onGeometryChange(for: CGRect.self) {
+                        measuresFilter ? $0.frame(in: .global) : .zero
+                    } action: { frame in
+                        if !frame.isEmpty { WorkflowView.messageFilterTarget?(frame) }
+                    }
+            }
+            if visible.isEmpty {
                 Text("Waiting for activity").font(.caption).foregroundStyle(.secondary)
             } else {
-                let rowCount = CGFloat(entries.count)
+                let rowCount = CGFloat(visible.count)
                 let contentHeight = rowCount * rowHeight + (rowCount - 1) * rowSpacing
+                let minimumViewport = min(contentHeight, 3 * rowHeight + 2 * rowSpacing)
                 ScrollViewReader { scroll in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: rowSpacing) {
-                            ForEach(entries) { entry in
+                            ForEach(visible) { entry in
                                 Button(action: entry.action) {
                                     HStack(spacing: 9) {
                                         Text(entry.date, format: .dateTime.hour().minute().second())
@@ -3944,22 +3981,76 @@ private struct WorkflowLiveActivity: View {
                                 }.buttonStyle(.plain)
                                     .background {
                                         if WorkflowView.liveActivityTarget?.id == entry.id {
-                                            GeometryReader { proxy in
-                                                let frame = proxy.frame(in: .global)
-                                                Color.clear.onAppear {
-                                                    WorkflowView.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
-                                                }
-                                            }.allowsHitTesting(false)
+                                            Color.clear.onGeometryChange(for: CGRect.self) {
+                                                $0.frame(in: .global)
+                                            } action: { frame in
+                                                WorkflowView.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
+                                            }
+                                            .allowsHitTesting(false)
                                         }
                                     }
                             }
                         }
+                        .rememberSessionScroll("workflow-activity", when: !followsLatest)
                     }
-                    .defaultScrollAnchor(.bottom, for: .initialOffset)
-                    .onChange(of: following ? entries.last?.id : nil, initial: true) { _, latest in
-                        if let latest { scroll.scrollTo(latest, anchor: .bottom) }
+                    .modifier(ActivityInitialAnchor(followsLatest: followsLatest))
+                    .onScrollGeometryChange(for: ActivityScrollMetrics.self, of: ActivityScrollMetrics.init) { old, new in
+                        if new.isNearLatest || old.contentHeight == new.contentHeight && old.offset != new.offset {
+                            followsLatest = new.isNearLatest
+                        } else if followsLatest && !paused, let latest = visible.last?.id {
+                            scroll.scrollTo(latest, anchor: .bottom)
+                        }
                     }
-                    .frame(maxHeight: contentHeight)
+                    .onChange(of: following) { _, following in
+                        if following, let latest = visible.last?.id {
+                            followsLatest = true
+                            scroll.scrollTo(latest, anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: visible.last?.id) { _, latest in
+                        if followsLatest && !paused, let latest { scroll.scrollTo(latest, anchor: .bottom) }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if !followsLatest {
+                            Button("Jump to latest message", systemImage: "arrow.down") {
+                                followsLatest = true
+                                if let latest = visible.last?.id { scroll.scrollTo(latest, anchor: .bottom) }
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.bordered)
+                            .help("Jump to latest message")
+                            .padding(4)
+                        }
+                    }
+                    .frame(minHeight: minimumViewport, maxHeight: contentHeight)
+                    .accessibilityIdentifier("workflow-activity-scroll")
+                }
+            }
+            ForEach(questions) { request in
+                Button {
+                    guard let current = workspace.requests[request.id], current.receipt == request.receipt,
+                          current.finished == nil else { return }
+                    workspace.revealWorkflowRequest(current)
+                } label: {
+                    HStack {
+                        Label("Answer Question", systemImage: "person.crop.circle.badge.questionmark")
+                        Text(request.unansweredQuestions.first?.string("question") ?? request.title)
+                            .foregroundStyle(.secondary).lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("workflow-answer-" + request.id)
+                .onGeometryChange(for: CGRect.self) {
+                    measuresQuestions ? $0.frame(in: .global) : .zero
+                } action: { frame in
+                    if !frame.isEmpty { WorkflowView.questionTarget?(request.id, frame) }
+                }
+            }
+            if let composer {
+                composer.task(id: root) {
+                    do { try await workspace.loadChatShellCommands(for: root) }
+                    catch { composer.draft.error = "Couldn’t read local shell output. " + error.localizedDescription }
                 }
             }
         }
@@ -3970,6 +4061,31 @@ private struct WorkflowLiveActivity: View {
         .onChange(of: paused, initial: true) { _, paused in
             pausedEntries = paused ? entries : nil
         }
+
+    }
+}
+
+private struct ActivityInitialAnchor: ViewModifier {
+    @State private var anchor: UnitPoint
+
+    init(followsLatest: Bool) {
+        _anchor = State(initialValue: followsLatest ? .bottom : .top)
+    }
+
+    func body(content: Content) -> some View {
+        content.defaultScrollAnchor(anchor, for: .initialOffset)
+    }
+}
+
+private struct ActivityScrollMetrics: Equatable {
+    let contentHeight: CGFloat
+    let offset: CGFloat
+    let isNearLatest: Bool
+
+    init(_ geometry: ScrollGeometry) {
+        contentHeight = geometry.contentSize.height
+        offset = geometry.contentOffset.y
+        isNearLatest = contentHeight + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= 24
     }
 }
 
@@ -4120,7 +4236,16 @@ private struct InspectorContent: View {
     private func plain(_ text: String) -> some View {
         if markdown {
             let attributed = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-            Text(attributed ?? AttributedString(text)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Text(attributed ?? AttributedString(text))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.openURL, OpenURLAction { url in
+                    guard url.scheme == nil, url.host == nil, url.path.hasPrefix("/"),
+                          UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true else {
+                        return .systemAction
+                    }
+                    return .systemAction(URL(fileURLWithPath: url.path, isDirectory: false))
+                })
         } else if monospaced && framedCode {
             code(text, wrap: true)
         } else if monospaced {

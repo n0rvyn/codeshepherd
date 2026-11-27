@@ -89,26 +89,15 @@ enum Theme {
     }
 
     enum Conversation {
-        static let headerInset: CGFloat = 14
         static let transcriptInset: CGFloat = 12
-        static let messageSpacing: CGFloat = 14
         static let controlSpacing: CGFloat = 8
         static let itemSpacing: CGFloat = 10
         static let captionSpacing: CGFloat = 4
-        static let jumpButtonInset: CGFloat = 10
+        static let promptLineHeight: CGFloat = 22
         static let composerHeight: CGFloat = 72
         static let composerInset: CGFloat = 7
         static let composerRadius: CGFloat = 8
         static let placeholderInset = EdgeInsets(top: 1, leading: 5, bottom: 0, trailing: 0)
-        static let bubbleInset: CGFloat = 10
-        static let bubbleRadius: CGFloat = 9
-        static let bubbleIndent: CGFloat = 22
-        static let bubbleContentSpacing: CGFloat = 6
-        static var minimumMessageFootprint: CGFloat { bubbleInset * 2 + bubbleContentSpacing + messageSpacing }
-        static let timelineLinkSpacing: CGFloat = 5
-        static let timelineLinkInset = EdgeInsets(top: 3, leading: 5, bottom: 3, trailing: 5)
-        static let userBubbleOpacity = 0.10
-        static let agentBubbleOpacity = 0.048
     }
 
     enum Inspector {

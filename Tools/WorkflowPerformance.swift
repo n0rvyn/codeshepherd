@@ -30,7 +30,6 @@ enum WorkflowPerformance {
         guard source.cacheError == nil else { throw Failure.sessionSwitch("fixture save") }
         defer {
             WorkView.sessionRowsTarget = nil
-            SessionMessageButton.interactionTarget = nil
             WorkflowView.filterTarget = nil
         }
 
@@ -76,26 +75,26 @@ enum WorkflowPerformance {
             try await select(dense, phase: "first-long", details: historyComplete)
             try await select(short, phase: "repeat-short") { workspace.hasActivities(in: short) }
             try await select(dense, phase: "repeat-long", details: historyComplete)
-            var messages: CGRect?
             var toolbar: CGPoint?
-            SessionMessageButton.interactionTarget = { messages = $0 }
             WorkflowView.filterTarget = { toolbar = $0 }
             workspace.objectWillChange.send()
             await Task.yield()
             _ = try render(window)
-            guard let messages, let toolbarBefore = toolbar else { throw Failure.sessionSwitch("missing sidebar controls") }
-            try mouseClick(window, at: CGPoint(x: messages.midX, y: messages.midY - inset))
-            await Task.yield()
+            guard let toolbarBefore = toolbar,
+                  let activity = workspace.activities(in: dense).first else {
+                throw Failure.sessionSwitch("missing inspector target")
+            }
+            workspace.select(activity)
+            try await Task.sleep(for: .milliseconds(50))
             _ = try render(window)
             guard (toolbar?.x ?? toolbarBefore.x) < toolbarBefore.x - 200 else {
-                throw Failure.sessionSwitch("sidebar did not open")
+                throw Failure.sessionSwitch("inspector did not open")
             }
-            try await select(short, phase: "repeat-short-from-sidebar") { workspace.hasActivities(in: short) }
-            try await select(dense, phase: "repeat-long-with-sidebar", details: historyComplete)
+            try await select(short, phase: "repeat-short-from-inspector") { workspace.hasActivities(in: short) }
+            try await select(dense, phase: "repeat-long-with-inspector", details: historyComplete)
             guard (toolbar?.x ?? toolbarBefore.x) < toolbarBefore.x - 200 else {
-                throw Failure.sessionSwitch("sidebar did not reopen")
+                throw Failure.sessionSwitch("inspector did not reopen")
             }
-            SessionMessageButton.interactionTarget = nil
             WorkflowView.filterTarget = nil
         }
     }
