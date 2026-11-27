@@ -648,7 +648,10 @@ final class Workspace: ObservableObject {
 
     @Published var page: Page = .work {
         didSet {
-            if page == .work { markSelectedSessionRead() }
+            if page == .work {
+                markSelectedSessionRead()
+                if oldValue != page { recordSelectedSessionVisit() }
+            }
             if page != .insights, traceFocus != nil { traceFocus = nil }
             if page != .workflows, workflowFocus != nil { workflowFocus = nil }
             if page != .topology, agentFocus != nil { agentFocus = nil }
@@ -675,7 +678,10 @@ final class Workspace: ObservableObject {
                 selectedTurn = saved?.turn
                 selectedSessionIssue = saved?.issue
                 selectedRuleHit = saved?.rule
-                if page == .work { markSelectedSessionRead() }
+                if page == .work {
+                    markSelectedSessionRead()
+                    recordSelectedSessionVisit()
+                }
                 scheduleCacheWrite()
             }
         }
@@ -706,6 +712,10 @@ final class Workspace: ObservableObject {
         }
     }
     private var sessionDestinations: [String: SessionDestination] = [:]
+    private var sessionVisits: [String: Date] = [:]
+    private var sessionSwitchOrder: [String]?
+    private var sessionSwitchLoad: Task<Void, Never>?
+    private let sessionSwitchInterval: TimeInterval = 60 * 60
     private var sessionViewStates: [String: SessionViewState] = [:]
 
     func sessionViewState(for id: String) -> SessionViewState {
@@ -1831,6 +1841,12 @@ final class Workspace: ObservableObject {
 
     private func select(_ session: String, activity: Activity?, failedTurn: TurnSpan? = nil) async {
         let root = root(for: session)
+        if selectedSession == root, page == .work { recordSelectedSessionVisit() }
+        let openFailure = showSession(root, activity: activity, failedTurn: failedTurn)
+        await loadSelectedSession(root, openFailure: openFailure)
+    }
+
+    private func showSession(_ root: String, activity: Activity? = nil, failedTurn: TurnSpan? = nil) -> TurnSpan? {
         let returning = selectedSession == root || sessionDestinations[root] != nil
         selectedSession = root
         page = .work
@@ -1843,12 +1859,63 @@ final class Workspace: ObservableObject {
             focusedWorkflowTurn = openFailure?.id
             if let openFailure { selectFailedActivity(openFailure) }
         }
+        return openFailure
+    }
+
+    private func loadSelectedSession(_ root: String, openFailure: TurnSpan? = nil) async {
         await restoreCachedHistory(root)
+        guard !Task.isCancelled else { return }
         await history(root)
         if let failedTurn = openFailure, page == .work, selectedSession == root,
            selectedTurn == failedTurn.id, selectedActivity == nil {
             selectFailedActivity(failedTurn)
         }
+    }
+
+    private func recordSelectedSessionVisit(now: Date = .now) {
+        guard sessionSwitchOrder == nil, let selectedSession else { return }
+        recordSessionVisit(selectedSession, at: now)
+    }
+
+    func recordSessionVisit(_ thread: String, at now: Date = .now) {
+        let id = root(for: thread)
+        guard let session = sessions[id], session.parent == nil, !session.isGuardianReview else { return }
+        sessionVisits[id] = now
+    }
+
+    @discardableResult
+    func switchRecentSession(backward: Bool, now: Date = .now) -> Bool {
+        let current = selectedSession
+        if sessionSwitchOrder == nil {
+            if let current { recordSessionVisit(current, at: now) }
+            let cutoff = now.addingTimeInterval(-sessionSwitchInterval)
+            sessionVisits = sessionVisits.filter { $0.value >= cutoff && sessions[$0.key] != nil }
+            let recent = sessionVisits.filter { $0.key != current }
+                .sorted { ($0.value, $0.key) > ($1.value, $1.key) }.map(\.key)
+            sessionSwitchOrder = (current.map { [$0] } ?? []) + recent
+        }
+        let order = (sessionSwitchOrder ?? []).filter { sessions[$0] != nil }
+        guard let first = order.first else { return false }
+        let target: String
+        if let current, let index = order.firstIndex(of: current) {
+            guard order.count > 1 else { return false }
+            target = order[(index + (backward ? -1 : 1) + order.count) % order.count]
+        } else {
+            target = backward ? order.last ?? first : first
+        }
+        _ = showSession(target)
+        sessionSwitchLoad?.cancel()
+        sessionSwitchLoad = Task { [weak self] in
+            guard let self, self.selectedSession == target, !Task.isCancelled else { return }
+            await self.loadSelectedSession(target)
+        }
+        return true
+    }
+
+    func finishRecentSessionSwitch(now: Date = .now) {
+        guard sessionSwitchOrder != nil else { return }
+        sessionSwitchOrder = nil
+        recordSelectedSessionVisit(now: now)
     }
 
     func selectTask(_ session: String, failedTurn: TurnSpan?) async {
@@ -2837,6 +2904,7 @@ final class Workspace: ObservableObject {
                          slashSelections: [CodexSlashCommand] = []) async throws {
         if text.hasPrefix("!") {
             try await runChatShellCommand(String(text.dropFirst()), thread: thread, directory: sessions[thread]?.cwd ?? "")
+            recordSessionVisit(thread)
             return
         }
         guard sessionChatAction(for: thread) == action else {
@@ -2853,6 +2921,7 @@ final class Workspace: ObservableObject {
         }
         if command == .goal {
             try await startCodexGoal(argument, thread: thread)
+            recordSessionVisit(thread)
             return
         }
         switch action {
@@ -2865,6 +2934,7 @@ final class Workspace: ObservableObject {
         case .unavailable(let reason):
             throw RPCError.rejected(reason)
         }
+        recordSessionVisit(thread)
     }
 
     func refreshOperationTurn(thread: String, turn: String?, clientMessageID: String) async throws -> TurnSpan? {

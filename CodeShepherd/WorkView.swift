@@ -265,6 +265,9 @@ struct WorkView: View {
             }
         }
         .tint(Theme.accent)
+        .background {
+            SessionSwitchKeys(workspace: workspace)
+        }
         .sheet(isPresented: $showingNewSession) { NewSessionSheet(workspace: workspace, directory: $directory) }
         .sheet(isPresented: $showingLaunchProfiles) {
             ConfigurationSheet(title: "Launch Profiles") {
@@ -2158,6 +2161,61 @@ private struct SlashCompletionKeys: NSViewRepresentable {
     static func dismantleNSView(_ view: Monitor, coordinator: Void) {
         view.remove()
     }
+}
+
+struct SessionSwitchKeys: NSViewRepresentable {
+    let workspace: Workspace
+
+    final class Monitor: NSView {
+        weak var workspace: Workspace?
+        private var token: Any?
+
+        func install() {
+            token = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+                guard let self else { return event }
+                return self.handle(event)
+            }
+            NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey(_:)),
+                name: NSWindow.didResignKeyNotification, object: nil)
+        }
+
+        private func handle(_ event: NSEvent) -> NSEvent? {
+            guard let workspace else { return event }
+            if event.type == .flagsChanged {
+                if !event.modifierFlags.contains(.control) { workspace.finishRecentSessionSwitch() }
+                return event
+            }
+            let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+            guard let window, window.isKeyWindow, event.window === window, window.attachedSheet == nil,
+                  Int(event.keyCode) == kVK_Tab, modifiers == .control || modifiers == [.control, .shift] else {
+                return event
+            }
+            workspace.switchRecentSession(backward: modifiers.contains(.shift))
+            return nil
+        }
+
+        @objc private func windowResignedKey(_ notification: Notification) {
+            if notification.object as? NSWindow === window { workspace?.finishRecentSessionSwitch() }
+        }
+
+        func remove() {
+            if let token { NSEvent.removeMonitor(token) }
+            token = nil
+            NotificationCenter.default.removeObserver(self)
+            workspace?.finishRecentSessionSwitch()
+        }
+    }
+
+    func makeNSView(context: Context) -> Monitor {
+        let monitor = Monitor()
+        monitor.workspace = workspace
+        monitor.install()
+        return monitor
+    }
+
+    func updateNSView(_ view: Monitor, context: Context) { view.workspace = workspace }
+
+    static func dismantleNSView(_ view: Monitor, coordinator: Void) { view.remove() }
 }
 
 private struct SessionTitleEditBounds: PreferenceKey {
