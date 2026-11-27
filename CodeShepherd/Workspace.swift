@@ -1209,10 +1209,6 @@ final class Workspace: ObservableObject {
         supports(.rename, for: id) && sessionControlsAvailable(for: id)
     }
 
-    func showsResume(for session: Session) -> Bool {
-        session.platform == .codex || session.claudeManaged == true
-    }
-
     func runtimeConnected(for thread: String) -> Bool {
         let origin = sessionManager.origin(for: thread)
         guard sessionManager.owns(origin) else { return false }

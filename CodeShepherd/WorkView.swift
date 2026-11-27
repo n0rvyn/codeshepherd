@@ -761,11 +761,6 @@ struct WorkView: View {
                         }
                     }
             } else {
-                if workspace.showsResume(for: session) {
-                    Button("Resume", systemImage: "play") { openChat(session.id) }
-                        .buttonStyle(.bordered)
-                        .sessionControlHover()
-                }
                 if workspace.supports(.fork, for: session.id) {
                     Button("Fork", systemImage: "arrow.branch") { Task { await workspace.fork(session.id) } }
                         .buttonStyle(.bordered)
