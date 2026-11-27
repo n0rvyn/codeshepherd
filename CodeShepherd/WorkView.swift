@@ -445,6 +445,7 @@ struct WorkView: View {
                             selected: workspace.selectedSession == task.session.id,
                             attention: task.status == "Needs you" || task.status == "Failed",
                             active: task.status == "Running", unread: workspace.unreadSessions.contains(task.session.id),
+                            sessionActivity: { workspace.sessionLastActivity(task.session.id) },
                             removeFavorite: favorite ? {
                                 Task { await workspace.setSessionFavorite(false, for: task.session.id) }
                             } : nil) {
@@ -540,7 +541,8 @@ struct WorkView: View {
 
     private func sideRow(_ title: String, detail: String? = nil, summary: String? = nil, icon: String,
                          selected: Bool, attention: Bool = false, active: Bool = false, showArrow: Bool = false,
-                         notice: Int = 0, unread: Bool = false, removeFavorite: (() -> Void)? = nil,
+                         notice: Int = 0, unread: Bool = false, sessionActivity: (() -> Date?)? = nil,
+                         removeFavorite: (() -> Void)? = nil,
                          action: @escaping () -> Void) -> some View {
         let spacing: CGFloat = 9
         let horizontalInset: CGFloat = 9
@@ -553,7 +555,15 @@ struct WorkView: View {
                     .frame(width: 20)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
-                    if let detail { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                    if let detail {
+                        HStack(spacing: 4) {
+                            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            if let sessionActivity {
+                                Spacer(minLength: 0)
+                                SessionActivityAge(date: sessionActivity).font(.caption2)
+                            }
+                        }
+                    }
                     if let summary { Text(summary).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(summary) }
                 }
                 Spacer(minLength: 0)
@@ -582,12 +592,22 @@ struct WorkView: View {
             }
             .padding(.horizontal, horizontalInset).padding(.vertical, detail == nil ? 7 : 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? (attention ? Color.orange.opacity(0.15) : Theme.accent.opacity(0.15)) : .clear,
-                        in: RoundedRectangle(cornerRadius: 7))
+            .background {
+                if selected {
+                    let shape = RoundedRectangle(cornerRadius: 7)
+                    if sessionActivity != nil {
+                        shape.fill(Theme.SessionSelection.fill)
+                            .overlay { shape.strokeBorder(Theme.SessionSelection.border) }
+                    } else {
+                        shape.fill(attention ? Color.orange.opacity(0.15) : Theme.accent.opacity(0.15))
+                    }
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .sessionControlHover()
+        .accessibilityAddTraits(selected && sessionActivity != nil ? .isSelected : [])
         .help(title)
         .overlay(alignment: .trailing) {
             if let removeFavorite {
@@ -875,6 +895,8 @@ struct WorkView: View {
                 }
             }
             Spacer(minLength: 0)
+            SessionActivityAge { workspace.sessionLastActivity(session.id) }
+                .font(.caption)
             Menu("Session evidence", systemImage: "doc.text.magnifyingglass") {
                 Button("Session Traces") {
                     Task {
@@ -2406,6 +2428,26 @@ private struct SessionTabButton: View {
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct SessionActivityAge: View {
+    let date: () -> Date?
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            if let date = date() {
+                let format = Date.AnchoredRelativeFormatStyle(
+                    anchor: date, presentation: .named, unitsStyle: .abbreviated)
+                let reference = context.date.timeIntervalSince(date) < 60 ? date : context.date
+                let label = format.format(reference)
+                Text(label)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .help(date.formatted(date: .abbreviated, time: .standard))
+                    .accessibilityLabel("Last active \(label)")
+            }
+        }
     }
 }
 

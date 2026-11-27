@@ -1097,7 +1097,7 @@ struct WorkflowView: View {
                         .padding(.horizontal, 7).frame(maxWidth: .infinity, alignment: .leading)
                 } else if sustained {
                     HStack(spacing: 4) {
-                        Image(systemName: span.typeIcon)
+                        WorkflowIcon.image(span.typeIcon)
                             .fixedSize()
                         if let operationName {
                             Text(operationName)
@@ -1691,7 +1691,7 @@ enum WorkflowCategory: String, CaseIterable, Identifiable {
         case .agents: "person.2"
         case .plans: "list.bullet.clipboard"
         case .requests: "hand.raised"
-        case .hooks: "bolt.horizontal.circle"
+        case .hooks: WorkflowIcon.anchor
         case .skills: "book.closed"
         case .other: "ellipsis"
         }
@@ -1739,6 +1739,48 @@ enum WorkflowPalette {
         var values = overrides(from: data)
         values[category.rawValue] = (byte(rgb.redComponent) << 16) | (byte(rgb.greenComponent) << 8) | byte(rgb.blueComponent)
         return (try? JSONEncoder().encode(values)) ?? data
+    }
+}
+
+private enum WorkflowIcon {
+    static let anchor = "anchor"
+    private static let anchorTemplate: NSImage = {
+        let image = anchorImage(size: 13, color: .black)
+        image.isTemplate = true
+        return image
+    }()
+
+    static func image(_ name: String) -> Image {
+        name == anchor ? Image(nsImage: anchorTemplate) : Image(systemName: name)
+    }
+
+    // AppKit's system symbol catalog has no anchor. Share the drawing with native filters.
+    static func anchorImage(size: CGFloat, color: NSColor) -> NSImage {
+        NSImage(size: CGSize(width: size, height: size), flipped: false) { bounds in
+            let scale = bounds.width / 14
+            let transform = AffineTransform(scale: scale)
+            let path = NSBezierPath(ovalIn: CGRect(x: 5.5, y: 10, width: 3, height: 3))
+            path.move(to: CGPoint(x: 7, y: 10))
+            path.line(to: CGPoint(x: 7, y: 1))
+            path.move(to: CGPoint(x: 4.5, y: 8))
+            path.line(to: CGPoint(x: 9.5, y: 8))
+            path.move(to: CGPoint(x: 1.5, y: 5))
+            path.curve(to: CGPoint(x: 12.5, y: 5),
+                       controlPoint1: CGPoint(x: 2, y: -0.3), controlPoint2: CGPoint(x: 12, y: -0.3))
+            path.move(to: CGPoint(x: 1, y: 3.5))
+            path.line(to: CGPoint(x: 1.5, y: 5))
+            path.line(to: CGPoint(x: 3.2, y: 4.7))
+            path.move(to: CGPoint(x: 13, y: 3.5))
+            path.line(to: CGPoint(x: 12.5, y: 5))
+            path.line(to: CGPoint(x: 10.8, y: 4.7))
+            path.transform(using: transform)
+            path.lineWidth = 1.25 * scale
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            color.setStroke()
+            path.stroke()
+            return true
+        }
     }
 }
 
@@ -1804,6 +1846,7 @@ private struct WorkflowFilters: NSViewRepresentable {
         }
 
         private static func icon(for category: WorkflowCategory, color: Color) -> NSImage? {
+            if category == .hooks { return WorkflowIcon.anchorImage(size: 10, color: NSColor(color)) }
             let symbol = NSImage(systemSymbolName: category.icon, accessibilityDescription: nil)
             let size = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
             return symbol?.withSymbolConfiguration(size.applying(.init(paletteColors: [NSColor(color)])))
@@ -1878,7 +1921,7 @@ struct WorkflowSettingsView: View {
                                 .frame(width: 4, height: 16)
                                 .frame(width: 12)
                                 .accessibilityHidden(true)
-                            Label(category.title, systemImage: category.icon)
+                            Label { Text(category.title) } icon: { WorkflowIcon.image(category.icon) }
                         }
                     }
                 }
@@ -2288,7 +2331,7 @@ private struct InspectorPages: View {
                     if !path.isEmpty || workspace.focusedWorkflowTurn != id {
                         let activities = workspace.activities(in: turn.thread).filter { $0.turn == id }
                         activityList("Tool calls", icon: "terminal", items: activities.filter(\.isToolCall))
-                        activityList("Hooks", icon: "bolt", items: activities.filter { $0.kind == "hookRun" })
+                        activityList("Hooks", icon: WorkflowIcon.anchor, items: activities.filter { $0.kind == "hookRun" })
                     }
                     if let message = turn.errorMessage, !message.isEmpty {
                         Text(message).font(.callout).textSelection(.enabled)
@@ -2437,7 +2480,7 @@ private struct InspectorPages: View {
                     .background { target(nearby ? .nearby(entry) : .related(entry)) }
             }
             if !groupedHooks.isEmpty {
-                inspectorList("Hooks", icon: "bolt", count: groupedHooks.count,
+                inspectorList("Hooks", icon: WorkflowIcon.anchor, count: groupedHooks.count,
                               expansion: nearby ? $nearbyHooksExpanded : nil, probe: nearby ? .hooks : nil) {
                     LazyVStack(alignment: .leading, spacing: Style.listSpacing) {
                         ForEach(groupedHooks) { hook in
@@ -2513,7 +2556,7 @@ private struct InspectorPages: View {
                     }
                 }
             }
-            activityList("Hooks", icon: "bolt", items: timing.hooks)
+            activityList("Hooks", icon: WorkflowIcon.anchor, items: timing.hooks)
             activityList("Skill reads", icon: "book.closed", items: timing.skillReads)
         }
     }
@@ -2537,7 +2580,8 @@ private struct InspectorPages: View {
         inspectorSurface {
             InspectorDisclosure(key: "list/" + String(describing: title), expansion: expansion, content: content) {
                 HStack {
-                    Label(title, systemImage: icon).font(Style.sectionFont)
+                    Label { Text(title) } icon: { WorkflowIcon.image(icon) }
+                        .font(Style.sectionFont)
                     Spacer()
                     Text(count.formatted())
                         .font(.caption.monospacedDigit())
@@ -2597,7 +2641,7 @@ private struct InspectorPages: View {
 
     private func detailLink(_ title: String, at date: Date?, icon: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: icon).foregroundStyle(.blue)
+            WorkflowIcon.image(icon).foregroundStyle(.blue)
             Text(title).lineLimit(1)
             Spacer(minLength: 2)
             if let date {
@@ -2681,7 +2725,6 @@ private struct InspectorPages: View {
         let category = WorkflowCategory(item: item, isGuardian: workspace.sessions[item.thread]?.isGuardianReview == true)
         let icon: String
         switch item.kind {
-        case "hookRun": icon = "bolt.fill"
         case "imageView", "imageGeneration": icon = "photo"
         default: icon = category.icon
         }
@@ -3008,7 +3051,7 @@ private struct InspectorHeading: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon)
+            WorkflowIcon.image(icon)
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(tint)
                 .frame(width: Theme.Inspector.iconSize, height: Theme.Inspector.iconSize)
@@ -3585,7 +3628,7 @@ private struct WorkflowTurnPanel: View {
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(hooks) { hook in
                 evidenceLink(hook, title: eventTitle(hook) + " · " + WorkflowAgentTiming.durationLabel(hook.reportedDuration),
-                             icon: "bolt.horizontal.circle")
+                             icon: WorkflowIcon.anchor)
             }
         }
         .padding(12)
@@ -3762,7 +3805,8 @@ private struct WorkflowTurnPanel: View {
         Button {
             workspace.select(item)
         } label: {
-            Label(title, systemImage: icon).lineLimit(1)
+            Label { Text(title) } icon: { WorkflowIcon.image(icon) }
+                .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .foregroundStyle(.blue)
         }.buttonStyle(.plain).help(title)
@@ -3889,7 +3933,7 @@ private struct WorkflowLiveActivity: View {
                                     HStack(spacing: 9) {
                                         Text(entry.date, format: .dateTime.hour().minute().second())
                                             .monospacedDigit().foregroundStyle(.secondary)
-                                        Image(systemName: entry.category.icon)
+                                        WorkflowIcon.image(entry.category.icon)
                                             .foregroundStyle(entry.failed ? .red : colors[entry.category, default: entry.category.defaultColor])
                                             .frame(width: rowHeight)
                                         entry.title().lineLimit(1)

@@ -2154,15 +2154,18 @@ struct Verify {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
             workspace.operations = OperationsCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
-            func emit(_ method: String, _ params: JSONObject, wireID: Int? = nil) {
+            let now = Date.now
+            func emit(_ method: String, _ params: JSONObject, wireID: Int? = nil, at date: Date = .now) {
                 var message: JSONObject = ["method": method, "params": params]
                 if let wireID { message["id"] = wireID }
-                workspace.consume(message)
+                workspace.consume(message, received: date)
             }
-            for (id, title) in [("approval", "Review release notes"), ("failed", "Check local build"),
-                                ("running", "Review Swift changes")] {
+            let failedAt = now.addingTimeInterval(-305)
+            for (id, title, date) in [("approval", "Review release notes", now.addingTimeInterval(-3_605)),
+                                      ("failed", "Check local build", failedAt),
+                                      ("running", "Review Swift changes", now)] {
                 emit("thread/started", ["thread": ["id": id, "name": title, "status": ["type": "active"]]])
-                emit("turn/started", ["threadId": id, "turn": ["id": id + "-turn", "status": "inProgress"]])
+                emit("turn/started", ["threadId": id, "turn": ["id": id + "-turn", "status": "inProgress"]], at: date)
             }
             emit("item/commandExecution/requestApproval", [
                 "threadId": "approval", "turnId": "approval-turn", "itemId": "preview",
@@ -2170,8 +2173,13 @@ struct Verify {
             ], wireID: 11)
             emit("item/completed", ["threadId": "failed", "turnId": "failed-turn",
                                    "item": ["id": "compile", "type": "commandExecution", "status": "failed",
-                                            "command": "/usr/bin/false", "aggregatedOutput": "Build check failed"]])
-            emit("turn/completed", ["threadId": "failed", "turn": ["id": "failed-turn", "status": "failed"]])
+                                            "command": "/usr/bin/false", "aggregatedOutput": "Build check failed"]], at: failedAt)
+            emit("turn/completed", ["threadId": "failed", "turn": ["id": "failed-turn", "status": "failed"]], at: failedAt)
+            let activityAt = now.addingTimeInterval(-125)
+            emit("item/started", ["threadId": "failed", "turnId": "failed-turn",
+                                 "item": ["id": "followup", "type": "agentMessage", "text": "Review the output"]], at: activityAt)
+            try require(workspace.sessionLastActivity("failed") == activityAt,
+                        "The latest observed activity should take precedence over the earlier turn.")
             let rule = ExecutionRule(name: "Token notice", enabled: true, scope: .all, metric: .tokens, threshold: 10)
             let hit = ExecutionRuleHit(rule: rule, thread: "running", turn: "running-turn", at: .now,
                                        measured: 12, lowerBound: false, outcome: .alert)
@@ -2196,6 +2204,8 @@ struct Verify {
             try await Task.sleep(for: .milliseconds(80))
             try require(workspace.activity?.id == "failed/failed-turn/compile", "Failed turn opened a different item.")
             capture(window, path: directory.appending(path: "Failed.png").path)
+            capture(makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1050, height: 750), scheme: .dark),
+                    path: directory.appending(path: "Failed-Compact-Dark.png").path)
             try press(window, fromTopLeft: NSPoint(x: 98, y: 110))
             try await Task.sleep(for: .milliseconds(80))
             try require(workspace.selectedRuleHit?.id == hit.id && workspace.selectedTurn == "running-turn",

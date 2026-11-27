@@ -1307,6 +1307,12 @@ final class Workspace: ObservableObject {
         return ordered
     }
 
+    func sessionLastActivity(_ id: String) -> Date? {
+        let turn = workbenchTurn(for: id)
+        return [sessions[id]?.updated, insightActivityDates[id], turn?.finished ?? turn?.started]
+            .compactMap { $0 }.max()
+    }
+
     func setSessionFavorite(_ favorite: Bool, for id: String) async {
         await restoreSavedData()
         guard let session = sessions[id], session.parent == nil, !session.isGuardianReview,

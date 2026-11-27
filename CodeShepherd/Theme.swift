@@ -6,6 +6,12 @@ enum Theme {
     @MainActor static let disclosureGroup = FullWidthDisclosureGroupStyle()
     @MainActor static let timelineDisclosureGroup = FullWidthDisclosureGroupStyle(indentsContent: false, animatesExpansion: false)
 
+    enum SessionSelection {
+        static let tint = Color(nsColor: .controlAccentColor)
+        static let fill = tint.opacity(0.23)
+        static let border = tint.opacity(0.55)
+    }
+
     enum NewSession {
         static let width: CGFloat = 608
         static let inset: CGFloat = 24
