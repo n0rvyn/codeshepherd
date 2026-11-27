@@ -3788,7 +3788,7 @@ private struct WorkflowLiveActivity: View {
     private struct Entry: Identifiable {
         let id: String
         let date: Date
-        let title: () -> String
+        let title: () -> Text
         let category: WorkflowCategory
         let failed: Bool
         let action: () -> Void
@@ -3806,17 +3806,40 @@ private struct WorkflowLiveActivity: View {
                 let category = WorkflowCategory(item: item, session: session)
                 let failed = item.failed || (item.exitCode ?? 0) != 0
                 return Entry(id: item.id, date: date, title: {
-                    let commandTitle = item.skillReadPaths == nil
-                        ? item.command.flatMap(WorkflowOverviewLabel.executable).map { "Run " + $0 } : nil
-                    let text = commandTitle
-                        ?? item.detail.flatMap { detail in
+                    let text: String
+                    let keyword: String?
+                    if item.skillReadPaths == nil,
+                       let executable = item.command.flatMap(WorkflowOverviewLabel.executable) {
+                        text = "Run "
+                        keyword = executable
+                    } else if item.kind == "mcpToolCall" || item.kind == "dynamicToolCall" {
+                        if let server = item.toolServer, !server.isEmpty {
+                            text = server + " / "
+                        } else {
+                            text = ""
+                        }
+                        keyword = item.title
+                    } else {
+                        text = item.detail.flatMap { detail in
                             item.kind == "agentMessage" || item.kind == "userMessage"
                                 ? WorkflowOverviewLabel.firstLine(in: detail) : nil
                         } ?? item.diagnosticTitle
+                        keyword = nil
+                    }
                     let showState = failed || item.isRunning || item.kind == "hookRun" || item.isToolCall
                         || item.kind == "skillRequest" || item.kind == "runtimeIssue"
-                    let state = showState ? item.statusLabel.map { " · " + $0 } ?? "" : ""
-                    return laneTitle + " · " + text + state
+                    let status = showState ? item.statusLabel : nil
+                    let title = laneTitle + " · " + text
+                    guard keyword != nil || (failed && status != nil) else {
+                        return Text(verbatim: title + (status.map { " · " + $0 } ?? ""))
+                    }
+                    var label = AttributedString(title)
+                    if let keyword { label += Self.highlighted(keyword, color: .blue) }
+                    if let status {
+                        label += AttributedString(" · ")
+                        label += failed ? Self.highlighted(status, color: .red) : AttributedString(status)
+                    }
+                    return Text(label)
                 },
                              category: category, failed: failed) { workspace.select(item) }
             }
@@ -3825,10 +3848,18 @@ private struct WorkflowLiveActivity: View {
             let date = request.finished ?? request.started
             guard let session = byThread[request.thread] else { return nil }
             let state = request.finished == nil ? request.waitLabel : request.resolvedByServer ? "Resolved" : "Closed"
-            return Entry(id: request.id, date: date, title: { session.titleForLane + " · " + state + " · " + request.title },
+            return Entry(id: request.id, date: date,
+                         title: { Text(verbatim: session.titleForLane + " · " + state + " · " + request.title) },
                          category: .requests, failed: false) { workspace.selectWorkflowRequest(request) }
         }
         return (activities + requests).sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+    }
+
+    private static func highlighted(_ text: String, color: Color) -> AttributedString {
+        var label = AttributedString(text)
+        label.foregroundColor = color
+        label.font = .caption.weight(.semibold)
+        return label
     }
 
     var body: some View {
@@ -3850,7 +3881,8 @@ private struct WorkflowLiveActivity: View {
                                             .monospacedDigit().foregroundStyle(.secondary)
                                         Image(systemName: entry.category.icon)
                                             .foregroundStyle(entry.failed ? .red : colors[entry.category, default: entry.category.defaultColor])
-                                        Text(entry.title()).lineLimit(1)
+                                            .frame(width: rowHeight)
+                                        entry.title().lineLimit(1)
                                         Spacer(minLength: 0)
                                     }
                                     .frame(height: rowHeight)
