@@ -50,6 +50,15 @@ xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherd \
 
 The resulting bundle is at `.build/Xcode/Build/Products/Debug/CodeShepherd.app`. The Xcode project can be regenerated from `project.yml` with XcodeGen when its file list changes. The app target builds directly in Xcode.
 
+For a project-local review build, pass `PRODUCT_BUNDLE_IDENTIFIER=com.norvyn.CodeShepherd.Preview` to the build command. Give each running build its own copied data profile and use the same review bundle identifier across builds so settings carry forward. The launcher seeds the review preferences once from the regular app. Previous review preference domains can be passed after the three paths, oldest first, for the initial import.
+
+```sh
+xcrun swiftc -parse-as-library Tools/OpenPreview.swift -o .build/open-preview
+.build/open-preview .build/review/CodeShepherd.app .build/review/home "${CODEX_HOME:-$HOME/.codex}"
+```
+
+Use the path of the copied review bundle and its data profile in place of the example paths.
+
 For Claude Code support in a development build, run `bash Tools/PrepareClaudeCode.sh`, then open `.build/ClaudeCodeRuntime/Project/CodeShepherd.xcodeproj`. Preparation uses Node.js, npm and XcodeGen to restore the pinned SDK. Xcode copies the prepared dependency into the app. At runtime, Claude Code requires its CLI and Node.js on the local Mac. `AGENTTRACTER_CLAUDE` and `AGENTTRACTER_CLAUDE_NODE` can specify their executable paths.
 
 Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`.

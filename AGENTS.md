@@ -9,6 +9,7 @@ CodeShepherd is a native SwiftUI app for macOS 15 and later. It observes local C
 - Open `CodeShepherd.xcodeproj` and use the shared `CodeShepherd` scheme. Update `project.yml` and regenerate the project with `xcodegen generate` when target settings or source membership change.
 - Build and test on macOS with output under `.build/`. The live probes and offscreen render commands are in [README.md](README.md).
 - After each completed app change, launch the new project-local build with the user's normal configuration, confirm its main window opens, and leave it running for review before reporting completion. Run this step automatically. Offscreen renders and isolated test launches serve as separate verification.
+- Use the durable review preference domain and launcher documented in [README.md](README.md). Keep fixture preference domains separate.
 - For small UI-only changes, use a local app build and a targeted check of the affected interaction.
 - Produce delivery builds with `bash Tools/Release.sh` on the reference Mac. Deliver the app only after the performance gate passes and keep its evidence with the build. Use [Performance baseline](docs/performance.md) for the reference environment and budgets.
 
