@@ -1553,8 +1553,10 @@ struct Verify {
         guard let host = window.contentView else { throw RPCError.rejected("Missing native host.") }
         let inset = window.frame.height - host.bounds.height
         let filterPosition = try requireValue(filter, "The Workflow toolbar did not render.")
-        let togglePoint = CGPoint(x: size.width - 29, y: host.bounds.height - filterPosition.y + inset)
+        let switchOffset = size.width - 29 - filterPosition.x
         func setFollowing(_ enabled: Bool) throws {
+            let filter = try requireValue(filter, "The Workflow toolbar position is missing.")
+            let togglePoint = CGPoint(x: filter.x + switchOffset, y: host.bounds.height - filter.y + inset)
             let toggle = try requireValue(host.hitTest(togglePoint), "The Follow Live switch did not render.")
             if let control = toggle as? NSSwitch {
                 control.state = enabled ? .on : .off
@@ -1562,7 +1564,7 @@ struct Verify {
             } else if let button = toggle as? NSButton {
                 button.performClick(nil)
             } else {
-                try press(window, fromTopLeft: CGPoint(x: togglePoint.x, y: filterPosition.y - inset))
+                try press(window, fromTopLeft: CGPoint(x: togglePoint.x, y: filter.y - inset))
             }
         }
         func liveScroll(in view: NSView) -> NSScrollView? {
@@ -1579,11 +1581,20 @@ struct Verify {
         let shortHeight = try requireValue(liveScroll(in: host)?.bounds.height, "The live activity viewport is missing.")
         try require(shortHeight < 300, "A short activity list did not fit its content.")
         try setFollowing(false)
-        let closed = await wait(.seconds(2)) { liveScroll(in: host) == nil }
-        try require(closed, "Turning off Follow Live did not hide the activity list.")
+        try await Task.sleep(for: .milliseconds(150))
+        try require(liveScroll(in: host)?.bounds.height == shortHeight,
+                    "Turning off Follow Live hid or resized the activity list.")
+        let pauseTime = Date.now.timeIntervalSince(start)
+        item("paused-message", "agentMessage", thread: root, at: pauseTime, end: pauseTime,
+             fields: ["phase": "commentary", "text": "Arrived while Follow Live was off"])
+        try await Task.sleep(for: .milliseconds(150))
+        try require(workspace.activities(in: root).contains { $0.item == "paused-message" }
+                    && liveScroll(in: host)?.bounds.height == shortHeight,
+                    "The activity list refreshed while Follow Live was off.")
+        snapshot("Follow-Live-Off")
         try setFollowing(true)
-        let historyReopened = await wait(.seconds(2)) { (liveScroll(in: host)?.bounds.height ?? 0) > 116 }
-        try require(historyReopened, "Reopening Follow Live did not restore existing activity.")
+        let historyReopened = await wait(.seconds(2)) { (liveScroll(in: host)?.bounds.height ?? 0) > shortHeight }
+        try require(historyReopened, "Re-enabling Follow Live did not show activity received while paused.")
         snapshot("Follow-Live-Reopened")
         try await Task.sleep(for: .milliseconds(100))
         let failurePosition = try requireValue(failure, "The failed activity is missing from the waterfall.")
@@ -1690,6 +1701,20 @@ struct Verify {
         }
         try require(historyExpanded, "A long activity list did not expand and keep the latest row visible.")
         snapshot("Sessions-Dense")
+        try setFollowing(false)
+        try await Task.sleep(for: .milliseconds(150))
+        let pausedList = try requireValue(liveScroll(in: host), "The activity list disappeared while paused.")
+        pausedList.contentView.scroll(to: .zero)
+        pausedList.reflectScrolledClipView(pausedList.contentView)
+        let scrolledUp = await wait(.seconds(2)) { abs(pausedList.contentView.bounds.minY) < 2 }
+        try require(scrolledUp, "The paused activity list did not allow scrolling to older rows.")
+        try setFollowing(true)
+        let returnedToLatest = await wait(.seconds(2)) {
+            guard let document = pausedList.documentView else { return false }
+            return document.bounds.maxY - pausedList.contentView.bounds.maxY < 2
+        }
+        try require(returnedToLatest, "Re-enabling Follow Live did not return to the newest row.")
+        print("Verified Live activity stays visible when paused, allows manual scrolling, and resumes at the newest row.")
 
         let runningTurn = try requireValue(workspace.turns[root + "-turn"], "Missing live root turn")
         workspace.revealWorkflowTurn(runningTurn, reveal: false)
@@ -2794,7 +2819,10 @@ struct Verify {
         var navigator: DateInterval?
         var ticking = false
         var hookPoint: CGPoint?
+        var activityPoint: CGPoint?
         let hook = "hook:review-hook"
+        let commandID = "\(thread)/\(turn)/neighbor"
+        WorkflowView.liveActivityTarget = (commandID, { activityPoint = $0 })
         WorkflowView.plotBlockFrames = { frames = $0 }
         WorkflowView.interactionTarget = (hook, { hookPoint = $0 })
         WorkflowView.navigatorRange = { range, live in navigator = range; ticking = live }
@@ -2803,6 +2831,7 @@ struct Verify {
             WorkflowView.plotBlockFrames = nil
             WorkflowView.interactionTarget = nil
             WorkflowView.navigatorRange = nil
+            WorkflowView.liveActivityTarget = nil
             window.close()
         }
         func snapshot(_ name: String) { capture(window, path: directory.appending(path: name + ".png").path) }
@@ -2838,10 +2867,29 @@ struct Verify {
         emit("turn/started", ["turn": ["id": live, "status": "inProgress"]], at: .now)
         let started = await wait(.seconds(2)) { ticking && (navigator?.end ?? .distantPast) > end }
         try require(started, "The navigator did not follow a genuinely running turn.")
+        let activityVisible = await wait(.seconds(2)) { activityPoint != nil }
+        try require(activityVisible, "The activity list did not show the recorded command while following.")
         let finalEnd = Date.now
+        activityPoint = nil
         emit("turn/completed", ["turn": ["id": live, "status": "completed"]], at: finalEnd)
+        emit("thread/status/changed", ["status": ["type": "idle"]], at: finalEnd)
         let stopped = await wait(.seconds(2)) { !ticking && navigator?.end == finalEnd }
         try require(stopped, "The navigator did not stop at the completion of the live turn.")
+        snapshot("Stopped")
+        try require(workspace.activities(in: thread).contains { $0.id == commandID },
+                    "The command was removed from the workspace when the session stopped.")
+        // Reinstall the row hook and remount the same session to measure the idle view independently.
+        WorkflowView.liveActivityTarget = (commandID, { activityPoint = $0 })
+        let idleWindow = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1600, height: 850), scheme: .dark)
+        defer { idleWindow.close() }
+        let idleActivityVisible = await wait(.seconds(2)) { activityPoint != nil }
+        try require(idleActivityVisible, "The stopped session retained the command but hid the activity list.")
+        let idleActivityPoint = try requireValue(activityPoint, "The stopped activity row was not clickable.")
+        workspace.selectWorkflowBlock(.activity("\(thread)/\(turn)/\(hook)"), nearby: [])
+        try pressSessionRow(idleActivityPoint, in: idleWindow)
+        let idleCommandOpened = await wait(.seconds(2)) { workspace.activity?.id == commandID }
+        try require(idleCommandOpened, "The stopped session's activity row did not open the recorded command.")
+        capture(idleWindow, path: directory.appending(path: "Stopped-Activity.png").path)
         print("Native clicks preserved the hook marker. The navigator stopped for closed history and followed a live turn until completion.")
     }
 

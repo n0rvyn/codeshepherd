@@ -240,9 +240,8 @@ struct WorkflowView: View {
         let rows = subagentsExpanded ? layout.expandedRows : layout.collapsedRows
         let height = rows.total + 30
         return GeometryReader { geometry in
-            let hasDetails = (following && live) || inspectedRange != nil || workspace.focusedWorkflowTurn != nil
             let available = max(0, geometry.size.height - 32)
-            let chartBudget = hasDetails ? min(available, rows.origin(2) + 142) : available
+            let chartBudget = min(available, rows.origin(2) + 142)
             let chartHeight = min(height, chartBudget)
             timelineContent(layout, rows: rows, chartHeight: chartHeight, fullHeight: height,
                             history: history, latest: latest, live: live, colors: colors)
@@ -275,10 +274,9 @@ struct WorkflowView: View {
                 }
             }
             .frame(height: chartHeight)
-            if following && live {
-                WorkflowLiveActivity(workspace: workspace, root: root, colors: colors)
-                    .padding(.horizontal, 12).padding(.bottom, 8)
-            }
+            WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
+                                 isLive: live, following: live && following)
+                .padding(.horizontal, 12).padding(.bottom, 8)
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 ScrollView {
                     Group {
@@ -3782,6 +3780,9 @@ private struct WorkflowLiveActivity: View {
     @ObservedObject var workspace: Workspace
     let root: String
     let colors: [WorkflowCategory: Color]
+    let isLive: Bool
+    let following: Bool
+    @State private var pausedEntries: [Entry]?
     @ScaledMetric(relativeTo: .caption) private var rowHeight: CGFloat = 16
     private let rowSpacing: CGFloat = 4
 
@@ -3871,7 +3872,8 @@ private struct WorkflowLiveActivity: View {
     }
 
     var body: some View {
-        let entries = entries
+        let paused = isLive && !following
+        let entries = (paused ? pausedEntries : nil) ?? entries
         VStack(alignment: .leading, spacing: 5) {
             Label("Live activity", systemImage: "dot.radiowaves.left.and.right").font(.caption.weight(.semibold))
             if entries.isEmpty {
@@ -3909,9 +3911,9 @@ private struct WorkflowLiveActivity: View {
                             }
                         }
                     }
-                    .defaultScrollAnchor(.bottom)
-                    .onChange(of: entries.last?.id, initial: true) {
-                        if let id = entries.last?.id { scroll.scrollTo(id, anchor: .bottom) }
+                    .defaultScrollAnchor(.bottom, for: .initialOffset)
+                    .onChange(of: following ? entries.last?.id : nil, initial: true) { _, latest in
+                        if let latest { scroll.scrollTo(latest, anchor: .bottom) }
                     }
                     .frame(maxHeight: contentHeight)
                 }
@@ -3921,6 +3923,9 @@ private struct WorkflowLiveActivity: View {
         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 6))
         .accessibilityIdentifier("workflow-live-activity")
+        .onChange(of: paused, initial: true) { _, paused in
+            pausedEntries = paused ? entries : nil
+        }
     }
 }
 
