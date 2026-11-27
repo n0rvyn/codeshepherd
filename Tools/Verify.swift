@@ -2198,8 +2198,9 @@ struct Verify {
             let window = makeRenderWindow(WorkView(workspace: workspace))
             capture(window, path: directory.appending(path: "Observability.png").path)
             let destinations: [(Workspace.Page, CGFloat, String)] = [
-                (.finops, 195, "FinOps"), (.security, 230, "Security"), (.evals, 264, "Evaluation"),
-                (.runs, 298, "Multi-Agent"), (.setup, 333, "Agent-Configuration"), (.work, 161, "Sessions")
+                (.projects, 195, "Projects"), (.insights, 229, "Insights"), (.finops, 264, "FinOps"),
+                (.security, 298, "Security"), (.evals, 332, "Evaluation"), (.runs, 367, "Multi-Agent"),
+                (.setup, 400, "Agent-Configuration"), (.work, 161, "Sessions")
             ]
             for (page, y, name) in destinations {
                 try press(window, fromTopLeft: NSPoint(x: 70, y: y))
@@ -2221,7 +2222,7 @@ struct Verify {
             try require(workspace.page == .approvals && workspace.request?.id == request.id,
                         "The Multi-Agent inspector did not open the original request.")
             capture(window, path: directory.appending(path: "Approval-Inspector.png").path)
-            print("Clicked all six native module destinations and opened the original request from the global Needs you list.")
+            print("Clicked the native module destinations and opened the original request from the global Needs you list.")
         } catch { print(error.localizedDescription); exit(1) }
     }
 

@@ -15,6 +15,21 @@ enum Theme {
         static let editorHeight: CGFloat = 136
     }
 
+    enum Projects {
+        static let inset: CGFloat = 24
+        static let sectionSpacing: CGFloat = 16
+        static let cardMinimumWidth: CGFloat = 390
+        static let cardMinimumHeight: CGFloat = 166
+        static let cardSpacing: CGFloat = 14
+        static let footerHeight: CGFloat = 38
+        static let cardInset: CGFloat = 16
+        static let cardRadius: CGFloat = 12
+        static let iconSize: CGFloat = 36
+        static let iconRadius: CGFloat = 9
+        static let badgeInset: CGFloat = 8
+        static let labelSpacing: CGFloat = 4
+    }
+
     enum SlashCompletion {
         static let commandColor = NSColor.systemTeal
         static let rowHeight: CGFloat = 38

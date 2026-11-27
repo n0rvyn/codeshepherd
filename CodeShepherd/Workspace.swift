@@ -634,6 +634,7 @@ struct ProjectInventory {
 final class Workspace: ObservableObject {
     enum Page: String {
         case work = "Sessions", runs = "Runs", insights = "Insights", setup = "Project Setup", topology = "Topology"
+        case projects = "Projects"
         case workflows = "Workflows"
         case finops = "FinOps", security = "Security", evals = "Evals", approvals = "Approvals"
     }
@@ -1226,6 +1227,37 @@ final class Workspace: ObservableObject {
 
     var pending: [HumanRequest] {
         requests.values.filter { $0.finished == nil }.sorted { $0.started < $1.started }
+    }
+
+    struct ProjectActivity {
+        var running = 0
+        var needsYou = 0
+        var latest: Session?
+    }
+
+    func projectActivity(for paths: Set<String>) -> [String: ProjectActivity] {
+        let projectSessions = sessions.values.filter {
+            $0.parent == nil && !$0.isGuardianReview && paths.contains($0.cwd)
+        }
+        guard !projectSessions.isEmpty else { return [:] }
+        let waiting = Set(requests.values.lazy.filter { $0.finished == nil }.map { self.root(for: $0.thread) })
+            .union(attentionRuleHits.map { root(for: $0.thread) })
+        var summaries: [String: ProjectActivity] = [:]
+        for session in projectSessions {
+            var summary = summaries[session.cwd, default: ProjectActivity()]
+            let state = sessionStatus(session)
+            if waiting.contains(session.id) || state.hasPrefix("Awaiting") {
+                summary.needsYou += 1
+            } else if state == "Running" {
+                summary.running += 1
+            }
+            let latest = summary.latest
+            if (session.updated ?? .distantPast, session.id) > (latest?.updated ?? .distantPast, latest?.id ?? "") {
+                summary.latest = session
+            }
+            summaries[session.cwd] = summary
+        }
+        return summaries
     }
 
     private var matchingRoots: [Session] {

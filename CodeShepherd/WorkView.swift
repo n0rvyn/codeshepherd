@@ -191,12 +191,13 @@ struct WorkView: View {
     @StateObject private var sessionJudgments = SessionTurnJudgments()
 
     enum Module: String, CaseIterable {
-        case sessions = "Sessions", insights = "Insights", finops = "FinOps", security = "Security"
+        case sessions = "Sessions", projects = "Projects", insights = "Insights", finops = "FinOps", security = "Security"
         case evaluation = "Evaluation", multiAgent = "Multi-Agent", configuration = "Agent Configuration"
 
         var destination: Workspace.Page {
             switch self {
             case .sessions: .work
+            case .projects: .projects
             case .insights: .insights
             case .finops: .finops
             case .security: .security
@@ -209,6 +210,7 @@ struct WorkView: View {
         var icon: String {
             switch self {
             case .sessions: "chart.bar.xaxis"
+            case .projects: "folder"
             case .insights: "chart.line.uptrend.xyaxis"
             case .finops: "chart.pie"
             case .security: "shield"
@@ -332,6 +334,7 @@ struct WorkView: View {
 
     private var secondaryPage: AnyView {
         switch workspace.page {
+        case .projects: AnyView(ProjectsView(workspace: workspace))
         case .insights:
             AnyView(InsightsView(workspace: workspace, telemetry: workspace.telemetry,
                                  section: $insightSection, period: $insightPeriod, project: $insightProject))
@@ -964,12 +967,169 @@ struct WorkView: View {
 
 }
 
+private struct SavedProjectFolders: DynamicProperty {
+    @AppStorage("projects.saved-folders") private var data = Data()
+
+    var paths: [String] {
+        get { (try? JSONDecoder().decode([String].self, from: data)) ?? [] }
+        nonmutating set {
+            if let encoded = try? JSONEncoder().encode(newValue) { data = encoded }
+        }
+    }
+
+    static func name(for path: String) -> String {
+        URL(fileURLWithPath: path).lastPathComponent
+    }
+}
+
+private struct ProjectsView: View {
+    private typealias Style = Theme.Projects
+    @ObservedObject var workspace: Workspace
+    @Environment(\.appearsActive) private var appearsActive
+    private var projects = SavedProjectFolders()
+    @State private var choosingFolder = false
+
+    init(workspace: Workspace) {
+        self.workspace = workspace
+    }
+
+    var body: some View {
+        let paths = projects.paths
+        VStack(alignment: .leading, spacing: Style.sectionSpacing) {
+            HStack {
+                Text("Projects").font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button {
+                    choosingFolder = true
+                } label: {
+                    Label("Add Folder", systemImage: "plus")
+                        .foregroundStyle(appearsActive ? Color.white : Color.primary)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            if paths.isEmpty {
+                ContentUnavailableView("No saved projects", systemImage: "folder")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                let summaries = workspace.projectActivity(for: Set(paths))
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: Style.cardMinimumWidth),
+                                                 spacing: Style.cardSpacing)], spacing: Style.cardSpacing) {
+                        ForEach(paths, id: \.self) { path in
+                            projectCard(path, summary: summaries[path, default: .init()])
+                        }
+                    }
+                }
+            }
+        }
+        .padding(Style.inset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
+            if case .success(let folder) = result {
+                let path = folder.standardizedFileURL.path
+                let saved = projects.paths
+                if !saved.contains(path) { projects.paths = saved + [path] }
+            }
+        }
+    }
+
+    private func projectCard(_ path: String, summary: Workspace.ProjectActivity) -> some View {
+        let name = SavedProjectFolders.name(for: path)
+        return VStack(alignment: .leading, spacing: Style.cardSpacing) {
+            HStack {
+                Image(systemName: "folder")
+                    .foregroundStyle(.teal)
+                    .frame(width: Style.iconSize, height: Style.iconSize)
+                    .background(.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: Style.iconRadius))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: Style.labelSpacing) {
+                    Text(verbatim: name).font(.title3.weight(.semibold)).lineLimit(1)
+                    Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
+                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .help(path)
+                }
+                Spacer(minLength: 0)
+                projectActions(path: path, name: name)
+            }
+            if summary.needsYou > 0 || summary.running > 0 {
+                HStack {
+                    if summary.needsYou > 0 { projectBadge(Text("\(summary.needsYou) Needs you"), color: .orange) }
+                    if summary.running > 0 { projectBadge(Text("\(summary.running) Running"), color: .green) }
+                }
+            }
+            Spacer(minLength: 0)
+            Divider()
+            Group {
+                if let latest = summary.latest {
+                    VStack(alignment: .leading, spacing: Style.labelSpacing) {
+                        Text("Latest session").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        HStack {
+                            Text(verbatim: latest.title).lineLimit(1).help(latest.title)
+                            Spacer(minLength: 0)
+                            if let date = latest.updated {
+                                TimelineView(.periodic(from: .now, by: 60)) { context in
+                                    Text(context.date, format: Date.AnchoredRelativeFormatStyle(
+                                        anchor: date, presentation: .named, unitsStyle: .abbreviated))
+                                }
+                                .font(.caption).foregroundStyle(.secondary).fixedSize()
+                            }
+                        }
+                    }
+                } else {
+                    Text("No sessions yet").font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            .frame(minHeight: Style.footerHeight, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, minHeight: Style.cardMinimumHeight, alignment: .leading)
+        .padding(Style.cardInset)
+        .background(Theme.accent.opacity(0.075), in: RoundedRectangle(cornerRadius: Style.cardRadius))
+        .overlay {
+            RoundedRectangle(cornerRadius: Style.cardRadius)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55))
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func projectBadge(_ label: Text, color: Color) -> some View {
+        label.font(.caption.weight(.semibold))
+            .padding(.horizontal, Style.badgeInset).padding(.vertical, Style.labelSpacing)
+            .background(color.opacity(0.16), in: Capsule())
+    }
+
+    private func projectActions(path: String, name: String) -> some View {
+        Menu {
+            Button("Show in Finder", systemImage: "finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            }
+            Button(role: .destructive) {
+                projects.paths = projects.paths.filter { $0 != path }
+            } label: {
+                Label("Remove from Projects", systemImage: "minus.circle")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Actions for \(name)")
+    }
+}
+
 private struct NewSessionSheet: View {
     @ObservedObject var workspace: Workspace
     @Binding var directory: String
+    private var projects = SavedProjectFolders()
+
+    init(workspace: Workspace, directory: Binding<String>) {
+        self.workspace = workspace
+        _directory = directory
+    }
 
     var body: some View {
-        NewSessionForm(workspace: workspace, directory: $directory, folder: directory, status: .init(
+        NewSessionForm(workspace: workspace, directory: $directory, folder: directory,
+                       savedProjects: projects.paths, status: .init(
             starting: workspace.startingSession, skillCatalogRevision: workspace.codexSkillCatalogRevision,
             claudeConnectionRevision: workspace.claudeConnectionRevision
         )).equatable()
@@ -989,7 +1149,8 @@ private struct NewSessionForm: View, Equatable {
     }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.workspace === rhs.workspace && lhs.folder == rhs.folder && lhs.status == rhs.status
+        lhs.workspace === rhs.workspace && lhs.folder == rhs.folder
+            && lhs.savedProjects == rhs.savedProjects && lhs.status == rhs.status
     }
 
     private struct CatalogRequest: Equatable {
@@ -1003,6 +1164,7 @@ private struct NewSessionForm: View, Equatable {
     let workspace: Workspace
     @Binding var directory: String
     let folder: String
+    let savedProjects: [String]
     let status: Status
     @State private var prompt = ""
     @State private var slashSelections: [CodexSlashCommand] = []
@@ -1012,12 +1174,12 @@ private struct NewSessionForm: View, Equatable {
     @State private var models: [AgentModelChoice] = []
     @State private var previousCatalogRequest: CatalogRequest?
     @State private var catalogError = false
-    @State private var choosingDirectory = false
     @State private var availableEvidence: [SourceEvidence] = []
     @State private var sharedEvidence: Set<UUID> = []
 
     private var cwd: String {
-        (folder.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+        if savedProjects.contains(folder) { return folder }
+        return (folder.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
     }
 
     private var placeholder: String {
@@ -1035,10 +1197,7 @@ private struct NewSessionForm: View, Equatable {
 
             VStack(alignment: .leading, spacing: Theme.NewSession.labelSpacing) {
                 Text("Project folder").font(.subheadline.weight(.medium))
-                HStack(spacing: Theme.NewSession.controlSpacing) {
-                    TextField("Project folder", text: $directory).textFieldStyle(.roundedBorder)
-                    Button("Choose Folder…") { choosingDirectory = true }
-                }
+                ProjectFolderField(directory: $directory, savedProjects: savedProjects)
             }
 
             if platform.supports(.goals) {
@@ -1098,9 +1257,6 @@ private struct NewSessionForm: View, Equatable {
             do { availableEvidence = try await workspace.operations.evidenceSnapshots().filter(\.excerptIsIntact) }
             catch { availableEvidence = [] }
         }
-        .fileImporter(isPresented: $choosingDirectory, allowedContentTypes: [.folder]) { result in
-            if case .success(let folder) = result { directory = folder.path }
-        }
     }
 
     private var evidenceMenu: some View {
@@ -1153,6 +1309,131 @@ private struct NewSessionForm: View, Equatable {
             let started = await workspace.newSession(platform: platform, cwd: folder, prompt: text, input: mode,
                                                      evidence: evidence, options: launch, slashSelections: commands)
             if started { dismiss() }
+        }
+    }
+}
+
+private struct ProjectFolderField: View {
+    private typealias Style = Theme.NewSession
+    private static let historyKey = "new-session.recent-project-folders"
+    @Binding var directory: String
+    let savedProjects: [String]
+    @AppStorage(historyKey) private var historyData = Data()
+    @State private var menuWidth: CGFloat = 0
+    @State private var choosingDirectory = false
+
+    private var recentFolders: [String] {
+        (try? JSONDecoder().decode([String].self, from: historyData)) ?? []
+    }
+
+    var body: some View {
+        let saved = Set(savedProjects)
+        let recent = recentFolders.filter { !saved.contains($0) }
+        HStack(spacing: Style.controlSpacing) {
+            RoundedProjectPathField(text: $directory, trailingInset: menuWidth)
+                .overlay(alignment: .trailing) {
+                    Menu {
+                        if !savedProjects.isEmpty {
+                            Section("Saved Projects") {
+                                ForEach(savedProjects, id: \.self) { path in
+                                    folderChoice(path, title: SavedProjectFolders.name(for: path))
+                                }
+                            }
+                        }
+                        if !recent.isEmpty {
+                            Section("Recent folders") {
+                                ForEach(recent, id: \.self) { path in
+                                    folderChoice(path, title: (path as NSString).abbreviatingWithTildeInPath)
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down").imageScale(.small)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .disabled(savedProjects.isEmpty && recent.isEmpty)
+                    .help("Project folders")
+                    .accessibilityLabel("Project folders")
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { menuWidth = $0 }
+                }
+            Button("Choose Folder…") { choosingDirectory = true }
+        }
+        .fileImporter(isPresented: $choosingDirectory, allowedContentTypes: [.folder]) { result in
+            if case .success(let folder) = result { selectFolder(folder.standardizedFileURL.path) }
+        }
+    }
+
+    private func folderChoice(_ path: String, title: String) -> some View {
+        Button(action: { selectFolder(path) }) {
+            if directory == path {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(verbatim: title)
+            }
+        }.help(path)
+    }
+
+    private func selectFolder(_ path: String) {
+        directory = path
+        let updated = [path] + recentFolders.filter { $0 != path }
+        if let encoded = try? JSONEncoder().encode(updated) { historyData = encoded }
+    }
+}
+
+private struct RoundedProjectPathField: NSViewRepresentable {
+    @Binding var text: String
+    let trailingInset: CGFloat
+
+    final class PathCell: NSTextFieldCell {
+        var trailingInset: CGFloat = 0
+
+        override func drawingRect(forBounds rect: NSRect) -> NSRect {
+            var textRect = super.drawingRect(forBounds: rect)
+            textRect.size.width = max(0, textRect.width - trailingInset)
+            return textRect
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var text: Binding<String>
+
+        init(text: Binding<String>) { self.text = text }
+
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSTextField { text.wrappedValue = field.stringValue }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(frame: .zero)
+        field.cell = PathCell(textCell: "")
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.drawsBackground = true
+        field.backgroundColor = .textBackgroundColor
+        field.font = .systemFont(ofSize: NSFont.systemFontSize)
+        field.isEditable = true
+        field.isSelectable = true
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.placeholderString = String(localized: "Project folder")
+        field.setAccessibilityLabel(String(localized: "Project folder"))
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.text = $text
+        if field.stringValue != text { field.stringValue = text }
+        if let cell = field.cell as? PathCell, cell.trailingInset != trailingInset {
+            cell.trailingInset = trailingInset
+            field.needsDisplay = true
         }
     }
 }
