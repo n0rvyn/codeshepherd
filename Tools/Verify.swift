@@ -2998,13 +2998,19 @@ struct Verify {
         emit("turn/started", ["turn": ["id": turn, "status": "inProgress"]], at: start)
         let hookDate = start.addingTimeInterval(90)
         emit("hook/completed", ["turnId": turn, "run": ["id": "review-hook", "eventName": "preToolUse",
-             "sourcePath": "/fixture/hooks.json", "status": "completed", "durationMs": 1_956]],
-             at: hookDate.addingTimeInterval(1.956))
-        let commandDate = hookDate.addingTimeInterval(2.6)
+             "sourcePath": "/fixture/hooks.json", "status": "completed", "durationMs": 450]],
+             at: hookDate.addingTimeInterval(0.45))
+        let commandDate = hookDate.addingTimeInterval(0.70)
         let command: JSONObject = ["turnId": turn, "item": ["id": "neighbor", "type": "commandExecution",
             "command": "printf ready", "status": "completed", "exitCode": 0]]
         emit("item/started", command, at: commandDate)
         emit("item/completed", command, at: commandDate.addingTimeInterval(0.309))
+        for (id, offset) in [("edit-first", 0.48), ("edit-second", 0.60)] {
+            let change: JSONObject = ["turnId": turn, "item": ["id": id, "type": "fileChange",
+                "status": "completed", "changes": [["path": "/fixture/Exports.swift"]]]]
+            emit("item/started", change, at: hookDate.addingTimeInterval(offset))
+            emit("item/completed", change, at: hookDate.addingTimeInterval(offset + 0.04))
+        }
         emit("turn/completed", ["turn": ["id": turn, "status": "completed"]], at: end)
         emit("thread/status/changed", ["status": ["type": "active"]], at: .now)
         workspace.selectedSession = thread
@@ -3032,6 +3038,13 @@ struct Verify {
         try await Task.sleep(for: .milliseconds(100))
         snapshot("Before")
         let before = try requireValue(frames[hook], "Missing the initial hook block.")
+        let edit = try requireValue(frames["edit-first"], "The hook or command swallowed the edit marker.")
+        let neighbor = try requireValue(frames["neighbor"], "Missing the neighboring command block.")
+        try require(edit.minX < before.maxX && before.minX < edit.maxX && !edit.intersects(before),
+                    "The overlapping hook and file edit must occupy separate rows.")
+        try require(edit.minX < neighbor.maxX && neighbor.minX < edit.maxX && !edit.intersects(neighbor),
+                    "The overlapping command and file edit must occupy separate rows.")
+        try require(frames["edit-second"] == nil, "Nearby file edits should share a compact marker.")
         let point = try requireValue(hookPoint, "The initial hook was not clickable.")
         let origin = CGPoint(x: point.x - before.midX, y: point.y - before.midY)
         let host = try requireValue(window.contentView, "Missing native host.")
@@ -3049,6 +3062,12 @@ struct Verify {
         try await Task.sleep(for: .milliseconds(100))
         snapshot("Hook-selected")
         try require(frames[hook]?.width == before.width, "The hook shrank when its Inspector opened.")
+        try click(try requireValue(frames["edit-first"], "The file edit disappeared after opening the Hook Inspector."))
+        let editOpened = await wait(.seconds(2)) { workspace.activity?.item == "edit-first" }
+        try require(editOpened, "Clicking the edit marker did not open the file edit.")
+        try require(workspace.workflowSelection.contains(.activity("\(thread)/\(turn)/edit-second")),
+                    "The grouped edit was missing from the Inspector.")
+        snapshot("Edit-selected")
         try click(try requireValue(frames["neighbor"], "The neighboring command disappeared."))
         let commandOpened = await wait(.seconds(2)) { workspace.activity?.item == "neighbor" }
         try require(commandOpened, "Clicking the neighboring command did not open its Inspector.")

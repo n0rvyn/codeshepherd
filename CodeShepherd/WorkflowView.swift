@@ -242,14 +242,8 @@ struct WorkflowView: View {
         let live = hasLiveActivity(layout)
         let latest = layout.last ?? workspace.sessions[root]?.updated ?? .distantPast
         let history = domain(layout.earliest, end: live ? max(latest, .now) : latest)
-        let rows = subagentsExpanded ? layout.expandedRows : layout.collapsedRows
-        let height = rows.total + 30
         return GeometryReader { geometry in
-            let available = max(0, geometry.size.height - 32)
-            let chartBudget = min(available, rows.origin(2) + 142)
-            let chartHeight = min(height, chartBudget)
-            timelineContent(layout, rows: rows, chartHeight: chartHeight, fullHeight: height,
-                            history: history, latest: latest, live: live, colors: colors)
+            timelineContent(layout, size: geometry.size, history: history, latest: latest, live: live, colors: colors)
         }
     }
 
@@ -258,26 +252,18 @@ struct WorkflowView: View {
             ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread } ?? workspace.selectedWorkflowAgent
     }
 
-    private func timelineContent(_ layout: Layout, rows: Rows, chartHeight: CGFloat, fullHeight: CGFloat,
+    private func timelineContent(_ layout: Layout, size: CGSize,
                                  history: DateInterval, latest: Date, live: Bool,
                                  colors: [WorkflowCategory: Color]) -> some View {
         return VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    timelineChart(layout, rows: rows, history: history, latest: latest, live: live, colors: colors)
-                        .frame(height: fullHeight)
-                        .rememberSessionScroll("workflow-chart")
+            if live {
+                TimelineView(.periodic(from: .now, by: 1)) { clock in
+                    let current = domain(layout.earliest, end: max(latest, clock.date))
+                    timelineChart(layout, size: size, domain: current, now: clock.date, colors: colors)
                 }
-                .scrollDisabled(chartHeight >= fullHeight)
-                .accessibilityIdentifier("workflow-chart-scroll")
-                .onChange(of: workspace.workflowReveal, initial: true) { old, new in
-                    guard old != new || sessionViewState?.value("/scroll/workflow-chart", initial: SessionScrollOffset()).current.point == nil else { return }
-                    if let thread = inspectedAgentThread, thread == root || (rows.expanded && layout.agentSpans[thread] != nil) {
-                        proxy.scrollTo(thread)
-                    }
-                }
+            } else {
+                timelineChart(layout, size: size, domain: history, now: nil, colors: colors)
             }
-            .frame(height: chartHeight)
             liveActivity(colors: colors)
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 ScrollView {
@@ -331,19 +317,44 @@ struct WorkflowView: View {
             .padding(.bottom, 8)
     }
 
-    private func timelineChart(_ layout: Layout, rows: Rows, history: DateInterval, latest: Date,
-                               live: Bool, colors: [WorkflowCategory: Color]) -> some View {
-        HStack(alignment: .top, spacing: 0) {
-            laneHeaders(layout, rows: rows, colors: colors)
-            if live {
-                TimelineView(.periodic(from: .now, by: 1)) { clock in
-                    let current = domain(layout.earliest, end: max(latest, clock.date))
-                    plot(layout, rows: rows, domain: current, now: clock.date, colors: colors)
+    private func timelineChart(_ layout: Layout, size: CGSize, domain: DateInterval, now: Date?,
+                               colors: [WorkflowCategory: Color]) -> some View {
+        let baseRows = subagentsExpanded ? layout.expandedRows : layout.collapsedRows
+        let plotWidth = max(1, size.width - Rows.headerWidth)
+        let width = max(1, plotWidth - 20)
+        let range = visibleRange(domain, live: now != nil, plotWidth: plotWidth)
+        let tracks = projections(layout, rows: baseRows, range: range, width: width, now: now)
+        let placements = tracks.map { blocks(for: $0, rows: baseRows, width: width) }
+        let extraTracks = placements.map(\.overflow)
+        let rows = extraTracks.contains { $0 > 0 }
+            ? Rows(agents: layout.agentLanes, spans: layout.agentSpans, expanded: baseRows.expanded, extraTracks: extraTracks)
+            : baseRows
+        let activityBlocks = placements.enumerated().map { plot, placement in
+            let dy = rows.trackOrigin(plot)
+            return placement.blocks.map { $0.offsetBy(dy: dy) }
+        }
+        let fullHeight = rows.total + 30
+        let chartHeight = min(fullHeight, max(0, size.height - 32), rows.origin(2) + 142)
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                HStack(alignment: .top, spacing: 0) {
+                    laneHeaders(layout, rows: rows, colors: colors)
+                    plot(layout, rows: rows, domain: domain, now: now, range: range, width: width,
+                         tracks: tracks, activityBlocks: activityBlocks, colors: colors)
                 }
-            } else {
-                plot(layout, rows: rows, domain: history, now: nil, colors: colors)
+                .frame(height: fullHeight)
+                .rememberSessionScroll("workflow-chart")
+            }
+            .scrollDisabled(chartHeight >= fullHeight)
+            .accessibilityIdentifier("workflow-chart-scroll")
+            .onChange(of: workspace.workflowReveal, initial: true) { old, new in
+                guard old != new || sessionViewState?.value("/scroll/workflow-chart", initial: SessionScrollOffset()).current.point == nil else { return }
+                if let thread = inspectedAgentThread, thread == root || (rows.expanded && layout.agentSpans[thread] != nil) {
+                    proxy.scrollTo(thread)
+                }
             }
         }
+        .frame(height: chartHeight)
     }
 
     private func sessionNavigator(_ layout: Layout, full: DateInterval, live: Bool) -> some View {
@@ -476,7 +487,7 @@ struct WorkflowView: View {
                 .overlay(alignment: .bottom) { Divider() }
             }
         }
-        .frame(width: 152)
+        .frame(width: Rows.headerWidth)
         .background(.quaternary.opacity(0.15))
     }
 
@@ -525,18 +536,16 @@ struct WorkflowView: View {
         (normalizedX * plotWidth - 10) / max(1, plotWidth - 20)
     }
 
-    private func plot(_ layout: Layout, rows: Rows, domain: DateInterval, now: Date?,
+    private func plot(_ layout: Layout, rows: Rows, domain: DateInterval, now: Date?, range: DateInterval,
+                      width: CGFloat, tracks: [Projection], activityBlocks: [[PlotBlock]],
                       colors: [WorkflowCategory: Color]) -> some View {
         GeometryReader { geometry in
-            let width = max(1, geometry.size.width - 20)
-            let range = visibleRange(domain, live: now != nil, plotWidth: geometry.size.width)
-            let tracks = projections(layout, rows: rows, range: range, width: width, now: now)
             let untimed = layout.untimed.filter { !hidden.contains($0.category) }
             let selectionFrame = inspectedRange?.intersection(with: range).map { marked in
                 CGRect(x: 10 + width * marked.start.timeIntervalSince(range.start) / range.duration,
                        y: 0, width: width * marked.duration / range.duration, height: rows.total)
             }
-            plotContent(tracks, layout: layout, untimed: untimed, rows: rows, range: range,
+            plotContent(tracks, activityBlocks: activityBlocks, layout: layout, untimed: untimed, rows: rows, range: range,
                         width: width, now: now, colors: colors)
             .contentShape(Rectangle())
             .overlay(alignment: .topLeading) {
@@ -571,7 +580,7 @@ struct WorkflowView: View {
                 .onEnded { value in
                     let base = baseRange(domain, live: now != nil)
                     let next = WorkflowZoom.magnify(base, within: domain,
-                                                   by: value.magnification, anchor: timeAnchor(value.startAnchor.x, plotWidth: geometry.size.width))
+                                                   by: value.magnification, anchor: timeAnchor(value.startAnchor.x, plotWidth: width + 20))
                     setRange(next, in: domain, live: now != nil)
                     Self.measurement?(.zoom(zoom))
                 })
@@ -598,9 +607,9 @@ struct WorkflowView: View {
                     frozen = defaultRange(in: domain)
                 }
             }
-            .onChange(of: geometry.size) { _, _ in locateInteractionTarget(tracks, rows: rows, width: width, geometry: geometry) }
-            .onChange(of: range) { locateInteractionTarget(tracks, rows: rows, width: width, geometry: geometry) }
-            .onAppear { locateInteractionTarget(tracks, rows: rows, width: width, geometry: geometry) }
+            .onChange(of: geometry.size) { _, _ in locateInteractionTarget(activityBlocks, geometry: geometry) }
+            .onChange(of: range) { locateInteractionTarget(activityBlocks, geometry: geometry) }
+            .onAppear { locateInteractionTarget(activityBlocks, geometry: geometry) }
         }
     }
 
@@ -611,10 +620,10 @@ struct WorkflowView: View {
         Self.measurement?(.range(selection))
     }
 
-    private func plotContent(_ tracks: [Projection], layout: Layout, untimed: [Span], rows: Rows, range: DateInterval,
+    private func plotContent(_ tracks: [Projection], activityBlocks: [[PlotBlock]], layout: Layout,
+                             untimed: [Span], rows: Rows, range: DateInterval,
                              width: CGFloat, now: Date?, colors: [WorkflowCategory: Color]) -> some View {
         let hasVisible = tracks.contains { !$0.spans.isEmpty || !$0.turns.isEmpty }
-        let activityBlocks = tracks.map { blocks(for: $0, rows: rows, width: width) }
         if let read = Self.plotBlockFrames {
             read(Dictionary(activityBlocks.joined().compactMap { block in
                 block.primary.span.item.map { ($0.item, block.rect) }
@@ -734,33 +743,38 @@ struct WorkflowView: View {
     }
 
     private struct Rows {
+        static let headerWidth: CGFloat = 152
         static let subagentHeading: CGFloat = 28
         static let trackPitch: CGFloat = 20
         private static let rulerHeight: CGFloat = 32
         private static let messageHeight: CGFloat = 54
-        private static let mainHeight: CGFloat = 112
+        private let mainHeight: CGFloat
         var ruler: CGFloat { Self.rulerHeight }
         let agentPlots: [String: Int]
         let agentOrigins: [CGFloat]
         let agentHeights: [CGFloat]
+        let agentTrackCounts: [Int]
         let expanded: Bool
         var showsAgents: Bool { !agentHeights.isEmpty }
         var total: CGFloat { (agentOrigins.last ?? origin(2)) + (agentHeights.last ?? 0) }
 
-        init(agents: [Lane], spans: [String: [Span]], expanded: Bool) {
+        init(agents: [Lane], spans: [String: [Span]], expanded: Bool, extraTracks: [Int] = []) {
             self.expanded = expanded
-            let subagentStart = Self.rulerHeight + Self.messageHeight + Self.mainHeight
+            mainHeight = 112 + CGFloat(extraTracks.isEmpty ? 0 : extraTracks[1]) * Self.trackPitch
+            let subagentStart = Self.rulerHeight + Self.messageHeight + mainHeight
             if !expanded {
                 agentPlots = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, 2) })
                 agentHeights = agents.isEmpty ? [] : [Self.subagentHeading]
                 agentOrigins = agents.isEmpty ? [] : [subagentStart]
+                agentTrackCounts = []
                 return
             }
             agentPlots = Dictionary(uniqueKeysWithValues: agents.enumerated().map { ($0.element.id, $0.offset + 2) })
-            agentHeights = agents.map { lane in
-                let highestTrack = spans[lane.id]?.lazy.map(\.track).max() ?? 0
-                return CGFloat(highestTrack + 1) * Self.trackPitch + 9
+            agentTrackCounts = agents.enumerated().map { index, lane in
+                let count = (spans[lane.id]?.lazy.map(\.track).max() ?? 0) + 1
+                return count + (extraTracks.isEmpty ? 0 : extraTracks[index + 2])
             }
+            agentHeights = agentTrackCounts.map { CGFloat($0) * Self.trackPitch + 9 }
             var next = subagentStart + Self.subagentHeading
             agentOrigins = agentHeights.map { height in
                 defer { next += height }
@@ -776,7 +790,7 @@ struct WorkflowView: View {
             }
         }
 
-        func height(_ lane: Int) -> CGFloat { lane == 0 ? Self.messageHeight : Self.mainHeight }
+        func height(_ lane: Int) -> CGFloat { lane == 0 ? Self.messageHeight : mainHeight }
         func height(for thread: String) -> CGFloat { agentPlots[thread].map { agentHeights[$0 - 2] } ?? 0 }
         func trackOrigin(_ plot: Int) -> CGFloat { plot < 2 ? origin(plot) : agentOrigins[plot - 2] }
         func turnRail(_ plot: Int) -> CGFloat {
@@ -992,13 +1006,25 @@ struct WorkflowView: View {
         let message: Bool
         let primary: PositionedSpan
         var id: String { primary.span.id }
+
+        func offsetBy(dy: CGFloat) -> Self {
+            Self(marks: marks, nearby: nearby, rect: rect.offsetBy(dx: 0, dy: dy), message: message, primary: primary)
+        }
+
+        func merging(_ block: Self) -> Self {
+            let preferred = block.primary.span.failed || block.primary.span.waiting ? block.primary : primary
+            return Self(marks: marks + block.marks, nearby: nearby + block.nearby,
+                        rect: rect.union(block.rect), message: message, primary: preferred)
+        }
     }
 
-    private func blocks(for track: Projection, rows: Rows, width: CGFloat) -> [PlotBlock] {
-        let origin = rows.trackOrigin(track.id)
+    private func blocks(for track: Projection, rows: Rows, width: CGFloat) -> (blocks: [PlotBlock], overflow: Int) {
+        let separatesCategories = track.id == 1 || (track.id >= 2 && rows.expanded)
+        let firstSlot: CGFloat = track.id == 1 ? 7 : 3
         func slotY(_ mark: PositionedSpan) -> CGFloat {
-            if track.id >= 2 { return origin + (rows.expanded ? 3 + CGFloat(mark.span.track) * Rows.trackPitch : 5) }
-            return origin + 7 + CGFloat(min(mark.span.track, 3)) * Rows.trackPitch
+            if track.id >= 2 && !rows.expanded { return 5 }
+            let slot = track.id < 2 ? min(mark.span.track, 3) : mark.span.track
+            return firstSlot + CGFloat(slot) * Rows.trackPitch
         }
         let blocks = track.groups.flatMap { group -> [PlotBlock] in
             let message = track.id == 0
@@ -1016,19 +1042,41 @@ struct WorkflowView: View {
                         message: false, primary: mark))
                 }
             }
-            let compactTracks = track.id < 2 || !rows.expanded ? [compact, hooks] : [compact, hooks].flatMap { marks in
-                Dictionary(grouping: marks, by: \.span.track).values
-            }
+            let compactTracks = separatesCategories ? [compact, hooks].flatMap { marks in
+                Dictionary(grouping: marks) { mark in
+                    CompactPlotGroup(category: mark.span.category, track: track.id == 1 ? 0 : mark.span.track)
+                }.values
+            } : [compact, hooks]
             for marks in compactTracks {
                 guard let first = marks.first else { continue }
                 let chosen = marks.first { $0.span.failed || $0.span.waiting } ?? first
                 let markerWidth = message ? max(8, min(94, width + 17 - first.leading)) : 8
-                let rect = CGRect(x: first.leading - 3, y: message ? origin + 17 : slotY(chosen),
+                let rect = CGRect(x: first.leading - 3, y: message ? 17 : slotY(chosen),
                                   width: markerWidth, height: message ? 20 : 16)
                 results.append(PlotBlock(marks: marks, nearby: nearby, rect: rect,
                                          message: message, primary: chosen))
             }
             return results
+        }
+        if separatesCategories {
+            let count = track.id == 1 ? 4 : rows.agentTrackCounts[track.id - 2]
+            var slots = Array(repeating: [PlotBlock](), count: count)
+            for block in blocks.sorted(by: { ($0.rect.minX, $0.rect.minY) < ($1.rect.minX, $1.rect.minY) }) {
+                let preferred = Int((block.rect.minY - firstSlot) / Rows.trackPitch)
+                if let last = slots[preferred].last, last.rect.maxX > block.rect.minX {
+                    if last.primary.span.category == block.primary.span.category {
+                        slots[preferred][slots[preferred].count - 1] = last.merging(block)
+                        continue
+                    }
+                    // Keep the event at the same time and move its marker to a free row.
+                    let slot = slots.firstIndex { ($0.last?.rect.maxX ?? -.infinity) <= block.rect.minX } ?? slots.count
+                    if slot == slots.count { slots.append([]) }
+                    slots[slot].append(block.offsetBy(dy: CGFloat(slot - preferred) * Rows.trackPitch))
+                } else {
+                    slots[preferred].append(block)
+                }
+            }
+            return (slots.flatMap { $0 }, slots.count - count)
         }
         var merged: [PlotBlock] = []
         for block in blocks.sorted(by: { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }) {
@@ -1036,11 +1084,14 @@ struct WorkflowView: View {
                 merged.append(block)
                 continue
             }
-            let primary = block.primary.span.failed || block.primary.span.waiting ? block.primary : last.primary
-            merged[merged.count - 1] = PlotBlock(marks: last.marks + block.marks, nearby: last.nearby + block.nearby,
-                rect: last.rect.union(block.rect), message: block.message, primary: primary)
+            merged[merged.count - 1] = last.merging(block)
         }
-        return merged
+        return (merged, 0)
+    }
+
+    private struct CompactPlotGroup: Hashable {
+        let category: WorkflowCategory
+        let track: Int
     }
 
     private func blockControl(_ block: PlotBlock, recovery: WorkflowCommandRecovery?, colors: [WorkflowCategory: Color],
@@ -1181,10 +1232,10 @@ struct WorkflowView: View {
                                                           width: .narrow, maximumUnitCount: 2))
     }
 
-    private func locateInteractionTarget(_ tracks: [Projection], rows: Rows, width: CGFloat, geometry: GeometryProxy) {
+    private func locateInteractionTarget(_ activityBlocks: [[PlotBlock]], geometry: GeometryProxy) {
         guard let target = Self.interactionTarget else { return }
-        for track in tracks {
-            guard let block = blocks(for: track, rows: rows, width: width).first(where: { $0.primary.span.item?.item == target.item }) else { continue }
+        for blocks in activityBlocks {
+            guard let block = blocks.first(where: { $0.primary.span.item?.item == target.item }) else { continue }
             let frame = geometry.frame(in: .global)
             target.locate(CGPoint(x: frame.minX + block.rect.midX, y: frame.minY + block.rect.midY))
             return
