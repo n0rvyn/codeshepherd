@@ -3806,6 +3806,8 @@ private struct WorkflowLiveActivity: View {
                 let category = WorkflowCategory(item: item, session: session)
                 let failed = item.failed || (item.exitCode ?? 0) != 0
                 return Entry(id: item.id, date: date, title: {
+                    let message = item.kind == "agentMessage" || item.kind == "userMessage"
+                        ? item.detail.flatMap(WorkflowOverviewLabel.firstLine) : nil
                     let text: String
                     let keyword: String?
                     if item.skillReadPaths == nil,
@@ -3820,20 +3822,26 @@ private struct WorkflowLiveActivity: View {
                         }
                         keyword = item.title
                     } else {
-                        text = item.detail.flatMap { detail in
-                            item.kind == "agentMessage" || item.kind == "userMessage"
-                                ? WorkflowOverviewLabel.firstLine(in: detail) : nil
-                        } ?? item.diagnosticTitle
+                        text = message ?? item.diagnosticTitle
                         keyword = nil
                     }
                     let showState = failed || item.isRunning || item.kind == "hookRun" || item.isToolCall
                         || item.kind == "skillRequest" || item.kind == "runtimeIssue"
                     let status = showState ? item.statusLabel : nil
-                    let title = laneTitle + " · " + text
-                    guard keyword != nil || (failed && status != nil) else {
-                        return Text(verbatim: title + (status.map { " · " + $0 } ?? ""))
+                    let prefix = laneTitle + " · "
+                    guard message != nil || keyword != nil || (failed && status != nil) else {
+                        return Text(verbatim: prefix + text + (status.map { " · " + $0 } ?? ""))
                     }
-                    var label = AttributedString(title)
+                    var label = AttributedString(prefix)
+                    if let message, var formatted = try? AttributedString(
+                        markdown: message, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                    ) {
+                        // A Live activity row opens its details, including when the text contains a link.
+                        formatted.link = nil
+                        label += formatted
+                    } else {
+                        label += AttributedString(text)
+                    }
                     if let keyword { label += Self.highlighted(keyword, color: .blue) }
                     if let status {
                         label += AttributedString(" · ")
