@@ -1594,6 +1594,19 @@ struct SessionChatPanel: View {
     private enum ScrollAnchor { case latest }
     static let latestProximity: CGFloat = 24
 
+    private struct InitialScrollAnchor: ViewModifier {
+        @State private var anchor: UnitPoint
+
+        init(followsLatest: Bool) {
+            _anchor = State(initialValue: followsLatest ? .bottom : .top)
+        }
+
+        func body(content: Content) -> some View {
+            // Changing the initial anchor on a mounted scroll view can replay its previous offset.
+            content.defaultScrollAnchor(anchor, for: .initialOffset)
+        }
+    }
+
     private struct ScrollMetrics: Equatable {
         let contentHeight: CGFloat
         let viewportHeight: CGFloat
@@ -1672,7 +1685,7 @@ struct SessionChatPanel: View {
                 .padding(Style.transcriptInset)
                 .rememberSessionScroll("conversation", when: !followsLatest)
             }
-            .defaultScrollAnchor(followsLatest ? .bottom : .top, for: .initialOffset)
+            .modifier(InitialScrollAnchor(followsLatest: followsLatest))
             .onScrollGeometryChange(for: ScrollMetrics.self, of: ScrollMetrics.init) { old, new in
                 // Revealing older lazy rows can change the estimated content height while scrolling up.
                 let movedTowardHistory = new.viewportHeight == old.viewportHeight && new.offsetY < old.offsetY

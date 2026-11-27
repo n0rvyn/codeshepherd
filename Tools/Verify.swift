@@ -746,7 +746,11 @@ struct Verify {
     @MainActor
     private static func verifyChatScrolling(directory: URL) async throws {
         let fixture = ChatScrollFixture()
-        let window = makeRenderWindow(ChatScrollProbe(fixture: fixture), size: CGSize(width: 304, height: 440), scheme: .dark)
+        let session = SessionViewState()
+        let window = makeRenderWindow(ChatScrollProbe(fixture: fixture).environment(\.sessionViewState, session),
+                                      size: CGSize(width: 304, height: 440), scheme: .dark)
+        defer { window.close() }
+        let follow = session.value("/conversation.follow", initial: true)
         func scrollView(_ view: NSView) -> NSScrollView? {
             if let scroll = view as? NSScrollView, scroll.bounds.height > 200 { return scroll }
             return view.subviews.lazy.compactMap(scrollView).first
@@ -770,7 +774,9 @@ struct Verify {
 
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
-        let movedAway = await wait(.seconds(2)) { !atBottom() && scroll.contentView.bounds.minY < 24 }
+        let movedAway = await wait(.seconds(2)) {
+            !atBottom() && !follow.current && scroll.contentView.bounds.minY < SessionChatPanel.latestProximity
+        }
         try require(movedAway, "Could not scroll up in the conversation.")
         fixture.messages.append(ChatScrollFixture.message(30))
         try? await Task.sleep(for: .milliseconds(150))
@@ -783,7 +789,23 @@ struct Verify {
         jumpButton.performClick(nil)
         let jumped = await wait(.seconds(2), for: atBottom)
         try require(jumped, "The down arrow should return to the latest message.")
-        print("Conversation scroll verified initial position, live follow, history position, and jump to latest.")
+
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let reading = await wait(.seconds(2)) { !follow.current }
+        try require(reading, "Scrolling up should pause following.")
+        let oldBottom = try requireValue(scroll.documentView, "Missing conversation document.").bounds.maxY
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: oldBottom - scroll.contentView.bounds.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        fixture.messages.append(contentsOf: (31...34).map(ChatScrollFixture.message))
+        let resumed = await wait(.seconds(2)) {
+            atBottom() && follow.current && (scroll.documentView?.bounds.maxY ?? 0) > oldBottom
+        }
+        try require(resumed, "Returning manually to the latest should keep following when new messages arrive during the same layout pass.")
+        try await Task.sleep(for: .milliseconds(250))
+        try require(atBottom() && follow.current, "Conversation jumped away after returning manually to the latest.")
+        capture(window, path: directory.appending(path: "Conversation-Latest.png").path)
+        print("Conversation scroll verified initial position, live follow, history position, jump to latest, and manual return during new messages.")
     }
 
     @MainActor
