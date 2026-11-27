@@ -408,7 +408,9 @@ final class ClaudeSessionAdapter {
         for row in messages.reversed() {
             if row.string("type") == "user",
                let content = row.object("message")?["content"],
-               content is String || (content as? [JSONObject])?.contains(where: { $0.string("type") == "text" }) == true {
+               content is String || (content as? [JSONObject])?.contains(where: {
+                   $0.string("type") == "text" || $0.string("type") == "image"
+               }) == true {
                 break
             }
             if row.string("type") == "assistant", let message = row.object("message"),
@@ -476,14 +478,20 @@ final class ClaudeSessionAdapter {
                         }
                     }
                 }
-                guard let text = textContent(message["content"]), !text.isEmpty else { continue }
+                var prompt: [JSONObject] = []
+                if let text = textContent(message["content"]), !text.isEmpty {
+                    prompt.append(["type": "text", "text": text])
+                }
+                prompt += message.objects("content").filter { $0.string("type") == "image" }
+                    .map { _ in ["type": "image"] }
+                guard !prompt.isEmpty else { continue }
                 finishTurn()
                 let newTurn = "claude-history:" + uuid
                 turnID = newTurn
                 began = date
                 ended = nil
                 toolIndices.removeAll(keepingCapacity: true)
-                append(["id": uuid, "type": "userMessage", "content": [["type": "text", "text": text]]],
+                append(["id": uuid, "type": "userMessage", "content": prompt],
                        turn: newTurn, date: date)
             } else if row.string("type") == "assistant" {
                 if turnID == nil {

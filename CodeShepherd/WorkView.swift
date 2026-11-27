@@ -1742,6 +1742,13 @@ struct SessionChatPanel: View {
             Text(body).font(.callout).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .environment(\.openURL, OpenURLAction { url in
+                    guard url.scheme == nil, url.host == nil, url.path.hasPrefix("/"),
+                          UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true else {
+                        return .systemAction
+                    }
+                    return .systemAction(URL(fileURLWithPath: url.path, isDirectory: false))
+                })
             if let output = message.shell?.result?.output ?? message.shell?.launchError, !output.isEmpty {
                 Text(verbatim: output).font(.callout.monospaced()).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
