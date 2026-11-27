@@ -444,7 +444,9 @@ struct WorkView: View {
                             selected: workspace.selectedSession == task.session.id,
                             attention: task.status == "Needs you" || task.status == "Failed",
                             active: task.status == "Running", unread: workspace.unreadSessions.contains(task.session.id),
-                            favorite: favorite) {
+                            removeFavorite: favorite ? {
+                                Task { await workspace.setSessionFavorite(false, for: task.session.id) }
+                            } : nil) {
                         let failedTurn = task.status == "Failed" && !openChats.contains(task.session.id) ? task.turn : nil
                         Task { await workspace.selectTask(task.session.id, failedTurn: failedTurn) }
                     }
@@ -534,10 +536,14 @@ struct WorkView: View {
 
     private func sideRow(_ title: String, detail: String? = nil, summary: String? = nil, icon: String,
                          selected: Bool, attention: Bool = false, active: Bool = false, showArrow: Bool = false,
-                         notice: Int = 0, unread: Bool = false, favorite: Bool = false,
+                         notice: Int = 0, unread: Bool = false, removeFavorite: (() -> Void)? = nil,
                          action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 9) {
+        let spacing: CGFloat = 9
+        let horizontalInset: CGFloat = 9
+        let unreadSize: CGFloat = 7
+        let favoriteHitPadding: CGFloat = 5
+        return Button(action: action) {
+            HStack(spacing: spacing) {
                 Image(systemName: icon).font(.system(size: active ? 8 : 13, weight: .medium))
                     .foregroundStyle(active ? Color.green : attention ? Color.orange : Color.secondary)
                     .frame(width: 20)
@@ -547,17 +553,17 @@ struct WorkView: View {
                     if let summary { Text(summary).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(summary) }
                 }
                 Spacer(minLength: 0)
-                if favorite {
+                if removeFavorite != nil {
                     Image(systemName: "star.fill")
                         .font(.caption2)
-                        .foregroundStyle(Color.yellow)
-                        .accessibilityLabel("Favorite")
-                        .help("Favorite")
+                        .hidden()
+                        .accessibilityHidden(true)
                 }
                 if unread {
                     Image(systemName: "circle.fill")
-                        .font(.system(size: 7))
+                        .font(.system(size: unreadSize))
                         .foregroundStyle(Color(nsColor: .systemBlue))
+                        .frame(width: unreadSize)
                         .accessibilityLabel("Unread")
                         .help("Unread")
                 }
@@ -570,7 +576,7 @@ struct WorkView: View {
                 }
                 if showArrow { Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary) }
             }
-            .padding(.horizontal, 9).padding(.vertical, detail == nil ? 7 : 8)
+            .padding(.horizontal, horizontalInset).padding(.vertical, detail == nil ? 7 : 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(selected ? (attention ? Color.orange.opacity(0.15) : Theme.accent.opacity(0.15)) : .clear,
                         in: RoundedRectangle(cornerRadius: 7))
@@ -579,6 +585,22 @@ struct WorkView: View {
         .buttonStyle(.plain)
         .sessionControlHover()
         .help(title)
+        .overlay(alignment: .trailing) {
+            if let removeFavorite {
+                Button(action: removeFavorite) {
+                    Image(systemName: "star.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Color.yellow)
+                        .padding(favoriteHitPadding)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .sessionControlHover()
+                .accessibilityLabel("Remove \(title) from Favorites")
+                .help("Remove from Favorites")
+                .padding(.trailing, horizontalInset - favoriteHitPadding + (unread ? spacing + unreadSize : 0))
+            }
+        }
     }
 
     private var work: AnyView {
