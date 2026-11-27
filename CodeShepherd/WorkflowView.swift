@@ -5,11 +5,20 @@ import UniformTypeIdentifiers
 
 struct WorkflowView: View {
     @MainActor static var measurement: ((Measurement) -> Void)?
+    @MainActor static var layoutPickerTarget: ((CGRect) -> Void)?
     @MainActor static var filterTarget: ((CGPoint) -> Void)?
     @MainActor static var interactionTarget: (item: String, locate: (CGPoint) -> Void)?
+    @MainActor static var verticalCardLayoutTarget: (([String: CGRect], CGRect) -> Void)?
+    @MainActor static var connectorMotionTarget: ((CGFloat?) -> Void)?
+    @MainActor static var messageDisclosureTarget: (id: String, locate: (CGRect) -> Void)?
+    @MainActor static var expandedMessageTarget: (id: String, locate: (CGRect) -> Void)?
+    @MainActor static var groupDisclosureTarget: (id: String, locate: (CGRect) -> Void)?
+    @MainActor static var cardTarget: (id: String, locate: (CGRect, CGFloat) -> Void)?
+    @MainActor static var connectorTarget: (id: String, locate: (CGPoint, CGPoint, CGFloat) -> Void)?
     @MainActor static var plotBlockFrames: (([String: CGRect]) -> Void)?
     @MainActor static var renderedInspectorFocus: ((Workspace.WorkflowInspectorDestination?) -> Void)?
     @MainActor static var navigatorRange: ((DateInterval, Bool) -> Void)?
+    @MainActor static var timeRulerTarget: ((CGRect) -> Void)?
     @MainActor static var questionTarget: ((String, CGRect) -> Void)?
     @MainActor static var messageFilterTarget: ((CGRect) -> Void)?
     @MainActor static var jumpToLatestTarget: ((CGRect) -> Void)?
@@ -23,9 +32,19 @@ struct WorkflowView: View {
         case filter(Set<WorkflowCategory>)
         case zoom(DateInterval?)
         case range(DateInterval)
+        case scrolledRange(DateInterval)
         case rangeDetail
     }
 
+    private enum Orientation: String, CaseIterable {
+        case horizontal
+        case vertical
+
+        var title: LocalizedStringKey { self == .horizontal ? "Horizontal" : "Vertical" }
+    }
+
+    @AppStorage("workflow.orientation") private var orientation = Orientation.vertical
+    @State private var hover = WorkflowBlockHover()
     @ObservedObject var workspace: Workspace
     @Environment(\.sessionViewState) private var sessionViewState
     let root: String
@@ -33,11 +52,17 @@ struct WorkflowView: View {
     var composer: SessionChatComposer?
     var openShell: ((SessionShellCommand) -> Void)?
     var explain: ((Workspace.WorkflowSelection) -> Void)?
-    @State private var hover = WorkflowBlockHover()
     @SessionRemembered("workflow.zoom") private var zoom: DateInterval? = nil
     @SessionRemembered("workflow.hiddenCategories") private var hidden: Set<WorkflowCategory> = []
     @SessionRemembered("workflow.filtersOpen") private var showingFilters = false
     @SessionRemembered("workflow.follow") private var followOverride: Bool? = nil
+    @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
+    @SessionRemembered("workflow.vertical.expandedBubble") private var expandedBubble: String? = nil
+    @SessionRemembered("workflow.vertical.expandedGroup") private var expandedGroup: String? = nil
+    @SessionRemembered("workflow.vertical.atLatest") private var verticalAtLatest = true
+    @State private var verticalLaneOffset: CGFloat = 0
+    @State private var connectorGeometry = VerticalConnectorGeometry()
+    @State private var verticalScrollPosition = ScrollPosition()
     @SessionRemembered("workflow.subagentsExpanded") private var subagentsExpanded = false
     @SessionRemembered("workflow.frozen") private var frozen: DateInterval? = nil
     @State private var related: Set<String> = []
@@ -73,8 +98,8 @@ struct WorkflowView: View {
             let colors = WorkflowPalette.colors(from: colorData)
             let live = hasLiveActivity(layout)
             let measuresFilter = Self.filterTarget != nil
-            let latest = layout.last ?? workspace.sessions[root]?.updated ?? .distantPast
-            let full = domain(layout.earliest, end: live ? max(latest, .now) : latest)
+            let bounds = historyBounds(layout)
+            let full = domain(bounds.start, end: live ? max(bounds.latest, .now) : bounds.latest)
             let viewport = visibleRange(full, live: live)
             VStack(spacing: 0) {
                 HStack {
@@ -86,6 +111,7 @@ struct WorkflowView: View {
                         blockLegend(colors).fixedSize()
                         Color.clear.frame(width: 0, height: 0)
                     }
+                    layoutPicker
                     Button {
                         showingFilters.toggle()
                     } label: {
@@ -113,6 +139,13 @@ struct WorkflowView: View {
                 }
                 Divider()
                 timeline(layout, colors: colors)
+            }
+            .onChange(of: live && following, initial: true) { _, followsClock in
+                if followsClock {
+                    frozen = nil
+                } else if frozen == nil, zoom == nil {
+                    frozen = defaultRange(in: full)
+                }
             }
             .onChange(of: root) {
                 zoom = nil
@@ -221,6 +254,26 @@ struct WorkflowView: View {
         }
     }
 
+    private var layoutPicker: some View {
+        let measure = Self.layoutPickerTarget != nil
+        return Picker("Timeline layout", selection: $orientation) {
+            ForEach(Orientation.allCases, id: \.self) { item in
+                Text(item.title).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        .accessibilityIdentifier("workflow-layout-picker")
+        .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: {
+            if !$0.isEmpty { Self.layoutPickerTarget?($0) }
+        }
+        .onChange(of: orientation) {
+            rangeBrush.clear()
+            hover.label = nil
+        }
+    }
+
     private func filters(_ colors: [WorkflowCategory: Color]) -> some View {
         WorkflowFilters(colors: colors, hidden: hidden) { category, visible in
             if visible { hidden.remove(category) } else { hidden.insert(category) }
@@ -238,12 +291,19 @@ struct WorkflowView: View {
         }
     }
 
+    private func historyBounds(_ layout: Layout) -> (start: Date?, latest: Date) {
+        let commands = workspace.chatShellCommands[root, default: []]
+        let start = [layout.earliest, commands.lazy.map(\.started).min()].compactMap { $0 }.min()
+        let latest = [layout.last, commands.lazy.map(\.started).max()].compactMap { $0 }.max()
+        return (start, latest ?? workspace.sessions[root]?.updated ?? .distantPast)
+    }
+
     private func timeline(_ layout: Layout, colors: [WorkflowCategory: Color]) -> some View {
         let live = hasLiveActivity(layout)
-        let latest = layout.last ?? workspace.sessions[root]?.updated ?? .distantPast
-        let history = domain(layout.earliest, end: live ? max(latest, .now) : latest)
+        let bounds = historyBounds(layout)
         return GeometryReader { geometry in
-            timelineContent(layout, size: geometry.size, history: history, latest: latest, live: live, colors: colors)
+            timelineContent(layout, size: geometry.size, earliest: bounds.start, latest: bounds.latest,
+                            live: live, colors: colors)
         }
     }
 
@@ -253,18 +313,32 @@ struct WorkflowView: View {
     }
 
     private func timelineContent(_ layout: Layout, size: CGSize,
-                                 history: DateInterval, latest: Date, live: Bool,
+                                 earliest: Date?, latest: Date, live: Bool,
                                  colors: [WorkflowCategory: Color]) -> some View {
+        let history = domain(earliest, end: latest)
         return VStack(spacing: 0) {
-            if live {
+            if orientation == .vertical {
+                GeometryReader { geometry in
+                    if live {
+                        TimelineView(.periodic(from: .now, by: 1)) { clock in
+                            let current = domain(earliest, end: max(latest, clock.date))
+                            timelineChart(layout, size: geometry.size, domain: current, now: clock.date,
+                                          latestRecorded: latest, colors: colors)
+                        }
+                    } else {
+                        timelineChart(layout, size: geometry.size, domain: history, now: nil,
+                                      latestRecorded: latest, colors: colors)
+                    }
+                }
+            } else if live {
                 TimelineView(.periodic(from: .now, by: 1)) { clock in
-                    let current = domain(layout.earliest, end: max(latest, clock.date))
-                    timelineChart(layout, size: size, domain: current, now: clock.date, colors: colors)
+                    let current = domain(earliest, end: max(latest, clock.date))
+                    horizontalChart(layout, size: size, domain: current, now: clock.date, colors: colors)
                 }
             } else {
-                timelineChart(layout, size: size, domain: history, now: nil, colors: colors)
+                horizontalChart(layout, size: size, domain: history, now: nil, colors: colors)
             }
-            liveActivity(colors: colors)
+            liveActivity(colors: colors, paired: orientation == .vertical)
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 ScrollView {
                     Group {
@@ -295,14 +369,15 @@ struct WorkflowView: View {
                     }
                     .rememberSessionScroll("workflow-turn-detail")
                 }
+                .frame(height: max(100, min(236, size.height * 0.25)))
                 .padding(.horizontal, 12)
-            } else {
-                Spacer(minLength: 0)
-                    .layoutPriority(-1)
+            }
+            if orientation == .horizontal {
+                Spacer(minLength: 0).layoutPriority(-1)
             }
             if live {
                 TimelineView(.periodic(from: .now, by: 1)) { clock in
-                    sessionNavigator(layout, full: domain(layout.earliest, end: max(latest, clock.date)), live: true)
+                    sessionNavigator(layout, full: domain(earliest, end: max(latest, clock.date)), live: true)
                 }
             } else {
                 sessionNavigator(layout, full: history, live: false)
@@ -310,16 +385,1235 @@ struct WorkflowView: View {
         }
     }
 
-    private func liveActivity(colors: [WorkflowCategory: Color]) -> some View {
+    private func liveActivity(colors: [WorkflowCategory: Color], paired: Bool = false) -> some View {
         WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
-                             composer: composer, openShell: openShell)
+                             composer: composer, openShell: openShell, paired: paired)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
     }
 
+    private enum VerticalDimensions {
+        static let ruler: CGFloat = 68
+        static let connector: CGFloat = 46
+        static let header: CGFloat = 29
+        static let previewFontSize: CGFloat = 11
+        static let previewLines = 4
+        static let previewInset: CGFloat = 38
+        static let scrollbarGutter: CGFloat = 16
+    }
+
+    private struct ConnectorProbe: Equatable {
+        let midpoint: CGPoint
+        let endpoint: CGPoint
+        let sourceY: CGFloat
+    }
+
+    @Observable fileprivate final class VerticalConnectorGeometry {
+        var viewport: CGRect = .zero
+    }
+
+    private struct VerticalConnectorReader<Content: View>: View {
+        let geometry: VerticalConnectorGeometry
+        @ViewBuilder let content: (CGRect) -> Content
+
+        var body: some View { content(geometry.viewport) }
+    }
+
+    private struct ConnectorRoute {
+        let block: PlotBlock
+        let source: CGPoint
+        let end: CGPoint
+        let bendX: CGFloat
+
+        var middleY: CGFloat { (source.y + end.y) / 2 }
+        var middleX: CGFloat { (bendX + end.x) / 2 }
+    }
+
+    private struct ConnectorShape: Shape {
+        let sourceX: CGFloat
+        let bendX: CGFloat
+        let middleX: CGFloat
+        let end: CGPoint
+        var deflection: CGFloat
+        let sourceY: CGFloat
+
+        init(route: ConnectorRoute, deflection: CGFloat) {
+            sourceX = route.source.x
+            bendX = route.bendX
+            middleX = route.middleX
+            end = route.end
+            self.deflection = deflection
+            sourceY = route.source.y
+        }
+
+        var animatableData: CGFloat {
+            get { deflection }
+            set { deflection = newValue }
+        }
+
+        func path(in rect: CGRect) -> Path {
+            var path = Path()
+            path.move(to: CGPoint(x: sourceX, y: sourceY))
+            path.addLine(to: CGPoint(x: bendX, y: sourceY))
+            path.addCurve(to: end,
+                control1: CGPoint(x: middleX, y: sourceY + deflection),
+                control2: CGPoint(x: middleX, y: end.y + deflection))
+            return path
+        }
+    }
+
+    private struct Bubble: Identifiable {
+        indirect enum Entry {
+            case block(PlotBlock)
+            case shell(SessionShellCommand)
+            case group(id: String, children: [Bubble], title: String, expanded: Bool)
+
+            var id: String {
+                switch self {
+                case .block(let block): block.id
+                case .shell(let command): command.id.uuidString
+                case .group(let id, _, _, _): id
+                }
+            }
+
+            var type: GroupType {
+                switch self {
+                case .block(let block):
+                    let span = block.primary.span
+                    let kind = span.request?.method ?? span.item?.kind ?? span.id
+                    return .activity(span.category, kind, span.item?.messagePhase)
+                case .shell: return .shell
+                case .group(let id, _, _, _): return .summary(id)
+                }
+            }
+
+            var groupTitle: String {
+                switch self {
+                case .block(let block):
+                    let span = block.primary.span
+                    switch span.item?.kind {
+                    case "hookRun": return "Hooks"
+                    case "commandExecution": return "Commands"
+                    default: return span.overviewLabel.plural.capitalized
+                    }
+                case .shell: return "Shell Commands"
+                case .group(_, _, let title, _): return title
+                }
+            }
+        }
+
+        enum GroupType: Equatable {
+            case activity(WorkflowCategory, String, String?)
+            case shell
+            case summary(String)
+        }
+
+        let entry: Entry
+        var id: String { entry.id }
+        let anchor: CGFloat
+        let top: CGFloat
+        let height: CGFloat
+        let headerHeight: CGFloat
+
+        func placed(at top: CGFloat) -> Self {
+            Self(entry: entry, anchor: anchor, top: top, height: height, headerHeight: headerHeight)
+        }
+
+        var block: PlotBlock? {
+            if case .block(let block) = entry { return block }
+            return nil
+        }
+
+        var items: [Self] {
+            if case .group(_, let children, _, _) = entry { return children }
+            return [self]
+        }
+    }
+
     private func timelineChart(_ layout: Layout, size: CGSize, domain: DateInterval, now: Date?,
-                               colors: [WorkflowCategory: Color]) -> some View {
+                               latestRecorded: Date, colors: [WorkflowCategory: Color]) -> some View {
         let baseRows = subagentsExpanded ? layout.expandedRows : layout.collapsedRows
+        let chartWidth = min(baseRows.total + VerticalDimensions.ruler, max(150, size.width * 0.45))
+        let connector = VerticalDimensions.connector
+        let cardWidth = max(1, size.width - chartWidth - connector - 18 - VerticalDimensions.scrollbarGutter)
+        let untimed = layout.untimed.filter { !hidden.contains($0.category) }
+        let viewportLength = max(1, size.height - (untimed.isEmpty ? 75 : 95))
+        let range = visibleRange(domain, live: now != nil, plotWidth: viewportLength + 20)
+        let nominalTracks = projections(layout, rows: baseRows, range: range, width: viewportLength, now: now)
+        let placements = nominalTracks.map { blocks(for: $0, rows: baseRows, width: viewportLength) }
+        let extraTracks = placements.map { $0.overflow }
+        let rows = extraTracks.contains { $0 > 0 }
+            ? Rows(agents: layout.agentLanes, spans: layout.agentSpans, expanded: baseRows.expanded, extraTracks: extraTracks)
+            : baseRows
+        let nominalBlocks: [[PlotBlock]] = placements.enumerated().map { plot, placement in
+            placement.blocks.map { $0.offsetBy(dy: rows.trackOrigin(plot)) }
+        }
+        let commands = workspace.chatShellCommands[root, default: []]
+        let shell = commands.filter { range.contains($0.started) && !hidden.contains(.tools) }
+        let recovery = workspace.activity.flatMap(workspace.workflowCommandRecovery)
+        let initialBubbles = positionBubbles(orderedBlocks(nominalBlocks), shell: shell, range: range,
+                                            length: viewportLength, width: cardWidth)
+        // Keep grouping tied to the viewport. Stretch the shared time scale only
+        // when the cards need extra room, without growing point markers.
+        let packedHeight = initialBubbles.reduce(CGFloat(0)) { $0 + $1.height + 5 }
+        let length = max(viewportLength, packedHeight + 8)
+        let scale = length / viewportLength
+        let chartBlocks = scale == 1 ? nominalBlocks : nominalBlocks.map { $0.map { $0.stretched(by: scale) } }
+        let tracks = scale == 1 ? nominalTracks : nominalTracks.map { $0.stretched(by: scale) }
+        let allBlocks = orderedBlocks(chartBlocks)
+        let bubbles = scale == 1 ? initialBubbles : positionBubbles(allBlocks, shell: shell, range: range,
+                                                                     length: length, width: cardWidth)
+        let bottom = max(length + 20, bubbles.last.map { $0.top + $0.height + 4 } ?? 0)
+        let maximumHeight = viewportLength + (untimed.isEmpty ? 75 : 95)
+        let latest = bubbles.last?.id
+        let newerActivity = latestRecorded > range.end
+        let activityCount = bubbles.count
+        let mainTurnID = workspace.selectedTurn
+        let destination = workspace.workflowInspectorDestination
+        let reveal = workspace.workflowReveal
+        let revealsLane = inspectedAgentThread.map { $0 != root } ?? false
+        let measuresJump = Self.jumpToLatestTarget != nil
+        if let report = Self.plotBlockFrames {
+            report(Dictionary(allBlocks.compactMap { block in
+                block.primary.span.item.map { ($0.item, verticalRect(block.rect)) }
+            }, uniquingKeysWith: { first, _ in first }))
+        }
+        if let report = Self.renderedInspectorFocus {
+            switch destination {
+            case .activity(let id), .request(let id):
+                report(allBlocks.contains { $0.marks.contains { $0.span.id == id } } || untimed.contains { $0.id == id } ? destination : nil)
+            default: report(destination)
+            }
+        }
+        let laneBoard = verticalLaneBoard(layout, tracks: tracks, chartBlocks: chartBlocks, rows: rows,
+                                          length: length, chartWidth: chartWidth, domain: domain, range: range,
+                                          now: now, colors: colors, recovery: recovery, untimed: untimed)
+            .frame(width: chartWidth, alignment: .topLeading)
+            .frame(minHeight: bottom, alignment: .topLeading)
+        return Group {
+            VStack(spacing: 0) {
+                verticalActivityHeader(chartWidth: chartWidth)
+                HStack(spacing: 0) {
+                    pinnedLaneHeaders(layout, rows: rows, width: chartWidth, colors: colors)
+                    Spacer(minLength: 0)
+                }
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        VerticalConnectorReader(geometry: connectorGeometry) { viewport in
+                            let ordered = reorderBubbles(bubbles, viewport: viewport, length: length)
+                            let visible = visibleBubbles(ordered, viewport: viewport, fallback: viewportLength)
+                            HStack(alignment: .top, spacing: 0) {
+                                laneBoard
+                                Group {
+                                    if bubbles.isEmpty {
+                                        Text("No activity in this time range").font(.caption).foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    } else {
+                                        verticalBubbleList(visible, width: cardWidth, height: bottom,
+                                                           colors: colors, recovery: recovery)
+                                    }
+                                }
+                                .frame(width: cardWidth + VerticalDimensions.connector, alignment: .topLeading)
+                                .background(.quaternary.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .overlay { verticalConnectors(visible, chartWidth: chartWidth, colors: colors, viewport: viewport) }
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                                selectConnector(at: tap.location, bubbles: visible, plot: allBlocks, chartWidth: chartWidth)
+                            })
+                        }
+                        Color.clear.frame(height: 1)
+                    }
+                    .padding(.trailing, VerticalDimensions.scrollbarGutter)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        WorkflowPanSurface(mode: .sharedVertical(chartWidth: chartWidth),
+                                           onScrollTowardHistory: {
+                            if now != nil && following {
+                                setRange(range, in: domain, live: true)
+                            }
+                        }, onSharedScrollOffset: { offset in
+                            guard !connectorGeometry.viewport.isEmpty else { return }
+                            connectorGeometry.viewport.origin.y = offset
+                        }) { delta in
+                            guard pinch == nil else { return false }
+                            guard let next = adjacentActivityRange(layout, shell: commands, range: range,
+                                                                  domain: domain, delta: delta, length: length)
+                            else { return false }
+                            setRange(next, in: domain, live: now != nil)
+                            Self.measurement?(.scrolledRange(next))
+                            return true
+                        }
+                        .allowsHitTesting(false)
+                    }
+                    .rememberSessionScroll("workflow-vertical", when: !verticalAtLatest)
+                }
+                .frame(height: viewportLength + (untimed.isEmpty ? 20 : 40))
+                    .scrollPosition($verticalScrollPosition)
+                    .accessibilityIdentifier("workflow-activity-scroll")
+                    .modifier(ActivityInitialAnchor(followsLatest: verticalAtLatest))
+                    .onScrollGeometryChange(for: CGRect.self, of: { $0.visibleRect }) { _, rect in
+                        connectorGeometry.viewport = rect
+                        if let report = Self.verticalCardLayoutTarget {
+                            let x = chartWidth + VerticalDimensions.connector
+                            let ordered = reorderBubbles(bubbles, viewport: rect, length: length)
+                            let frames = visibleBubbles(ordered, viewport: rect, fallback: viewportLength).flatMap {
+                                bubble in bubble.items.map { item in
+                                    (item.id, CGRect(x: x, y: bubble.top, width: cardWidth, height: bubble.height))
+                                }
+                            }
+                            report(Dictionary(frames, uniquingKeysWith: { first, _ in first }), rect)
+                        }
+                    }
+                    .onScrollGeometryChange(for: ActivityScrollMetrics.self, of: ActivityScrollMetrics.init) { old, new in
+                        let grew = new.contentHeight > old.contentHeight && new.offset >= old.offset
+                        if following, (grew || old.viewport != new.viewport), old.contentHeight > 0, old.isNearLatest,
+                           verticalAtLatest, !new.isNearLatest {
+                            verticalScrollPosition.scrollTo(edge: .bottom)
+                        } else if old.offset != new.offset || new.isNearLatest {
+                            verticalAtLatest = new.isNearLatest
+                        }
+                    }
+                    .onChange(of: latest) {
+                        if following && verticalAtLatest { verticalScrollPosition.scrollTo(edge: .bottom) }
+                    }
+                    .onChange(of: activityCount) {
+                        if following && verticalAtLatest { verticalScrollPosition.scrollTo(edge: .bottom) }
+                    }
+                    .onChange(of: following) {
+                        if following {
+                            verticalAtLatest = true
+                            verticalScrollPosition.scrollTo(edge: .bottom)
+                        }
+                    }
+                    .onChange(of: reveal) {
+                        if revealsLane && !rows.expanded { subagentsExpanded = true }
+                        if let id = workspace.selectedActivity ?? workspace.selectedRequest,
+                           let bubble = reorderBubbles(bubbles, viewport: connectorGeometry.viewport, length: length)
+                            .first(where: { $0.items.contains { $0.id == id } }) {
+                            verticalScrollPosition.scrollTo(y: max(0, bubble.top + bubble.height / 2 - viewportLength / 2))
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if !verticalAtLatest || newerActivity {
+                            Button("Jump to latest message", systemImage: "arrow.down") {
+                                verticalAtLatest = true
+                                withAnimation(.smooth(duration: 0.28)) {
+                                    if newerActivity {
+                                        setRange(recentRange(in: domain, duration: recentDuration), in: domain, live: now != nil)
+                                    }
+                                    verticalScrollPosition.scrollTo(edge: .bottom)
+                                }
+                            }
+                            .controlSize(.small)
+                            .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+                            .onGeometryChange(for: CGRect.self) { measuresJump ? $0.frame(in: .global) : .zero } action: {
+                                if !$0.isEmpty { Self.jumpToLatestTarget?($0) }
+                            }
+                            .padding(4)
+                        }
+                    }
+            }
+            .onChange(of: mainTurnID) { if mainTurnID != nil { expandedBubble = nil } }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: maximumHeight)
+    }
+
+    private func orderedBlocks(_ blocks: [[PlotBlock]]) -> [PlotBlock] {
+        blocks.joined().sorted {
+            ($0.primary.leading, $0.rect.minY, $0.id) < ($1.primary.leading, $1.rect.minY, $1.id)
+        }
+    }
+
+    private func pinnedLaneHeaders(_ layout: Layout, rows: Rows, width: CGFloat,
+                                   colors: [WorkflowCategory: Color]) -> some View {
+        verticalHeaders(layout, rows: rows, colors: colors)
+            .offset(x: -verticalLaneOffset)
+            .frame(width: width, height: VerticalDimensions.header, alignment: .leading)
+            .clipped()
+            .overlay(alignment: .leading) {
+                Text("Time").font(.caption2.weight(.semibold)).padding(.leading, 5)
+                    .frame(width: VerticalDimensions.ruler, height: VerticalDimensions.header, alignment: .leading)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            }
+    }
+
+    private func verticalActivityHeader(chartWidth: CGFloat) -> some View {
+        let measure = Self.messageFilterTarget != nil
+        return HStack(spacing: 0) {
+            Color.clear.frame(width: chartWidth + VerticalDimensions.connector)
+            Label("Live activity", systemImage: "dot.radiowaves.left.and.right").font(.caption.weight(.semibold))
+            Spacer()
+            Toggle("Your messages", isOn: $showsMyMessages)
+                .toggleStyle(.checkbox).controlSize(.small)
+                .accessibilityIdentifier("workflow-your-messages")
+                .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: {
+                    if !$0.isEmpty { Self.messageFilterTarget?($0) }
+                }
+        }
+        .frame(height: 24)
+    }
+
+    private func verticalLaneBoard(_ layout: Layout, tracks: [Projection], chartBlocks: [[PlotBlock]], rows: Rows,
+                                   length: CGFloat, chartWidth: CGFloat, domain: DateInterval, range: DateInterval,
+                                   now: Date?, colors: [WorkflowCategory: Color], recovery: WorkflowCommandRecovery?,
+                                   untimed: [Span]) -> some View {
+        let selectedThread = inspectedAgentThread
+        let revealsLane = selectedThread.map { $0 != root } ?? false
+        let reveal = workspace.workflowReveal
+        return VStack(alignment: .leading, spacing: 1) {
+            ScrollViewReader { laneScroll in
+                ScrollView(.horizontal) {
+                    verticalPlot(tracks, blocks: chartBlocks, rows: rows, length: length,
+                                 domain: domain, range: range, now: now, colors: colors, recovery: recovery)
+                        .overlay(alignment: .topLeading) {
+                            HStack(spacing: 0) {
+                                Color.clear.frame(width: rows.origin(2) + VerticalDimensions.ruler).id(root)
+                                if rows.expanded {
+                                    Color.clear.frame(width: Rows.subagentHeading)
+                                    ForEach(layout.agentLanes) { lane in
+                                        Color.clear.frame(width: rows.height(for: lane.id)).id(lane.id)
+                                    }
+                                }
+                            }
+                            .frame(height: 1)
+                            .allowsHitTesting(false)
+                        }
+                }
+                .onScrollGeometryChange(for: CGFloat.self) {
+                    max(0, $0.contentOffset.x + $0.contentInsets.leading)
+                } action: { _, offset in verticalLaneOffset = offset }
+                .scrollIndicators(rows.total + VerticalDimensions.ruler > chartWidth ? .automatic : .hidden)
+                .onChange(of: reveal) {
+                    if let selectedThread, !revealsLane || rows.expanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                }
+                .onChange(of: subagentsExpanded) {
+                    if let selectedThread, subagentsExpanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                }
+            }
+            .frame(width: chartWidth, height: length + 20)
+            .overlay(alignment: .topLeading) {
+                verticalRuler(length: length, domain: domain, range: range, now: now)
+            }
+            if !untimed.isEmpty {
+                Button {
+                    openBlock(untimed, preferred: untimed.first)
+                } label: {
+                    Label("Time not recorded (\(untimed.count))", systemImage: "clock.badge.questionmark")
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func adjacentActivityRange(_ layout: Layout, shell: [SessionShellCommand], range: DateInterval,
+                                       domain: DateInterval, delta: CGFloat, length: CGFloat) -> DateInterval? {
+        let earlier = delta > 0
+        let spans = layout.lanes.lazy.flatMap(\.spans).filter {
+            $0.start != .distantPast && !hidden.contains($0.category) &&
+                (showsMyMessages || $0.item?.kind != "userMessage" || $0.isReviewInput)
+        }
+        func nearest<S: Sequence>(_ dates: S, to candidate: Date? = nil) -> Date? where S.Element == Date {
+            dates.reduce(candidate) { current, date in
+                if earlier {
+                    return date < range.start && (current.map { date > $0 } ?? true) ? date : current
+                }
+                return date > range.end && (current.map { date < $0 } ?? true) ? date : current
+            }
+        }
+        let activity = nearest(spans.lazy.compactMap(\.finish), to: nearest(spans.lazy.map(\.start)))
+        let target = hidden.contains(.tools) ? activity : nearest(shell.lazy.map(\.started), to: activity)
+        guard let nearest = target else { return nil }
+        let proposed = WorkflowZoom.pan(range, within: domain, delta: delta, width: length)
+        if proposed.contains(nearest) { return proposed }
+        // Cross an idle interval in one move, keeping the next recorded activity comfortably inside the window.
+        let inset = range.duration * 0.12
+        let start = earlier ? nearest.addingTimeInterval(-inset)
+            : nearest.addingTimeInterval(inset - range.duration)
+        return WorkflowZoom.pan(range, within: domain,
+                                delta: CGFloat(range.start.timeIntervalSince(start) / range.duration) * length,
+                                width: length)
+    }
+
+    private func positionBubbles(_ blocks: [PlotBlock], shell: [SessionShellCommand], range: DateInterval,
+                                 length: CGFloat, width: CGFloat) -> [Bubble] {
+        var entries: [(position: CGFloat, entry: Bubble.Entry)] = blocks.flatMap { block in
+            block.marks.map { mark in
+                let individual = PlotBlock(marks: [mark], nearby: block.nearby, rect: block.rect,
+                                           message: block.message, primary: mark)
+                return (mark.leading, .block(individual))
+            }
+        }
+        entries += shell.map { command in
+            let position = 10 + length * command.started.timeIntervalSince(range.start) / range.duration
+            return (position, .shell(command))
+        }
+        entries.sort { ($0.position, $0.entry.id) < ($1.position, $1.entry.id) }
+        let items = entries.map { (position, entry) in
+            let block: PlotBlock? = if case .block(let block) = entry { block } else { nil }
+            let message = expandedBubble == entry.id ? block.flatMap(messageText) : nil
+            let baseHeight = message != nil ? 24 : (block.map { bubbleHeaderHeight(bubbleTitle($0), width: width) } ?? 36)
+            let height = baseHeight + (message.map {
+                WorkflowMarkdownMessage.contentHeight($0, width: max(1, width - 20)) + 8
+            } ?? 0)
+            return Bubble(entry: entry, anchor: position, top: 0, height: height, headerHeight: baseHeight)
+        }
+        var rows: [Bubble] = []
+        var first = 0
+        while first < items.count {
+            let item = items[first]
+            var end = first + 1
+            while end < items.count, items[end].entry.type == item.entry.type { end += 1 }
+            if end == first + 1 {
+                rows.append(item)
+            } else {
+                let id = "group/" + item.id
+                let isExpanded = expandedGroup == id
+                let headerHeight: CGFloat = 32
+                var childTop = headerHeight + 3
+                let children = items[first..<end].map { child in
+                    let positioned = child.placed(at: childTop)
+                    childTop += child.height + 3
+                    return positioned
+                }
+                let entry = Bubble.Entry.group(id: id, children: children, title: item.entry.groupTitle, expanded: isExpanded)
+                rows.append(Bubble(entry: entry, anchor: item.anchor, top: 0,
+                                   height: isExpanded ? childTop : headerHeight, headerHeight: headerHeight))
+            }
+            first = end
+        }
+        return packBubbles(rows.map { (anchor: $0.anchor, bubble: $0) }, length: length)
+    }
+
+    private func packBubbles(_ items: [(anchor: CGFloat, bubble: Bubble)], length: CGFloat) -> [Bubble] {
+        var next: CGFloat = 2
+        var rows = items.map { (anchor, bubble) in
+            let top = max(next, anchor - bubble.headerHeight / 2)
+            next = top + bubble.height + 5
+            return bubble.placed(at: top)
+        }
+        let total = rows.reduce(CGFloat(0)) { $0 + $1.height + 5 }
+        if next > length + 20 && total + 2 <= length + 20 {
+            next = length + 20
+            for index in rows.indices.reversed() {
+                let row = rows[index]
+                let top = min(row.top, next - row.height - 5)
+                rows[index] = row.placed(at: top)
+                next = top
+            }
+        }
+        return rows
+    }
+
+    private func reorderBubbles(_ bubbles: [Bubble], viewport: CGRect, length: CGFloat) -> [Bubble] {
+        guard !viewport.isEmpty else { return bubbles }
+        var changedChildren = false
+        func anchor(of child: Bubble) -> CGFloat {
+            child.block.map { connectorSourceY($0, viewport: viewport) } ?? child.anchor
+        }
+        let anchors = bubbles.enumerated().map { index, bubble in
+            if case .group(let id, let children, let title, let expanded) = bubble.entry {
+                let positions = children.enumerated().map { ($0.offset, anchor(of: $0.element), $0.element) }
+                let top = positions.lazy.map { $0.1 }.min() ?? bubble.anchor
+                guard expanded else { return (anchor: top, index: index, bubble: bubble) }
+                let ordered = positions.sorted { ($0.1, $0.0) < ($1.1, $1.0) }
+                guard ordered.enumerated().contains(where: { $0.offset != $0.element.0 }) else {
+                    return (anchor: top, index: index, bubble: bubble)
+                }
+                changedChildren = true
+                var position = bubble.headerHeight + 3
+                let reordered = ordered.map { child in
+                    let card = child.2.placed(at: position)
+                    position += child.2.height + 3
+                    return card
+                }
+                let entry = Bubble.Entry.group(id: id, children: reordered, title: title, expanded: true)
+                let group = Bubble(entry: entry, anchor: bubble.anchor, top: bubble.top,
+                                   height: bubble.height, headerHeight: bubble.headerHeight)
+                return (anchor: top, index: index, bubble: group)
+            }
+            return (anchor: anchor(of: bubble), index: index, bubble: bubble)
+        }
+        let ordered = anchors.sorted { ($0.anchor, $0.index) < ($1.anchor, $1.index) }
+        guard ordered.enumerated().contains(where: { $0.offset != $0.element.index }) else {
+            return changedChildren ? anchors.map(\.bubble) : bubbles
+        }
+        // Reuse chronological slots, not moving the scroll extent when two connectors cross.
+        return packBubbles(zip(bubbles, ordered).map { slot, item in (slot.anchor, item.bubble) }, length: length)
+    }
+
+    private func shellBubble(_ command: SessionShellCommand, colors: [WorkflowCategory: Color]) -> some View {
+        let failed = command.launchError != nil || (command.result?.exitStatus ?? 0) != 0
+        let tint = failed ? Color.red : colors[.tools, default: WorkflowCategory.tools.defaultColor]
+        return Button { openShell?(command) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "terminal").foregroundStyle(tint).frame(width: 14)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("You").font(.caption2).foregroundStyle(.secondary)
+                    Text("! " + command.command).font(.caption.weight(.medium)).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(command.started, format: .dateTime.hour().minute().second()).monospacedDigit()
+                    Text(failed ? "Failed" : command.result != nil ? "Completed" : "Running")
+                }
+                .font(.caption2).foregroundStyle(failed ? Color.red : .secondary)
+            }
+            .padding(.horizontal, 8).frame(minHeight: 36)
+            .background(.secondary.opacity(0.085), in: RoundedRectangle(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.22)).allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func verticalRect(_ rect: CGRect) -> CGRect {
+        CGRect(x: rect.minY + VerticalDimensions.ruler, y: rect.minX, width: rect.height, height: rect.width)
+    }
+
+    private func verticalHeaders(_ layout: Layout, rows: Rows, colors: [WorkflowCategory: Color]) -> some View {
+        HStack(spacing: 0) {
+            Color.clear.frame(width: VerticalDimensions.ruler)
+            Color.clear.frame(width: rows.ruler)
+            Text("Your messages").lineLimit(1).minimumScaleFactor(0.7).frame(width: rows.height(0))
+            Button("Main agent") { workspace.showWorkflowAgent(root, reveal: false) }
+                .buttonStyle(.plain).help("Show agent timing").frame(width: rows.height(1)).id(root)
+            if rows.showsAgents {
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        subagentsExpanded.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Label("Subagents", systemImage: subagentsExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                            if rows.expanded {
+                                Text("\(layout.agentLanes.count) agents").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help(subagentsExpanded ? "Collapse subagents" : "Expand subagents")
+                    .background {
+                        if Self.subagentsTarget != nil {
+                            GeometryReader { proxy in
+                                let frame = proxy.frame(in: .global)
+                                Color.clear.onChange(of: frame, initial: true) {
+                                    Self.subagentsTarget?(subagentsExpanded, CGPoint(x: frame.midX, y: frame.midY))
+                                }
+                                .onChange(of: subagentsExpanded) {
+                                    Self.subagentsTarget?(subagentsExpanded, CGPoint(x: frame.midX, y: frame.midY))
+                                }
+                            }
+                        }
+                    }
+                    if rows.expanded {
+                        HStack(spacing: 0) {
+                            Color.clear.frame(width: Rows.subagentHeading)
+                            ForEach(layout.agentLanes) { lane in
+                                let title = layout.agentTitles[lane.id] ?? lane.title
+                                let guardian = lane.session.isGuardianReview
+                                let name = guardian ? "Review" + title.dropFirst(lane.title.count) : title
+                                Button(name) { workspace.showWorkflowAgent(lane.id, reveal: false) }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(guardian ? colors[.guardian, default: WorkflowCategory.guardian.defaultColor] : .secondary)
+                                    .lineLimit(1).help(title).accessibilityLabel(title)
+                                    .frame(width: rows.height(for: lane.id)).id(lane.id)
+                            }
+                        }
+                    }
+                }
+                .frame(width: rows.total - rows.origin(2), alignment: rows.expanded ? .leading : .center)
+            }
+        }
+        .font(.caption2.weight(.semibold))
+        .frame(height: VerticalDimensions.header)
+        .background(.quaternary.opacity(0.15))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private func verticalPlot(_ tracks: [Projection], blocks: [[PlotBlock]], rows: Rows, length: CGFloat,
+                              domain: DateInterval, range: DateInterval, now: Date?, colors: [WorkflowCategory: Color],
+                              recovery: WorkflowCommandRecovery?) -> some View {
+        let width = rows.total + VerticalDimensions.ruler
+        let selectionFrame = inspectedRange?.intersection(with: range).map { selection in
+            CGRect(x: 0, y: 10 + length * selection.start.timeIntervalSince(range.start) / range.duration,
+                   width: width, height: length * selection.duration / range.duration)
+        }
+        return ZStack(alignment: .topLeading) {
+            Canvas { context, _ in
+                verticalAxis(in: context, tracks: tracks, rows: rows, range: range, length: length, now: now)
+                verticalRelations(in: context, blocks: blocks, rows: rows, recovery: recovery, colors: colors)
+            }
+            .accessibilityHidden(true)
+            ForEach(tracks) { track in
+                ForEach(blocks[track.id]) { block in
+                    let frame = verticalRect(block.rect)
+                    verticalMark(block, colors: colors, recovery: recovery)
+                        .frame(width: frame.width, height: frame.height)
+                        .offset(x: frame.minX, y: frame.minY)
+                        .background(alignment: .topLeading) {
+                            if let test = Self.interactionTarget, test.item == block.primary.span.item?.item {
+                                GeometryReader { proxy in
+                                    let global = proxy.frame(in: .global)
+                                    Color.clear.onChange(of: global, initial: true) {
+                                        test.locate(CGPoint(x: global.minX + frame.midX, y: global.minY + frame.midY))
+                                    }
+                                }
+                                .allowsHitTesting(false)
+                            }
+                        }
+                }
+                ForEach(track.turns, id: \.id) { turn in
+                    if let record = workspace.turns[turn.id] {
+                        Button { workspace.revealWorkflowTurn(record, reveal: false) } label: {
+                            Color.clear.contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .frame(width: 12, height: max(8, turn.trailing - turn.leading))
+                        .offset(x: rows.turnRail(track.id) + VerticalDimensions.ruler - 4, y: turn.leading)
+                        .help(turn.label + " · " + turnDurationLabel(turn))
+                        .accessibilityLabel(turn.label + " turn").accessibilityValue(turnDurationLabel(turn))
+                    }
+                }
+            }
+        }
+        .frame(width: width, height: length + 20, alignment: .topLeading)
+        .overlay {
+            WorkflowBrushSurface(brush: rangeBrush, selectionFrame: selectionFrame)
+                .allowsHitTesting(false).accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(MagnifyGesture()
+            .updating($pinch) { value, state, _ in state = value }
+            .onEnded { value in
+                let base = baseRange(domain, live: now != nil)
+                let next = WorkflowZoom.magnify(base, within: domain, by: value.magnification,
+                                               anchor: timeAnchor(value.startAnchor.y, plotWidth: length + 20))
+                setRange(next, in: domain, live: now != nil)
+                Self.measurement?(.zoom(zoom))
+            })
+        .contextMenu {
+            Button("Inspect visible range") { inspect(range, viewport: range, in: domain, live: now != nil) }
+            Button("Zoom In") { setRange(WorkflowZoom.magnify(range, within: domain, by: 2, anchor: 0.5), in: domain, live: now != nil) }
+            Button("Zoom Out") { setRange(WorkflowZoom.magnify(range, within: domain, by: 0.5, anchor: 0.5), in: domain, live: now != nil) }
+            Button("Show Entire Session") { setRange(domain, in: domain, live: now != nil) }
+        }
+
+    }
+
+    private func verticalRuler(length: CGFloat, domain: DateInterval, range: DateInterval,
+                               now: Date?) -> some View {
+        let measure = Self.timeRulerTarget != nil
+        return Canvas { context, _ in
+                drawVerticalTicks(in: context, width: VerticalDimensions.ruler, range: range,
+                                  length: length, now: now, labels: true)
+            }
+            .frame(width: VerticalDimensions.ruler, height: length + 20)
+            .contentShape(Rectangle())
+            .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: {
+                if !$0.isEmpty { Self.timeRulerTarget?($0) }
+            }
+            .gesture(DragGesture(minimumDistance: 4).onChanged {
+                rangeBrush.update(from: $0.startLocation.y, to: $0.location.y, width: length, viewport: range)
+            }.onEnded {
+                defer { rangeBrush.clear() }
+                guard let base = rangeBrush.viewport,
+                      let interval = WorkflowZoom.brush(from: $0.startLocation.y, to: $0.location.y, width: length, in: base) else { return }
+                inspect(interval, viewport: base, in: domain, live: now != nil)
+            })
+            .background {
+                WorkflowPanSurface { delta in
+                    guard pinch == nil, range.duration < domain.duration else { return false }
+                    let next = WorkflowZoom.pan(range, within: domain, delta: delta, width: length)
+                    guard next != range else { return false }
+                    setRange(next, in: domain, live: now != nil)
+                    return true
+                }
+                .allowsHitTesting(false)
+            }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func verticalAxis(in context: GraphicsContext, tracks: [Projection], rows: Rows, range: DateInterval,
+                              length: CGFloat, now: Date?) {
+        let chartWidth = rows.total + VerticalDimensions.ruler
+        for track in tracks {
+            let origin = rows.trackOrigin(track.id) + VerticalDimensions.ruler
+            let next = track.id + 1 < tracks.count ? rows.trackOrigin(track.id + 1) + VerticalDimensions.ruler : chartWidth
+            if track.id.isMultiple(of: 2) {
+                context.fill(Path(CGRect(x: origin, y: 0, width: next - origin, height: length + 20)),
+                             with: .color(.secondary.opacity(0.045)))
+            }
+            context.fill(Path(CGRect(x: origin, y: 0, width: 1, height: length + 20)), with: .color(.secondary.opacity(0.24)))
+        }
+        drawVerticalTicks(in: context, width: chartWidth, range: range, length: length, now: now, labels: false)
+        for track in tracks {
+            for turn in track.turns {
+                let selected = workspace.workflowInspectorDestination == .turn(turn.id)
+                let x = rows.turnRail(track.id) + VerticalDimensions.ruler
+                let frame = CGRect(x: x, y: turn.leading, width: turn.longest ? 5 : 4, height: max(3, turn.trailing - turn.leading))
+                context.fill(Path(roundedRect: frame, cornerRadius: 2),
+                             with: .color(selected ? .blue : .indigo.opacity(turn.running || turn.longest ? 1 : 0.65)))
+                if track.id == 1 && frame.height >= 20 {
+                    context.draw(Text(turnDurationLabel(turn)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary),
+                                 at: CGPoint(x: x - 4, y: frame.maxY - 6), anchor: .trailing)
+                }
+            }
+        }
+    }
+
+    private func drawVerticalTicks(in context: GraphicsContext, width: CGFloat, range: DateInterval,
+                                   length: CGFloat, now: Date?, labels: Bool) {
+        let units: [Double] = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5,
+                               1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 43200, 86400]
+        let target = range.duration / max(1, length / 80)
+        let step = units.first { $0 >= target } ?? ceil(target / 86400) * 86400
+        let start = range.start.timeIntervalSince1970
+        let end = range.end.timeIntervalSince1970
+        let format: Date.FormatStyle = step < 1 ? .dateTime.minute().second().secondFraction(.fractional(3))
+            : step < 60 ? .dateTime.hour().minute().second() : .dateTime.hour().minute()
+        let live = now.map { abs(range.end.timeIntervalSince($0)) < 1 } ?? false
+        func tick(_ timestamp: Double, label: String, tint: Color) {
+            let y = 10 + length * (timestamp - start) / range.duration
+            let tickX: CGFloat = labels ? width - 8 : 0
+            context.fill(Path(CGRect(x: tickX, y: y, width: width - tickX, height: 1)),
+                         with: .color(tint.opacity(tint == .blue ? 0.8 : 0.18)))
+            if labels {
+                context.draw(Text(label).font(.system(size: 10, design: .monospaced)).foregroundStyle(tint),
+                             at: CGPoint(x: 5, y: y), anchor: .leading)
+            }
+        }
+        for time in stride(from: ceil(start / step) * step, through: end, by: step) {
+            if live && (end - time) * length / range.duration < 18 { continue }
+            tick(time, label: Date(timeIntervalSince1970: time).formatted(format), tint: .secondary)
+        }
+        if live { tick(end, label: "Now", tint: .blue) }
+    }
+
+    private func verticalRelations(in context: GraphicsContext, blocks: [[PlotBlock]], rows: Rows,
+                                   recovery: WorkflowCommandRecovery?, colors: [WorkflowCategory: Color]) {
+        func rect(_ id: String) -> CGRect? {
+            blocks.joined().first(where: { $0.marks.contains { $0.span.id == id } }).map { verticalRect($0.rect) }
+        }
+        let tint = colors[.agents, default: WorkflowCategory.agents.defaultColor]
+        if let item = workspace.activity, let handoff = item.delegation, handoff.tool == .wait,
+           let target = handoff.recipients.compactMap({ rows.agentPlots[$0.thread] }).min(), let wait = rect(item.id) {
+            let x = rows.turnRail(target) + VerticalDimensions.ruler
+            let y = wait.midY
+            var path = Path()
+            path.move(to: CGPoint(x: wait.maxX, y: y))
+            path.addLine(to: CGPoint(x: x, y: y))
+            context.stroke(path, with: .color(tint), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            let names = handoff.recipients.map { recipient in
+                workspace.sessions[recipient.thread].map(workspace.workflowAgentTitle) ?? recipient.path ?? recipient.thread
+            }
+            let label = names.isEmpty ? "Waiting for subagent" : "Waiting on " + names.formatted(.list(type: .and))
+            context.draw(Text(label).font(.caption2.weight(.semibold)).foregroundStyle(tint),
+                         at: CGPoint(x: wait.maxX + 6, y: y - 7), anchor: .leading)
+        }
+        if let recovery, let failed = rect(recovery.failure.id), let success = rect(recovery.success.id), failed != success {
+            let from = CGPoint(x: failed.maxX, y: failed.maxY)
+            let to = CGPoint(x: success.maxX, y: success.minY)
+            var path = Path()
+            path.move(to: from)
+            path.addCurve(to: to, control1: CGPoint(x: from.x + 22, y: from.y + 10),
+                         control2: CGPoint(x: to.x + 22, y: to.y - 10))
+            context.stroke(path, with: .color(.green), style: StrokeStyle(lineWidth: 1.3, dash: [4, 3]))
+        }
+    }
+
+    private func visibleBubbles(_ bubbles: [Bubble], viewport: CGRect, fallback: CGFloat) -> ArraySlice<Bubble> {
+        let overscan = viewport.isEmpty ? fallback : viewport.height
+        let minY = viewport.minY - overscan
+        let maxY = viewport.maxY + overscan
+        func boundary(where included: (Bubble) -> Bool) -> Int {
+            var low = 0
+            var high = bubbles.count
+            while low < high {
+                let middle = low + (high - low) / 2
+                if included(bubbles[middle]) { high = middle }
+                else { low = middle + 1 }
+            }
+            return low
+        }
+        let first = boundary { $0.top + $0.height >= minY }
+        let end = boundary { $0.top > maxY }
+        return bubbles[first..<max(first, end)]
+    }
+
+    private func connectorSourceY(_ block: PlotBlock, viewport: CGRect) -> CGFloat {
+        let rect = verticalRect(block.rect)
+        let started = min(rect.maxY, max(rect.minY, block.primary.leading))
+        guard !block.message, rect.height > WorkflowMark.labeledWidth, !viewport.isEmpty else { return started }
+        let top = max(rect.minY, viewport.minY)
+        let bottom = min(rect.maxY, viewport.maxY)
+        guard top <= bottom else { return rect.maxY < viewport.minY ? rect.maxY : rect.minY }
+        return min(bottom, max(top, viewport.minY + viewport.height * 0.65))
+    }
+
+    private func connectorRoutes(_ bubbles: ArraySlice<Bubble>, chartWidth: CGFloat, viewport: CGRect) -> [ConnectorRoute] {
+        bubbles.flatMap { bubble in
+            let expanded: Bool
+            if case .group(_, _, _, let isExpanded) = bubble.entry { expanded = isExpanded }
+            else { expanded = false }
+            return bubble.items.compactMap { item -> ConnectorRoute? in
+                guard let block = item.block else { return nil }
+                let rect = verticalRect(block.rect)
+                let x = min(chartWidth, max(VerticalDimensions.ruler, rect.maxX - verticalLaneOffset))
+                let y = connectorSourceY(block, viewport: viewport)
+                let header = expanded ? item.headerHeight : bubble.headerHeight
+                let targetY = bubble.top + (expanded ? item.top : 0) + min(18, header / 2)
+                return ConnectorRoute(block: block, source: CGPoint(x: x, y: y),
+                                      end: CGPoint(x: chartWidth + VerticalDimensions.connector, y: targetY),
+                                      bendX: chartWidth)
+            }
+        }
+    }
+
+    private func connectorDeflection(_ route: ConnectorRoute, selected: ConnectorRoute?) -> CGFloat {
+        guard let selected, selected.block.id != route.block.id else { return 0 }
+        let distance = route.middleY - selected.middleY
+        let proximity = max(0, 1 - abs(distance) / 34)
+        let goesUp = distance == 0 ? route.end.y < selected.end.y : distance < 0
+        return (goesUp ? -8 : 8) * proximity
+    }
+
+    private func verticalConnectors(_ bubbles: ArraySlice<Bubble>, chartWidth: CGFloat, colors: [WorkflowCategory: Color],
+                                    viewport: CGRect) -> some View {
+        let routes = connectorRoutes(bubbles, chartWidth: chartWidth, viewport: viewport)
+        let focused = routes.first { selected($0.block) }
+        let targetID = Self.connectorTarget?.id
+        let measured = routes.first { $0.block.id == targetID }
+        let measuredOffset = measured.map { connectorDeflection($0, selected: focused) } ?? 0
+        return ZStack {
+            ForEach(routes, id: \.block.id) { route in
+                let active = route.block.id == focused?.block.id
+                let deflection = connectorDeflection(route, selected: focused)
+                ConnectorShape(route: route, deflection: deflection)
+                    .stroke(active ? Color.primary.opacity(0.57) : bubbleTint(route.block, colors: colors).opacity(0.42),
+                            style: StrokeStyle(lineWidth: active ? 1.4 : 1, lineCap: .round))
+                    .animation(.easeInOut(duration: 0.18), value: deflection)
+                    .zIndex(active ? 1 : 0)
+            }
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
+        .onGeometryChange(for: ConnectorProbe?.self) { proxy in
+            guard let measured else { return nil }
+            let origin = proxy.frame(in: .global).origin
+            return ConnectorProbe(midpoint: CGPoint(x: origin.x + measured.middleX,
+                                                    y: origin.y + measured.middleY + measuredOffset * 0.75),
+                                  endpoint: CGPoint(x: origin.x + measured.end.x, y: origin.y + measured.end.y),
+                                  sourceY: measured.source.y)
+        } action: { probe in
+            if let probe { Self.connectorTarget?.locate(probe.midpoint, probe.endpoint, probe.sourceY) }
+        }
+        .onChange(of: measured?.source.y, initial: true) { _, sourceY in
+            Self.connectorMotionTarget?(sourceY)
+        }
+    }
+
+    private func selectConnector(at point: CGPoint, bubbles: ArraySlice<Bubble>, plot: [PlotBlock], chartWidth: CGFloat) {
+        guard point.x >= VerticalDimensions.ruler, point.x < chartWidth + VerticalDimensions.connector else { return }
+        if point.x < chartWidth, plot.contains(where: {
+            verticalRect($0.rect).offsetBy(dx: -verticalLaneOffset, dy: 0).contains(point)
+        }) { return }
+        let routes = connectorRoutes(bubbles, chartWidth: chartWidth, viewport: connectorGeometry.viewport)
+        let focused = routes.first { selected($0.block) }
+        var hit: PlotBlock?
+        var tolerance: CGFloat = 10
+        for route in routes {
+            let path = ConnectorShape(route: route, deflection: connectorDeflection(route, selected: focused)).path(in: .zero)
+            guard path.boundingRect.insetBy(dx: -5, dy: -5).contains(point) else { continue }
+            while tolerance > 0, path.strokedPath(StrokeStyle(lineWidth: tolerance, lineCap: .round)).contains(point) {
+                hit = route.block
+                tolerance -= 2
+            }
+        }
+        if let hit { selectVerticalBlock(hit) }
+    }
+
+    private func verticalBubbleList(_ bubbles: ArraySlice<Bubble>, width: CGFloat, height: CGFloat,
+                                    colors: [WorkflowCategory: Color], recovery: WorkflowCommandRecovery?) -> some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(bubbles) { bubble in
+                verticalCard(bubble, width: width, colors: colors, recovery: recovery)
+                .frame(width: width, height: bubble.height, alignment: .topLeading)
+                .offset(y: bubble.top)
+            }
+        }
+        .frame(width: width, height: height, alignment: .topLeading)
+        .padding(.leading, VerticalDimensions.connector)
+    }
+
+    @ViewBuilder
+    private func verticalCard(_ bubble: Bubble, width: CGFloat, colors: [WorkflowCategory: Color],
+                              recovery: WorkflowCommandRecovery?) -> some View {
+        switch bubble.entry {
+        case .block(let block): verticalBubble(block, bubble: bubble, colors: colors, recovery: recovery)
+        case .shell(let command): shellBubble(command, colors: colors)
+        case .group(let id, let children, let title, let expanded):
+            let active = children.contains { $0.block.map { selected($0) } ?? false }
+            let measuresDisclosure = Self.groupDisclosureTarget?.id == id
+            ZStack(alignment: .topLeading) {
+                Button {
+                    expandedGroup = expanded ? nil : id
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "chevron.right")
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 14)
+                        Text(title).font(.caption.weight(.medium))
+                        Text("· " + children.count.formatted())
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(width: width, height: bubble.headerHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel((expanded ? "Collapse " : "Expand ") + title)
+                .accessibilityValue(children.count.formatted())
+                .background(.secondary.opacity(0.085), in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(.primary.opacity(active ? 0.48 : 0.14), lineWidth: active ? 1.2 : 1)
+                        .allowsHitTesting(false)
+                }
+                .onGeometryChange(for: CGRect.self) {
+                    measuresDisclosure ? $0.frame(in: .global) : .zero
+                } action: { frame in
+                    if !frame.isEmpty { Self.groupDisclosureTarget?.locate(frame) }
+                }
+                if expanded {
+                    ForEach(children) { child in
+                        Group {
+                            if let block = child.block {
+                                verticalBubble(block, bubble: child, colors: colors, recovery: recovery)
+                            } else if case .shell(let command) = child.entry {
+                                shellBubble(command, colors: colors)
+                            }
+                        }
+                        .frame(width: width, height: child.height, alignment: .topLeading)
+                        .offset(y: child.top)
+                    }
+                }
+            }
+        }
+    }
+
+    private func selected(_ block: PlotBlock) -> Bool {
+        block.marks.contains { selected($0.span) }
+    }
+
+    private func selected(_ span: Span) -> Bool {
+        span.id == workspace.selectedActivity || span.id == workspace.selectedRequest
+    }
+
+    private func selectVerticalBlock(_ block: PlotBlock) {
+        if selected(block) {
+            workspace.clearInspectorSelection()
+        } else {
+            openBlock(block.nearby, preferred: block.primary.span)
+        }
+    }
+
+    private func bubbleTint(_ block: PlotBlock, colors: [WorkflowCategory: Color]) -> Color {
+        let category = block.primary.span.category
+        return block.primary.span.failed ? .red : colors[category, default: category.defaultColor]
+    }
+
+    private func verticalMark(_ block: PlotBlock, colors: [WorkflowCategory: Color],
+                              recovery: WorkflowCommandRecovery?) -> some View {
+        let span = block.primary.span
+        let tint = colors[span.category, default: span.category.defaultColor]
+        let focus = selected(block)
+        let status: Color? = span.failed ? .red : span.waiting ? .orange
+            : block.marks.contains { $0.span.id == recovery?.success.id } ? .green : nil
+        let linked = block.marks.contains { related.contains($0.span.id) }
+        let control = Button {
+            selectVerticalBlock(block)
+        } label: {
+            let shape = RoundedRectangle(cornerRadius: 3)
+            shape.fill(tint.opacity(block.rect.width > 24 && !block.message ? 0.19 : 0.8))
+                .overlay(alignment: .leading) {
+                    if block.rect.width > 24 && !block.message { Capsule().fill(tint).frame(width: 2) }
+                }
+                .overlay {
+                    if let status { shape.strokeBorder(status, lineWidth: 1.2) }
+                    if focus {
+                        shape.strokeBorder(Color.primary.opacity(0.56), lineWidth: 1.2).padding(-1)
+                    } else if linked {
+                        shape.strokeBorder(Color.blue, lineWidth: 1.5).padding(-2)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(blockHelp(block))
+        .accessibilityLabel(span.overviewName)
+        .accessibilityValue(block.primary.elapsed.map(duration) ?? "")
+        .accessibilityHint("Open in Inspector")
+        return blockContext(control, block: block)
+    }
+
+    private func messageText(_ block: PlotBlock) -> String? {
+        guard block.marks.count == 1, !block.primary.span.isReviewInput, let item = block.primary.span.item,
+              item.kind == "userMessage" || item.kind == "agentMessage",
+              let detail = item.detail, !detail.isEmpty else { return nil }
+        return detail
+    }
+
+    private func bubbleSource(_ span: Span) -> String {
+        span.source ?? (span.item?.kind == "userMessage" ? "You" : "Main agent")
+    }
+
+    private func expandBubbleButton(_ id: String) -> some View {
+        let expanded = expandedBubble == id
+        return Button {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                expandedBubble = expanded ? nil : id
+            }
+        } label: {
+            Image(systemName: "chevron.right")
+                .rotationEffect(.degrees(expanded ? 90 : 0))
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 5)
+            .frame(minHeight: 22)
+            .background(.secondary.opacity(0.12), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(expanded ? "Collapse" : "Read message")
+    }
+
+    private func bubbleTitle(_ block: PlotBlock) -> String {
+        let span = block.primary.span
+        if let request = span.request {
+            return request.finished == nil ? request.waitLabel + " · " + request.title : request.title
+        }
+        return messageText(block) ?? span.operationName
+    }
+
+    private func bubbleHeaderHeight(_ title: String, width: CGFloat) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: VerticalDimensions.previewFontSize, weight: .medium)
+        let layoutLine = font.ascender - font.descender + font.leading
+        let limit = CGFloat(VerticalDimensions.previewLines)
+        let size = (title as NSString).boundingRect(
+            with: CGSize(width: max(1, width - VerticalDimensions.previewInset), height: ceil(layoutLine) * limit),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        let lines = min(limit, max(1, (size.height / layoutLine).rounded()))
+        return 24 + lines * (ceil(layoutLine) + 2)
+    }
+
+    private func verticalBubble(_ block: PlotBlock, bubble: Bubble, colors: [WorkflowCategory: Color],
+                                recovery: WorkflowCommandRecovery?) -> some View {
+        let id = bubble.id
+        let mark = block.primary
+        let span = mark.span
+        let tint = bubbleTint(block, colors: colors)
+        let focus = selected(block)
+        let recovered = span.id == recovery?.success.id
+        let status = span.failed ? "Failed" : recovered ? "Recovered"
+            : span.request.map { $0.finished == nil ? nil : $0.resolvedByServer ? "Resolved" : "Closed" } ?? span.item?.statusLabel
+        let message = messageText(block)
+        let expanded = expandedBubble == id && message != nil
+        let title = bubbleTitle(block)
+        let cardTargetID = Self.cardTarget?.id
+        let measuresCard = span.id == cardTargetID
+        let measuresDisclosure = Self.messageDisclosureTarget?.id == id
+        let measuresExpanded = Self.expandedMessageTarget?.id == id
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Button { selectVerticalBlock(block) } label: {
+                        HStack(spacing: 8) {
+                            WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 14)
+                            Text(bubbleSource(span))
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                            let timing = mark.elapsed.flatMap { $0 > 0 ? duration($0) : nil }
+                            Text([status, timing].compactMap { $0 }.joined(separator: " · "))
+                                .lineLimit(1)
+                                .foregroundStyle(span.failed || recovered ? tint : .secondary)
+                            Text(span.start, format: .dateTime.hour().minute().second()).monospacedDigit()
+                                .fixedSize()
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 22)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHidden(true)
+                    if message != nil {
+                        expandBubbleButton(id)
+                            .onGeometryChange(for: CGRect.self) { measuresDisclosure ? $0.frame(in: .global) : .zero } action: {
+                                if !$0.isEmpty { Self.messageDisclosureTarget?.locate($0) }
+                            }
+                    }
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+                if !expanded {
+                    Button { selectVerticalBlock(block) } label: {
+                        Text(title)
+                            .font(.system(size: VerticalDimensions.previewFontSize, weight: .medium))
+                            .lineLimit(VerticalDimensions.previewLines)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .padding(.leading, 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(focus ? .isSelected : [])
+                    .accessibilityHint(focus ? "Close Inspector" : "Open in Inspector")
+                    .onGeometryChange(for: CGRect.self) {
+                        measuresCard ? $0.frame(in: .global) : .zero
+                    } action: { frame in
+                        if !frame.isEmpty { Self.cardTarget?.locate(frame, bubble.headerHeight) }
+                    }
+                }
+            }
+            .frame(height: bubble.headerHeight, alignment: .topLeading)
+            if expanded, let message {
+                Divider()
+                WorkflowMarkdownMessage(text: message, suffix: span.item?.isSteeredUserMessage == true ? "Steered" : nil,
+                                        fontSize: NSFont.smallSystemFontSize, openDetails: {
+                    selectVerticalBlock(block)
+                })
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+                .onGeometryChange(for: CGRect.self) { measuresExpanded ? $0.frame(in: .global) : .zero } action: {
+                    if !$0.isEmpty { Self.expandedMessageTarget?.locate($0) }
+                }
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 8)
+        .background(span.category == .messages || span.failed || span.request != nil
+                    ? tint.opacity(0.12) : Color.secondary.opacity(0.085),
+                    in: RoundedRectangle(cornerRadius: 6))
+        .overlay {
+            let border = span.failed || span.waiting ? tint.opacity(0.62) : Color.secondary.opacity(0.22)
+            RoundedRectangle(cornerRadius: 6).strokeBorder(focus ? Color.primary.opacity(0.53) : border, lineWidth: focus ? 1.2 : 1)
+                .allowsHitTesting(false)
+        }
+        .background(alignment: .topLeading) {
+            let tracksPoint = block.marks.contains { $0.span.id == Self.liveActivityTarget?.id }
+            let tracksFrame = block.marks.contains { $0.span.id == Self.liveActivityFrameTarget?.id }
+            if tracksPoint || tracksFrame {
+                Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                    if tracksPoint { Self.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY)) }
+                    if tracksFrame { Self.liveActivityFrameTarget?.locate(frame) }
+                }
+            }
+        }
+    }
+
+    private func horizontalChart(_ layout: Layout, size: CGSize, domain: DateInterval, now: Date?,
+                               colors: [WorkflowCategory: Color]) -> some View {
+        let baseRows = subagentsExpanded ? layout.horizontalExpandedRows : layout.horizontalCollapsedRows
         let plotWidth = max(1, size.width - Rows.headerWidth)
         let width = max(1, plotWidth - 20)
         let range = visibleRange(domain, live: now != nil, plotWidth: plotWidth)
@@ -327,7 +1621,7 @@ struct WorkflowView: View {
         let placements = tracks.map { blocks(for: $0, rows: baseRows, width: width) }
         let extraTracks = placements.map(\.overflow)
         let rows = extraTracks.contains { $0 > 0 }
-            ? Rows(agents: layout.agentLanes, spans: layout.agentSpans, expanded: baseRows.expanded, extraTracks: extraTracks)
+            ? Rows(agents: layout.agentLanes, spans: layout.agentSpans, expanded: baseRows.expanded, extraTracks: extraTracks, vertical: false)
             : baseRows
         let activityBlocks = placements.enumerated().map { plot, placement in
             let dy = rows.trackOrigin(plot)
@@ -355,67 +1649,6 @@ struct WorkflowView: View {
             }
         }
         .frame(height: chartHeight)
-    }
-
-    private func sessionNavigator(_ layout: Layout, full: DateInterval, live: Bool) -> some View {
-        Self.navigatorRange?(full, live)
-        let viewport = visibleRange(full, live: live)
-        func move(to fraction: Double) {
-            let center = full.start.addingTimeInterval(full.duration * min(1, max(0, fraction)))
-            let start = min(max(full.start, center.addingTimeInterval(-viewport.duration / 2)),
-                            full.end.addingTimeInterval(-viewport.duration))
-            setRange(DateInterval(start: start, duration: viewport.duration), in: full, live: live)
-        }
-        return HStack(spacing: 10) {
-            Text("Full session").font(.caption.weight(.semibold))
-            GeometryReader { geometry in
-                let width = max(1, geometry.size.width)
-                Canvas { context, _ in
-                    func x(_ date: Date) -> CGFloat {
-                        width * min(1, max(0, date.timeIntervalSince(full.start) / full.duration))
-                    }
-                    for lane in layout.lanes where !lane.isUser {
-                        for turn in lane.turns {
-                            guard let start = turn.started else { continue }
-                            let end = turn.finished ?? (workspace.liveTurns[turn.thread] == turn.id && live ? full.end : start)
-                            let rect = CGRect(x: x(start), y: lane.depth == 0 ? 10 : 14,
-                                              width: max(2, x(end) - x(start)), height: 3)
-                            context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(.indigo.opacity(0.65)))
-                        }
-                    }
-                    let rect = CGRect(x: x(viewport.start), y: 1, width: max(5, x(viewport.end) - x(viewport.start)), height: 18)
-                    let outline = Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 3)
-                    context.fill(outline, with: .color(.primary.opacity(0.08)))
-                    context.stroke(outline, with: .color(.secondary), lineWidth: 1)
-                    let markers = WorkflowAlert.markers(layout.alerts, in: full, width: width, hiding: hidden)
-                    for marker in markers {
-                        let center = marker.x
-                        let triangle = Path { path in
-                            path.move(to: CGPoint(x: center - 3.5, y: 2))
-                            path.addLine(to: CGPoint(x: center + 3.5, y: 2))
-                            path.addLine(to: CGPoint(x: center, y: 8))
-                            path.closeSubpath()
-                        }
-                        context.fill(triangle, with: .color(marker.failure ? .red : .orange))
-                    }
-                }
-                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 4))
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 3).onChanged { move(to: $0.location.x / width) })
-                .simultaneousGesture(SpatialTapGesture().onEnded { move(to: $0.location.x / width) })
-            }
-            .frame(height: 20)
-            .accessibilityLabel("Full session time range")
-            .accessibilityValue(viewport.start.formatted(date: .omitted, time: .shortened) + " to " +
-                                viewport.end.formatted(date: .omitted, time: .shortened))
-            .accessibilityAdjustableAction { direction in
-                let delta = direction == .increment ? viewport.duration : -viewport.duration
-                move(to: (viewport.start.timeIntervalSince(full.start) + viewport.duration / 2 + delta) / full.duration)
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.42))
-        .overlay(alignment: .top) { Divider() }
     }
 
     private func laneHeaders(_ layout: Layout, rows: Rows, colors: [WorkflowCategory: Color]) -> some View {
@@ -500,42 +1733,6 @@ struct WorkflowView: View {
             .overlay(alignment: .bottom) { Divider() }
     }
 
-    private func domain(_ earliest: Date?, end: Date) -> DateInterval {
-        DateInterval(start: min(earliest ?? end, end.addingTimeInterval(-12)), end: end)
-    }
-
-    private func defaultRange(in full: DateInterval) -> DateInterval {
-        let recent = recentRange(in: full, duration: recentDuration)
-        let activityDate = workspace.activity.flatMap { $0.started ?? $0.finished }
-        let selectedTurn = workspace.selectedTurn.flatMap { workspace.turns[$0] }
-        let turnDate = selectedTurn?.started ?? selectedTurn?.finished
-        let agentDate: Date? = workspace.selectedWorkflowAgent.flatMap { thread in
-            workspace.turns.values.lazy.filter { $0.thread == thread }.compactMap { $0.started ?? $0.finished }.max()
-        }
-        let selection = activityDate ?? workspace.request?.started ?? turnDate ?? agentDate
-        guard let selection, full.contains(selection), selection < recent.start else { return recent }
-        let start = max(full.start, selection.addingTimeInterval(-recent.duration / 3))
-        return DateInterval(start: start, duration: recent.duration)
-    }
-
-    private func baseRange(_ full: DateInterval, live: Bool) -> DateInterval {
-        if following && live { return recentRange(in: full, duration: zoom?.duration ?? recentDuration) }
-        return zoom ?? frozen ?? recentRange(in: full, duration: recentDuration)
-    }
-
-    private func visibleRange(_ full: DateInterval, live: Bool, plotWidth: CGFloat? = nil) -> DateInterval {
-        let base = baseRange(full, live: live)
-        if let pinch {
-            let anchor = plotWidth.map { timeAnchor(pinch.startAnchor.x, plotWidth: $0) } ?? pinch.startAnchor.x
-            return WorkflowZoom.magnify(base, within: full, by: pinch.magnification, anchor: anchor)
-        }
-        return WorkflowZoom.magnify(base, within: full, by: 1, anchor: 0.5)
-    }
-
-    private func timeAnchor(_ normalizedX: CGFloat, plotWidth: CGFloat) -> CGFloat {
-        (normalizedX * plotWidth - 10) / max(1, plotWidth - 20)
-    }
-
     private func plot(_ layout: Layout, rows: Rows, domain: DateInterval, now: Date?, range: DateInterval,
                       width: CGFloat, tracks: [Projection], activityBlocks: [[PlotBlock]],
                       colors: [WorkflowCategory: Color]) -> some View {
@@ -555,7 +1752,7 @@ struct WorkflowView: View {
                     .accessibilityHidden(true)
             }
             .background {
-                WorkflowPanSurface { delta, _ in
+                WorkflowPanSurface(mode: .horizontalTime) { delta in
                     guard pinch == nil, following || range.duration < domain.duration else { return false }
                     let next = WorkflowZoom.pan(range, within: domain, delta: delta, width: width)
                     setRange(next, in: domain, live: now != nil)
@@ -566,7 +1763,7 @@ struct WorkflowView: View {
             .highPriorityGesture(DragGesture(minimumDistance: 4)
                 .onChanged { value in
                     guard value.startLocation.y >= rows.ruler, value.startLocation.y < rows.total else { return }
-                    rangeBrush.update(from: value.startLocation.x, to: value.location.x, width: width, viewport: range)
+                    rangeBrush.update(from: value.startLocation.x, to: value.location.x, width: width, viewport: range, vertical: false)
                 }
                 .onEnded { value in
                     defer { rangeBrush.clear() }
@@ -596,28 +1793,10 @@ struct WorkflowView: View {
                 }
                 Button("Show Entire Session") { setRange(domain, in: domain, live: now != nil) }
             }
-            .onChange(of: following && now != nil) { wasFollowing, isFollowing in
-                if wasFollowing, !isFollowing, now != nil, zoom == nil, frozen == nil {
-                    frozen = recentRange(in: domain, duration: recentDuration)
-                }
-                if isFollowing { frozen = nil }
-            }
-            .onChange(of: now != nil, initial: true) { _, isLive in
-                if (!isLive || !following), frozen == nil, zoom == nil {
-                    frozen = defaultRange(in: domain)
-                }
-            }
             .onChange(of: geometry.size) { _, _ in locateInteractionTarget(activityBlocks, geometry: geometry) }
             .onChange(of: range) { locateInteractionTarget(activityBlocks, geometry: geometry) }
             .onAppear { locateInteractionTarget(activityBlocks, geometry: geometry) }
         }
-    }
-
-    private func inspect(_ selection: DateInterval, viewport: DateInterval, in domain: DateInterval, live: Bool) {
-        workspace.closeWorkflowTurn()
-        inspectedRange = selection
-        setRange(viewport, in: domain, live: live)
-        Self.measurement?(.range(selection))
     }
 
     private func plotContent(_ tracks: [Projection], activityBlocks: [[PlotBlock]], layout: Layout,
@@ -732,159 +1911,6 @@ struct WorkflowView: View {
         return .init(id: block.id, title: span.operationName, details: details, point: point)
     }
 
-    private func recentRange(in full: DateInterval, duration: TimeInterval) -> DateInterval {
-        DateInterval(start: max(full.start, full.end.addingTimeInterval(-duration)), end: full.end)
-    }
-
-    private func setRange(_ range: DateInterval, in domain: DateInterval, live: Bool) {
-        zoom = range == defaultRange(in: domain) ? nil : range
-        frozen = zoom == nil ? range : nil
-        if live { setFollowing(false) }
-    }
-
-    private struct Rows {
-        static let headerWidth: CGFloat = 152
-        static let subagentHeading: CGFloat = 28
-        static let trackPitch: CGFloat = 20
-        private static let rulerHeight: CGFloat = 32
-        private static let messageHeight: CGFloat = 54
-        private let mainHeight: CGFloat
-        var ruler: CGFloat { Self.rulerHeight }
-        let agentPlots: [String: Int]
-        let agentOrigins: [CGFloat]
-        let agentHeights: [CGFloat]
-        let agentTrackCounts: [Int]
-        let expanded: Bool
-        var showsAgents: Bool { !agentHeights.isEmpty }
-        var total: CGFloat { (agentOrigins.last ?? origin(2)) + (agentHeights.last ?? 0) }
-
-        init(agents: [Lane], spans: [String: [Span]], expanded: Bool, extraTracks: [Int] = []) {
-            self.expanded = expanded
-            mainHeight = 112 + CGFloat(extraTracks.isEmpty ? 0 : extraTracks[1]) * Self.trackPitch
-            let subagentStart = Self.rulerHeight + Self.messageHeight + mainHeight
-            if !expanded {
-                agentPlots = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, 2) })
-                agentHeights = agents.isEmpty ? [] : [Self.subagentHeading]
-                agentOrigins = agents.isEmpty ? [] : [subagentStart]
-                agentTrackCounts = []
-                return
-            }
-            agentPlots = Dictionary(uniqueKeysWithValues: agents.enumerated().map { ($0.element.id, $0.offset + 2) })
-            agentTrackCounts = agents.enumerated().map { index, lane in
-                let count = (spans[lane.id]?.lazy.map(\.track).max() ?? 0) + 1
-                return count + (extraTracks.isEmpty ? 0 : extraTracks[index + 2])
-            }
-            agentHeights = agentTrackCounts.map { CGFloat($0) * Self.trackPitch + 9 }
-            var next = subagentStart + Self.subagentHeading
-            agentOrigins = agentHeights.map { height in
-                defer { next += height }
-                return next
-            }
-        }
-
-        func origin(_ lane: Int) -> CGFloat {
-            switch lane {
-            case 0: ruler
-            case 1: ruler + height(0)
-            default: ruler + height(0) + height(1)
-            }
-        }
-
-        func height(_ lane: Int) -> CGFloat { lane == 0 ? Self.messageHeight : mainHeight }
-        func height(for thread: String) -> CGFloat { agentPlots[thread].map { agentHeights[$0 - 2] } ?? 0 }
-        func trackOrigin(_ plot: Int) -> CGFloat { plot < 2 ? origin(plot) : agentOrigins[plot - 2] }
-        func turnRail(_ plot: Int) -> CGFloat {
-            if plot < 2 { return origin(plot) + height(plot) - 16 }
-            return trackOrigin(plot) + agentHeights[plot - 2] - 5
-        }
-    }
-
-    private struct Projection: Identifiable {
-        let id: Int
-        let spans: [PositionedSpan]
-        let turns: [TurnMark]
-        let groups: [ActivityGroup]
-    }
-
-    private struct PositionedSpan {
-        let span: Span
-        let leading: CGFloat
-        let trailing: CGFloat
-        let elapsed: TimeInterval?
-        var isCompact: Bool {
-            WorkflowMark.compact(width: trailing - leading, routineHook: span.isRoutineHook)
-        }
-    }
-
-    private struct TurnMark {
-        let id: String
-        let leading: CGFloat
-        let trailing: CGFloat
-        let elapsed: TimeInterval
-        let label: String
-        let running: Bool
-        let longest: Bool
-        let share: Double?
-    }
-
-    private struct ActivityGroup {
-        var entries: [PositionedSpan]
-        let leading: CGFloat
-    }
-
-    private func projections(_ layout: Layout, rows: Rows, range: DateInterval, width: CGFloat, now: Date?) -> [Projection] {
-        func x(_ date: Date) -> CGFloat {
-            10 + width * min(1, max(0, date.timeIntervalSince(range.start) / range.duration))
-        }
-        func project(_ plot: Int, spans: [Span], lanes: [Lane]) -> Projection {
-            let visible = spans.prefix { $0.start <= range.end }.compactMap { span -> PositionedSpan? in
-                guard !hidden.contains(span.category) else { return nil }
-                let finish = span.finish ?? (span.current || span.waiting ? now : nil)
-                guard (finish ?? span.start) >= range.start else { return nil }
-                let elapsed = finish.flatMap { end in
-                    span.item != nil && span.item?.started == nil ? nil : max(0, end.timeIntervalSince(span.start))
-                }
-                return PositionedSpan(span: span, leading: x(span.start), trailing: x(finish ?? span.start),
-                                      elapsed: span.duration ?? elapsed)
-            }
-            let turns = lanes.flatMap { lane in
-                lane.turns.compactMap { turn -> TurnMark? in
-                    if plot >= 2, workspace.selectedWorkflowAgent != lane.id,
-                       workspace.workflowInspectorDestination != .turn(turn.id) { return nil }
-                    let running = now != nil && workspace.liveTurns[lane.id] == turn.id
-                    guard let start = turn.started, let end = turn.finished ?? (running ? now : nil),
-                          end >= start, start <= range.end, end >= range.start else { return nil }
-                    let longest = layout.longestMainTurn
-                    let emphasized = longest?.turn.id == turn.id
-                    return TurnMark(id: turn.id, leading: x(start), trailing: x(end), elapsed: end.timeIntervalSince(start),
-                                    label: layout.agentTitles[lane.id] ?? lane.title, running: running,
-                                    longest: emphasized, share: emphasized ? longest?.share : nil)
-                }
-            }
-            var groups: [ActivityGroup] = []
-            for mark in visible {
-                let gap: CGFloat = plot == 0 ? 100 : 12
-                if let last = groups.indices.last, mark.leading - groups[last].leading < gap {
-                    groups[last].entries.append(mark)
-                } else {
-                    groups.append(ActivityGroup(entries: [mark], leading: mark.leading))
-                }
-            }
-            return Projection(id: plot, spans: visible, turns: turns, groups: groups)
-        }
-        let base = [
-            project(0, spans: layout.messages, lanes: []),
-            project(1, spans: layout.main, lanes: layout.lanes.filter { !$0.isUser && $0.depth == 0 })
-        ]
-        guard rows.showsAgents else { return base }
-        if !rows.expanded {
-            return base + [project(2, spans: layout.combinedAgentSpans, lanes: layout.agentLanes)]
-        }
-        return base + layout.agentLanes.enumerated().map { index, lane in
-            project(index + 2, spans: layout.agentSpans[lane.id] ?? [], lanes: [lane])
-        }
-    }
-
     private func drawAxis(in context: GraphicsContext, rows: Rows, range: DateInterval, width: CGFloat,
                           now: Date?) {
         let lanes = rows.showsAgents ? 3 : 2
@@ -947,12 +1973,6 @@ struct WorkflowView: View {
         }
     }
 
-    private func turnDurationLabel(_ turn: TurnMark) -> String {
-        let elapsed = duration(turn.elapsed)
-        guard let share = turn.share else { return elapsed }
-        return elapsed + " · " + share.formatted(.percent.precision(.fractionLength(0)))
-    }
-
     private func drawRelations(for item: Activity, recovery: WorkflowCommandRecovery?, blocks: [[PlotBlock]],
                                agentTitles: [String: String], rows: Rows, width: CGFloat, waitColor: Color,
                                context: GraphicsContext) {
@@ -997,101 +2017,6 @@ struct WorkflowView: View {
             }
             context.stroke(curve, with: .color(.green.opacity(0.84)), style: StrokeStyle(lineWidth: 1.2, dash: [4, 2]))
         }
-    }
-
-    private struct PlotBlock: Identifiable {
-        let marks: [PositionedSpan]
-        let nearby: [Span]
-        let rect: CGRect
-        let message: Bool
-        let primary: PositionedSpan
-        var id: String { primary.span.id }
-
-        func offsetBy(dy: CGFloat) -> Self {
-            Self(marks: marks, nearby: nearby, rect: rect.offsetBy(dx: 0, dy: dy), message: message, primary: primary)
-        }
-
-        func merging(_ block: Self) -> Self {
-            let preferred = block.primary.span.failed || block.primary.span.waiting ? block.primary : primary
-            return Self(marks: marks + block.marks, nearby: nearby + block.nearby,
-                        rect: rect.union(block.rect), message: message, primary: preferred)
-        }
-    }
-
-    private func blocks(for track: Projection, rows: Rows, width: CGFloat) -> (blocks: [PlotBlock], overflow: Int) {
-        let separatesCategories = track.id == 1 || (track.id >= 2 && rows.expanded)
-        let firstSlot: CGFloat = track.id == 1 ? 7 : 3
-        func slotY(_ mark: PositionedSpan) -> CGFloat {
-            if track.id >= 2 && !rows.expanded { return 5 }
-            let slot = track.id < 2 ? min(mark.span.track, 3) : mark.span.track
-            return firstSlot + CGFloat(slot) * Rows.trackPitch
-        }
-        let blocks = track.groups.flatMap { group -> [PlotBlock] in
-            let message = track.id == 0
-            let nearby = group.entries.map(\.span)
-            var results: [PlotBlock] = []
-            var compact: [PositionedSpan] = []
-            var hooks: [PositionedSpan] = []
-            for mark in group.entries {
-                if message || mark.isCompact {
-                    if mark.span.isRoutineHook { hooks.append(mark) }
-                    else { compact.append(mark) }
-                } else {
-                    results.append(PlotBlock(marks: [mark], nearby: nearby,
-                        rect: CGRect(x: mark.leading, y: slotY(mark), width: mark.trailing - mark.leading, height: 16),
-                        message: false, primary: mark))
-                }
-            }
-            let compactTracks = separatesCategories ? [compact, hooks].flatMap { marks in
-                Dictionary(grouping: marks) { mark in
-                    CompactPlotGroup(category: mark.span.category, track: track.id == 1 ? 0 : mark.span.track)
-                }.values
-            } : [compact, hooks]
-            for marks in compactTracks {
-                guard let first = marks.first else { continue }
-                let chosen = marks.first { $0.span.failed || $0.span.waiting } ?? first
-                let markerWidth = message ? max(8, min(94, width + 17 - first.leading)) : 8
-                let rect = CGRect(x: first.leading - 3, y: message ? 17 : slotY(chosen),
-                                  width: markerWidth, height: message ? 20 : 16)
-                results.append(PlotBlock(marks: marks, nearby: nearby, rect: rect,
-                                         message: message, primary: chosen))
-            }
-            return results
-        }
-        if separatesCategories {
-            let count = track.id == 1 ? 4 : rows.agentTrackCounts[track.id - 2]
-            var slots = Array(repeating: [PlotBlock](), count: count)
-            for block in blocks.sorted(by: { ($0.rect.minX, $0.rect.minY) < ($1.rect.minX, $1.rect.minY) }) {
-                let preferred = Int((block.rect.minY - firstSlot) / Rows.trackPitch)
-                if let last = slots[preferred].last, last.rect.maxX > block.rect.minX {
-                    if last.primary.span.category == block.primary.span.category {
-                        slots[preferred][slots[preferred].count - 1] = last.merging(block)
-                        continue
-                    }
-                    // Keep the event at the same time and move its marker to a free row.
-                    let slot = slots.firstIndex { ($0.last?.rect.maxX ?? -.infinity) <= block.rect.minX } ?? slots.count
-                    if slot == slots.count { slots.append([]) }
-                    slots[slot].append(block.offsetBy(dy: CGFloat(slot - preferred) * Rows.trackPitch))
-                } else {
-                    slots[preferred].append(block)
-                }
-            }
-            return (slots.flatMap { $0 }, slots.count - count)
-        }
-        var merged: [PlotBlock] = []
-        for block in blocks.sorted(by: { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }) {
-            guard let last = merged.last, last.rect.minY == block.rect.minY, last.rect.intersects(block.rect) else {
-                merged.append(block)
-                continue
-            }
-            merged[merged.count - 1] = last.merging(block)
-        }
-        return (merged, 0)
-    }
-
-    private struct CompactPlotGroup: Hashable {
-        let category: WorkflowCategory
-        let track: Int
     }
 
     private func blockControl(_ block: PlotBlock, recovery: WorkflowCommandRecovery?, colors: [WorkflowCategory: Color],
@@ -1197,6 +2122,423 @@ struct WorkflowView: View {
         return blockContext(control, block: block)
     }
 
+    private func locateInteractionTarget(_ activityBlocks: [[PlotBlock]], geometry: GeometryProxy) {
+        guard let target = Self.interactionTarget else { return }
+        for blocks in activityBlocks {
+            guard let block = blocks.first(where: { $0.primary.span.item?.item == target.item }) else { continue }
+            let frame = geometry.frame(in: .global)
+            target.locate(CGPoint(x: frame.minX + block.rect.midX, y: frame.minY + block.rect.midY))
+            return
+        }
+    }
+
+    private func sessionNavigator(_ layout: Layout, full: DateInterval, live: Bool) -> some View {
+        Self.navigatorRange?(full, live)
+        let viewport = visibleRange(full, live: live)
+        func move(to fraction: Double) {
+            let center = full.start.addingTimeInterval(full.duration * min(1, max(0, fraction)))
+            let start = min(max(full.start, center.addingTimeInterval(-viewport.duration / 2)),
+                            full.end.addingTimeInterval(-viewport.duration))
+            setRange(DateInterval(start: start, duration: viewport.duration), in: full, live: live)
+        }
+        return HStack(spacing: 10) {
+            Text("Full session").font(.caption.weight(.semibold))
+            GeometryReader { geometry in
+                let width = max(1, geometry.size.width)
+                Canvas { context, _ in
+                    func x(_ date: Date) -> CGFloat {
+                        width * min(1, max(0, date.timeIntervalSince(full.start) / full.duration))
+                    }
+                    for lane in layout.lanes where !lane.isUser {
+                        for turn in lane.turns {
+                            guard let start = turn.started else { continue }
+                            let end = turn.finished ?? (workspace.liveTurns[turn.thread] == turn.id && live ? full.end : start)
+                            let rect = CGRect(x: x(start), y: lane.depth == 0 ? 10 : 14,
+                                              width: max(2, x(end) - x(start)), height: 3)
+                            context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(.indigo.opacity(0.65)))
+                        }
+                    }
+                    let rect = CGRect(x: x(viewport.start), y: 1, width: max(5, x(viewport.end) - x(viewport.start)), height: 18)
+                    let outline = Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 3)
+                    context.fill(outline, with: .color(.primary.opacity(0.08)))
+                    context.stroke(outline, with: .color(.secondary), lineWidth: 1)
+                    let markers = WorkflowAlert.markers(layout.alerts, in: full, width: width, hiding: hidden)
+                    for marker in markers {
+                        let center = marker.x
+                        let triangle = Path { path in
+                            path.move(to: CGPoint(x: center - 3.5, y: 2))
+                            path.addLine(to: CGPoint(x: center + 3.5, y: 2))
+                            path.addLine(to: CGPoint(x: center, y: 8))
+                            path.closeSubpath()
+                        }
+                        context.fill(triangle, with: .color(marker.failure ? .red : .orange))
+                    }
+                }
+                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 4))
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 3).onChanged { move(to: $0.location.x / width) })
+                .simultaneousGesture(SpatialTapGesture().onEnded { move(to: $0.location.x / width) })
+            }
+            .frame(height: 20)
+            .accessibilityLabel("Full session time range")
+            .accessibilityValue(viewport.start.formatted(date: .omitted, time: .shortened) + " to " +
+                                viewport.end.formatted(date: .omitted, time: .shortened))
+            .accessibilityAdjustableAction { direction in
+                let delta = direction == .increment ? viewport.duration : -viewport.duration
+                move(to: (viewport.start.timeIntervalSince(full.start) + viewport.duration / 2 + delta) / full.duration)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.42))
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private func domain(_ earliest: Date?, end: Date) -> DateInterval {
+        DateInterval(start: min(earliest ?? end, end.addingTimeInterval(-12)), end: end)
+    }
+
+    private func defaultRange(in full: DateInterval) -> DateInterval {
+        let recent = recentRange(in: full, duration: recentDuration)
+        let activityDate = workspace.activity.flatMap { $0.started ?? $0.finished }
+        let selectedTurn = workspace.selectedTurn.flatMap { workspace.turns[$0] }
+        let turnDate = selectedTurn?.started ?? selectedTurn?.finished
+        let agentDate: Date? = workspace.selectedWorkflowAgent.flatMap { thread in
+            workspace.turns.values.lazy.filter { $0.thread == thread }.compactMap { $0.started ?? $0.finished }.max()
+        }
+        let selection = activityDate ?? workspace.request?.started ?? turnDate ?? agentDate
+        guard let selection, full.contains(selection), selection < recent.start else { return recent }
+        let start = max(full.start, selection.addingTimeInterval(-recent.duration / 3))
+        return DateInterval(start: start, duration: recent.duration)
+    }
+
+    private func baseRange(_ full: DateInterval, live: Bool) -> DateInterval {
+        if following && live { return recentRange(in: full, duration: zoom?.duration ?? recentDuration) }
+        return zoom ?? frozen ?? defaultRange(in: full)
+    }
+
+    private func visibleRange(_ full: DateInterval, live: Bool, plotWidth: CGFloat? = nil) -> DateInterval {
+        let base = baseRange(full, live: live)
+        if let pinch {
+            let position = orientation == .vertical ? pinch.startAnchor.y : pinch.startAnchor.x
+            let anchor = plotWidth.map { timeAnchor(position, plotWidth: $0) } ?? position
+            return WorkflowZoom.magnify(base, within: full, by: pinch.magnification, anchor: anchor)
+        }
+        return WorkflowZoom.magnify(base, within: full, by: 1, anchor: 0.5)
+    }
+
+    private func timeAnchor(_ normalizedX: CGFloat, plotWidth: CGFloat) -> CGFloat {
+        (normalizedX * plotWidth - 10) / max(1, plotWidth - 20)
+    }
+
+    private func inspect(_ selection: DateInterval, viewport: DateInterval, in domain: DateInterval, live: Bool) {
+        workspace.closeWorkflowTurn()
+        inspectedRange = selection
+        setRange(viewport, in: domain, live: live)
+        Self.measurement?(.range(selection))
+    }
+
+    private func blockHelp(_ block: PlotBlock) -> String {
+        let span = block.primary.span
+        let time = Date.FormatStyle.dateTime.hour().minute().second()
+        if block.marks.count > 1 {
+            let starts = block.marks.map(\.span.start)
+            let ends = block.marks.map { $0.span.finish ?? $0.span.start }
+            let failures = block.marks.filter(\.span.failed).count
+            let title = WorkflowOverviewLabel.summarize(block.marks.map(\.span.groupLabel))
+            let range = (starts.min() ?? span.start).formatted(time) + " – " + (ends.max() ?? span.start).formatted(time)
+            return [title, range, "\(failures) failed"].joined(separator: " · ")
+        }
+        let status = span.item?.statusLabel ?? span.request.map { request in
+            request.finished == nil ? request.waitLabel : request.resolvedByServer ? "Resolved" : "Ended"
+        }
+        let agent = span.source ?? span.thread.flatMap { workspace.sessions[$0]?.titleForLane }
+        let details = [agent, status, span.start.formatted(time), block.primary.elapsed.map(duration)].compactMap { $0 }
+        return ([span.operationName] + details).joined(separator: " · ")
+    }
+
+    private func recentRange(in full: DateInterval, duration: TimeInterval) -> DateInterval {
+        DateInterval(start: max(full.start, full.end.addingTimeInterval(-duration)), end: full.end)
+    }
+
+    private func setRange(_ range: DateInterval, in domain: DateInterval, live: Bool) {
+        zoom = range == defaultRange(in: domain) ? nil : range
+        frozen = zoom == nil ? range : nil
+        if live { setFollowing(false) }
+    }
+
+    private struct Rows {
+        static let headerWidth: CGFloat = 152
+        static let subagentHeading: CGFloat = 28
+        static let trackPitch: CGFloat = 20
+        let ruler: CGFloat
+        private let messageHeight: CGFloat
+        private let mainHeight: CGFloat
+        let vertical: Bool
+        let agentPlots: [String: Int]
+        let agentOrigins: [CGFloat]
+        let agentHeights: [CGFloat]
+        let agentTrackCounts: [Int]
+        let expanded: Bool
+        var showsAgents: Bool { !agentHeights.isEmpty }
+        var total: CGFloat { (agentOrigins.last ?? origin(2)) + (agentHeights.last ?? 0) }
+
+        init(agents: [Lane], spans: [String: [Span]], expanded: Bool,
+             extraTracks: [Int] = [], vertical: Bool = true) {
+            self.expanded = expanded
+            self.vertical = vertical
+            ruler = vertical ? 0 : 32
+            messageHeight = vertical ? 86 : 54
+            mainHeight = 112 + CGFloat(extraTracks.isEmpty ? 0 : extraTracks[1]) * Self.trackPitch
+            let subagentStart = ruler + messageHeight + mainHeight
+            if !expanded {
+                agentPlots = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, 2) })
+                agentHeights = agents.isEmpty ? [] : [vertical ? 94 : Self.subagentHeading]
+                agentOrigins = agents.isEmpty ? [] : [subagentStart]
+                agentTrackCounts = []
+                return
+            }
+            agentPlots = Dictionary(uniqueKeysWithValues: agents.enumerated().map { ($0.element.id, $0.offset + 2) })
+            agentTrackCounts = agents.enumerated().map { index, lane in
+                let count = (spans[lane.id]?.lazy.map(\.track).max() ?? 0) + 1
+                return count + (extraTracks.isEmpty ? 0 : extraTracks[index + 2])
+            }
+            agentHeights = agentTrackCounts.map { max(vertical ? 64 : 0, CGFloat($0) * Self.trackPitch + 9) }
+            var next = subagentStart + Self.subagentHeading
+            agentOrigins = agentHeights.map { height in
+                defer { next += height }
+                return next
+            }
+        }
+
+        func origin(_ lane: Int) -> CGFloat {
+            switch lane {
+            case 0: ruler
+            case 1: ruler + height(0)
+            default: ruler + height(0) + height(1)
+            }
+        }
+
+        func height(_ lane: Int) -> CGFloat { lane == 0 ? messageHeight : mainHeight }
+        func height(for thread: String) -> CGFloat { agentPlots[thread].map { agentHeights[$0 - 2] } ?? 0 }
+        func trackOrigin(_ plot: Int) -> CGFloat { plot < 2 ? origin(plot) : agentOrigins[plot - 2] }
+        func turnRail(_ plot: Int) -> CGFloat {
+            if plot < 2 { return origin(plot) + height(plot) - 16 }
+            return trackOrigin(plot) + agentHeights[plot - 2] - 5
+        }
+    }
+
+    private struct Projection: Identifiable {
+        let id: Int
+        let spans: [PositionedSpan]
+        let turns: [TurnMark]
+        let groups: [ActivityGroup]
+
+        func stretched(by scale: CGFloat) -> Self {
+            Projection(id: id, spans: spans, turns: turns.map { $0.stretched(by: scale) }, groups: groups)
+        }
+    }
+
+    private struct PositionedSpan {
+        let span: Span
+        let leading: CGFloat
+        let trailing: CGFloat
+        let elapsed: TimeInterval?
+        var isCompact: Bool {
+            WorkflowMark.compact(width: trailing - leading, routineHook: span.isRoutineHook)
+        }
+
+        func stretched(by scale: CGFloat) -> Self {
+            PositionedSpan(span: span, leading: 10 + (leading - 10) * scale,
+                           trailing: 10 + (trailing - 10) * scale, elapsed: elapsed)
+        }
+    }
+
+    private struct TurnMark {
+        let id: String
+        let leading: CGFloat
+        let trailing: CGFloat
+        let elapsed: TimeInterval
+        let label: String
+        let running: Bool
+        let longest: Bool
+        let share: Double?
+
+        func stretched(by scale: CGFloat) -> Self {
+            TurnMark(id: id, leading: 10 + (leading - 10) * scale,
+                     trailing: 10 + (trailing - 10) * scale, elapsed: elapsed,
+                     label: label, running: running, longest: longest, share: share)
+        }
+    }
+
+    private struct ActivityGroup {
+        var entries: [PositionedSpan]
+        let leading: CGFloat
+    }
+
+    private func projections(_ layout: Layout, rows: Rows, range: DateInterval, width: CGFloat, now: Date?) -> [Projection] {
+        func x(_ date: Date) -> CGFloat {
+            10 + width * min(1, max(0, date.timeIntervalSince(range.start) / range.duration))
+        }
+        func project(_ plot: Int, spans: [Span], lanes: [Lane]) -> Projection {
+            let visible = spans.prefix { $0.start <= range.end }.compactMap { span -> PositionedSpan? in
+                guard !hidden.contains(span.category),
+                      showsMyMessages || span.item?.kind != "userMessage" || span.isReviewInput else { return nil }
+                let finish = span.finish ?? (span.current || span.waiting ? now : nil)
+                guard (finish ?? span.start) >= range.start else { return nil }
+                let elapsed = finish.flatMap { end in
+                    span.item != nil && span.item?.started == nil ? nil : max(0, end.timeIntervalSince(span.start))
+                }
+                return PositionedSpan(span: span, leading: x(span.start), trailing: x(finish ?? span.start),
+                                      elapsed: span.duration ?? elapsed)
+            }
+            let turns = lanes.flatMap { lane in
+                lane.turns.compactMap { turn -> TurnMark? in
+                    if plot >= 2, workspace.selectedWorkflowAgent != lane.id,
+                       workspace.workflowInspectorDestination != .turn(turn.id) { return nil }
+                    let running = now != nil && workspace.liveTurns[lane.id] == turn.id
+                    guard let start = turn.started, let end = turn.finished ?? (running ? now : nil),
+                          end >= start, start <= range.end, end >= range.start else { return nil }
+                    let longest = layout.longestMainTurn
+                    let emphasized = longest?.turn.id == turn.id
+                    return TurnMark(id: turn.id, leading: x(start), trailing: x(end), elapsed: end.timeIntervalSince(start),
+                                    label: layout.agentTitles[lane.id] ?? lane.title, running: running,
+                                    longest: emphasized, share: emphasized ? longest?.share : nil)
+                }
+            }
+            var groups: [ActivityGroup] = []
+            for mark in visible {
+                let gap: CGFloat = !rows.vertical && plot == 0 ? 100 : 12
+                if let last = groups.indices.last, mark.leading - groups[last].leading < gap {
+                    groups[last].entries.append(mark)
+                } else {
+                    groups.append(ActivityGroup(entries: [mark], leading: mark.leading))
+                }
+            }
+            return Projection(id: plot, spans: visible, turns: turns, groups: groups)
+        }
+        let base = [
+            project(0, spans: layout.messages, lanes: []),
+            project(1, spans: layout.main, lanes: layout.lanes.filter { !$0.isUser && $0.depth == 0 })
+        ]
+        guard rows.showsAgents else { return base }
+        if !rows.expanded {
+            return base + [project(2, spans: layout.combinedAgentSpans, lanes: layout.agentLanes)]
+        }
+        return base + layout.agentLanes.enumerated().map { index, lane in
+            project(index + 2, spans: layout.agentSpans[lane.id] ?? [], lanes: [lane])
+        }
+    }
+
+    private func turnDurationLabel(_ turn: TurnMark) -> String {
+        let elapsed = duration(turn.elapsed)
+        guard let share = turn.share else { return elapsed }
+        return elapsed + " · " + share.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    private struct PlotBlock: Identifiable {
+        let marks: [PositionedSpan]
+        let nearby: [Span]
+        let rect: CGRect
+        let message: Bool
+        let primary: PositionedSpan
+        var id: String { primary.span.id }
+
+        func stretched(by scale: CGFloat) -> Self {
+            let anchor = 10 + (primary.leading - 10) * scale
+            let isPoint = message || rect.width <= 8
+            let start = isPoint ? anchor + rect.minX - primary.leading : 10 + (rect.minX - 10) * scale
+            let frame = CGRect(x: start, y: rect.minY, width: isPoint ? rect.width : rect.width * scale, height: rect.height)
+            return PlotBlock(marks: marks.map { $0.stretched(by: scale) }, nearby: nearby, rect: frame, message: message,
+                             primary: primary.stretched(by: scale))
+        }
+
+        func offsetBy(dy: CGFloat) -> Self {
+            Self(marks: marks, nearby: nearby, rect: rect.offsetBy(dx: 0, dy: dy), message: message, primary: primary)
+        }
+
+        func merging(_ block: Self) -> Self {
+            let preferred = block.primary.span.failed || block.primary.span.waiting ? block.primary : primary
+            return Self(marks: marks + block.marks, nearby: nearby + block.nearby,
+                        rect: rect.union(block.rect), message: message, primary: preferred)
+        }
+    }
+
+    private func blocks(for track: Projection, rows: Rows, width: CGFloat) -> (blocks: [PlotBlock], overflow: Int) {
+        let separatesCategories = track.id == 1 || (track.id >= 2 && rows.expanded)
+        let firstSlot: CGFloat = track.id == 1 ? 7 : 3
+        func slotY(_ mark: PositionedSpan) -> CGFloat {
+            if track.id >= 2 && !rows.expanded { return 5 }
+            let slot = track.id < 2 ? min(mark.span.track, 3) : mark.span.track
+            return firstSlot + CGFloat(slot) * Rows.trackPitch
+        }
+        let blocks = track.groups.flatMap { group -> [PlotBlock] in
+            let message = track.id == 0
+            let nearby = group.entries.map(\.span)
+            var results: [PlotBlock] = []
+            var compact: [PositionedSpan] = []
+            var hooks: [PositionedSpan] = []
+            for mark in group.entries {
+                if message || mark.isCompact {
+                    if mark.span.isRoutineHook { hooks.append(mark) }
+                    else { compact.append(mark) }
+                } else {
+                    results.append(PlotBlock(marks: [mark], nearby: nearby,
+                        rect: CGRect(x: mark.leading, y: slotY(mark), width: mark.trailing - mark.leading, height: 16),
+                        message: false, primary: mark))
+                }
+            }
+            let compactTracks = separatesCategories ? [compact, hooks].flatMap { marks in
+                Dictionary(grouping: marks) { mark in
+                    CompactPlotGroup(category: mark.span.category, track: track.id == 1 ? 0 : mark.span.track)
+                }.values
+            } : [compact, hooks]
+            for marks in compactTracks {
+                guard let first = marks.first else { continue }
+                let chosen = marks.first { $0.span.failed || $0.span.waiting } ?? first
+                let markerWidth: CGFloat = message && !rows.vertical ? max(8, min(94, width + 17 - first.leading)) : 8
+                let rect = CGRect(x: first.leading - 3, y: message ? 17 : slotY(chosen),
+                                  width: markerWidth, height: message ? 20 : 16)
+                results.append(PlotBlock(marks: marks, nearby: nearby, rect: rect,
+                                         message: message, primary: chosen))
+            }
+            return results
+        }
+        if separatesCategories {
+            let count = track.id == 1 ? 4 : rows.agentTrackCounts[track.id - 2]
+            var slots = Array(repeating: [PlotBlock](), count: count)
+            for block in blocks.sorted(by: { ($0.rect.minX, $0.rect.minY) < ($1.rect.minX, $1.rect.minY) }) {
+                let preferred = Int((block.rect.minY - firstSlot) / Rows.trackPitch)
+                if let last = slots[preferred].last, last.rect.maxX > block.rect.minX {
+                    if last.primary.span.category == block.primary.span.category {
+                        slots[preferred][slots[preferred].count - 1] = last.merging(block)
+                        continue
+                    }
+                    // Keep the event at the same time and move its marker to a free row.
+                    let slot = slots.firstIndex { ($0.last?.rect.maxX ?? -.infinity) <= block.rect.minX } ?? slots.count
+                    if slot == slots.count { slots.append([]) }
+                    slots[slot].append(block.offsetBy(dy: CGFloat(slot - preferred) * Rows.trackPitch))
+                } else {
+                    slots[preferred].append(block)
+                }
+            }
+            return (slots.flatMap { $0 }, slots.count - count)
+        }
+        var merged: [PlotBlock] = []
+        for block in blocks.sorted(by: { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }) {
+            guard let last = merged.last, last.rect.minY == block.rect.minY, last.rect.intersects(block.rect) else {
+                merged.append(block)
+                continue
+            }
+            merged[merged.count - 1] = last.merging(block)
+        }
+        return (merged, 0)
+    }
+
+    private struct CompactPlotGroup: Hashable {
+        let category: WorkflowCategory
+        let track: Int
+    }
+
     @ViewBuilder
     private func blockContext<Content: View>(_ control: Content, block: PlotBlock) -> some View {
         let span = block.primary.span
@@ -1232,16 +2574,6 @@ struct WorkflowView: View {
                                                           width: .narrow, maximumUnitCount: 2))
     }
 
-    private func locateInteractionTarget(_ activityBlocks: [[PlotBlock]], geometry: GeometryProxy) {
-        guard let target = Self.interactionTarget else { return }
-        for blocks in activityBlocks {
-            guard let block = blocks.first(where: { $0.primary.span.item?.item == target.item }) else { continue }
-            let frame = geometry.frame(in: .global)
-            target.locate(CGPoint(x: frame.minX + block.rect.midX, y: frame.minY + block.rect.midY))
-            return
-        }
-    }
-
     private typealias SpanBuilder = ([Entry], [HumanRequest], Session, Bool) -> [Span]
 
     private func buildLayout(spansForLane: SpanBuilder) -> Layout {
@@ -1269,8 +2601,7 @@ struct WorkflowView: View {
             var items: [Entry] = []
             items.reserveCapacity(activities.count)
             for item in activities {
-                if item.kind == "userMessage" {
-                    guard id == root else { continue }
+                if item.kind == "userMessage", id == root {
                     userMessages.append(item)
                 } else {
                     let entry = Entry(item: item, isGuardian: isGuardian)
@@ -1317,6 +2648,8 @@ struct WorkflowView: View {
         let agentSpans: [String: [Span]]
         lazy var expandedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: true)
         lazy var collapsedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: false)
+        lazy var horizontalExpandedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: true, vertical: false)
+        lazy var horizontalCollapsedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: false, vertical: false)
         lazy var combinedAgentSpans = WorkflowView.orderByTime(agentLanes.flatMap { agentSpans[$0.id] ?? [] },
                                                                date: \.start, by: <)
         let untimed: [Span]
@@ -1504,6 +2837,7 @@ struct WorkflowView: View {
         let category: WorkflowCategory
         let failed: Bool
         let source: String?
+        var isReviewInput: Bool { category == .guardian && item?.kind == "userMessage" }
         var thread: String? { item?.thread ?? request?.thread }
         var duration: TimeInterval? { item?.reportedDuration }
         var waiting: Bool { request != nil && finish == nil }
@@ -1532,6 +2866,7 @@ struct WorkflowView: View {
         }
 
         lazy var operationName: String = {
+            if isReviewInput { return "Review input" }
             if let request { return request.finished == nil ? request.waitLabel : request.title }
             guard let item else { return category.title }
             if item.kind == "agentMessage" { return overviewLabel.singular }
@@ -1548,7 +2883,7 @@ struct WorkflowView: View {
             } else if let item {
                 let preview = item.detail?.split(whereSeparator: \.isNewline).first.map { String($0.prefix(160)) }
                 switch item.kind {
-                case "userMessage": title = preview ?? item.title
+                case "userMessage": title = isReviewInput ? "Review input" : preview ?? item.title
                 case "agentMessage":
                     title = (item.messagePhase == "final_answer" ? "Final reply" : "Agent update")
                         + (preview.map { " · " + $0 } ?? "")
@@ -1572,7 +2907,9 @@ struct WorkflowView: View {
             guard let item else { return WorkflowOverviewLabel(category.title, plural: category.title) }
             if item.skillReadPaths != nil { return WorkflowOverviewLabel("Read skill", plural: "skill reads") }
             switch item.kind {
-            case "userMessage": return WorkflowOverviewLabel("Your message", plural: "messages from you")
+            case "userMessage":
+                return isReviewInput ? WorkflowOverviewLabel("Review input", plural: "review inputs")
+                    : WorkflowOverviewLabel("Your message", plural: "messages from you")
             case "agentMessage":
                 return item.messagePhase == "final_answer"
                     ? WorkflowOverviewLabel("Final reply", plural: "final replies")
@@ -2094,14 +3431,16 @@ private final class WorkflowRangeBrush {
     weak var selectionLayer: CALayer?
     private(set) var viewport: DateInterval?
 
-    func update(from first: CGFloat, to last: CGFloat, width: CGFloat, viewport: DateInterval) {
+    func update(from first: CGFloat, to last: CGFloat, width: CGFloat, viewport: DateInterval, vertical: Bool = true) {
         if self.viewport == nil { self.viewport = viewport }
         guard let layer, let parent = layer.superlayer else { return }
         let x1 = min(max(10, first), width + 10)
         let x2 = min(max(10, last), width + 10)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.frame = CGRect(x: min(x1, x2), y: 0, width: abs(x2 - x1), height: parent.bounds.height)
+        layer.frame = vertical
+            ? CGRect(x: 0, y: min(x1, x2), width: parent.bounds.width, height: abs(x2 - x1))
+            : CGRect(x: min(x1, x2), y: 0, width: abs(x2 - x1), height: parent.bounds.height)
         layer.isHidden = false
         selectionLayer?.isHidden = true
         CATransaction.commit()
@@ -2118,11 +3457,13 @@ private final class WorkflowRangeBrush {
 }
 
 private struct WorkflowBrushSurface: NSViewRepresentable {
+    final class BrushView: NSView { override var isFlipped: Bool { true } }
+
     let brush: WorkflowRangeBrush
     let selectionFrame: CGRect?
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView()
+        let view = BrushView()
         view.wantsLayer = true
         func makeBand(opacity: CGFloat) -> CALayer {
             let layer = CALayer()
@@ -2150,17 +3491,32 @@ private struct WorkflowBrushSurface: NSViewRepresentable {
     }
 }
 
-private struct WorkflowPanSurface: NSViewRepresentable {
-    let onPan: (CGFloat, CGFloat) -> Bool
+struct WorkflowPanSurface: NSViewRepresentable {
+    enum Mode {
+        case verticalTime
+        case horizontalTime
+        case sharedVertical(chartWidth: CGFloat)
+    }
+
+    var mode: Mode = .verticalTime
+    var onScrollTowardHistory: (() -> Void)? = nil
+    var onSharedScrollOffset: ((CGFloat) -> Void)? = nil
+    let onPan: (CGFloat) -> Bool
 
     func makeNSView(context: Context) -> PlotView { PlotView() }
 
     func updateNSView(_ view: PlotView, context: Context) {
         view.onPan = onPan
+        view.mode = mode
+        view.onScrollTowardHistory = onScrollTowardHistory
+        view.onSharedScrollOffset = onSharedScrollOffset
     }
 
     final class PlotView: NSView {
-        var onPan: ((CGFloat, CGFloat) -> Bool)?
+        var onPan: ((CGFloat) -> Bool)?
+        var onScrollTowardHistory: (() -> Void)?
+        var onSharedScrollOffset: ((CGFloat) -> Void)?
+        var mode: Mode = .verticalTime
         private var monitor: Any?
 
         override func viewDidMoveToWindow() {
@@ -2175,9 +3531,36 @@ private struct WorkflowPanSurface: NSViewRepresentable {
         }
 
         func route(_ event: NSEvent, at point: CGPoint) -> Bool {
-            guard bounds.contains(point), visibleRect.contains(point),
-                  abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) else { return false }
-            return onPan?(event.scrollingDeltaX, bounds.width - 20) ?? false
+            guard bounds.contains(point), visibleRect.contains(point) else { return false }
+            let delta = event.scrollingDeltaY
+            switch mode {
+            case .verticalTime:
+                guard event.modifierFlags.contains(.option), abs(delta) > abs(event.scrollingDeltaX) else { return false }
+                return onPan?(-delta) ?? false
+            case .horizontalTime:
+                guard abs(event.scrollingDeltaX) > abs(delta) else { return false }
+                return onPan?(event.scrollingDeltaX) ?? false
+            case .sharedVertical:
+                guard !event.modifierFlags.contains(.option), abs(delta) > abs(event.scrollingDeltaX),
+                      let scroll = enclosingScrollView else { return false }
+                let clip = scroll.contentView
+                let bounds = clip.bounds
+                let direction: CGFloat = (delta > 0) == clip.isFlipped ? -1 : 1
+                let nextBounds = clip.constrainBoundsRect(bounds.offsetBy(dx: 0, dy: direction * max(1, bounds.height)))
+                let atEdge = abs(nextBounds.minY - bounds.minY) < 1
+                if atEdge {
+                    if onPan?(delta) == true { return true }
+                } else if delta > 0 {
+                    onScrollTowardHistory?()
+                }
+                // Preserve precise trackpad deltas, including momentum, and use line scrolling for a detented wheel.
+                let distance = abs(delta) * (event.hasPreciseScrollingDeltas ? 1 : max(1, scroll.verticalLineScroll))
+                let target = clip.constrainBoundsRect(bounds.offsetBy(dx: 0, dy: direction * distance))
+                clip.scroll(to: target.origin)
+                scroll.reflectScrolledClipView(clip)
+                if clip.isFlipped { onSharedScrollOffset?(clip.bounds.minY) }
+                return true
+            }
         }
 
         func stopMonitoring() {
@@ -3900,6 +5283,7 @@ private struct WorkflowLiveActivity: View {
     let colors: [WorkflowCategory: Color]
     let composer: SessionChatComposer?
     let openShell: ((SessionShellCommand) -> Void)?
+    var paired = false
     @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
     @SessionRemembered("workflow.activity.follow") private var followsLatest = true
     @State private var activityContentHeight: CGFloat = 0
@@ -4002,7 +5386,7 @@ private struct WorkflowLiveActivity: View {
     }
 
     var body: some View {
-        let displayed = entries
+        let displayed = paired ? [] : entries
         let visible = showsMyMessages ? displayed : displayed.filter { !$0.userMessage }
         let latest = visible.last.map { LatestMessage(id: $0.id, text: $0.message, count: visible.count) }
         let measuresFilter = WorkflowView.messageFilterTarget != nil
@@ -4012,6 +5396,7 @@ private struct WorkflowLiveActivity: View {
             $0.platform == .codex && !$0.unansweredQuestions.isEmpty && workspace.root(for: $0.thread) == root
         }
         VStack(alignment: .leading, spacing: 5) {
+            if !paired {
             HStack {
                 Label("Live activity", systemImage: "dot.radiowaves.left.and.right").font(.caption.weight(.semibold))
                 Spacer()
@@ -4092,6 +5477,7 @@ private struct WorkflowLiveActivity: View {
                     .frame(minHeight: minimumViewport, maxHeight: max(compactHeight, activityContentHeight))
                     .accessibilityIdentifier("workflow-activity-scroll")
                 }
+            }
             }
             ForEach(questions) { request in
                 Button {
@@ -4319,6 +5705,12 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             openLink?(url)
             return true
         }
+    }
+
+    static func contentHeight(_ text: String, width: CGFloat) -> CGFloat {
+        let view = MessageView()
+        view.update(text: text, sender: nil, suffix: nil, fontSize: NSFont.smallSystemFontSize)
+        return view.height(for: width)
     }
 
     private static func render(_ text: String, sender: String?, suffix: String?, fontSize: CGFloat) -> NSAttributedString {

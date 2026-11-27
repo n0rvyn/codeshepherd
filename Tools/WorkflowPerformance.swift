@@ -162,6 +162,7 @@ enum WorkflowPerformance {
             case .filter(let hidden): filter = hidden
             case .zoom(let range): zoom = range
             case .range(let range): selectedRange = range
+            case .scrolledRange: break
             case .rangeDetail: rangeDetailBuilds += 1
             }
         }
@@ -170,6 +171,8 @@ enum WorkflowPerformance {
         let workspace = makeInteractionWorkspace()
         var marker: CGPoint?
         var filterTarget: CGPoint?
+        var timeRuler: CGRect?
+        WorkflowView.timeRulerTarget = { timeRuler = $0 }
         WorkflowView.filterTarget = { filterTarget = $0 }
         WorkflowView.interactionTarget = ("narrow", { marker = $0 })
         let fixture = makeWindow(workspace)
@@ -177,6 +180,7 @@ enum WorkflowPerformance {
             fixture.close()
             WorkflowView.interactionTarget = nil
             WorkflowView.filterTarget = nil
+            WorkflowView.timeRulerTarget = nil
         }
         try save(render(fixture), to: directory.appending(path: "workflow-before.png"))
         guard let initialMarker = marker, let host = fixture.contentView else {
@@ -237,6 +241,9 @@ enum WorkflowPerformance {
             if p95 > budget { exceedsInteractionBudget = true }
         }
 
+        guard let timeRuler else { throw Failure.eventTarget }
+        let rangeStart = CGPoint(x: timeRuler.midX, y: timeRuler.minY + 45 - titlebarInset)
+        WorkflowView.timeRulerTarget = nil
         let longHistory = Benchmark.makeRenderWorkspace()
         let root = longHistory.selectedSession!
         longHistory.consume(["method": "thread/started", "params": ["thread": ["id": "other", "name": "Other"]]])
@@ -326,7 +333,7 @@ enum WorkflowPerformance {
             guard longHistory.activity?.id == item.id else { throw Failure.selection }
         }
         print("Workflow activity history: all \(originalActivities.count) fixture items resolved by selection")
-        try checkRangeDrag(fixture, from: CGPoint(x: plotHit.x, y: plotHit.y + 40),
+        try checkRangeDrag(fixture, from: rangeStart,
                            range: { selectedRange }, detailBuilds: { rangeDetailBuilds }, directory: directory)
         guard layoutP95 <= 16 else { throw Failure.layoutBudget }
         guard !exceedsInteractionBudget else { throw Failure.interactionBudget }
@@ -337,18 +344,18 @@ enum WorkflowPerformance {
         guard let host = window.contentView else { throw Failure.eventTarget }
         let anchor = CGPoint(x: start.x, y: host.bounds.height - start.y)
         guard let target = host.hitTest(anchor), !(target is NSButton) else { throw Failure.eventTarget }
-        func event(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
-            guard let value = NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: anchor.y), modifierFlags: [],
+        func event(_ type: NSEvent.EventType, y: CGFloat) throws -> NSEvent {
+            guard let value = NSEvent.mouseEvent(with: type, location: CGPoint(x: anchor.x, y: y), modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure.eventConstruction }
             return value
         }
         let before = detailBuilds()
-        target.mouseDown(with: try event(.leftMouseDown, x: anchor.x))
+        target.mouseDown(with: try event(.leftMouseDown, y: anchor.y))
         let length: CGFloat = 220
         var readings: [Double] = []
         for index in 1...16 {
-            let signal = try event(.leftMouseDragged, x: anchor.x + length * CGFloat(index) / 16)
+            let signal = try event(.leftMouseDragged, y: anchor.y - length * CGFloat(index) / 16)
             let start = ContinuousClock.now
             target.mouseDragged(with: signal)
             RunLoop.main.run(until: Date.now.addingTimeInterval(0.001))
@@ -356,7 +363,7 @@ enum WorkflowPerformance {
         }
         guard range() == nil, detailBuilds() == before else { throw Failure.rangeSelection }
         let selected = try measure(window, perform: {
-            target.mouseUp(with: try event(.leftMouseUp, x: anchor.x + length))
+            target.mouseUp(with: try event(.leftMouseUp, y: anchor.y - length))
         }, check: {
             range().map { $0.duration > 0 && $0.duration < 235 } == true && detailBuilds() == before + 1
         }, failure: .rangeSelection)
