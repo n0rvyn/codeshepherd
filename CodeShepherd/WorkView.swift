@@ -1808,6 +1808,7 @@ private struct SessionChatComposer: View {
                     .scrollContentBackground(.hidden)
                     .focused($editing)
                     .accessibilityLabel("Message")
+                    .background { LiteralDashInput().allowsHitTesting(false) }
                     .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
                         guard enterSends, press.modifiers.isEmpty,
                               (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
@@ -1854,6 +1855,46 @@ private struct SessionChatComposer: View {
         .padding(Style.transcriptInset)
         .onAppear { editing = true }
     }
+}
+
+private struct LiteralDashInput: NSViewRepresentable {
+    final class Marker: NSView {
+        private weak var editor: NSTextView?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { editor = nil; return }
+            DispatchQueue.main.async { [weak self] in self?.configureEditor() }
+        }
+
+        override func layout() {
+            super.layout()
+            configureEditor()
+        }
+
+        private func configureEditor() {
+            guard let window, !bounds.isEmpty else { return }
+            let center = convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil)
+            func editorAtCenter(in view: NSView) -> NSTextView? {
+                guard !view.isHidden else { return nil }
+                if let editor = view as? NSTextView, editor.isEditable {
+                    let viewport = editor.enclosingScrollView?.contentView as NSView? ?? editor
+                    return viewport.convert(viewport.bounds, to: nil).contains(center) ? editor : nil
+                }
+                guard view.convert(view.bounds, to: nil).contains(center) else { return nil }
+                return view.subviews.lazy.compactMap { editorAtCenter(in: $0) }.first
+            }
+            if editor?.window !== window {
+                editor = window.contentView.flatMap { editorAtCenter(in: $0) }
+            }
+            if let editor, editor.isAutomaticDashSubstitutionEnabled {
+                editor.isAutomaticDashSubstitutionEnabled = false
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Marker { Marker(frame: .zero) }
+    func updateNSView(_ view: Marker, context: Context) {}
 }
 
 struct CodexSlashContext {

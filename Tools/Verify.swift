@@ -485,7 +485,7 @@ struct Verify {
         let prompts = workspace.activities(in: thread).filter { $0.detail == draft || $0.detail == followup }
         try require(prompts.count == 2 && prompts.allSatisfy { $0.isSteeredUserMessage == ($0.detail == followup) },
                     "Only the server-correlated steer message should receive the badge.")
-        try await verifyChatComposer(prompts, directory: directory)
+        try await verifyChatComposer(prompts, workspace: workspace, thread: thread, directory: directory)
         try await verifyChatScrolling(directory: directory)
         try await verifyWorkbenchTyping(workspace, thread: thread, directory: directory)
         try await verifySessionSwitching(workspace, thread: thread, directory: directory)
@@ -889,7 +889,8 @@ struct Verify {
     }
 
     @MainActor
-    private static func verifyChatComposer(_ prompts: [Activity], directory: URL) async throws {
+    private static func verifyChatComposer(_ prompts: [Activity], workspace: Workspace, thread: String,
+                                           directory: URL) async throws {
         let defaults = try requireValue(UserDefaults(suiteName: "CodeShepherd.ChatProbe." + UUID().uuidString),
                                         "Could not isolate chat preferences.")
         let key = CommandPaletteShortcutSettings.enterSendsChatKey
@@ -903,9 +904,11 @@ struct Verify {
             var sends = 0
             let panel = SessionChatPanel(title: "Verify export settings", messages: messages, action: .steer("chat-live"),
                                          draft: draft, sending: false,
-                                         close: {}, reveal: { _ in }, send: { sends += 1 })
+                                         close: {}, reveal: { _ in }, shellDirectory: workspace.sessions[thread]?.cwd,
+                                         send: { sends += 1 })
                 .defaultAppStorage(defaults)
             let window = makeRenderWindow(panel, size: CGSize(width: 304, height: 440), scheme: .dark)
+            defer { window.close() }
             await Task.yield()
             func findEditor(_ view: NSView) -> NSTextView? {
                 if let editor = view as? NSTextView, editor.isEditable { return editor }
@@ -930,6 +933,27 @@ struct Verify {
                 try require(sends == 0 && draft.text.contains("\n"), "Enter should insert a newline by default.")
                 try returnKey(.command)
                 try require(sends == 1, "Command+Enter should submit.")
+                try require(!editor.isAutomaticDashSubstitutionEnabled, "Smart dashes are still enabled in Conversation.")
+                for text in ["Keep --oneline in this message", "!git log --oneline -1"] {
+                    draft.edit("")
+                    editor.string = ""
+                    for character in text {
+                        let key = String(character)
+                        let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                            characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: character == "-" ? 27 : 0),
+                            "Could not construct the typed dash input.")
+                        window.sendEvent(event)
+                    }
+                    try require(editor.string == text && draft.text == text, "The editor or draft changed the typed hyphens.")
+                    capture(window, path: directory.appending(path: text.hasPrefix("!") ? "Literal-Shell-Dashes.png" : "Literal-Message-Dashes.png").path)
+                    try await workspace.sendSessionChat(draft.text, thread: thread, action: .steer("chat-live"))
+                }
+                let shell = workspace.chatShellCommands[thread]?.last
+                try require(shell?.command == "git log --oneline -1" && shell?.result?.exitStatus == 0
+                            && shell?.result?.output.isEmpty == false,
+                            "The shell did not receive and run the typed Git option.")
+                print("Native typing preserved double hyphens in the message sent to Codex and in the Git command.")
             }
         }
     }

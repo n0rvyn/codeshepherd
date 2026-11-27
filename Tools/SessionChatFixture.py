@@ -48,7 +48,8 @@ for line in sys.stdin:
             continue
         expected = "Start the isolated verification" if method == "turn/start" else "Keep the verification scoped"
         expected_id = client_id is None if method == "turn/start" else (client_id or "").startswith("codeshepherd-steer:")
-        if not expected_id or text != expected or params.get("threadId") != root or params.get("expectedTurnId") != (None if method=="turn/start" else "chat-live"):
+        accepted_text = text == expected or (method == "turn/steer" and text == "Keep --oneline in this message")
+        if not expected_id or not accepted_text or params.get("threadId") != root or params.get("expectedTurnId") != (None if method=="turn/start" else "chat-live"):
             emit({"id":i,"error":{"code":-32602,"message":"Unexpected chat payload"}})
             continue
         if method == "turn/start":
