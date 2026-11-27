@@ -482,27 +482,32 @@ struct Verify {
         try await verifySessionSwitching(workspace, thread: thread, directory: directory)
         try await verifyConversationShell(workspace, threads: [thread, claude.id], cache: cache, directory: directory)
         await workspace.select(thread)
-        func question(_ id: String) throws -> HumanRequest {
+        func question(_ id: String, options: [String] = ["Debug", "Release"]) throws -> HumanRequest {
             workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": "chat-live",
                 "item": ["id": id, "type": "agentMessage", "delivery": "async", "text": "Which build?",
-                         "questions": [["title": "Which build?", "options": ["Debug", "Release"]]]]]])
+                         "questions": [["title": "Which build?", "options": options]]]]])
             return try requireValue(workspace.pending.first(where: { $0.item == id }), "The async question did not reach Needs you.")
         }
-        func answer(_ request: HumanRequest) async throws {
-            let id = try requireValue(request.questions.first?.string("id"), "The question has no reply ID.")
-            try require(workspace.reply(request, result: request.response(answers: [id: "Debug"])),
-                        "The question was not ready to answer.")
+        func confirmAnswer(_ request: HumanRequest) async throws {
             let received = await wait(.seconds(3)) {
                 workspace.requests[request.id]?.resolvedByServer == true && !workspace.awaitingAcknowledgement.contains(request.id)
             }
             try require(received, workspace.error ?? "The fixture did not confirm the exact question reply.")
         }
-        let runningQuestion = try question("live-question")
+        let runningQuestion = try question("live-question", options: [])
         var toolbar: CGPoint?
         var questionFrames: [String: CGRect] = [:]
+        var sendAnswerFrame: CGRect?
+        RequestDetails.sendAnswerTarget = { id, frame in
+            if id == runningQuestion.id { sendAnswerFrame = frame }
+        }
         WorkflowView.filterTarget = { toolbar = $0 }
         WorkflowView.questionTarget = { questionFrames[$0] = $1 }
-        defer { WorkflowView.filterTarget = nil; WorkflowView.questionTarget = nil }
+        defer {
+            WorkflowView.filterTarget = nil
+            WorkflowView.questionTarget = nil
+            RequestDetails.sendAnswerTarget = nil
+        }
         let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1500, height: 800), scheme: .dark)
         defer { window.close() }
         let toolbarReady = await wait(.seconds(2)) { toolbar != nil && questionFrames[runningQuestion.id] != nil }
@@ -513,12 +518,14 @@ struct Verify {
         let draftState = workspace.sessionViewState(for: thread)
             .value("workflow.draft", initial: SessionChatDraft()).current
         draftState.edit("Draft preserved while answering")
+        let previousReveal = workspace.workflowReveal
         try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window)
         let inspectorOpened = await wait(.seconds(2)) {
             workspace.page == .work && workspace.selectedRequest == runningQuestion.id &&
                 (toolbar?.x ?? originalToolbar.x) < originalToolbar.x - 200
         }
         try require(inspectorOpened, "Live activity did not open the exact question in its session inspector.")
+        try require(workspace.workflowReveal == previousReveal, "Opening a question unexpectedly moved the timeline.")
         try require(messageEditor(in: host)?.string == "Draft preserved while answering",
                     "Opening the question inspector hid the composer or lost its draft.")
         await workspace.select("second-session")
@@ -529,7 +536,57 @@ struct Verify {
         try require(inspectorRestored, "Returning to the original session did not restore its open question inspector.")
         capture(window, path: directory.appending(path: "Async-Question.png").path)
         questionFrames.removeAll()
-        try await answer(runningQuestion)
+        func answerField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.placeholderString == "Your answer" { return field }
+            return view.subviews.lazy.compactMap { answerField(in: $0) }.first
+        }
+        let field = try requireValue(answerField(in: host), "Missing the native answer field.")
+        try require(window.makeFirstResponder(field), "Could not focus the answer field.")
+        for character in "Debug" {
+            let key = String(character)
+            let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0),
+                "Could not create keyboard input for the answer field.")
+            window.sendEvent(event)
+        }
+        try require(field.currentEditor()?.string == "Debug", "The answer field did not receive the typed answer.")
+        let commandReturn = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+            "Could not create the shortcut while answering.")
+        if !window.performKeyEquivalent(with: commandReturn) { window.sendEvent(commandReturn) }
+        await Task.yield()
+        try require(draftState.text == "Draft preserved while answering" && !observed(draftState.text),
+                    "Command+Return in the answer field sent the conversation draft.")
+        _ = window.makeFirstResponder(nil)
+        await Task.yield()
+        host.layoutSubtreeIfNeeded()
+        capture(window, path: directory.appending(path: "Async-Question-Ready-to-Send.png").path)
+        let sendFrame = try requireValue(sendAnswerFrame, "Missing the Send answer button.")
+        workspace.error = nil
+        // The inspector slides horizontally. Resolve the shared leading edge in the native view.
+        let fieldFrame = field.convert(field.bounds, to: nil)
+        let location = CGPoint(x: fieldFrame.minX + sendFrame.width / 2,
+                               y: window.frame.height - sendFrame.midY)
+        let target = try requireValue(host.hitTest(location), "No view at the Send answer button.")
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try requireValue(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0),
+                "Could not create a mouse event for Send answer.")
+            // An offscreen SwiftUI control needs the view hit as well as the window gesture event.
+            if type == .leftMouseDown { target.mouseDown(with: event) }
+            else { target.mouseUp(with: event) }
+            window.sendEvent(event)
+        }
+        let submitted = await wait(.seconds(1)) {
+            workspace.awaitingAcknowledgement.contains(runningQuestion.id)
+                || workspace.requests[runningQuestion.id]?.finished != nil
+        }
+        try require(submitted, "The offscreen click did not activate Send answer. Field: \(fieldFrame), measured control: \(sendFrame), click: \(location), target: \(type(of: target)).")
+        try await confirmAnswer(runningQuestion)
+        print("Typed an answer in the native panel, pressed Send answer, and confirmed the same-turn reply.")
         workspace.clearInspectorSelection()
         let inspectorClosed = await wait(.seconds(2)) {
             host.layoutSubtreeIfNeeded()
@@ -555,7 +612,10 @@ struct Verify {
         try pressWorkflowControl(CGPoint(x: idleFrame.minX + 35, y: idleFrame.midY), in: window)
         let idleOpened = await wait(.seconds(2)) { workspace.selectedRequest == idleQuestion.id }
         try require(idleOpened, "The idle question selected a different request.")
-        try await answer(idleQuestion)
+        let idleID = try requireValue(idleQuestion.questions.first?.string("id"), "The question has no reply ID.")
+        try require(workspace.reply(idleQuestion, result: idleQuestion.response(answers: [idleID: "Debug"])),
+                    "The idle question was not ready to answer.")
+        try await confirmAnswer(idleQuestion)
         try await verifySessionFavorite(workspace, second: claude.id, cache: cache, directory: directory)
         if let scrollFailure { throw scrollFailure }
         puts("Verified async question placement, exact turn/steer, and turn/start after the original turn finished.")
@@ -624,12 +684,21 @@ struct Verify {
             let ready = await wait(.seconds(2)) { activityViewport(in: host) != nil }
             try require(ready, "The shell feed was missing.")
             let scroll = try requireValue(activityViewport(in: host), "Missing shell activity viewport.")
-            let bottom = (scroll.documentView?.bounds.maxY ?? 0) - scroll.contentView.bounds.height
-            scroll.contentView.scroll(to: CGPoint(x: 0, y: max(0, bottom)))
-            scroll.reflectScrolledClipView(scroll.contentView)
-            let rendered = await wait(.seconds(2)) { shellRow != nil }
-            try require(rendered, "The saved shell output did not appear in Live activity.")
+            var targetOffset: CGFloat?
+            let rendered = await wait(.seconds(2)) {
+                host.layoutSubtreeIfNeeded()
+                guard shellRow == nil else { return true }
+                // Reaching the end can refine the lazy stack's estimated height.
+                let bottom = max(0, (scroll.documentView?.bounds.maxY ?? 0) - scroll.contentView.bounds.height)
+                if bottom != targetOffset {
+                    targetOffset = bottom
+                    scroll.contentView.scroll(to: CGPoint(x: 0, y: bottom))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                }
+                return false
+            }
             capture(window, path: directory.appending(path: "Shell-" + platform.rawValue + ".png").path)
+            try require(rendered, "The saved shell output did not appear in Live activity. Viewport: \(scroll.contentView.bounds), target: \(String(describing: targetOffset)).")
             try pressSessionRow(shellRow, in: window)
             let detailsVisible = await wait(.seconds(2)) {
                 openedShell?.id == command.id && openedShell?.result?.output == result.output
@@ -699,6 +768,18 @@ struct Verify {
         }
         try require(readingHistory, "Scrolling to older messages did not store the reading position.")
         let previousOffset = chat.contentView.bounds.minY
+        let beforePausedMessage = chat.documentView?.bounds.height ?? 0
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": thread, "turnId": "chat-live",
+            "item": ["id": "paused-feed", "type": "agentMessage", "text": "New message while the timeline is paused."]
+        ]], received: .now)
+        let pausedMessageArrived = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return (chat.documentView?.bounds.height ?? 0) > beforePausedMessage
+        }
+        try require(pausedMessageArrived && isFollowing() == false
+                    && abs(chat.contentView.bounds.minY - previousOffset) < 2,
+                    "A paused timeline froze the feed or moved the reading position when a new message arrived.")
         let memoryBeforeSwitch = aState.value("/scroll/workflow-activity", initial: SessionScrollOffset()).current.point
 
         try pressSessionRow(row, in: window)
@@ -760,11 +841,41 @@ struct Verify {
             }
         }
         append(1...80)
+        let review = "guardian-scroll-fixture"
+        let reviewContent = "Guardian internal transcript\nTool details\nPermission context"
+        workspace.consume(["method": "thread/started", "params": ["thread": [
+            "id": review, "name": "Guardian review", "parentThreadId": thread,
+            "threadSource": "guardian_review"
+        ]]])
+        var reviewInputFrame: CGRect?
+        var reviewResult: CGPoint?
+        WorkflowView.liveActivityFrameTarget = (review + "/review-turn/review-input", { reviewInputFrame = $0 })
+        WorkflowView.liveActivityTarget = (review + "/review-turn/review-result", { reviewResult = $0 })
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": review, "turnId": "review-turn",
+            "item": ["id": "review-input", "type": "userMessage", "content": [[
+                "type": "text", "text": reviewContent
+            ]]]
+        ]], received: now.addingTimeInterval(-112))
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": review, "turnId": "review-turn",
+            "item": ["id": "review-result", "type": "agentMessage", "text": "Guardian review result"]
+        ]], received: now.addingTimeInterval(-111))
         var filterFrame: CGRect?
+        var jumpFrame: CGRect?
         WorkflowView.messageFilterTarget = { filterFrame = $0 }
-        defer { WorkflowView.messageFilterTarget = nil; WorkflowView.liveActivityTarget = nil }
+        WorkflowView.jumpToLatestTarget = { jumpFrame = $0 }
+        defer {
+            WorkflowView.messageFilterTarget = nil
+            WorkflowView.jumpToLatestTarget = nil
+            WorkflowView.liveActivityFrameTarget = nil
+            WorkflowView.liveActivityTarget = nil
+        }
         let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 730), scheme: .dark)
-        defer { window.close() }
+        defer {
+            _ = window.makeFirstResponder(nil)
+            window.close()
+        }
         let host = try requireValue(window.contentView, "Missing Live activity host.")
         let ready = await wait(.seconds(2)) { activityViewport(in: host) != nil }
         try require(ready, "The Live activity feed was not ready.")
@@ -772,42 +883,93 @@ struct Verify {
         let follow = workspace.sessionViewState(for: thread).value("/workflow.activity.follow", initial: true)
         func atBottom() -> Bool {
             host.layoutSubtreeIfNeeded()
-            // The lazy stack can report one trailing row spacing after the final visible row.
             return (scroll.documentView?.bounds.maxY ?? 0) - scroll.contentView.bounds.maxY <= 4
         }
-        let initiallyLatest = await wait(.seconds(3), for: atBottom)
-        try require(initiallyLatest, "Live activity did not initially show its latest row.")
+        let initiallyLatest = await wait(.seconds(3)) {
+            atBottom() && (scroll.documentView?.bounds.height ?? 0) > scroll.contentView.bounds.height
+                && scroll.contentView.bounds.minY > 0
+        }
+        try require(initiallyLatest, "Live activity did not initially show its latest row. Viewport: \(scroll.contentView.bounds), document: \(String(describing: scroll.documentView?.bounds)).")
         func move(to y: CGFloat) {
             scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
             scroll.reflectScrolledClipView(scroll.contentView)
         }
         move(to: 0)
         let reading = await wait(.seconds(2)) { !follow.current && scroll.contentView.bounds.minY < 2 }
-        try require(reading, "Scrolling up did not pause following.")
+        try require(reading, "Scrolling up did not pause following. Viewport: \(scroll.contentView.bounds), following: \(follow.current).")
         append(81...85)
         try await Task.sleep(for: .milliseconds(200))
         try require(scroll.contentView.bounds.minY < 2, "New activity moved the historical reading position.")
         let height = try requireValue(scroll.documentView, "Missing activity document.").bounds.height
-        move(to: height - scroll.contentView.bounds.height)
+        let jump = try requireValue(jumpFrame, "The activity list did not show Jump to latest message.")
+        try pressWorkflowControl(CGPoint(x: jump.midX, y: jump.midY), in: window)
         let resumed = await wait(.seconds(2)) { atBottom() && follow.current }
         if !resumed {
             capture(window, path: directory.appending(path: "Workflow-Scroll-Failure.png").path)
-            throw RPCError.rejected("Manual return did not resume following. Target height \(height), viewport \(scroll.contentView.bounds), document \(String(describing: scroll.documentView?.bounds)), following \(follow.current).")
+            throw RPCError.rejected("Jump to latest message did not resume following. Target height \(height), viewport \(scroll.contentView.bounds), document \(String(describing: scroll.documentView?.bounds)), following \(follow.current).")
         }
         append(86...90)
         let followed = await wait(.seconds(2)) {
             atBottom() && (scroll.documentView?.bounds.height ?? 0) > height
         }
         try require(followed, "The feed did not continue following new activity.")
+        let reviewInput = try requireValue(reviewInputFrame, "Live activity did not show Guardian review input.")
+        try require(reviewResult != nil && reviewInput.height <= Theme.LiveActivity.rowHeight + 1,
+                    "Live activity must show both the Guardian result and a compact review input row.")
+        try pressSessionRow(CGPoint(x: reviewInput.midX, y: reviewInput.midY), in: window)
+        try require(workspace.activity?.detail == reviewContent, "The review input row did not open its full text.")
+        capture(window, path: directory.appending(path: "Guardian-Review-Input.png").path)
+        workspace.clearInspectorSelection()
+        let returnedToFeed = await wait(.seconds(2)) { atBottom() && follow.current }
+        try require(returnedToFeed, "Closing review input did not return to the latest activity.")
         let userID = thread + "/scroll-turn/mine"
-        var userRow: CGPoint?
-        WorkflowView.liveActivityTarget = (userID, { userRow = $0 })
+        var userRow: CGRect?
+        WorkflowView.liveActivityFrameTarget = (userID, { userRow = $0 })
+        let message = "A **full message** with a [link](https://example.com).\n\n"
+            + "| Setting | Value |\n| --- | --- |\n| Follow Live | Off |\n\n"
+            + "The final line should be visible."
         workspace.consume(["method": "item/completed", "params": [
             "threadId": thread, "turnId": "scroll-turn",
-            "item": ["id": "mine", "type": "userMessage", "content": [["type": "text", "text": "A full message\nwith two lines."]]]
+            "item": ["id": "mine", "type": "userMessage", "content": [["type": "text", "text": message]]]
         ]], received: now)
-        let userVisible = await wait(.seconds(2)) { userRow != nil }
-        try require(userVisible, "The feed did not show the user's message.")
+        func wholeMessageVisible() -> Bool {
+            guard atBottom(), let row = userRow, row.height > 3 * Theme.LiveActivity.rowHeight else { return false }
+            let clip = scroll.contentView
+            let viewport = clip.convert(clip.bounds, to: nil)
+            let top = window.frame.height - viewport.maxY
+            return row.minY >= top - 1 && row.maxY <= top + viewport.height + 1
+        }
+        let userVisible = await wait(.seconds(2), for: wholeMessageVisible)
+        capture(window, path: directory.appending(path: "Workflow-Long-Latest.png").path)
+        try require(userVisible, "Live activity clipped the latest message. Row: \(String(describing: userRow)), viewport: \(scroll.contentView.bounds).")
+        func renderedMessage(in view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView, !text.isEditable,
+               text.string.contains("The final line should be visible.") { return text }
+            return view.subviews.lazy.compactMap(renderedMessage).first
+        }
+        let rendered = try requireValue(renderedMessage(in: host), "The latest message did not render as native text.")
+        let storage = try requireValue(rendered.textStorage, "The message has no attributed storage.")
+        let linkIndex = (storage.string as NSString).range(of: "link").location
+        let boldIndex = (storage.string as NSString).range(of: "full message").location
+        let cellIndex = (storage.string as NSString).range(of: "Setting").location
+        try require(rendered.isSelectable && linkIndex != NSNotFound
+                    && storage.attribute(.link, at: linkIndex, effectiveRange: nil) as? URL == URL(string: "https://example.com")
+                    && boldIndex != NSNotFound
+                    && (storage.attribute(.font, at: boldIndex, effectiveRange: nil) as? NSFont)
+                        .map { NSFontManager.shared.traits(of: $0).contains(.boldFontMask) } == true
+                    && cellIndex != NSNotFound
+                    && (storage.attribute(.paragraphStyle, at: cellIndex, effectiveRange: nil) as? NSParagraphStyle)?
+                        .textBlocks.first is NSTextTableBlock,
+                    "Live activity did not preserve selection, emphasis, link, and table formatting.")
+        let initialViewportHeight = scroll.contentView.bounds.height
+        let draft = workspace.sessionViewState(for: thread).value("workflow.draft", initial: SessionChatDraft()).current
+        draft.edit("A draft that adds\none line to the composer.")
+        let stayedVisible = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return scroll.contentView.bounds.height < initialViewportHeight && wholeMessageVisible()
+        }
+        try require(stayedVisible, "Expanding the composer cut off the latest message.")
+        draft.edit("")
         let fullHeight = try requireValue(scroll.documentView, "Missing feed with the user message.").bounds.height
         let filter = try requireValue(filterFrame, "The Your messages filter did not render.")
         try pressWorkflowControl(CGPoint(x: filter.minX + 6, y: filter.midY), in: window)
@@ -824,10 +986,21 @@ struct Verify {
             return showsMessages.current && (scroll.documentView?.bounds.height ?? 0) >= fullHeight - 4
         }
         try require(shownAgain, "The user's message did not return when the filter was enabled.")
-        try pressSessionRow(userRow, in: window)
-        try require(workspace.activity?.id == userID && workspace.activity?.detail?.contains("with two lines.") == true,
+        let row = try requireValue(userRow, "Missing message row after enabling Your messages.")
+        try pressWorkflowControl(CGPoint(x: row.minX + 10, y: row.minY + Theme.LiveActivity.rowHeight / 2), in: window)
+        try require(workspace.activity?.id == userID && workspace.activity?.detail == message,
                     "Opening a message did not select its full text.")
+        func messageViews(in view: NSView) -> Int {
+            let isRenderedMessage = (view as? NSTextView)?.string.contains("The final line should be visible.") == true
+            return (isRenderedMessage ? 1 : 0) + view.subviews.reduce(0) { $0 + messageViews(in: $1) }
+        }
+        let inspectorRendered = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return messageViews(in: host) >= 2
+        }
+        try require(inspectorRendered, "The Inspector did not render the Markdown message.")
         capture(window, path: directory.appending(path: "Workflow-Latest.png").path)
+        print("Verified the last message, native Markdown table, and opening its Inspector.")
     }
 
     @MainActor
@@ -890,7 +1063,7 @@ struct Verify {
             print(String(format: "Workbench typing (%@): %d keys, p50 %.2f ms, p95 %.2f ms, %.1f pt movement, %d workspace publications.",
                          position, sorted.count, sorted[sorted.count / 2], p95, displacement, workspaceUpdates))
             try require(activityReads == 0 && workspaceUpdates == 0 && displacement <= 1,
-                        "Draft typing should not rebuild or move the transcript or composer.")
+                        "Draft typing rebuilt or moved the transcript or composer. Activity reads: \(activityReads).")
         }
         try await type("typing should stay smooth while reading older messages ", position: "latest")
         capture(window, path: directory.appending(path: "Conversation-Typing.png").path)
@@ -899,6 +1072,7 @@ struct Verify {
         try await Task.sleep(for: .milliseconds(200))
         try require(transcript.contentView.bounds.minY < 24,
                     "Could not move to older messages before typing.")
+        activityReads = 0
         try await type("without moving the view", position: "history")
         capture(window, path: directory.appending(path: "Conversation-Typing-History.png").path)
     }
@@ -960,6 +1134,33 @@ struct Verify {
                     capture(window, path: directory.appending(path: text.hasPrefix("!") ? "Literal-Shell-Dashes.png" : "Literal-Message-Dashes.png").path)
                     try await workspace.sendSessionChat(draft.text, thread: thread, action: .steer("chat-live"))
                 }
+                let viewport = try requireValue(editor.enclosingScrollView?.contentView, "Missing the editor viewport.")
+                let wrappedDraft = String(repeating: "Wrap this draft at the native editor width. ", count: 4)
+                    + "End of draft."
+                editor.insertText(wrappedDraft, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                let expanded = await wait(.seconds(2)) {
+                    guard let layout = editor.layoutManager, let container = editor.textContainer else { return false }
+                    layout.ensureLayout(for: container)
+                    let textHeight = layout.usedRect(for: container).maxY + 2 * editor.textContainerInset.height
+                    return draft.text == wrappedDraft
+                        && textHeight > 3 * Theme.LiveActivity.controlHeight
+                        && viewport.bounds.height >= textHeight - 1
+                }
+                capture(window, path: directory.appending(path: "Conversation-Wrapped-Draft.png").path)
+                try require(expanded, "The native editor clipped the wrapped draft. Viewport: \(viewport.bounds).")
+                let longDraft = String(repeating: "Keep this long draft editable.\n", count: 2_400) + "Last line."
+                editor.insertText(longDraft, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                let visibleHeight = floor(try requireValue(window.contentView, "Missing composer window.").bounds.height / 3)
+                let capped = await wait(.seconds(2)) {
+                    draft.text == longDraft && abs(viewport.bounds.height - visibleHeight) <= 1
+                        && editor.frame.height > viewport.bounds.height
+                }
+                try require(capped, "The editor did not keep a long draft in its scroll viewport.")
+                editor.insertText("Short draft.", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                let collapsed = await wait(.seconds(2)) {
+                    draft.text == "Short draft." && viewport.bounds.height <= Theme.LiveActivity.controlHeight
+                }
+                try require(collapsed, "Replacing a long draft with one line did not shrink the editor.")
                 let shell = workspace.chatShellCommands[thread]?.last
                 try require(shell?.command == "git log --oneline -1" && shell?.result?.exitStatus == 0
                             && shell?.result?.output.isEmpty == false,
@@ -1455,6 +1656,7 @@ struct Verify {
         var stopShowsRunning: Bool?
         var subagentsExpanded: Bool?
         var subagentsPoint: CGPoint?
+        var jumpFrame: CGRect?
         WorkView.stopButtonTarget = { stopShowsRunning = $0 }
         WorkflowView.subagentsTarget = { subagentsExpanded = $0; subagentsPoint = $1 }
         InspectorView.interactionTarget = { inspectorPoints[$0] = $1 }
@@ -1462,6 +1664,7 @@ struct Verify {
         WorkflowView.plotBlockFrames = { blockFrames = $0 }
         WorkflowView.filterTarget = { filter = $0 }
         WorkflowView.interactionTarget = ("test", { failure = $0 })
+        WorkflowView.jumpToLatestTarget = { jumpFrame = $0 }
         defer {
             InspectorView.interactionTarget = nil
             WorkflowView.renderedInspectorFocus = nil
@@ -1470,6 +1673,7 @@ struct Verify {
             WorkflowView.subagentsTarget = nil
             WorkflowView.filterTarget = nil
             WorkflowView.interactionTarget = nil
+            WorkflowView.jumpToLatestTarget = nil
         }
         let size = CGSize(width: 1600, height: 900)
         filter = nil
@@ -1543,16 +1747,20 @@ struct Verify {
         try require(liveScroll(in: host)?.bounds.height == shortHeight,
                     "Turning off Follow Live hid or resized the activity list.")
         let pauseTime = Date.now.timeIntervalSince(start)
+        let pausedText = "Arrived while Follow Live was off"
         item("paused-message", "agentMessage", thread: root, at: pauseTime, end: pauseTime,
-             fields: ["phase": "commentary", "text": "Arrived while Follow Live was off"])
-        try await Task.sleep(for: .milliseconds(150))
-        try require(workspace.activities(in: root).contains { $0.item == "paused-message" }
-                    && liveScroll(in: host)?.bounds.height == shortHeight,
-                    "The activity list refreshed while Follow Live was off.")
+             fields: ["phase": "commentary", "text": pausedText])
+        func pausedMessageRendered(in view: NSView) -> Bool {
+            if let text = view as? NSTextView, text.string.contains(pausedText) { return true }
+            return view.subviews.contains(where: pausedMessageRendered)
+        }
+        let historyUpdated = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return pausedMessageRendered(in: host)
+        }
+        try require(historyUpdated, "Live activity did not render the message received with Follow Live off.")
         snapshot("Follow-Live-Off")
         try setFollowing(true)
-        let historyReopened = await wait(.seconds(2)) { (liveScroll(in: host)?.bounds.height ?? 0) > shortHeight }
-        try require(historyReopened, "Re-enabling Follow Live did not show activity received while paused.")
         snapshot("Follow-Live-Reopened")
         try await Task.sleep(for: .milliseconds(100))
         let failurePosition = try requireValue(failure, "The failed activity is missing from the waterfall.")
@@ -1654,25 +1862,31 @@ struct Verify {
         }
         let historyExpanded = await wait(.seconds(2)) {
             guard let scroll = liveScroll(in: host), let document = scroll.documentView else { return false }
-            return scroll.bounds.height > shortHeight && document.bounds.height > scroll.bounds.height &&
-                document.isFlipped && document.bounds.maxY - scroll.contentView.bounds.maxY < 2
+            return document.bounds.height > scroll.bounds.height && document.isFlipped
+                && document.bounds.maxY - scroll.contentView.bounds.maxY < 4
         }
-        try require(historyExpanded, "A long activity list did not expand and keep the latest row visible.")
         snapshot("Sessions-Dense")
+        let denseViewport = liveScroll(in: host)
+        try require(historyExpanded, "A long activity list did not keep the latest row visible. Document: \(String(describing: denseViewport?.documentView?.bounds)), viewport: \(String(describing: denseViewport?.contentView.bounds)).")
         try setFollowing(false)
         try await Task.sleep(for: .milliseconds(150))
         let pausedList = try requireValue(liveScroll(in: host), "The activity list disappeared while paused.")
         pausedList.contentView.scroll(to: .zero)
         pausedList.reflectScrolledClipView(pausedList.contentView)
-        let scrolledUp = await wait(.seconds(2)) { abs(pausedList.contentView.bounds.minY) < 2 }
-        try require(scrolledUp, "The paused activity list did not allow scrolling to older rows.")
-        try setFollowing(true)
+        let scrolledUp = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return abs(pausedList.contentView.bounds.minY) < 2 && jumpFrame != nil
+        }
+        try require(scrolledUp, "The paused activity list did not allow scrolling to older rows. Offset: \(pausedList.contentView.bounds.minY), jump button: \(String(describing: jumpFrame)).")
+        let jump = try requireValue(jumpFrame, "The activity list did not show its latest-message button.")
+        try pressWorkflowControl(CGPoint(x: jump.midX, y: jump.midY), in: window)
         let returnedToLatest = await wait(.seconds(2)) {
             guard let document = pausedList.documentView else { return false }
             return document.bounds.maxY - pausedList.contentView.bounds.maxY < 2
         }
-        try require(returnedToLatest, "Re-enabling Follow Live did not return to the newest row.")
-        print("Verified Live activity stays visible when paused, allows manual scrolling, and resumes at the newest row.")
+        try require(returnedToLatest, "Jump to latest message did not return to the newest row with the timeline paused.")
+        try setFollowing(true)
+        print("Verified Live activity stays visible when paused and its own jump control reaches the newest row.")
 
         let runningTurn = try requireValue(workspace.turns[root + "-turn"], "Missing live root turn")
         workspace.revealWorkflowTurn(runningTurn, reveal: false)

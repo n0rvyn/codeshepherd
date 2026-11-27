@@ -89,15 +89,17 @@ enum Theme {
     }
 
     enum Conversation {
-        static let transcriptInset: CGFloat = 12
-        static let controlSpacing: CGFloat = 8
-        static let itemSpacing: CGFloat = 10
-        static let captionSpacing: CGFloat = 4
-        static let promptLineHeight: CGFloat = 22
-        static let composerHeight: CGFloat = 72
         static let composerInset: CGFloat = 7
         static let composerRadius: CGFloat = 8
         static let placeholderInset = EdgeInsets(top: 1, leading: 5, bottom: 0, trailing: 0)
+    }
+
+    enum LiveActivity {
+        static let rowHeight: CGFloat = 16
+        static let rowSpacing: CGFloat = 4
+        static let columnSpacing: CGFloat = 9
+        static let actionInset: CGFloat = 6
+        static let controlHeight: CGFloat = 22
     }
 
     enum Inspector {

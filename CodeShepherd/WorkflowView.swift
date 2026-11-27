@@ -12,8 +12,10 @@ struct WorkflowView: View {
     @MainActor static var navigatorRange: ((DateInterval, Bool) -> Void)?
     @MainActor static var questionTarget: ((String, CGRect) -> Void)?
     @MainActor static var messageFilterTarget: ((CGRect) -> Void)?
+    @MainActor static var jumpToLatestTarget: ((CGRect) -> Void)?
     @MainActor static var liveActivityRead: (() -> Void)?
     @MainActor static var liveActivityTarget: (id: String, locate: (CGPoint) -> Void)?
+    @MainActor static var liveActivityFrameTarget: (id: String, locate: (CGRect) -> Void)?
     @MainActor static var subagentsTarget: ((Bool, CGPoint) -> Void)?
 
     enum Measurement {
@@ -64,7 +66,7 @@ struct WorkflowView: View {
         if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                liveActivity(colors: WorkflowPalette.colors(from: colorData), live: false)
+                liveActivity(colors: WorkflowPalette.colors(from: colorData))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -268,16 +270,15 @@ struct WorkflowView: View {
                 }
                 .scrollDisabled(chartHeight >= fullHeight)
                 .accessibilityIdentifier("workflow-chart-scroll")
-                .onChange(of: inspectedAgentThread, initial: true) { old, thread in
-                    if old == thread, workspace.workflowReveal == nil,
-                       sessionViewState?.value("/scroll/workflow-chart", initial: SessionScrollOffset()).current.point != nil { return }
-                    if let thread, thread == root || (rows.expanded && layout.agentSpans[thread] != nil) {
+                .onChange(of: workspace.workflowReveal, initial: true) { old, new in
+                    guard old != new || sessionViewState?.value("/scroll/workflow-chart", initial: SessionScrollOffset()).current.point == nil else { return }
+                    if let thread = inspectedAgentThread, thread == root || (rows.expanded && layout.agentSpans[thread] != nil) {
                         proxy.scrollTo(thread)
                     }
                 }
             }
             .frame(height: chartHeight)
-            liveActivity(colors: colors, live: live)
+            liveActivity(colors: colors)
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 ScrollView {
                     Group {
@@ -323,9 +324,9 @@ struct WorkflowView: View {
         }
     }
 
-    private func liveActivity(colors: [WorkflowCategory: Color], live: Bool) -> some View {
+    private func liveActivity(colors: [WorkflowCategory: Color]) -> some View {
         WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
-                             isLive: live, following: following, composer: composer, openShell: openShell)
+                             composer: composer, openShell: openShell)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
     }
@@ -508,7 +509,7 @@ struct WorkflowView: View {
 
     private func baseRange(_ full: DateInterval, live: Bool) -> DateInterval {
         if following && live { return recentRange(in: full, duration: zoom?.duration ?? recentDuration) }
-        return zoom ?? frozen ?? defaultRange(in: full)
+        return zoom ?? frozen ?? recentRange(in: full, duration: recentDuration)
     }
 
     private func visibleRange(_ full: DateInterval, live: Bool, plotWidth: CGFloat? = nil) -> DateInterval {
@@ -2725,7 +2726,9 @@ private struct InspectorPages: View {
     }
 
     private func activityHeading(_ item: Activity) -> some View {
-        let category = WorkflowCategory(item: item, isGuardian: workspace.sessions[item.thread]?.isGuardianReview == true)
+        let session = workspace.sessions[item.thread]
+        let isGuardian = session?.isGuardianReview == true
+        let category = WorkflowCategory(item: item, isGuardian: isGuardian)
         let icon: String
         switch item.kind {
         case "imageView", "imageGeneration": icon = "photo"
@@ -2742,11 +2745,12 @@ private struct InspectorPages: View {
             default: title = item.title
             }
         case "commandExecution" where item.skillReadPaths == nil: title = "Shell command"
+        case "userMessage" where isGuardian: title = "Review input"
         case "agentMessage": title = item.messagePhase == "final_answer" ? "Final reply" : item.title
         default: title = item.diagnosticTitle
         }
         let context = item.kind == "hookRun" ? hookContext(item) ?? (title == item.title ? nil : hookEvent(item)) : nil
-        let source = item.kind == "userMessage" ? nil : workspace.sessions[item.thread]?.titleForLane ?? "Codex agent"
+        let source = item.kind == "userMessage" && !isGuardian ? nil : session?.titleForLane ?? "Codex agent"
         return InspectorHeading(title, icon: icon, tint: category.defaultColor, subtitle: source, context: context)
     }
 
@@ -2917,7 +2921,14 @@ private struct InspectorPages: View {
                 toolPayload("Output", value: output, expanded: false)
             }
         } else if let value = item.detail, !value.isEmpty, item.kind == "agentMessage" || item.kind == "userMessage" {
-            inspectorSurface { InspectorContent(raw: value, markdown: item.kind == "agentMessage") }
+            inspectorSurface {
+                if item.kind == "userMessage", workspace.sessions[item.thread]?.isGuardianReview == true {
+                    InspectorContent(raw: value, markdown: false)
+                } else {
+                    WorkflowMarkdownMessage(text: value, fontSize: NSFont.systemFontSize)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
         } else if let value = item.detail, !value.isEmpty {
             InspectorContent(raw: value, markdown: item.kind == "agentMessage" || item.kind == "plan")
         }
@@ -3121,6 +3132,7 @@ private struct InspectorLinkSurface: ViewModifier {
 }
 
 struct RequestDetails: View {
+    @MainActor static var sendAnswerTarget: ((String, CGRect) -> Void)?
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
     @SessionRemembered("request.selected") private var selected: [String: String] = [:]
@@ -3308,6 +3320,14 @@ struct RequestDetails: View {
                 Button("Send answer") { workspace.reply(request, result: request.response(selections: answers)) }
                     .buttonStyle(PrimaryButtonStyle())
                     .disabled(answers.count != request.unansweredQuestions.count)
+                    .background {
+                        if Self.sendAnswerTarget != nil {
+                            Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                                Self.sendAnswerTarget?(request.id, frame)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
             }
         }.disabled(request.finished != nil)
     }
@@ -3827,15 +3847,13 @@ private struct WorkflowLiveActivity: View {
     @ObservedObject var workspace: Workspace
     let root: String
     let colors: [WorkflowCategory: Color]
-    let isLive: Bool
-    let following: Bool
     let composer: SessionChatComposer?
     let openShell: ((SessionShellCommand) -> Void)?
     @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
     @SessionRemembered("workflow.activity.follow") private var followsLatest = true
-    @State private var pausedEntries: [Entry]?
-    @ScaledMetric(relativeTo: .caption) private var rowHeight: CGFloat = 16
-    private let rowSpacing: CGFloat = 4
+    @State private var activityContentHeight: CGFloat = 0
+    @ScaledMetric(relativeTo: .caption) private var rowHeight = Theme.LiveActivity.rowHeight
+    private let rowSpacing = Theme.LiveActivity.rowSpacing
 
     private struct Entry: Identifiable {
         let id: String
@@ -3844,6 +3862,9 @@ private struct WorkflowLiveActivity: View {
         let category: WorkflowCategory
         let failed: Bool
         var userMessage = false
+        var message: String?
+        var sender: String?
+        var suffix: String?
         let action: () -> Void
     }
 
@@ -3859,9 +3880,10 @@ private struct WorkflowLiveActivity: View {
                         || item.diagnostics?.messages.contains(where: { $0.kind != "context" }) == true else { return nil }
                 let category = WorkflowCategory(item: item, session: session)
                 let failed = item.failed || (item.exitCode ?? 0) != 0
+                let isReviewInput = session.isGuardianReview && item.kind == "userMessage"
+                let isMessage = !isReviewInput && (item.kind == "agentMessage" || item.kind == "userMessage")
                 return Entry(id: item.id, date: date, title: {
-                    let message = item.kind == "agentMessage" || item.kind == "userMessage"
-                        ? item.detail.flatMap(WorkflowOverviewLabel.firstLine) : nil
+                    if isReviewInput { return Text("\(laneTitle) · Review input") }
                     let text: String
                     let keyword: String?
                     if item.skillReadPaths == nil,
@@ -3876,26 +3898,18 @@ private struct WorkflowLiveActivity: View {
                         }
                         keyword = item.title
                     } else {
-                        text = message ?? item.diagnosticTitle
+                        text = item.diagnosticTitle
                         keyword = nil
                     }
                     let showState = failed || item.isRunning || item.kind == "hookRun" || item.isToolCall
                         || item.kind == "skillRequest" || item.kind == "runtimeIssue"
                     let status = item.isSteeredUserMessage ? "Steered" : showState ? item.statusLabel : nil
                     let prefix = laneTitle + " · "
-                    guard message != nil || keyword != nil || (failed && status != nil) else {
+                    guard keyword != nil || (failed && status != nil) else {
                         return Text(verbatim: prefix + text + (status.map { " · " + $0 } ?? ""))
                     }
                     var label = AttributedString(prefix)
-                    if let message, var formatted = try? AttributedString(
-                        markdown: message, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-                    ) {
-                        // A Live activity row opens its details, including when the text contains a link.
-                        formatted.link = nil
-                        label += formatted
-                    } else {
-                        label += AttributedString(text)
-                    }
+                    label += AttributedString(text)
                     if let keyword { label += Self.highlighted(keyword, color: .blue) }
                     if let status {
                         label += AttributedString(" · ")
@@ -3903,8 +3917,11 @@ private struct WorkflowLiveActivity: View {
                     }
                     return Text(label)
                 },
-                             category: category, failed: failed, userMessage: item.kind == "userMessage") {
-                    workspace.revealWorkflowActivity(item)
+                             category: category, failed: failed, userMessage: !isReviewInput && item.kind == "userMessage",
+                             message: isMessage ? item.detail : nil,
+                             sender: laneTitle,
+                             suffix: item.isSteeredUserMessage ? "Steered" : nil) {
+                    workspace.select(item)
                 }
             }
         }
@@ -3934,10 +3951,11 @@ private struct WorkflowLiveActivity: View {
     }
 
     var body: some View {
-        let paused = isLive && !following
-        let displayed = (paused ? pausedEntries : nil) ?? entries
+        let displayed = entries
         let visible = showsMyMessages ? displayed : displayed.filter { !$0.userMessage }
+        let latest = visible.last.map { LatestMessage(id: $0.id, text: $0.message, count: visible.count) }
         let measuresFilter = WorkflowView.messageFilterTarget != nil
+        let measuresJump = WorkflowView.jumpToLatestTarget != nil
         let measuresQuestions = WorkflowView.questionTarget != nil
         let questions = workspace.pending.filter {
             $0.platform == .codex && !$0.unansweredQuestions.isEmpty && workspace.root(for: $0.thread) == root
@@ -3960,31 +3978,25 @@ private struct WorkflowLiveActivity: View {
                 Text("Waiting for activity").font(.caption).foregroundStyle(.secondary)
             } else {
                 let rowCount = CGFloat(visible.count)
-                let contentHeight = rowCount * rowHeight + (rowCount - 1) * rowSpacing
-                let minimumViewport = min(contentHeight, 3 * rowHeight + 2 * rowSpacing)
+                let compactHeight = rowCount * (rowHeight + rowSpacing) - rowSpacing
+                let minimumViewport = min(compactHeight, 3 * rowHeight + 2 * rowSpacing)
                 ScrollViewReader { scroll in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: rowSpacing) {
                             ForEach(visible) { entry in
-                                Button(action: entry.action) {
-                                    HStack(spacing: 9) {
-                                        Text(entry.date, format: .dateTime.hour().minute().second())
-                                            .monospacedDigit().foregroundStyle(.secondary)
-                                        WorkflowIcon.image(entry.category.icon)
-                                            .foregroundStyle(entry.failed ? .red : colors[entry.category, default: entry.category.defaultColor])
-                                            .frame(width: rowHeight)
-                                        entry.title().lineLimit(1)
-                                        Spacer(minLength: 0)
-                                    }
-                                    .frame(height: rowHeight)
-                                    .contentShape(Rectangle())
-                                }.buttonStyle(.plain)
+                                activityRow(entry)
                                     .background {
-                                        if WorkflowView.liveActivityTarget?.id == entry.id {
+                                        if WorkflowView.liveActivityTarget?.id == entry.id
+                                            || WorkflowView.liveActivityFrameTarget?.id == entry.id {
                                             Color.clear.onGeometryChange(for: CGRect.self) {
                                                 $0.frame(in: .global)
                                             } action: { frame in
-                                                WorkflowView.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
+                                                if WorkflowView.liveActivityTarget?.id == entry.id {
+                                                    WorkflowView.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
+                                                }
+                                                if WorkflowView.liveActivityFrameTarget?.id == entry.id {
+                                                    WorkflowView.liveActivityFrameTarget?.locate(frame)
+                                                }
                                             }
                                             .allowsHitTesting(false)
                                         }
@@ -3995,34 +4007,38 @@ private struct WorkflowLiveActivity: View {
                     }
                     .modifier(ActivityInitialAnchor(followsLatest: followsLatest))
                     .onScrollGeometryChange(for: ActivityScrollMetrics.self, of: ActivityScrollMetrics.init) { old, new in
-                        if new.isNearLatest || old.contentHeight == new.contentHeight && old.offset != new.offset {
+                        if compactHeight <= new.viewport.height, activityContentHeight != new.contentHeight {
+                            activityContentHeight = new.contentHeight
+                        }
+                        let expandedBelow = new.contentHeight > old.contentHeight && new.offset >= old.offset
+                        if (old.viewport != new.viewport || expandedBelow), old.contentHeight > 0, old.isAtBottom,
+                           followsLatest, !new.isAtBottom, let latest {
+                            scroll.scrollTo(latest.id, anchor: .bottom)
+                        } else if (new.isNearLatest || old.offset != new.offset), followsLatest != new.isNearLatest {
                             followsLatest = new.isNearLatest
-                        } else if followsLatest && !paused, let latest = visible.last?.id {
-                            scroll.scrollTo(latest, anchor: .bottom)
                         }
                     }
-                    .onChange(of: following) { _, following in
-                        if following, let latest = visible.last?.id {
-                            followsLatest = true
-                            scroll.scrollTo(latest, anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: visible.last?.id) { _, latest in
-                        if followsLatest && !paused, let latest { scroll.scrollTo(latest, anchor: .bottom) }
+                    .onChange(of: latest) {
+                        if followsLatest, let latest { scroll.scrollTo(latest.id, anchor: .bottom) }
                     }
                     .overlay(alignment: .bottomTrailing) {
                         if !followsLatest {
                             Button("Jump to latest message", systemImage: "arrow.down") {
                                 followsLatest = true
-                                if let latest = visible.last?.id { scroll.scrollTo(latest, anchor: .bottom) }
+                                if let latest { scroll.scrollTo(latest.id, anchor: .bottom) }
                             }
                             .labelStyle(.iconOnly)
                             .buttonStyle(.bordered)
                             .help("Jump to latest message")
+                            .onGeometryChange(for: CGRect.self) {
+                                measuresJump ? $0.frame(in: .global) : .zero
+                            } action: { frame in
+                                if !frame.isEmpty { WorkflowView.jumpToLatestTarget?(frame) }
+                            }
                             .padding(4)
                         }
                     }
-                    .frame(minHeight: minimumViewport, maxHeight: contentHeight)
+                    .frame(minHeight: minimumViewport, maxHeight: max(compactHeight, activityContentHeight))
                     .accessibilityIdentifier("workflow-activity-scroll")
                 }
             }
@@ -4030,16 +4046,27 @@ private struct WorkflowLiveActivity: View {
                 Button {
                     guard let current = workspace.requests[request.id], current.receipt == request.receipt,
                           current.finished == nil else { return }
-                    workspace.revealWorkflowRequest(current)
+                    workspace.selectWorkflowRequest(current)
                 } label: {
-                    HStack {
-                        Label("Answer Question", systemImage: "person.crop.circle.badge.questionmark")
+                    HStack(spacing: Theme.LiveActivity.columnSpacing) {
+                        Image(systemName: "person.crop.circle.badge.questionmark")
+                            .foregroundStyle(colors[.requests, default: WorkflowCategory.requests.defaultColor])
+                            .frame(width: rowHeight)
+                            .accessibilityHidden(true)
+                        Text("Answer Question").fontWeight(.semibold)
                         Text(request.unansweredQuestions.first?.string("question") ?? request.title)
                             .foregroundStyle(.secondary).lineLimit(1)
                         Spacer(minLength: 0)
+                        Image(systemName: "sidebar.right")
+                            .foregroundStyle(.secondary)
+                            .padding(.trailing, Theme.LiveActivity.actionInset)
+                            .accessibilityHidden(true)
                     }
+                    .frame(minHeight: Theme.LiveActivity.controlHeight)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
+                .sessionControlHover()
                 .accessibilityIdentifier("workflow-answer-" + request.id)
                 .onGeometryChange(for: CGRect.self) {
                     measuresQuestions ? $0.frame(in: .global) : .zero
@@ -4058,10 +4085,50 @@ private struct WorkflowLiveActivity: View {
         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 6))
         .accessibilityIdentifier("workflow-live-activity")
-        .onChange(of: paused, initial: true) { _, paused in
-            pausedEntries = paused ? entries : nil
-        }
+    }
 
+    private struct LatestMessage: Equatable {
+        let id: String
+        let text: String?
+        let count: Int
+    }
+
+    @ViewBuilder
+    private func activityRow(_ entry: Entry) -> some View {
+        if let message = entry.message, !message.isEmpty {
+            HStack(alignment: .top, spacing: Theme.LiveActivity.columnSpacing) {
+                Button(action: entry.action) { activityMarker(entry) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open message details")
+                WorkflowMarkdownMessage(text: message, sender: entry.sender, suffix: entry.suffix,
+                                        fontSize: NSFont.smallSystemFontSize, openDetails: entry.action)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(minHeight: rowHeight, alignment: .top)
+        } else {
+            Button(action: entry.action) {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.LiveActivity.columnSpacing) {
+                    activityMarker(entry)
+                    entry.title().lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: rowHeight)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func activityMarker(_ entry: Entry) -> some View {
+        HStack(spacing: Theme.LiveActivity.columnSpacing) {
+            Text(entry.date, format: .dateTime.hour().minute().second())
+                .monospacedDigit().foregroundStyle(.secondary)
+            WorkflowIcon.image(entry.category.icon)
+                .foregroundStyle(entry.failed ? .red : colors[entry.category, default: entry.category.defaultColor])
+                .frame(width: rowHeight)
+        }
+        .frame(minHeight: rowHeight)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -4079,13 +4146,257 @@ private struct ActivityInitialAnchor: ViewModifier {
 
 private struct ActivityScrollMetrics: Equatable {
     let contentHeight: CGFloat
+    let viewport: CGSize
     let offset: CGFloat
+    let isAtBottom: Bool
     let isNearLatest: Bool
 
     init(_ geometry: ScrollGeometry) {
         contentHeight = geometry.contentSize.height
+        viewport = geometry.containerSize
         offset = geometry.contentOffset.y
-        isNearLatest = contentHeight + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= 24
+        let distanceToBottom = contentHeight + geometry.contentInsets.bottom - geometry.visibleRect.maxY
+        isAtBottom = distanceToBottom <= 1
+        isNearLatest = distanceToBottom <= 24
+    }
+}
+
+private struct WorkflowMarkdownMessage: NSViewRepresentable {
+    let text: String
+    var sender: String? = nil
+    var suffix: String? = nil
+    let fontSize: CGFloat
+    var openDetails: (() -> Void)? = nil
+    @Environment(\.openURL) private var openURL
+
+    func makeNSView(context: Context) -> MessageView {
+        MessageView()
+    }
+
+    func updateNSView(_ view: MessageView, context: Context) {
+        view.openDetails = openDetails
+        view.openLink = { url in
+            if url.scheme == nil, url.host == nil, url.path.hasPrefix("/"),
+               UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
+                openURL(URL(fileURLWithPath: url.path, isDirectory: false))
+            } else {
+                openURL(url)
+            }
+        }
+        view.update(text: text, sender: sender, suffix: suffix, fontSize: fontSize)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView view: MessageView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        return CGSize(width: width, height: view.height(for: width))
+    }
+
+    final class MessageView: NSTextView, NSTextViewDelegate {
+        private struct Content: Equatable {
+            let text: String
+            let sender: String?
+            let suffix: String?
+            let fontSize: CGFloat
+        }
+
+        private var content: Content?
+        private let storage: NSTextStorage
+        var openDetails: (() -> Void)?
+        var openLink: ((URL) -> Void)?
+
+        init() {
+            // TextKit 1 supports native selectable text and NSTextTable in the same view.
+            let container = NSTextContainer(size: CGSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
+            let layout = NSLayoutManager()
+            storage = NSTextStorage()
+            layout.addTextContainer(container)
+            storage.addLayoutManager(layout)
+            super.init(frame: .zero, textContainer: container)
+            isEditable = false
+            isSelectable = true
+            drawsBackground = false
+            textContainerInset = .zero
+            container.lineFragmentPadding = 0
+            container.widthTracksTextView = false
+            container.heightTracksTextView = false
+            delegate = self
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func update(text: String, sender: String?, suffix: String?, fontSize: CGFloat) {
+            let next = Content(text: text, sender: sender, suffix: suffix, fontSize: fontSize)
+            guard content != next else { return }
+            content = next
+            textStorage?.setAttributedString(WorkflowMarkdownMessage.render(text, sender: sender, suffix: suffix, fontSize: fontSize))
+            invalidateIntrinsicContentSize()
+        }
+
+        func height(for width: CGFloat) -> CGFloat {
+            guard let container = textContainer, let layout = layoutManager else { return 0 }
+            if container.size.width != width { container.size.width = width }
+            layout.ensureLayout(for: container)
+            return ceil(layout.usedRect(for: container).maxY)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let openDetails, event.clickCount == 1,
+                  event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
+                  !hasLink(at: convert(event.locationInWindow, from: nil)) else {
+                super.mouseDown(with: event)
+                return
+            }
+            // Leave the queued events available to TextKit's native selection tracking.
+            let next = NSApp.nextEvent(matching: [.leftMouseDragged, .leftMouseUp],
+                                       until: .distantFuture, inMode: .eventTracking, dequeue: false)
+            super.mouseDown(with: event)
+            if next?.type == .leftMouseUp, selectedRange().length == 0 { openDetails() }
+        }
+
+        private func hasLink(at point: CGPoint) -> Bool {
+            guard let layout = layoutManager, let container = textContainer, storage.length > 0 else { return false }
+            let origin = textContainerOrigin
+            let local = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+            let glyph = layout.glyphIndex(for: local, in: container)
+            guard glyph < layout.numberOfGlyphs,
+                  layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(local) else { return false }
+            return storage.attribute(.link, at: layout.characterIndexForGlyph(at: glyph), effectiveRange: nil) != nil
+        }
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            guard let url = link as? URL else { return false }
+            openLink?(url)
+            return true
+        }
+    }
+
+    private static func render(_ text: String, sender: String?, suffix: String?, fontSize: CGFloat) -> NSAttributedString {
+        let font = NSFont.systemFont(ofSize: fontSize)
+        let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
+        guard let parsed = try? AttributedString(markdown: text), !parsed.characters.isEmpty else {
+            return NSAttributedString(string: [sender, text, suffix].compactMap { $0 }.joined(separator: " · "), attributes: base)
+        }
+        let result = NSMutableAttributedString()
+        var block = NSMutableAttributedString()
+        var blockIntent: PresentationIntent?
+        var tables: [Int: NSTextTable] = [:]
+
+        func appendBlock() {
+            guard block.length > 0 else { return }
+            let components = blockIntent?.components ?? []
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.paragraphSpacing = fontSize * 0.45
+            var blockFont = font
+            var listPrefix: String?
+            var cell: Int?
+            var row = 0
+            var isTableHeader = false
+            var table: NSTextTable?
+            var columns: [PresentationIntent.TableColumn] = []
+            for component in components {
+                switch component.kind {
+                case .header(let level):
+                    blockFont = .systemFont(ofSize: fontSize * (level <= 2 ? 1.28 : 1.15), weight: .semibold)
+                case .codeBlock:
+                    blockFont = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+                    paragraph.headIndent = fontSize * 0.65
+                    paragraph.firstLineHeadIndent = paragraph.headIndent
+                    block.addAttribute(.backgroundColor, value: NSColor.quaternaryLabelColor,
+                                       range: NSRange(location: 0, length: block.length))
+                case .blockQuote:
+                    paragraph.headIndent = fontSize
+                    paragraph.firstLineHeadIndent = paragraph.headIndent
+                    block.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor,
+                                       range: NSRange(location: 0, length: block.length))
+                case .listItem(let ordinal):
+                    let ordered = components.contains { if case .orderedList = $0.kind { return true }; return false }
+                    listPrefix = ordered ? "\(ordinal). " : "• "
+                    let depth = components.filter { if case .listItem = $0.kind { return true }; return false }.count
+                    paragraph.firstLineHeadIndent = CGFloat(depth - 1) * fontSize
+                    paragraph.headIndent = CGFloat(depth) * fontSize
+                    paragraph.paragraphSpacing = fontSize * 0.2
+                case .tableCell(let column): cell = column
+                case .tableHeaderRow: isTableHeader = true
+                case .tableRow(let index): row = index
+                case .table(let definition):
+                    columns = definition
+                    if let existing = tables[component.identity] {
+                        table = existing
+                    } else {
+                        let grid = NSTextTable()
+                        grid.numberOfColumns = definition.count
+                        grid.layoutAlgorithm = .fixedLayoutAlgorithm
+                        grid.collapsesBorders = true
+                        grid.setContentWidth(100, type: .percentageValueType)
+                        tables[component.identity] = grid
+                        table = grid
+                    }
+                default: break
+                }
+            }
+            if let table, let cell, columns.indices.contains(cell) {
+                let column = NSTextTableBlock(table: table, startingRow: row, rowSpan: 1, startingColumn: cell, columnSpan: 1)
+                column.setWidth(4, type: .absoluteValueType, for: .padding)
+                column.setWidth(0.5, type: .absoluteValueType, for: .border)
+                column.setBorderColor(.separatorColor)
+                paragraph.textBlocks = [column]
+                paragraph.paragraphSpacing = 0
+                switch columns[cell].alignment {
+                case .left: paragraph.alignment = .left
+                case .center: paragraph.alignment = .center
+                case .right: paragraph.alignment = .right
+                @unknown default: break
+                }
+                if isTableHeader {
+                    blockFont = .systemFont(ofSize: fontSize, weight: .semibold)
+                }
+            }
+            if result.length == 0, let sender {
+                let inline = components.first.map { if case .paragraph = $0.kind { return components.count == 1 }; return false } ?? false
+                if inline {
+                    block.insert(NSAttributedString(string: sender + " · ", attributes: base), at: 0)
+                } else {
+                    result.append(NSAttributedString(string: sender + "\n", attributes: base))
+                }
+            }
+            if let listPrefix { block.insert(NSAttributedString(string: listPrefix, attributes: base), at: 0) }
+            let range = NSRange(location: 0, length: block.length)
+            block.enumerateAttribute(.init("WorkflowInlineIntent"), in: range) { value, range, _ in
+                let intent = InlinePresentationIntent(rawValue: value as? UInt ?? 0)
+                var inlineFont = intent.contains(.code)
+                    ? NSFont.monospacedSystemFont(ofSize: blockFont.pointSize, weight: .regular) : blockFont
+                if intent.contains(.stronglyEmphasized) { inlineFont = NSFontManager.shared.convert(inlineFont, toHaveTrait: .boldFontMask) }
+                if intent.contains(.emphasized) { inlineFont = NSFontManager.shared.convert(inlineFont, toHaveTrait: .italicFontMask) }
+                block.addAttribute(.font, value: inlineFont, range: range)
+                if intent.contains(.strikethrough) { block.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range) }
+            }
+            block.removeAttribute(.init("WorkflowInlineIntent"), range: range)
+            if !block.string.hasSuffix("\n") {
+                block.append(NSAttributedString(string: "\n", attributes: base))
+            }
+            block.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: block.length))
+            result.append(block)
+            block = NSMutableAttributedString()
+        }
+
+        for run in parsed.runs {
+            if run.presentationIntent != blockIntent {
+                appendBlock()
+                blockIntent = run.presentationIntent
+            }
+            var attributes = base
+            if let intent = run.inlinePresentationIntent { attributes[.init("WorkflowInlineIntent")] = intent.rawValue }
+            if let link = run.link { attributes[.link] = link }
+            block.append(NSAttributedString(string: String(parsed[run.range].characters), attributes: attributes))
+        }
+        appendBlock()
+        // A table's final paragraph terminator carries its cell formatting.
+        if result.string.hasSuffix("\n"), result.length > 0,
+           (result.attribute(.paragraphStyle, at: result.length - 1, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks.isEmpty != false {
+            result.deleteCharacters(in: NSRange(location: result.length - 1, length: 1))
+        }
+        if let suffix { result.append(NSAttributedString(string: " · " + suffix, attributes: base)) }
+        return result
     }
 }
 

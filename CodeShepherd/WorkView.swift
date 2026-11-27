@@ -1586,6 +1586,7 @@ private struct WorkflowShellInspector: View {
 
 struct SessionChatComposer: View {
     private typealias Style = Theme.Conversation
+    private typealias ActivityStyle = Theme.LiveActivity
 
     let action: Workspace.SessionChatAction
     @ObservedObject var draft: SessionChatDraft
@@ -1595,6 +1596,7 @@ struct SessionChatComposer: View {
     var focusRequest: UUID? = nil
     let send: () -> Void
     @FocusState private var editing: Bool
+    @State private var editorHeight: CGFloat = ActivityStyle.controlHeight - ActivityStyle.rowSpacing
     @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
 
     private var canSend: Bool {
@@ -1618,28 +1620,26 @@ struct SessionChatComposer: View {
     private var sendTitle: String { sendsShellCommand ? "Run command" : isSteering ? "Steer turn" : "Send" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Style.controlSpacing) {
-            if let error = draft.error {
-                Label(error, systemImage: "exclamationmark.circle").font(.caption)
-                    .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-            }
-            if let limitation {
-                Text(limitation).font(.caption).foregroundStyle(.secondary)
-            }
-            HStack(alignment: .top, spacing: Style.captionSpacing) {
+        VStack(alignment: .leading, spacing: ActivityStyle.rowSpacing) {
+            Divider()
+            HStack(alignment: .top, spacing: ActivityStyle.columnSpacing) {
                 Image(systemName: "chevron.right")
-                    .font(.callout.monospaced().weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.top, Style.transcriptInset / 2)
+                    .frame(width: ActivityStyle.rowHeight, height: ActivityStyle.controlHeight)
                     .accessibilityHidden(true)
                 ZStack(alignment: .topLeading) {
-                    TextEditor(text: Binding(get: { draft.text }, set: draft.edit)).font(.body.monospaced())
+                    TextEditor(text: Binding(get: { draft.text }, set: draft.edit))
+                        .font(.caption.monospaced())
                         .scrollContentBackground(.hidden)
                         .focused($editing)
                         .accessibilityLabel("Message")
-                        .background { LiteralDashInput().allowsHitTesting(false) }
+                        .background {
+                            ConversationEditorLayout { height in editorHeight = height }
+                                .allowsHitTesting(false)
+                        }
                         .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
-                            guard enterSends, press.modifiers.isEmpty,
+                            guard (press.modifiers == .command || enterSends && press.modifiers.isEmpty),
                                   (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
                                 return .ignored
                             }
@@ -1651,72 +1651,116 @@ struct SessionChatComposer: View {
                             context: sendsShellCommand ? nil : slashContext, focused: editing && limitation == nil, above: true))
                     if draft.text.isEmpty {
                         Text("Message this session")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(Style.placeholderInset)
                             .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
-            }
-            .frame(height: draft.text.contains(where: \.isNewline) ? Style.composerHeight : Style.promptLineHeight)
-            .padding(Style.composerInset)
-            .background(.background, in: RoundedRectangle(cornerRadius: Style.composerRadius))
-            .overlay {
-                RoundedRectangle(cornerRadius: Style.composerRadius).strokeBorder(.quaternary).allowsHitTesting(false)
-            }
-            HStack(spacing: Style.itemSpacing) {
-                if sending { ProgressView().controlSize(.small).accessibilityLabel("Sending") }
-                else if limitation == nil {
-                    Text(sendsShellCommand ? "Local shell" : isSteering ? "Current turn" : "New turn")
-                        .font(.caption).foregroundStyle(.secondary)
+                .frame(height: max(ActivityStyle.controlHeight - ActivityStyle.rowSpacing, editorHeight))
+                .padding(.top, ActivityStyle.rowSpacing)
+                if sending {
+                    ProgressView().controlSize(.small)
+                        .frame(height: ActivityStyle.controlHeight)
+                        .accessibilityLabel("Sending")
                 }
-                Spacer()
                 Button(action: send) {
-                    HStack(spacing: Style.captionSpacing) {
-                        Text(sendTitle)
-                        Text(enterSends ? "↩" : "⌘↩").accessibilityHidden(true)
-                    }
+                    Label(sendTitle, systemImage: "arrow.up")
+                        .font(.caption.weight(.medium))
+                        .labelStyle(.titleAndIcon)
+                        .fixedSize()
+                        .padding(.horizontal, ActivityStyle.actionInset)
+                        .frame(minHeight: ActivityStyle.controlHeight)
+                        .contentShape(Rectangle())
                 }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.return, modifiers: [.command])
-                    .sessionControlHover()
-                    .disabled(!canSend)
+                .buttonStyle(.plain)
+                .foregroundStyle(canSend ? Color.primary : Color.secondary)
+                .help("\(sendTitle) \(enterSends ? "↩" : "⌘↩")")
+                .sessionControlHover()
+                .disabled(!canSend)
+            }
+            if let error = draft.error {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let limitation {
+                Text(limitation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, ActivityStyle.rowHeight + ActivityStyle.columnSpacing)
             }
         }
-        .padding(Style.transcriptInset)
         .onChange(of: focusRequest, initial: true) { _, request in
             if request != nil { editing = true }
         }
     }
 }
 
-private struct LiteralDashInput: NSViewRepresentable {
+private struct ConversationEditorLayout: NSViewRepresentable {
+    let onHeightChange: (CGFloat) -> Void
+
     final class Marker: NSView {
         private weak var editor: NSTextView?
+        var onHeightChange: ((CGFloat) -> Void)?
+        private var measurementPending = false
+        private var reportedHeight: CGFloat?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard window != nil else { editor = nil; return }
-            DispatchQueue.main.async { [weak self] in self?.configureEditor() }
+            measureAfterLayout()
         }
 
         override func layout() {
             super.layout()
             configureEditor()
+            measureAfterLayout()
+        }
+
+        func measureAfterLayout() {
+            guard !measurementPending else { return }
+            measurementPending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.measurementPending = false
+                self.configureEditor()
+                guard let editor = self.editor, let window = editor.window,
+                      let container = editor.textContainer, container.size.width > 0,
+                      let layout = editor.layoutManager else { return }
+                // Leave room for Live activity. Longer drafts scroll in the native editor.
+                let availableHeight = ((window.contentView?.bounds.height ?? window.frame.height) / 3).rounded(.down)
+                let verticalInsets = 2 * editor.textContainerInset.height
+                let visibleHeight = max(1, availableHeight - verticalInsets)
+                var textBottom = layout.usedRect(for: container).maxY
+                // Reuse valid layout when it already fills the viewport or covers the entire draft.
+                if textBottom < visibleHeight,
+                   layout.firstUnlaidCharacterIndex() < (editor.textStorage?.length ?? 0) {
+                    let visibleText = CGRect(x: 0, y: 0, width: container.size.width, height: visibleHeight)
+                    layout.ensureLayout(forBoundingRect: visibleText, in: container)
+                    textBottom = layout.usedRect(for: container).maxY
+                }
+                textBottom = max(textBottom, layout.extraLineFragmentRect.maxY)
+                let height = min(ceil(textBottom + verticalInsets), availableHeight)
+                guard self.reportedHeight != height else { return }
+                self.reportedHeight = height
+                self.onHeightChange?(height)
+            }
         }
 
         private func configureEditor() {
             guard let window, !bounds.isEmpty else { return }
-            let center = convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil)
-            func editorAtCenter(in view: NSView) -> NSTextView? {
-                guard !view.isHidden else { return nil }
-                if let editor = view as? NSTextView, editor.isEditable {
-                    let viewport = editor.enclosingScrollView?.contentView as NSView? ?? editor
-                    return viewport.convert(viewport.bounds, to: nil).contains(center) ? editor : nil
-                }
-                guard view.convert(view.bounds, to: nil).contains(center) else { return nil }
-                return view.subviews.lazy.compactMap { editorAtCenter(in: $0) }.first
-            }
             if editor?.window !== window {
+                let center = convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil)
+                func editorAtCenter(in view: NSView) -> NSTextView? {
+                    guard !view.isHidden else { return nil }
+                    if let editor = view as? NSTextView, editor.isEditable {
+                        let viewport = editor.enclosingScrollView?.contentView as NSView? ?? editor
+                        return viewport.convert(viewport.bounds, to: nil).contains(center) ? editor : nil
+                    }
+                    guard view.convert(view.bounds, to: nil).contains(center) else { return nil }
+                    return view.subviews.lazy.compactMap { editorAtCenter(in: $0) }.first
+                }
                 editor = window.contentView.flatMap { editorAtCenter(in: $0) }
             }
             if let editor, editor.isAutomaticDashSubstitutionEnabled {
@@ -1726,7 +1770,10 @@ private struct LiteralDashInput: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> Marker { Marker(frame: .zero) }
-    func updateNSView(_ view: Marker, context: Context) {}
+    func updateNSView(_ view: Marker, context: Context) {
+        view.onHeightChange = onHeightChange
+        view.measureAfterLayout()
+    }
 }
 
 struct CodexSlashContext {
