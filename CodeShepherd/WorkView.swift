@@ -154,6 +154,7 @@ extension View {
 
 struct WorkView: View {
     @MainActor static var sessionRowTarget: (id: String, locate: (CGPoint) -> Void)?
+    @MainActor static var sessionRowsTarget: ((String, CGPoint) -> Void)?
     @MainActor static var sessionIssueTarget: ((CGPoint) -> Void)?
     @MainActor static var sessionInsightTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var sessionTabTarget: ((Workspace.Pane, CGRect) -> Void)?
@@ -435,7 +436,7 @@ struct WorkView: View {
             }
             LazyVStack(alignment: .leading, spacing: 3) {
                 ForEach(workspace.workbenchTasks, id: \.session.id) { task in
-                    let measuresRow = Self.sessionRowTarget?.id == task.session.id
+                    let measuresRow = Self.sessionRowTarget?.id == task.session.id || Self.sessionRowsTarget != nil
                     let favorite = workspace.favoriteSessions.contains(task.session.id)
                     sideRow(task.session.title, detail: task.session.platform == .claudeCode ? "Claude Code · " + task.status : task.status,
                             summary: task.turn.flatMap(workspace.taskProgress),
@@ -459,7 +460,10 @@ struct WorkView: View {
                     .onGeometryChange(for: CGRect.self) { proxy in
                         measuresRow ? proxy.frame(in: .global) : .zero
                     } action: { frame in
-                        if !frame.isEmpty { Self.sessionRowTarget?.locate(CGPoint(x: frame.midX, y: frame.midY)) }
+                        guard !frame.isEmpty else { return }
+                        let point = CGPoint(x: frame.midX, y: frame.midY)
+                        if Self.sessionRowTarget?.id == task.session.id { Self.sessionRowTarget?.locate(point) }
+                        Self.sessionRowsTarget?(task.session.id, point)
                     }
                 }
                 if workspace.connected && workspace.historyCursor != nil {

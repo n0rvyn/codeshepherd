@@ -30,6 +30,10 @@ struct Benchmark {
                 alarm(60)
                 do { try WorkflowPerformance.sessionTabs(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
                 catch { print("Session tab check failed: \(error)"); exit(1) }
+            case "session-switch":
+                alarm(90)
+                do { try await WorkflowPerformance.sessionSwitch(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
+                catch { print("Session switch check failed: \(error)"); exit(1) }
             case "storage":
                 alarm(60)
                 do { try await checkStorage(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
@@ -165,7 +169,7 @@ struct Benchmark {
     }
 
     static func usage() -> Never {
-        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory> | session-tabs <artifact-directory>]")
+        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory> | session-tabs <artifact-directory> | session-switch <artifact-directory>]")
         exit(2)
     }
 
@@ -261,8 +265,8 @@ struct Benchmark {
     }
 
     @MainActor
-    static func makeRenderWorkspace() -> Workspace {
-        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+    static func makeRenderWorkspace(in workspace: Workspace? = nil) -> Workspace {
+        let workspace = workspace ?? Workspace(telemetry: TelemetryStore(persistence: false))
         let root = "render-session"
         let time = Date(timeIntervalSince1970: 1_700_000_000)
         let agents = [root] + (1...5).map { "agent-\($0)" }

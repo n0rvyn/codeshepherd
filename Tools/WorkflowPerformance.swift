@@ -10,6 +10,94 @@ enum WorkflowPerformance {
         case layoutBudget, interactionBudget, incompleteActivityDetails
         case unrelatedActivityRefresh
         case sessionTabHit(Workspace.Pane)
+        case sessionSwitch(String)
+    }
+
+    static func sessionSwitch(in directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let history = directory.appending(path: "Sessions", directoryHint: .isDirectory)
+        let source = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: history))
+        await source.restoreSavedData()
+        _ = Benchmark.makeRenderWorkspace(in: source)
+        guard let dense = source.selectedSession else { throw Failure.sessionSwitch("missing long session") }
+        let short = "short-session"
+        source.consume(["method": "thread/started", "params": ["thread": ["id": short, "name": "Short session"]]])
+        source.consume(["method": "item/completed", "params": ["threadId": short, "turnId": "short-turn",
+                         "item": ["id": "short-item", "type": "agentMessage", "text": "Fixture ready."]]])
+        source.selectedSession = short
+        await source.flushCache()
+        guard source.cacheError == nil else { throw Failure.sessionSwitch("fixture save") }
+        defer {
+            WorkView.sessionRowsTarget = nil
+            SessionMessageButton.interactionTarget = nil
+            WorkflowView.filterTarget = nil
+        }
+
+        for trial in 0..<5 {
+            var rowLocations: [String: CGPoint] = [:]
+            WorkView.sessionRowsTarget = { rowLocations[$0] = $1 }
+            let saved = directory.appending(path: "trial-\(trial + 1)", directoryHint: .isDirectory)
+            try FileManager.default.copyItem(at: history, to: saved)
+            let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: saved))
+            await workspace.restoreSavedData()
+            let ids = workspace.lanes(dense).map(\.session.id)
+            guard workspace.selectedSession == short,
+                  ids.allSatisfy({ !workspace.hasActivities(in: $0) }) else {
+                throw Failure.sessionSwitch("cold destination already loaded")
+            }
+            let window = makeWindow(workspace)
+            defer { window.close() }
+            _ = try render(window)
+            guard let host = window.contentView else { throw Failure.eventTarget }
+            let inset = window.frame.height - host.bounds.height
+            func select(_ target: String, phase: String, details: () -> Bool) async throws {
+                guard let location = rowLocations[target] else { throw Failure.sessionSwitch("missing row for " + phase) }
+                let start = ContinuousClock.now
+                try mouseClick(window, at: CGPoint(x: location.x, y: location.y - inset))
+                func awaitState(_ predicate: () -> Bool) async throws -> Double {
+                    while !predicate(), start.duration(to: .now) < .seconds(4) {
+                        try await Task.sleep(for: .milliseconds(1))
+                    }
+                    guard predicate() else { throw Failure.sessionSwitch(phase) }
+                    return Benchmark.milliseconds(start.duration(to: .now))
+                }
+                let selected = try await awaitState { workspace.selectedSession == target }
+                let ready = try await awaitState(details)
+                let image = try render(window)
+                let usable = Benchmark.milliseconds(start.duration(to: .now))
+                print(String(format: "%@[%d] selected %.2f ms, data %.2f ms, bitmap %.2f ms",
+                             phase, trial + 1, selected, ready, usable))
+                if trial == 0 { try save(image, to: directory.appending(path: phase + ".png")) }
+            }
+            func historyComplete() -> Bool {
+                ids.reduce(0) { $0 + workspace.activities(in: $1).count } == 3_600
+            }
+            try await select(dense, phase: "first-long", details: historyComplete)
+            try await select(short, phase: "repeat-short") { workspace.hasActivities(in: short) }
+            try await select(dense, phase: "repeat-long", details: historyComplete)
+            var messages: CGRect?
+            var toolbar: CGPoint?
+            SessionMessageButton.interactionTarget = { messages = $0 }
+            WorkflowView.filterTarget = { toolbar = $0 }
+            workspace.objectWillChange.send()
+            await Task.yield()
+            _ = try render(window)
+            guard let messages, let toolbarBefore = toolbar else { throw Failure.sessionSwitch("missing sidebar controls") }
+            try mouseClick(window, at: CGPoint(x: messages.midX, y: messages.midY - inset))
+            await Task.yield()
+            _ = try render(window)
+            guard (toolbar?.x ?? toolbarBefore.x) < toolbarBefore.x - 200 else {
+                throw Failure.sessionSwitch("sidebar did not open")
+            }
+            try await select(short, phase: "repeat-short-from-sidebar") { workspace.hasActivities(in: short) }
+            try await select(dense, phase: "repeat-long-with-sidebar", details: historyComplete)
+            guard (toolbar?.x ?? toolbarBefore.x) < toolbarBefore.x - 200 else {
+                throw Failure.sessionSwitch("sidebar did not reopen")
+            }
+            SessionMessageButton.interactionTarget = nil
+            WorkflowView.filterTarget = nil
+        }
     }
 
     static func sessionTabs(in directory: URL) throws {

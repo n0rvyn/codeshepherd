@@ -3897,7 +3897,7 @@ private struct WorkflowLiveActivity: View {
                                     }
                                     .frame(height: rowHeight)
                                     .contentShape(Rectangle())
-                                }.buttonStyle(.plain).id(entry.id)
+                                }.buttonStyle(.plain)
                                     .background {
                                         if WorkflowView.liveActivityTarget?.id == entry.id {
                                             GeometryReader { proxy in

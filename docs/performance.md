@@ -171,7 +171,23 @@ benchmark="$PWD/.build/performance/Xcode/Build/Products/Release/CodeShepherdPerf
 "$benchmark" check .build/performance/manual-check
 "$benchmark" interactions .build/performance/manual-interactions
 "$benchmark" storage .build/performance/manual-storage
+"$benchmark" session-switch .build/performance/manual-session-switch
 ```
+
+### Switching sessions
+
+The native switch probe clicks a saved session with 3,600 activities across six lanes, returns to a one-activity session, and repeats with Conversation open. Each trial starts with a fresh copy of the saved data. It reports click-to-selection, history readiness, and click-to-bitmap. This fixture reopens local history offline.
+
+Removing the duplicate identity modifier from Live activity rows lets SwiftUI use the existing identity supplied by `ForEach`. Two Debug runs per build, five trials per run, measured these median click-to-bitmap times on the reference Intel Mac.
+
+| Switch | Before | After |
+| --- | ---: | ---: |
+| First visit to the long session | 1,918 ms | 438 ms |
+| Repeat visit to the long session | 1,795 ms | 329 ms |
+| Return to the short session | 1,601 ms | 325 ms |
+| Repeat visit to the long session with Conversation open | 1,829 ms | 358 ms |
+
+The native long-session renders matched byte for byte. The Release interaction probe selected all 3,600 records, and Sessions tabs and storage passed. Both builds exceeded the existing cold-render and zoom budgets. The control peaked at 185.6 MiB and 144.0 ms zoom p95. The candidate peaked at 110.3 MiB and 129.1 ms zoom p95. [Switch measurements](../.build/github-issues/7/) · [Candidate render](../.build/github-issues/7/candidate-workflow.png)
 
 The cold and interaction modes use an in-memory workspace. The storage mode uses fresh JSON history and SQLite fixtures under its evidence directory. The release gate sends no model prompts and runs its windows offscreen.
 
