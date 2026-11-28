@@ -216,6 +216,26 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNil(workspace.sessions["unknown"]?.launchReceipt)
     }
 
+    @MainActor
+    func testExternalClaudeSessionsFollowTerminalStatusAndReturnToHistory() throws {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let first = UUID().uuidString
+        let second = UUID().uuidString
+        let firstID = ClaudeCode.prefix + first
+        let secondID = ClaudeCode.prefix + second
+
+        workspace.mergeClaudeSessionRecords([["sessionId": first, "terminalStatus": "busy"],
+                                             ["sessionId": second, "terminalStatus": "idle"]])
+        XCTAssertEqual(workspace.workbenchTasks.first(where: { $0.session.id == firstID })?.status, "Running")
+        XCTAssertEqual(workspace.workbenchTasks.first(where: { $0.session.id == secondID })?.status, "Idle")
+        XCTAssertTrue(try XCTUnwrap(workspace.sessions[secondID]).isIdleClaudeTerminal)
+        XCTAssertEqual(workspace.sessionChatAction(for: firstID), .unavailable("This Claude Code transcript is read-only."))
+
+        workspace.mergeClaudeSessionRecords([["sessionId": first], ["sessionId": second, "terminalStatus": "busy"]])
+        XCTAssertEqual(workspace.workbenchStatus(try XCTUnwrap(workspace.sessions[firstID])), "History")
+        XCTAssertEqual(workspace.workbenchStatus(try XCTUnwrap(workspace.sessions[secondID])), "Running")
+    }
+
     func testClaudeGatewaySelectsOneCredentialAndKeepsRouteSpecificHeaders() throws {
         var connection = ClaudeConnection(baseURL: "http://127.0.0.1:8080", credential: "fixture-token",
                                           gatewayHints: "fixture-hint")
@@ -288,16 +308,54 @@ final class WorkspaceTests: XCTestCase {
         }
     }
 
+    func testClaudeRuntimeCatalogPreservesTheLegacyGatewayAndRejectsAChangedEndpoint() throws {
+        let legacy = ClaudeConnection(baseURL: "https://legacy.example", credential: "fixture")
+        var catalog = ClaudeRuntimeCatalog(legacy: legacy)
+        let migrated = try XCTUnwrap(catalog.legacyRuntime())
+        let second = ClaudeRuntime(id: "test-second", name: "Second gateway",
+                                   connection: ClaudeConnection(baseURL: "https://second.example", credential: "other"),
+                                   models: ["other-sonnet", "other-opus"], defaultModel: "other-opus")
+        try catalog.save(second)
+        let encoded = try JSONEncoder().encode(catalog)
+        let reopened = try JSONDecoder().decode(ClaudeRuntimeCatalog.self, from: encoded)
+        XCTAssertEqual(reopened.runtimes.map(\.id), [ClaudeRuntime.subscriptionID, migrated.id, second.id])
+        XCTAssertEqual(try reopened.legacyRuntime(), migrated)
+        XCTAssertEqual(try reopened.runtime(second.id).defaultModel, "other-opus")
+        XCTAssertEqual(try reopened.runtime(second.id).environment["ANTHROPIC_BASE_URL"], "https://second.example")
+        XCTAssertEqual(try reopened.runtime(ClaudeRuntime.subscriptionID).environment, [:])
+
+        var renamed = second
+        renamed.name = "Renamed gateway"
+        try catalog.save(renamed)
+        XCTAssertEqual(try catalog.runtime(second.id, expectedEndpoint: second.endpointFingerprint), renamed)
+        XCTAssertEqual(catalog.gateways.count, 2)
+
+        var moved = migrated
+        moved.connection?.baseURL = "https://moved.example"
+        try catalog.save(moved)
+        XCTAssertThrowsError(try catalog.runtime(migrated.id, expectedEndpoint: migrated.endpointFingerprint))
+        XCTAssertThrowsError(try catalog.legacyRuntime())
+        XCTAssertThrowsError(try catalog.runtime("missing"))
+
+        var disabled = legacy
+        disabled.usesGateway = false
+        let retained = ClaudeRuntimeCatalog(legacy: disabled)
+        XCTAssertNil(try retained.legacyRuntime())
+        XCTAssertEqual(try retained.runtime(migrated.id), migrated)
+    }
+
     @MainActor
     func testClaudeAdapterRoutesAnAnswerToItsOriginalSessionTurnAndRequest() throws {
         let adapter = ClaudeSessionAdapter()
+        let origin = SessionOrigin(platform: .claudeCode, connection: "gateway-test", nativeID: "native")
         let event = try XCTUnwrap(adapter.event([
             "event": "request/pending", "sessionId": "native", "turnId": "original-turn",
             "requestId": "original-question", "name": "AskUserQuestion",
             "input": ["questions": [["question": "Select sections", "multiSelect": true]]]
-        ]))
+        ], origin: { _ in origin }))
         guard case .approval(let request) = event.update else { return XCTFail("Expected an approval event") }
         XCTAssertEqual(request.platform, .claudeCode)
+        XCTAssertEqual(request.origin, origin)
         let reply = try XCTUnwrap(adapter.replyParameters(
             request, result: request.response(selections: ["Select sections": ["A", "B"]])
         ))

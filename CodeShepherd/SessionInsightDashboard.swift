@@ -822,6 +822,7 @@ struct SessionRuntimeSummary: View {
             Text("Runtime").font(.headline).accessibilityAddTraits(.isHeader)
                 .frame(minWidth: 100, alignment: .leading)
             field("Platform", session.platform.title)
+            if let runtime = session.claudeRuntimeName { field("Connection", runtime) }
             field("Model", session.launchReceipt?.model)
             field("Reasoning effort", session.launchReceipt?.effort)
             field(session.platform == .codex ? "Codex CLI" : "Claude Code CLI", session.launchReceipt?.runtimeVersion)

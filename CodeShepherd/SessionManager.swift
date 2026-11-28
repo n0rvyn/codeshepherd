@@ -98,7 +98,7 @@ final class SessionManager {
     func owns(_ origin: SessionOrigin) -> Bool {
         switch origin.platform {
         case .codex: origin.connection == workspace.codexSessionConnection
-        case .claudeCode: origin.connection == "local"
+        case .claudeCode: true
         }
     }
 
@@ -113,13 +113,15 @@ final class SessionManager {
         }
     }
 
-    func modelCatalog(platform: AgentPlatform, cwd: String) async throws -> [AgentModelChoice] {
+    func modelCatalog(platform: AgentPlatform, cwd: String, claudeRuntimeID: String? = nil, checkSDK: Bool = false) async throws -> [AgentModelChoice] {
         switch platform {
         case .codex:
             try await workspace.ensureRunConnection()
             try Task.checkCancellation()
             return try await workspace.codexLaunchModels(cwd: cwd)
-        case .claudeCode: return try await claude.models(cwd: cwd)
+        case .claudeCode:
+            let runtime = try await ClaudeRuntimeStore.resolve(claudeRuntimeID)
+            return try await claude.models(cwd: cwd, runtime: runtime, checkSDK: checkSDK)
         }
     }
 
@@ -352,13 +354,13 @@ final class ClaudeSessionAdapter {
         let update: Update
     }
 
-    func event(_ message: JSONObject) -> Event? {
+    func event(_ message: JSONObject, origin: (String) -> SessionOrigin) -> Event? {
         guard let rawID = message.string("sessionId"), let turn = message.string("turnId") else { return nil }
         let sessionID = ClaudeCode.prefix + rawID
         let update: Event.Update
         switch message.string("event") {
         case "request/pending":
-            guard let request = approval(from: message, thread: sessionID, turn: turn) else { return nil }
+            guard let request = approval(from: message, thread: sessionID, turn: turn, origin: origin(sessionID)) else { return nil }
             update = .approval(request)
         case "request/cancelled": update = .approvalCancelled(message.string("requestId"))
         case "turn/message":
@@ -379,13 +381,18 @@ final class ClaudeSessionAdapter {
         return .init(sessionID: sessionID, turn: turn, update: update)
     }
 
-    func models(cwd: String) async throws -> [AgentModelChoice] {
+    func models(cwd: String, runtime: ClaudeRuntime?, checkSDK: Bool) async throws -> [AgentModelChoice] {
+        let configured = runtime?.models.map {
+            AgentModelChoice(id: $0, name: $0, efforts: [], isDefault: $0 == runtime?.defaultModel)
+        } ?? []
+        if !checkSDK, !configured.isEmpty { return configured }
         var params: JSONObject = ["cwd": cwd]
-        params["connectionEnvironment"] = try ClaudeConnectionStore.read()?.environment
+        params["connectionEnvironment"] = runtime?.environment
         let result = try await client.call("models/list", params)
         guard let rows = result as? [JSONObject] else {
             throw RPCError.rejected("Claude Code returned no model catalog.")
         }
+        if !configured.isEmpty, !rows.isEmpty { return configured }
         return rows.compactMap { row in
             guard let id = row.string("value"), let name = row.string("displayName") else { return nil }
             return .init(id: id, name: name, efforts: row["supportedEffortLevels"] as? [String] ?? [],
@@ -538,15 +545,20 @@ final class ClaudeSessionAdapter {
     }
 
     func send(_ id: String, turn: String, cwd: String, text: String, resume: Bool,
-              options: SessionLaunchOptions?) async throws {
+              options: SessionLaunchOptions?, runtime: ClaudeRuntime?) async throws {
         var params: JSONObject = ["sessionId": id, "turnId": turn, "cwd": cwd, "text": text, "resume": resume]
         if let model = options?.model { params["model"] = model }
         if let effort = options?.effort { params["effort"] = effort }
-        params["connectionEnvironment"] = try ClaudeConnectionStore.read()?.environment
+        params["connectionEnvironment"] = runtime?.environment
         _ = try await client.call("turn/start", params)
     }
 
-    private func approval(from event: JSONObject, thread: String, turn: String) -> HumanRequest? {
+    func steer(_ id: String, turn: String, messageID: String, text: String) async throws {
+        _ = try await client.call("turn/steer", ["sessionId": id, "turnId": turn,
+                                               "messageId": messageID, "text": text])
+    }
+
+    private func approval(from event: JSONObject, thread: String, turn: String, origin: SessionOrigin) -> HumanRequest? {
         guard let id = event.string("requestId"), let tool = event.string("name") else { return nil }
         let input = event.object("input") ?? [:]
         let method = tool == "AskUserQuestion" ? "item/tool/requestUserInput"
@@ -560,7 +572,7 @@ final class ClaudeSessionAdapter {
         } else {
             params["command"] = EvaluationPrivacy.redact(input.formattedJSON)
         }
-        return HumanRequest(message: ["id": id, "method": method, "params": params], origin: .legacy(thread))
+        return HumanRequest(message: ["id": id, "method": method, "params": params], origin: origin)
     }
 
     func replyParameters(_ request: HumanRequest, result: JSONObject) -> JSONObject? {

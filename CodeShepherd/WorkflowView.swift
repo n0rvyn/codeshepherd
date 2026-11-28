@@ -1778,7 +1778,8 @@ struct WorkflowView: View {
     }
 
     private func bubbleSource(_ span: Span) -> String {
-        span.source ?? (span.item?.kind == "userMessage" ? "You" : "Main agent")
+        if let qualifier = span.item?.claudeMessageQualifier { return "You · " + qualifier }
+        return span.source ?? (span.item?.kind == "userMessage" ? "You" : "Main agent")
     }
 
     private func expandBubbleButton(_ id: String) -> some View {
@@ -1827,7 +1828,7 @@ struct WorkflowView: View {
         let tint = bubbleTint(block, colors: colors)
         let focus = selected(block)
         let recovered = span.id == recovery?.success.id
-        let status = span.failed ? "Failed" : recovered ? "Recovered"
+        let status = span.item?.result == "queued" ? nil : span.failed ? "Failed" : recovered ? "Recovered"
             : span.request.map { $0.finished == nil ? nil : $0.resolvedByServer ? "Resolved" : "Closed" } ?? span.item?.statusLabel
         let message = messageText(block)
         let expanded = expandedBubble == id && message != nil
@@ -1836,10 +1837,14 @@ struct WorkflowView: View {
         let measuresCard = span.id == cardTargetID
         let measuresDisclosure = Self.messageDisclosureTarget?.id == id
         let measuresExpanded = Self.expandedMessageTarget?.id == id
+        let showDetails = {
+            if span.item?.result == "queued" { expandedBubble = expanded ? nil : id }
+            else { inspect() }
+        }
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
-                    Button(action: inspect) {
+                    Button(action: showDetails) {
                         HStack(spacing: 8) {
                             WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 14)
                             Text(bubbleSource(span))
@@ -1866,7 +1871,7 @@ struct WorkflowView: View {
                 }
                 .font(.caption2).foregroundStyle(.secondary)
                 if !expanded {
-                    Button(action: inspect) {
+                    Button(action: showDetails) {
                         Text(title)
                             .font(.system(size: VerticalDimensions.previewFontSize, weight: .medium))
                             .lineLimit(VerticalDimensions.previewLines)
@@ -1876,7 +1881,9 @@ struct WorkflowView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(focus ? .isSelected : [])
-                    .accessibilityHint(focus ? "Close Inspector" : "Open in Inspector")
+                    .accessibilityValue(span.item?.claudeMessageQualifier.map { "You · " + $0 } ?? "")
+                    .accessibilityHint(span.item?.result == "queued" ? "Expand message"
+                                       : focus ? "Close Inspector" : "Open in Inspector")
                     .onGeometryChange(for: CGRect.self) {
                         measuresCard ? $0.frame(in: .global) : .zero
                     } action: { frame in
@@ -1887,8 +1894,10 @@ struct WorkflowView: View {
             .frame(height: bubble.headerHeight, alignment: .topLeading)
             if expanded, let message {
                 Divider()
-                WorkflowMarkdownMessage(text: message, suffix: span.item?.isSteeredUserMessage == true ? "Steered" : nil,
-                                        fontSize: NSFont.smallSystemFontSize, openDetails: inspect)
+                WorkflowMarkdownMessage(text: message,
+                                        suffix: span.item?.claudeMessageQualifier == nil && span.item?.isSteeredUserMessage == true
+                                            ? "Steered" : nil,
+                                        fontSize: NSFont.smallSystemFontSize, openDetails: showDetails)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 4)
                 .onGeometryChange(for: CGRect.self) { measuresExpanded ? $0.frame(in: .global) : .zero } action: {
@@ -1905,6 +1914,11 @@ struct WorkflowView: View {
             let border = span.failed || span.waiting ? tint.opacity(0.62) : Color.secondary.opacity(0.22)
             RoundedRectangle(cornerRadius: 6).strokeBorder(focus ? Color.primary.opacity(0.53) : border, lineWidth: focus ? 1.2 : 1)
                 .allowsHitTesting(false)
+        }
+        .contextMenu {
+            if let item = span.item, item.result == "queued" {
+                queuedClaudeMessageActions(workspace, item: item)
+            }
         }
         .background(alignment: .topLeading) {
             let tracksPoint = block.marks.contains { $0.span.id == Self.liveActivityTarget?.id }
@@ -2903,7 +2917,7 @@ struct WorkflowView: View {
         var failedActivities: [(item: Activity, category: WorkflowCategory)] = []
         var lanes = workspace.lanes(root).map { lane in
             let id = lane.session.id
-            let activities = workspace.activities(in: id)
+            let activities = workspace.workflowActivities(in: id)
             let isGuardian = WorkflowCategory.isGuardian(lane.session)
             var items: [Entry] = []
             items.reserveCapacity(activities.count)
@@ -5644,6 +5658,7 @@ private struct WorkflowLiveActivity: View {
         var message: String?
         var sender: String?
         var suffix: String?
+        var queued: Activity?
         let action: () -> Void
     }
 
@@ -5653,7 +5668,7 @@ private struct WorkflowLiveActivity: View {
         let byThread = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
         let activities = sessions.flatMap { session in
             let laneTitle = session.titleForLane
-            return workspace.activities(in: session.id).compactMap { item -> Entry? in
+            return workspace.workflowActivities(in: session.id).compactMap { item -> Entry? in
                 guard let date = item.finished ?? item.started,
                       item.kind != "hookRun" || item.failed
                         || item.diagnostics?.messages.contains(where: { $0.kind != "context" }) == true else { return nil }
@@ -5698,9 +5713,10 @@ private struct WorkflowLiveActivity: View {
                 },
                              category: category, failed: failed, userMessage: !isReviewInput && item.kind == "userMessage",
                              message: isMessage ? item.detail : nil,
-                             sender: laneTitle,
-                             suffix: item.isSteeredUserMessage ? "Steered" : nil) {
-                    workspace.select(item)
+                             sender: item.claudeMessageQualifier.map { "You · " + $0 } ?? laneTitle,
+                             suffix: item.claudeMessageQualifier == nil && item.isSteeredUserMessage ? "Steered" : nil,
+                             queued: item.result == "queued" ? item : nil) {
+                    if item.result != "queued" { workspace.select(item) }
                 }
             }
         }
@@ -5878,14 +5894,20 @@ private struct WorkflowLiveActivity: View {
     private func activityRow(_ entry: Entry) -> some View {
         if let message = entry.message, !message.isEmpty {
             HStack(alignment: .top, spacing: Theme.LiveActivity.columnSpacing) {
-                Button(action: entry.action) { activityMarker(entry) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Open message details")
+                if entry.queued != nil { activityMarker(entry) }
+                else {
+                    Button(action: entry.action) { activityMarker(entry) }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open message details")
+                }
                 WorkflowMarkdownMessage(text: message, sender: entry.sender, suffix: entry.suffix,
-                                        fontSize: NSFont.smallSystemFontSize, openDetails: entry.action)
+                                        fontSize: NSFont.smallSystemFontSize, openDetails: entry.queued == nil ? entry.action : nil)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(minHeight: rowHeight, alignment: .top)
+            .contextMenu {
+                if let item = entry.queued { queuedClaudeMessageActions(workspace, item: item) }
+            }
         } else {
             Button(action: entry.action) {
                 HStack(alignment: .firstTextBaseline, spacing: Theme.LiveActivity.columnSpacing) {
@@ -5910,6 +5932,21 @@ private struct WorkflowLiveActivity: View {
         }
         .frame(minHeight: rowHeight)
         .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+@MainActor @ViewBuilder
+private func queuedClaudeMessageActions(_ workspace: Workspace, item: Activity) -> some View {
+    if let id = item.queuedMessageID, let queue = workspace.claudeMessageQueues[item.thread],
+       let message = queue.first(where: { $0.id == id }), !message.sending {
+        if queue.first?.id == id, workspace.liveTurns[item.thread] == nil {
+            Button(message.error == nil ? "Send queued" : "Retry") {
+                workspace.sendNextQueuedClaudeMessage(for: item.thread)
+            }
+        }
+        Button("Remove queued message", systemImage: "xmark") {
+            workspace.removeQueuedClaudeMessage(id, from: item.thread)
+        }
     }
 }
 

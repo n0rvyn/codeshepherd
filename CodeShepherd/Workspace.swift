@@ -4,6 +4,7 @@ import SwiftUI
 struct SessionLaunchOptions: Codable, Equatable {
     var model: String?
     var effort: String?
+    var claudeRuntimeID: String?
 }
 
 struct SessionShellCommand: Codable, Identifiable, Sendable {
@@ -139,7 +140,10 @@ struct Session: Identifiable, Codable, Equatable {
     var launchReceipt: SessionLaunchReceipt?
     var platform: AgentPlatform { (origin ?? .legacy(id)).platform }
     var claudeManaged: Bool?
+    var isIdleClaudeTerminal: Bool { status == "terminalIdle" || status == "terminalOpen" }
     var claudeLaunchOptions: SessionLaunchOptions?
+    var claudeRuntimeEndpoint: String?
+    var claudeRuntimeName: String?
     var guardianReview: Bool?
 
     init?(_ data: JSONObject) {
@@ -289,6 +293,18 @@ struct Activity: Identifiable {
         clientMessageID?.hasPrefix(Self.steeredMessagePrefix) == true
     }
     fileprivate static let steeredMessagePrefix = "codeshepherd-steer:"
+    fileprivate static let queuedMessagePrefix = "codeshepherd-queue:"
+
+    var queuedMessageID: UUID? {
+        guard let clientMessageID, clientMessageID.hasPrefix(Self.queuedMessagePrefix) else { return nil }
+        return UUID(uuidString: String(clientMessageID.dropFirst(Self.queuedMessagePrefix.count)))
+    }
+
+    var claudeMessageQualifier: String? {
+        guard kind == "userMessage", ClaudeCode.contains(thread) else { return nil }
+        if isSteeredUserMessage { return "Steer" }
+        return queuedMessageID == nil ? nil : "Queue"
+    }
 
     init?(item value: JSONObject, thread: String, turn: String, started: Date?, finished: Date?,
           previous: Activity? = nil) {
@@ -843,14 +859,22 @@ final class Workspace: ObservableObject {
         let manager = SessionManager(workspace: self, rpc: rpc)
         let adapter = manager.claude
         adapter.client.onEvent = { [weak self, weak adapter] message in
-            guard let update = adapter?.event(message) else { return }
-            self?.consumeClaude(update)
+            guard let self, let update = adapter?.event(message, origin: self.sessionManager.origin(for:)) else { return }
+            self.consumeClaude(update)
         }
         manager.claude.client.onDisconnect = { [weak self] in self?.disconnectClaude() }
         return manager
     }()
     private var refreshingClaude = false
     private var lastClaudeRefresh: Date?
+    @Published private(set) var claudeMessageQueues: [String: [QueuedClaudeMessage]] = [:] {
+        didSet {
+            for thread in Set(oldValue.keys).union(claudeMessageQueues.keys)
+                where oldValue[thread] != claudeMessageQueues[thread] {
+                activityRevisionsByThread[thread, default: 0] &+= 1
+            }
+        }
+    }
     private var claudeFileEdits: [String: String] = [:]
     private struct ClaudeTaskRun {
         let id: String?
@@ -1287,7 +1311,7 @@ final class Workspace: ObservableObject {
         let rules = Set(attentionRuleHits.map { root(for: $0.thread) })
         let tasks = roots.map { session in
             let turn = workbenchTurn(for: session.id)
-            let status = waiting.contains(session.id) ? "Needs you" : workbenchStatus(turn: turn, state: sessionStatus(session))
+            let status = waiting.contains(session.id) ? "Needs you" : workbenchStatus(session, turn: turn)
             return (session: session, turn: turn, status: status)
         }
         let keys = tasks.map { task -> (favorite: Bool, priority: Int, updated: Date, id: String) in
@@ -1326,7 +1350,7 @@ final class Workspace: ObservableObject {
         if requests.values.contains(where: { $0.finished == nil && root(for: $0.thread) == session.id }) {
             return "Needs you"
         }
-        return workbenchStatus(turn: workbenchTurn(for: session.id), state: status(session))
+        return workbenchStatus(session, turn: workbenchTurn(for: session.id))
     }
 
     private func workbenchTurn(for thread: String) -> TurnSpan? {
@@ -1341,8 +1365,9 @@ final class Workspace: ObservableObject {
         return latest[thread]
     }
 
-    private func workbenchStatus(turn: TurnSpan?, state: String) -> String {
-        if state == "Running" || state.hasPrefix("Awaiting") { return state }
+    private func workbenchStatus(_ session: Session, turn: TurnSpan?) -> String {
+        let state = sessionStatus(session)
+        if session.isIdleClaudeTerminal || state == "Running" || state.hasPrefix("Awaiting") { return state }
         if turn?.status == "failed" { return "Failed" }
         if turn?.status == "interrupted" { return "Interrupted" }
         if turn?.status == "completed", state == "Idle" || state == "History" { return "Completed" }
@@ -1441,7 +1466,8 @@ final class Workspace: ObservableObject {
             if session.flags.contains("waitingOnApproval") { return "Awaiting approval" }
             if session.flags.contains("waitingOnUserInput") { return "Awaiting answer" }
             return "Running"
-        case "idle": return "Idle"
+        case "idle", "terminalIdle": return "Idle"
+        case "terminalOpen": return "Open in Terminal"
         case "systemError", "errored": return "Failed"
         case "pendingInit": return "Starting"
         case "completed": return "Completed"
@@ -2706,15 +2732,26 @@ final class Workspace: ObservableObject {
         try await configuredModels(provider: provider, includeHidden: true)
     }
 
-    @Published private(set) var claudeConnectionRevision = UUID()
+    private static let claudeSubscriptionPreference = "claude-runtime.subscription-enabled"
 
-    func saveClaudeConnection(_ connection: ClaudeConnection) throws {
-        try ClaudeConnectionStore.save(connection)
-        claudeConnectionRevision = UUID()
+    @Published private(set) var claudeConnectionRevision = UUID()
+    @Published private(set) var claudeSubscriptionEnabled =
+        UserDefaults.standard.object(forKey: Workspace.claudeSubscriptionPreference) as? Bool ?? true
+
+    func setClaudeSubscriptionEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Self.claudeSubscriptionPreference)
+        claudeSubscriptionEnabled = enabled
     }
 
-    func sessionLaunchModels(cwd: String, platform: AgentPlatform) async throws -> [AgentModelChoice] {
-        try await sessionManager.modelCatalog(platform: platform, cwd: cwd)
+    func saveClaudeRuntime(_ runtime: ClaudeRuntime) async throws -> ClaudeRuntimeCatalog {
+        let catalog = try await ClaudeRuntimeStore.save(runtime)
+        claudeConnectionRevision = UUID()
+        return catalog
+    }
+
+    func sessionLaunchModels(cwd: String, platform: AgentPlatform, claudeRuntimeID: String? = nil,
+                             checkSDK: Bool = false) async throws -> [AgentModelChoice] {
+        try await sessionManager.modelCatalog(platform: platform, cwd: cwd, claudeRuntimeID: claudeRuntimeID, checkSDK: checkSDK)
     }
 
     func codexLaunchModels(cwd: String) async throws -> [AgentModelChoice] {
@@ -2854,7 +2891,15 @@ final class Workspace: ObservableObject {
     }
 
     enum SessionChatAction: Equatable {
-        case send, steer(String), unavailable(String)
+        case send, steer(String), queue, sendNow(String), unavailable(String)
+    }
+
+    struct QueuedClaudeMessage: Identifiable, Equatable {
+        let id = UUID()
+        let text: String
+        let queuedAt = Date.now
+        var sending = false
+        var error: String?
     }
 
     func loadChatShellCommands(for thread: String) async throws {
@@ -2894,7 +2939,7 @@ final class Workspace: ObservableObject {
         if sessionManager.origin(for: thread).platform == .claudeCode {
             guard session.claudeManaged == true else { return .unavailable("This Claude Code transcript is read-only.") }
             guard ClaudeCode.available else { return .unavailable("Claude Code is unavailable.") }
-            return liveTurns[thread] == nil ? .send : .unavailable("Send another message when the Claude Code turn ends.")
+            return liveTurns[thread] == nil && claudeMessageQueues[thread]?.isEmpty != false ? .send : .queue
         }
         guard sessionControlsAvailable(for: thread) else { return .unavailable("Connect to Codex to send a message.") }
         if let turn = liveTurns[thread], turns[turn]?.finished == nil { return .steer(turn) }
@@ -2906,6 +2951,20 @@ final class Workspace: ObservableObject {
                          slashSelections: [CodexSlashCommand] = []) async throws {
         if text.hasPrefix("!") {
             try await runChatShellCommand(String(text.dropFirst()), thread: thread, directory: sessions[thread]?.cwd ?? "")
+            recordSessionVisit(thread)
+            return
+        }
+        if case .sendNow(let turn) = action {
+            try await steerClaudeSession(text, thread: thread, turn: turn)
+            recordSessionVisit(thread)
+            return
+        }
+        if action == .queue, sessions[thread]?.claudeManaged == true, ClaudeCode.available {
+            let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            let wasEmpty = claudeMessageQueues[thread]?.isEmpty != false
+            claudeMessageQueues[thread, default: []].append(QueuedClaudeMessage(text: text))
+            if wasEmpty, liveTurns[thread] == nil { sendNextQueuedClaudeMessage(for: thread) }
             recordSessionVisit(thread)
             return
         }
@@ -2935,8 +2994,59 @@ final class Workspace: ObservableObject {
                            requiresCurrentTurn: true, skills: skills)
         case .unavailable(let reason):
             throw RPCError.rejected(reason)
+        case .queue, .sendNow:
+            throw RPCError.rejected("This Claude Code session cannot accept the message.")
         }
         recordSessionVisit(thread)
+    }
+
+    func removeQueuedClaudeMessage(_ id: UUID, from thread: String) {
+        guard claudeMessageQueues[thread]?.contains(where: { $0.id == id && !$0.sending }) == true else { return }
+        claudeMessageQueues[thread]?.removeAll { $0.id == id }
+        if claudeMessageQueues[thread]?.isEmpty == true { claudeMessageQueues.removeValue(forKey: thread) }
+    }
+
+    func workflowActivities(in thread: String) -> [Activity] {
+        let sent = activities(in: thread)
+        guard let queue = claudeMessageQueues[thread], !queue.isEmpty else { return sent }
+        let pendingIDs = Set(queue.map(\.id))
+        return sent.filter { $0.queuedMessageID.map { !pendingIDs.contains($0) } != false } + queue.compactMap { message in
+            Activity(item: ["id": message.id.uuidString, "type": "userMessage", "status": "queued",
+                            "clientId": Activity.queuedMessagePrefix + message.id.uuidString,
+                            "content": [["type": "text", "text": message.text]]],
+                     thread: thread, turn: "queue", started: message.queuedAt, finished: message.queuedAt)
+        }
+    }
+
+    func sendNextQueuedClaudeMessage(for thread: String) {
+        guard liveTurns[thread] == nil, let message = claudeMessageQueues[thread]?.first, !message.sending else { return }
+        claudeMessageQueues[thread]?[0].sending = true
+        claudeMessageQueues[thread]?[0].error = nil
+        Task {
+            do {
+                let turn = try await startClaudeTurn(thread: thread, prompt: message.text, resume: true,
+                                                     queuedMessageID: message.id)
+                claudeMessageQueues[thread]?[0].sending = false
+                removeQueuedClaudeMessage(message.id, from: thread)
+                if turns[turn]?.status == "completed" { sendNextQueuedClaudeMessage(for: thread) }
+            } catch {
+                claudeMessageQueues[thread]?[0].sending = false
+                claudeMessageQueues[thread]?[0].error = error.localizedDescription
+            }
+        }
+    }
+
+    private func steerClaudeSession(_ text: String, thread: String, turn: String) async throws {
+        guard sessions[thread]?.claudeManaged == true, liveTurns[thread] == turn else {
+            throw RPCError.rejected("The original Claude Code turn is no longer active.")
+        }
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let messageID = UUID().uuidString.lowercased()
+        let origin = sessionManager.origin(for: thread)
+        try await sessionManager.claude.steer(origin.nativeID, turn: turn, messageID: messageID, text: text)
+        add(["id": messageID, "type": "userMessage", "clientId": Activity.steeredMessagePrefix + messageID,
+             "content": [["type": "text", "text": text]]], thread: thread, turn: turn, start: .now, end: .now)
     }
 
     func refreshOperationTurn(thread: String, turn: String?, clientMessageID: String) async throws -> TurnSpan? {
@@ -3225,6 +3335,10 @@ final class Workspace: ObservableObject {
         defer { refreshingClaude = false }
         guard let records = try? await sessionManager.claude.listSessions() else { return }
         if !claudeConnected { claudeConnected = true }
+        mergeClaudeSessionRecords(records)
+    }
+
+    func mergeClaudeSessionRecords(_ records: [JSONObject]) {
         for record in records {
             guard let rawID = record.string("sessionId"), UUID(uuidString: rawID) != nil else { continue }
             let id = ClaudeCode.prefix + rawID
@@ -3232,6 +3346,14 @@ final class Workspace: ObservableObject {
             var session = existing ?? Session(id: id, title: "Untitled Claude Code session", cwd: "")
             session.title = record.string("customTitle") ?? record.string("summary") ?? session.title
             session.cwd = record.string("cwd") ?? session.cwd
+            if session.claudeManaged != true {
+                switch record.string("terminalStatus") {
+                case "busy": session.status = "active"
+                case "idle": session.status = "terminalIdle"
+                case nil: session.status = "notLoaded"
+                default: session.status = "terminalOpen"
+                }
+            }
             if let updated = dateFromMilliseconds(record.number("lastModified")), updated != session.updated {
                 if liveTurns[id] == nil { loadedClaudeHistory.remove(id) }
                 session.updated = updated
@@ -3280,13 +3402,17 @@ final class Workspace: ObservableObject {
 
     func createClaudeSession(cwd: String, prompt: String, options: SessionLaunchOptions) async -> Bool {
         guard !startingSession else { return false }
+        guard options.claudeRuntimeID != ClaudeRuntime.subscriptionID || claudeSubscriptionEnabled else {
+            error = "Claude Code Subscription was removed. Select another runtime or add Subscription again."
+            return false
+        }
         startingSession = true
         defer { startingSession = false }
         let thread = ClaudeCode.prefix + UUID().uuidString.lowercased()
         let title = prompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Claude Code"
         sessions[thread] = Session(id: thread, title: title, cwd: cwd)
         sessions[thread]?.claudeManaged = true
-        if options.model != nil || options.effort != nil { sessions[thread]?.claudeLaunchOptions = options }
+        sessions[thread]?.claudeLaunchOptions = options
         do {
             _ = try await startClaudeTurn(thread: thread, prompt: prompt, resume: false)
             selectedSession = thread
@@ -3302,20 +3428,37 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func startClaudeTurn(thread: String, prompt: String, resume: Bool) async throws -> String {
+    func startClaudeTurn(thread: String, prompt: String, resume: Bool, queuedMessageID: UUID? = nil) async throws -> String {
         guard liveTurns[thread] == nil, let cwd = sessions[thread]?.cwd, !cwd.isEmpty else {
             throw RPCError.rejected("This Claude Code session cannot start another turn.")
+        }
+        let origin = sessionManager.origin(for: thread)
+        var options = sessions[thread]?.claudeLaunchOptions ?? .init()
+        let runtimeID = origin.connection == "local" ? options.claudeRuntimeID : origin.connection
+        let runtime = try await ClaudeRuntimeStore.resolve(runtimeID, expectedEndpoint: sessions[thread]?.claudeRuntimeEndpoint)
+        guard liveTurns[thread] == nil, sessions[thread]?.cwd == cwd else {
+            throw RPCError.rejected("This Claude Code session cannot start another turn.")
+        }
+        if let runtime, origin.connection == "local" {
+            options.claudeRuntimeID = runtime.id
+            options.model = options.model ?? runtime.defaultModel
+            sessions[thread]?.claudeLaunchOptions = options
+            sessions[thread]?.claudeRuntimeEndpoint = runtime.endpointFingerprint
+            sessions[thread]?.claudeRuntimeName = runtime.name
+            sessions[thread]?.origin = .init(platform: .claudeCode, connection: runtime.id, nativeID: origin.nativeID)
         }
         let turn = UUID().uuidString
         liveTurns[thread] = turn
         sessions[thread]?.status = "active"
         recordTurn(["id": turn, "status": "inProgress"], thread: thread, began: .now)
-        add(["id": turn + "-prompt", "type": "userMessage", "content": [["type": "text", "text": prompt]]],
-            thread: thread, turn: turn, start: .now, end: .now)
+        var input: JSONObject = ["id": turn + "-prompt", "type": "userMessage", "content": [["type": "text", "text": prompt]]]
+        input["clientId"] = queuedMessageID.map { Activity.queuedMessagePrefix + $0.uuidString }
+        let submittedAt = Date.now
+        if queuedMessageID == nil { add(input, thread: thread, turn: turn, start: submittedAt, end: submittedAt) }
         do {
-            let origin = sessionManager.origin(for: thread)
             try await sessionManager.claude.send(origin.nativeID, turn: turn, cwd: cwd, text: prompt,
-                                                 resume: resume, options: sessions[thread]?.claudeLaunchOptions)
+                                                 resume: resume, options: options, runtime: runtime)
+            if queuedMessageID != nil { add(input, thread: thread, turn: turn, start: submittedAt, end: submittedAt) }
             if !claudeConnected { claudeConnected = true }
             return turn
         } catch {
@@ -3346,6 +3489,13 @@ final class Workspace: ObservableObject {
         case .task: break
         case .initialized(let receipt):
             sessions[thread]?.launchReceipt = receipt
+            if let model = receipt.model, !model.isEmpty,
+               var options = sessions[thread]?.claudeLaunchOptions,
+               options.claudeRuntimeID != nil, options.model == nil {
+                options.model = model
+                sessions[thread]?.claudeLaunchOptions = options
+                scheduleCacheWrite()
+            }
         case .message(let message):
             consumeClaudeMessage(message, thread: thread, turn: turn)
         case .ended(let interrupted, let error):
@@ -3473,6 +3623,7 @@ final class Workspace: ObservableObject {
             updateActivity(value.ending(at: .now))
         }
         loadedClaudeHistory.remove(thread)
+        if status == "completed" { sendNextQueuedClaudeMessage(for: thread) }
     }
 
     private func settleClaudeRequest(thread: String, turn: String, toolID: String?, resolved: Bool, endedWithTurn: Bool = false) {

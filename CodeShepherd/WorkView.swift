@@ -441,13 +441,14 @@ struct WorkView: View {
                 ForEach(workspace.workbenchTasks, id: \.session.id) { task in
                     let measuresRow = Self.sessionRowTarget?.id == task.session.id || Self.sessionRowsTarget != nil
                     let favorite = workspace.favoriteSessions.contains(task.session.id)
+                    let live = task.status == "Running" || task.session.isIdleClaudeTerminal
                     sideRow(task.session.title, detail: task.session.platform == .claudeCode ? "Claude Code · " + task.status : task.status,
                             summary: task.turn.flatMap(workspace.taskProgress),
                             icon: task.status == "Failed" ? "exclamationmark.circle" :
-                                task.status == "Running" ? "circle.fill" : "text.alignleft",
+                                live ? "circle.fill" : "text.alignleft",
                             selected: workspace.selectedSession == task.session.id,
                             attention: task.status == "Needs you" || task.status == "Failed",
-                            active: task.status == "Running", unread: workspace.unreadSessions.contains(task.session.id),
+                            active: live, unread: workspace.unreadSessions.contains(task.session.id),
                             sessionActivity: { workspace.sessionLastActivity(task.session.id) },
                             removeFavorite: favorite ? {
                                 Task { await workspace.setSessionFavorite(false, for: task.session.id) }
@@ -729,7 +730,7 @@ struct WorkView: View {
     private func header(_ session: Session) -> some View {
         let status = workspace.workbenchStatus(session)
         let count = SessionTokenUsage(workspace.usage[session.id]).total
-        let tint: Color = status == "Running" ? .green
+        let tint: Color = status == "Running" || session.isIdleClaudeTerminal ? .green
             : status == "Needs you" || status.hasPrefix("Awaiting") ? .orange : .gray
         let badge = StatusBadge(title: status, tint: tint)
         return HStack(alignment: .top, spacing: 16) {
@@ -850,11 +851,7 @@ struct WorkView: View {
         let draft = workspace.sessionViewState(for: thread)
             .value("workflow.draft", initial: SessionChatDraft()).current
         let action = workspace.sessionChatAction(for: thread)
-        return SessionChatComposer(action: action, draft: draft, sending: chatSending.contains(thread),
-                                   shellDirectory: session.cwd,
-                                   slashContext: workspace.supports(.slashCompletion, for: thread)
-                                       ? .init(workspace: workspace, cwd: session.cwd) : nil,
-                                   focusRequest: composerFocus?.thread == thread ? composerFocus?.request : nil) {
+        func submit(_ action: Workspace.SessionChatAction) {
             guard chatSending.insert(thread).inserted else { return }
             let input = draft.text
             let commands = draft.slashSelections
@@ -868,6 +865,17 @@ struct WorkView: View {
                     draft.error = error.localizedDescription
                 }
             }
+        }
+        let sendNow: (() -> Void)? = if action == .queue, let turn = workspace.liveTurns[thread] {
+            { submit(.sendNow(turn)) }
+        } else { nil }
+        return SessionChatComposer(action: action, draft: draft, sending: chatSending.contains(thread),
+                                   shellDirectory: session.cwd,
+                                   slashContext: workspace.supports(.slashCompletion, for: thread)
+                                       ? .init(workspace: workspace, cwd: session.cwd) : nil,
+                                   focusRequest: composerFocus?.thread == thread ? composerFocus?.request : nil,
+                                   sendNow: sendNow) {
+            submit(action)
         }
     }
 
@@ -1172,7 +1180,8 @@ private struct NewSessionSheet: View {
         NewSessionForm(workspace: workspace, directory: $directory, folder: directory,
                        savedProjects: projects.paths, status: .init(
             starting: workspace.startingSession, skillCatalogRevision: workspace.codexSkillCatalogRevision,
-            claudeConnectionRevision: workspace.claudeConnectionRevision
+            claudeConnectionRevision: workspace.claudeConnectionRevision,
+            claudeSubscriptionEnabled: workspace.claudeSubscriptionEnabled
         )).equatable()
     }
 }
@@ -1187,6 +1196,7 @@ private struct NewSessionForm: View, Equatable {
         let starting: Bool
         let skillCatalogRevision: UUID
         let claudeConnectionRevision: UUID
+        let claudeSubscriptionEnabled: Bool
     }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -1197,6 +1207,7 @@ private struct NewSessionForm: View, Equatable {
     private struct CatalogRequest: Equatable {
         let cwd: String
         let platform: AgentPlatform
+        let claudeRuntimeID: String?
         let connectionRevision: UUID?
     }
 
@@ -1210,13 +1221,26 @@ private struct NewSessionForm: View, Equatable {
     @State private var prompt = ""
     @State private var slashSelections: [CodexSlashCommand] = []
     @State private var input: Workspace.SessionInput = .task
-    @State private var platform: AgentPlatform = .codex
+    @State private var runtimeID = AgentPlatform.codex.rawValue
+    @State private var claudeGateways: [ClaudeRuntime] = []
     @State private var selection = NewSessionSelection()
     @State private var models: [AgentModelChoice] = []
     @State private var previousCatalogRequest: CatalogRequest?
     @State private var catalogError = false
     @State private var availableEvidence: [SourceEvidence] = []
     @State private var sharedEvidence: Set<UUID> = []
+
+    private var platform: AgentPlatform { runtimeID == AgentPlatform.codex.rawValue ? .codex : .claudeCode }
+
+    private var claudeRuntimes: [ClaudeRuntime] {
+        (status.claudeSubscriptionEnabled ? [.subscription] : []) + claudeGateways
+    }
+
+    private var catalogRequest: CatalogRequest {
+        CatalogRequest(cwd: cwd, platform: platform,
+                       claudeRuntimeID: platform == .claudeCode ? runtimeID : nil,
+                       connectionRevision: platform == .claudeCode ? status.claudeConnectionRevision : nil)
+    }
 
     private var cwd: String {
         if savedProjects.contains(folder) { return folder }
@@ -1229,12 +1253,11 @@ private struct NewSessionForm: View, Equatable {
     }
 
     var body: some View {
-        let request = CatalogRequest(cwd: cwd, platform: platform,
-                                     connectionRevision: platform == .claudeCode ? status.claudeConnectionRevision : nil)
         VStack(alignment: .leading, spacing: Theme.NewSession.sectionSpacing) {
             Text("New Session").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-            NewSessionConfiguration(platform: $platform, selection: selection, models: models,
-                                    catalogError: catalogError, disabled: status.starting)
+            NewSessionConfiguration(runtimeID: $runtimeID, claudeRuntimes: claudeRuntimes, selection: selection,
+                                    models: previousCatalogRequest == catalogRequest ? models : [],
+                                    catalogError: previousCatalogRequest == catalogRequest && catalogError, disabled: status.starting)
 
             VStack(alignment: .leading, spacing: Theme.NewSession.labelSpacing) {
                 Text("Project folder").font(.subheadline.weight(.medium))
@@ -1284,7 +1307,7 @@ private struct NewSessionForm: View, Equatable {
                 Button("Start", action: start)
                     .keyboardShortcut(.defaultAction)
                     .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                              cwd.isEmpty || status.starting)
+                              cwd.isEmpty || status.starting || runtimeID.isEmpty || subscriptionWasRemoved)
             }
         }
         .padding(Theme.NewSession.inset)
@@ -1293,7 +1316,15 @@ private struct NewSessionForm: View, Equatable {
             await Task.yield()
             editingPrompt = true
         }
-        .task(id: request) { await loadCatalog(request) }
+        .task(id: status.claudeConnectionRevision) {
+            if let catalog = try? await ClaudeRuntimeStore.read(), !Task.isCancelled {
+                claudeGateways = catalog.gateways
+            }
+        }
+        .onChange(of: status.claudeSubscriptionEnabled) { _, _ in
+            if subscriptionWasRemoved { runtimeID = "" }
+        }
+        .task(id: catalogRequest) { await loadCatalog(catalogRequest) }
         .task {
             do { availableEvidence = try await workspace.operations.evidenceSnapshots().filter(\.excerptIsIntact) }
             catch { availableEvidence = [] }
@@ -1320,16 +1351,18 @@ private struct NewSessionForm: View, Equatable {
 
     private func loadCatalog(_ request: CatalogRequest) async {
         let editingFolder = previousCatalogRequest.map {
-            $0.cwd != request.cwd && $0.platform == request.platform && $0.connectionRevision == request.connectionRevision
+            $0.cwd != request.cwd && $0.platform == request.platform && $0.claudeRuntimeID == request.claudeRuntimeID
+                && $0.connectionRevision == request.connectionRevision
         } ?? false
         previousCatalogRequest = request
         if selection.value != .init() { selection.value = .init() }
         models = []
         catalogError = false
-        guard !request.cwd.isEmpty else { return }
+        guard !request.cwd.isEmpty, !runtimeID.isEmpty else { return }
         do {
             if editingFolder { try await Task.sleep(for: .milliseconds(250)) }
-            let available = try await workspace.sessionLaunchModels(cwd: request.cwd, platform: request.platform)
+            let available = try await workspace.sessionLaunchModels(cwd: request.cwd, platform: request.platform,
+                                                                    claudeRuntimeID: request.claudeRuntimeID)
             try Task.checkCancellation()
             models = available
             catalogError = available.isEmpty
@@ -1338,11 +1371,17 @@ private struct NewSessionForm: View, Equatable {
         }
     }
 
+    private var subscriptionWasRemoved: Bool {
+        runtimeID == ClaudeRuntime.subscriptionID && !status.claudeSubscriptionEnabled
+    }
+
     private func start() {
+        guard !runtimeID.isEmpty, !subscriptionWasRemoved else { return }
         let folder = cwd
         let text = prompt
         let mode = input
-        let launch = selection.value
+        var launch = previousCatalogRequest == catalogRequest ? selection.value : .init()
+        launch.claudeRuntimeID = catalogRequest.claudeRuntimeID
         let commands = slashSelections
         let evidence = sharedEvidence
         let platform = platform
@@ -1480,7 +1519,8 @@ private struct RoundedProjectPathField: NSViewRepresentable {
 }
 
 private struct NewSessionConfiguration: View {
-    @Binding var platform: AgentPlatform
+    @Binding var runtimeID: String
+    let claudeRuntimes: [ClaudeRuntime]
     @ObservedObject var selection: NewSessionSelection
     let models: [AgentModelChoice]
     let catalogError: Bool
@@ -1491,8 +1531,10 @@ private struct NewSessionConfiguration: View {
         VStack(alignment: .leading, spacing: Theme.NewSession.labelSpacing) {
             HStack(alignment: .top, spacing: Theme.NewSession.controlSpacing) {
                 field("Runtime") {
-                    Picker("Runtime", selection: $platform) {
-                        ForEach(AgentPlatform.allCases, id: \.self) { Text($0.title).tag($0) }
+                    Picker("Runtime", selection: $runtimeID) {
+                        if runtimeID.isEmpty { Text("Select Runtime").tag("") }
+                        Text(AgentPlatform.codex.title).tag(AgentPlatform.codex.rawValue)
+                        ForEach(claudeRuntimes) { Text($0.title).tag($0.id) }
                     }
                 }
                 field("Model") {
@@ -1610,6 +1652,7 @@ struct SessionChatComposer: View {
     let shellDirectory: String?
     let slashContext: CodexSlashContext?
     var focusRequest: UUID? = nil
+    var sendNow: (() -> Void)? = nil
     let send: () -> Void
     @FocusState private var editing: Bool
     @State private var editorHeight: CGFloat = ActivityStyle.controlHeight - ActivityStyle.rowSpacing
@@ -1633,7 +1676,11 @@ struct SessionChatComposer: View {
     }
 
     private var sendsShellCommand: Bool { draft.text.hasPrefix("!") }
-    private var sendTitle: String { sendsShellCommand ? "Run command" : isSteering ? "Steer turn" : "Send" }
+    private var sendTitle: String {
+        if sendsShellCommand { return "Run command" }
+        if isSteering { return "Steer turn" }
+        return action == .queue ? "Queue" : "Send"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: ActivityStyle.rowSpacing) {
@@ -1680,8 +1727,16 @@ struct SessionChatComposer: View {
                         .frame(height: ActivityStyle.controlHeight)
                         .accessibilityLabel("Sending")
                 }
+                if let sendNow, !sendsShellCommand {
+                    Button("Send now", action: sendNow)
+                        .font(.caption.weight(.medium))
+                        .frame(minHeight: ActivityStyle.controlHeight)
+                        .help("Send to the running Claude Code turn")
+                        .sessionControlHover()
+                        .disabled(!canSend)
+                }
                 Button(action: send) {
-                    Label(sendTitle, systemImage: "arrow.up")
+                    Label(sendTitle, systemImage: action == .queue && !sendsShellCommand ? "clock" : "arrow.up")
                         .font(.caption.weight(.medium))
                         .labelStyle(.titleAndIcon)
                         .fixedSize()

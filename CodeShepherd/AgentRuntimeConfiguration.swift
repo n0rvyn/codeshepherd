@@ -260,107 +260,241 @@ struct AgentRuntimeConfigurationView: View {
 }
 
 @Observable
-private final class ClaudeConnectionEditor {
-    var draft = ClaudeConnection(usesGateway: false)
-    var saved = ClaudeConnection(usesGateway: false)
+private final class ClaudeRuntimeEditor {
+    var runtimes = [ClaudeRuntime.subscription]
+    var selectedID = ClaudeRuntime.subscriptionID
+    var draft = ClaudeConnection()
+    var name = ""
+    var models = ""
+    var defaultModel = ""
+    var adding = false
     var message: String?
     var failed = false
     var loaded = false
+    var saving = false
+
+    var availableModels: [String] {
+        models.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    var selected: ClaudeRuntime? { runtimes.first { $0.id == selectedID } }
+
+    var canStartEditing: Bool { loaded && !saving && !adding && selected?.connection == nil }
+
+    var changed: Bool {
+        adding || draft != selected?.connection || name != selected?.name
+            || availableModels != selected?.models || (defaultModel.isEmpty ? nil : defaultModel) != selected?.defaultModel
+    }
+
+    func select(_ id: String) {
+        selectedID = id
+        adding = false
+        draft = selected?.connection ?? ClaudeConnection()
+        name = selected?.name ?? ""
+        models = selected?.models.joined(separator: ", ") ?? ""
+        defaultModel = selected?.defaultModel ?? ""
+        message = nil
+        failed = false
+    }
+
+    func addGateway() {
+        adding = true
+        draft = ClaudeConnection()
+        name = ""
+        models = ""
+        defaultModel = ""
+        message = nil
+        failed = false
+    }
 }
 
 private struct ClaudeConnectionView: View {
     let workspace: Workspace
-    @Bindable var editor: ClaudeConnectionEditor
+    let subscriptionEnabled: Bool
+    @Bindable var editor: ClaudeRuntimeEditor
+
+    private typealias Style = Theme.AgentConfiguration.Claude
 
     var body: some View {
-        GroupBox("Connection") {
-            VStack(alignment: .leading, spacing: 11) {
-                Picker("Connection mode", selection: $editor.draft.usesGateway) {
-                    Text("Claude CLI settings").tag(false)
-                    Text("Custom gateway").tag(true)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                if editor.draft.usesGateway {
-                    LabeledContent("Base URL") {
-                        TextField("Base URL", text: $editor.draft.baseURL)
-                            .labelsHidden().textFieldStyle(.roundedBorder)
-                            .accessibilityIdentifier("claude-connection-base-url")
+        VStack(alignment: .leading, spacing: Style.sectionSpacing) {
+            HStack(spacing: Style.actionSpacing) {
+                if subscriptionEnabled {
+                    Text("Subscription").font(.subheadline.weight(.medium))
+                    Spacer(minLength: 0)
+                    Button("Remove", role: .destructive) {
+                        workspace.setClaudeSubscriptionEnabled(false)
                     }
-                    Picker("Authentication", selection: $editor.draft.authentication) {
-                        ForEach(ClaudeConnection.Authentication.allCases, id: \.self) {
-                            Text($0.environmentKey).tag($0)
-                        }
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    LabeledContent(editor.draft.authentication.environmentKey) {
-                        SecureField(editor.draft.authentication.environmentKey, text: $editor.draft.credential)
-                            .labelsHidden().textFieldStyle(.roundedBorder)
-                    }
-                    DisclosureGroup("Headers") {
-                        LabeledContent("Custom headers") {
-                            SecureField("Name: Value", text: $editor.draft.customHeaders)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                        LabeledContent("Gateway hint headers") {
-                            SecureField("Gateway hint headers", text: $editor.draft.gatewayHints)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                    }
-                }
-                HStack {
-                    if let message = editor.message {
-                        Text(message).font(.caption).foregroundStyle(editor.failed ? Color.red : Color.secondary)
-                    }
-                    Spacer()
-                    Button("Save", action: save).disabled(!editor.loaded || editor.draft == editor.saved)
+                    .accessibilityLabel("Remove Claude Code Subscription")
+                } else {
+                    Button("Add Subscription") { workspace.setClaudeSubscriptionEnabled(true) }
+                    Spacer(minLength: 0)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(6)
-        }
-        .task {
-            guard !editor.loaded else { return }
-            do {
-                if let connection = try ClaudeConnectionStore.read() {
-                    editor.draft = connection
-                    editor.saved = connection
+            if editor.adding {
+                GroupBox {
+                    VStack(alignment: .leading, spacing: Style.cardSpacing) {
+                        Text("New Gateway").font(.headline).accessibilityAddTraits(.isHeader)
+                        Divider()
+                        gatewayFields
+                    }
                 }
-                editor.message = nil
-                editor.failed = false
+            }
+            ForEach(editor.runtimes.filter { $0.connection != nil }) { runtime in
+                GroupBox {
+                    VStack(alignment: .leading, spacing: Style.cardSpacing) {
+                        HStack(spacing: Style.actionSpacing) {
+                            Text(runtime.name)
+                                .font(.headline)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityAddTraits(.isHeader)
+                            Spacer(minLength: 0)
+                            if runtime.id != editor.selectedID || editor.adding {
+                                Button("Edit…") { editor.select(runtime.id) }
+                                    .accessibilityLabel("Edit " + runtime.name)
+                                    .disabled(!editor.canStartEditing)
+                            }
+                        }
+                        Divider()
+                        if runtime.id == editor.selectedID && !editor.adding {
+                            gatewayFields
+                        } else {
+                            gatewaySummary(runtime)
+                        }
+                    }
+                }
+            }
+            if let message = editor.message {
+                Text(message).font(.caption).foregroundStyle(editor.failed ? Color.red : Color.secondary)
+            } else if !editor.loaded {
+                ProgressView().accessibilityLabel("Loading Claude Code runtimes")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .controlSize(Style.controlSize)
+        .groupBoxStyle(AgentConfigurationPanelStyle(inset: Style.cardInset, spacing: Style.cardSpacing,
+                                                     showsLabel: false))
+        .disabled(editor.saving)
+        .task(id: workspace.claudeConnectionRevision) {
+            do {
+                let catalog = try await ClaudeRuntimeStore.read()
+                try Task.checkCancellation()
+                let keepDraft = editor.loaded && (editor.adding || (editor.selected?.connection != nil && editor.changed))
+                let previous = editor.selected
+                editor.runtimes = catalog.runtimes
+                if !editor.loaded || (!keepDraft && previous != editor.selected) {
+                    editor.select(editor.selectedID)
+                }
                 editor.loaded = true
             } catch {
+                guard !Task.isCancelled else { return }
                 editor.message = error.localizedDescription
                 editor.failed = true
             }
         }
     }
 
+    private func gatewaySummary(_ runtime: ClaudeRuntime) -> some View {
+        VStack(alignment: .leading, spacing: Style.summarySpacing) {
+            if let connection = runtime.connection {
+                LabeledContent("Base URL") {
+                    Text(connection.baseURL).font(.system(.caption, design: .monospaced))
+                }
+            }
+            if !runtime.models.isEmpty {
+                LabeledContent("Models", value: runtime.models.joined(separator: ", "))
+            }
+            LabeledContent("Default model", value: runtime.defaultModel ?? "Runtime default")
+        }
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var gatewayFields: some View {
+        VStack(alignment: .leading, spacing: Style.rowSpacing) {
+            LabeledContent("Name") {
+                TextField("Name", text: $editor.name)
+                    .labelsHidden().textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("claude-runtime-name")
+            }
+            LabeledContent("Base URL") {
+                TextField("Base URL", text: $editor.draft.baseURL)
+                    .labelsHidden().textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("claude-connection-base-url")
+            }
+            LabeledContent("Models") {
+                TextField("Comma-separated model IDs", text: $editor.models)
+                    .labelsHidden().textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("claude-runtime-models")
+            }
+            Picker("Default model", selection: $editor.defaultModel) {
+                Text("Runtime default").tag("")
+                ForEach(Array(Set(editor.availableModels)).sorted(), id: \.self) { Text($0).tag($0) }
+            }
+            .onChange(of: editor.availableModels) { _, available in
+                if !available.contains(editor.defaultModel) { editor.defaultModel = "" }
+            }
+            Picker("Authentication", selection: $editor.draft.authentication) {
+                ForEach(ClaudeConnection.Authentication.allCases, id: \.self) {
+                    Text($0.environmentKey).tag($0)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: Style.summarySpacing) {
+                Text(editor.draft.authentication.environmentKey).font(.caption)
+                SecureField(editor.draft.authentication.environmentKey, text: $editor.draft.credential)
+                    .labelsHidden().textFieldStyle(.roundedBorder)
+            }
+            DisclosureGroup("Headers") {
+                LabeledContent("Custom headers") {
+                    SecureField("Name: Value", text: $editor.draft.customHeaders).textFieldStyle(.roundedBorder)
+                }
+                LabeledContent("Gateway hint headers") {
+                    SecureField("Gateway hint headers", text: $editor.draft.gatewayHints).textFieldStyle(.roundedBorder)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { editor.select(ClaudeRuntime.subscriptionID) }
+                if editor.saving { ProgressView().controlSize(.small) }
+                Button("Save", action: save).disabled(!editor.loaded || !editor.changed)
+            }
+        }
+    }
+
     private func save() {
-        do {
-            let value = try editor.draft.validated()
-            try workspace.saveClaudeConnection(value)
-            editor.saved = value
-            editor.draft = value
-            editor.message = "Saved"
-            editor.failed = false
-        } catch {
-            editor.message = error.localizedDescription
-            editor.failed = true
+        let runtime = ClaudeRuntime(id: editor.adding ? UUID().uuidString : editor.selectedID,
+                                    name: editor.name, connection: editor.draft, models: editor.availableModels,
+                                    defaultModel: editor.defaultModel.isEmpty ? nil : editor.defaultModel)
+        editor.saving = true
+        Task {
+            defer { editor.saving = false }
+            do {
+                editor.runtimes = try await workspace.saveClaudeRuntime(runtime).runtimes
+                editor.select(ClaudeRuntime.subscriptionID)
+                editor.message = "Saved"
+            } catch {
+                editor.message = error.localizedDescription
+                editor.failed = true
+            }
         }
     }
 }
 
-
 private struct AgentConfigurationPanelStyle: GroupBoxStyle {
+    var inset: CGFloat = 16
+    var spacing: CGFloat = 14
+    var showsLabel = true
+
     func makeBody(configuration: Configuration) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            configuration.label
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-            Divider()
+        VStack(alignment: .leading, spacing: spacing) {
+            if showsLabel {
+                configuration.label.font(.headline).accessibilityAddTraits(.isHeader)
+                Divider()
+            }
             configuration.content
         }
-        .padding(16)
+        .padding(inset)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12)
@@ -421,14 +555,17 @@ struct AgentConfigurationCenter: View {
     @ObservedObject var workspace: Workspace
     @State private var page: PlatformPage?
     @State private var scrollPosition = ScrollPosition(edge: .top)
-    @State private var claudeEditor = ClaudeConnectionEditor()
+    @State private var claudeEditor = ClaudeRuntimeEditor()
     @State private var checks: [AgentPlatform: SetupCheck] = [:]
     @State private var checkTasks: [AgentPlatform: Task<Void, Never>] = [:]
     @State private var codexTool: CodexTool?
+    @State private var checkedClaudeRuntimeName: String?
+
+    private typealias Style = Theme.AgentConfiguration
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: page == .claudeCode ? Style.Claude.sectionSpacing : Style.sectionSpacing) {
                 if let page {
                     detail(page)
                 } else {
@@ -439,8 +576,8 @@ struct AgentConfigurationCenter: View {
                     }
                 }
             }
-            .frame(maxWidth: 920, alignment: .topLeading)
-            .padding(28)
+            .frame(maxWidth: page == .claudeCode ? Style.Claude.contentWidth : Style.contentWidth, alignment: .topLeading)
+            .padding(Style.contentInset)
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .scrollPosition($scrollPosition)
@@ -457,6 +594,7 @@ struct AgentConfigurationCenter: View {
             }
         }
         .onChange(of: workspace.claudeConnectionRevision) { _, _ in invalidateCheck(.claudeCode) }
+        .onChange(of: workspace.claudeSubscriptionEnabled) { _, _ in invalidateCheck(.claudeCode) }
         .onChange(of: workspace.connected) { _, connected in
             if !connected, case .available = checks[.codex] { invalidateCheck(.codex) }
         }
@@ -503,13 +641,22 @@ struct AgentConfigurationCenter: View {
 
     @ViewBuilder private func detail(_ item: PlatformPage) -> some View {
         let status = status(for: item)
-        Button {
-            page = nil
-        } label: {
-            Label("Agent Configuration", systemImage: "chevron.left")
+        if item == .claudeCode {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Style.Claude.actionSpacing) {
+                    backToConfiguration.fixedSize()
+                    Spacer(minLength: 0)
+                    claudeActions.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: Style.Claude.rowSpacing) {
+                    backToConfiguration
+                    claudeActions
+                }
+            }
+            .controlSize(Style.Claude.controlSize)
+        } else {
+            backToConfiguration
         }
-        .buttonStyle(.link)
-        .accessibilityLabel("Back to Agent Configuration")
 
         HStack(spacing: 12) {
             platformIcon(item)
@@ -519,7 +666,7 @@ struct AgentConfigurationCenter: View {
                 StatusBadge(title: status.title, tint: status.tint)
             }
             Spacer()
-            if let platform = item.platform {
+            if let platform = item.platform, platform != .claudeCode {
                 if case .checking = checks[platform] {
                     ProgressView().controlSize(.small).accessibilityLabel("Checking " + item.rawValue)
                 } else {
@@ -532,7 +679,9 @@ struct AgentConfigurationCenter: View {
         if let platform = item.platform {
             switch platform {
             case .codex: codexConnection
-            case .claudeCode: ClaudeConnectionView(workspace: workspace, editor: claudeEditor)
+            case .claudeCode:
+                ClaudeConnectionView(workspace: workspace, subscriptionEnabled: workspace.claudeSubscriptionEnabled,
+                                     editor: claudeEditor)
             }
             setupResult(for: platform)
             if platform == .codex {
@@ -555,6 +704,35 @@ struct AgentConfigurationCenter: View {
             GroupBox("Telemetry") {
                 Text("No metrics collected").foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private var backToConfiguration: some View {
+        Button { page = nil } label: {
+            Label("Agent Configuration", systemImage: "chevron.left")
+        }
+        .buttonStyle(.link)
+        .accessibilityLabel("Back to Agent Configuration")
+    }
+
+    private var claudeActions: some View {
+        let runtimes = claudeEditor.runtimes.filter {
+            $0.id != ClaudeRuntime.subscriptionID || workspace.claudeSubscriptionEnabled
+        }
+        return HStack(spacing: Style.Claude.actionSpacing) {
+            if case .checking = checks[.claudeCode] {
+                ProgressView().accessibilityLabel("Checking Claude Code")
+            } else if runtimes.count > 1 {
+                Menu("Check Setup") {
+                    ForEach(runtimes) { runtime in
+                        Button(runtime.name) { check(.claudeCode, runtime: runtime) }
+                    }
+                }
+            } else if let runtime = runtimes.first {
+                Button("Check Setup") { check(.claudeCode, runtime: runtime) }
+            }
+            Button("Add Gateway…", action: claudeEditor.addGateway)
+                .disabled(!claudeEditor.canStartEditing)
         }
     }
 
@@ -585,7 +763,8 @@ struct AgentConfigurationCenter: View {
                 Label(reason, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).textSelection(.enabled)
             case .available(let models):
-                GroupBox("Model catalog") {
+                GroupBox(platform == .claudeCode ? checkedClaudeRuntimeName.map { "Model catalog · " + $0 } ?? "Model catalog"
+                         : "Model catalog") {
                     VStack(alignment: .leading, spacing: Theme.Insight.rowSpacing) {
                         LabeledContent("Available models", value: models.count.formatted())
                         if let configured = models.first(where: \.isDefault) {
@@ -607,15 +786,17 @@ struct AgentConfigurationCenter: View {
         }
     }
 
-    private func check(_ item: AgentPlatform) {
+    private func check(_ item: AgentPlatform, runtime: ClaudeRuntime? = nil) {
         guard checkTasks[item] == nil else { return }
+        if item == .claudeCode { checkedClaudeRuntimeName = runtime?.name }
         checks[item] = .checking
         let selectedDirectory = workspace.selected?.cwd ?? ""
         let cwd = selectedDirectory.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path
             : (selectedDirectory as NSString).expandingTildeInPath
+        let runtimeID = runtime?.id
         checkTasks[item] = Task {
             do {
-                let models = try await workspace.sessionLaunchModels(cwd: cwd, platform: item)
+                let models = try await workspace.sessionLaunchModels(cwd: cwd, platform: item, claudeRuntimeID: runtimeID, checkSDK: true)
                 try Task.checkCancellation()
                 checks[item] = models.isEmpty ? .failed("The runtime returned no selectable models.") : .available(models)
             } catch {

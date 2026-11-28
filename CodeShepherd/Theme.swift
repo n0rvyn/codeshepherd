@@ -12,6 +12,24 @@ enum Theme {
         static let border = tint.opacity(0.55)
     }
 
+    enum AgentConfiguration {
+        static let contentWidth: CGFloat = 920
+        static let contentInset: CGFloat = 28
+        static let sectionSpacing: CGFloat = 22
+
+        enum Claude {
+            static let widthFraction: CGFloat = 0.42
+            static let contentWidth = AgentConfiguration.contentWidth * widthFraction
+            static let sectionSpacing: CGFloat = 16
+            static let cardInset: CGFloat = 12
+            static let cardSpacing: CGFloat = 9
+            static let rowSpacing: CGFloat = 7
+            static let summarySpacing: CGFloat = 5
+            static let actionSpacing: CGFloat = 8
+            static let controlSize: ControlSize = .small
+        }
+    }
+
     enum NewSession {
         static let width: CGFloat = 608
         static let inset: CGFloat = 24

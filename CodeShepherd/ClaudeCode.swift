@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -107,8 +108,8 @@ final class ClaudeCode {
     }
 }
 
-struct ClaudeConnection: Codable, Equatable {
-    enum Authentication: String, Codable, CaseIterable {
+struct ClaudeConnection: Codable, Equatable, Sendable {
+    enum Authentication: String, Codable, CaseIterable, Sendable {
         case bearer = "Bearer token"
         case apiKey = "API key"
 
@@ -154,42 +155,149 @@ struct ClaudeConnection: Codable, Equatable {
     }
 }
 
-enum ClaudeConnectionStore {
-    private static let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "com.norvyn.CodeShepherd.claude-connection",
-        kSecAttrAccount as String: "gateway"
-    ]
+struct ClaudeRuntime: Codable, Equatable, Identifiable, Sendable {
+    static let subscriptionID = "subscription"
+    static let legacyGatewayID = "gateway"
 
-    static func read() throws -> ClaudeConnection? {
-        var match = query
+    let id: String
+    var name: String
+    var connection: ClaudeConnection?
+    var models: [String] = []
+    var defaultModel: String?
+
+    static let subscription = Self(id: subscriptionID, name: "Subscription", connection: nil)
+
+    var title: String { "CC · " + name }
+    var environment: [String: String] { connection?.environment ?? [:] }
+
+    var endpointFingerprint: String? {
+        connection.map { SHA256.hash(data: Data($0.baseURL.utf8)).map { String(format: "%02x", $0) }.joined() }
+    }
+
+    func validated() throws -> Self {
+        var runtime = self
+        runtime.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !runtime.name.isEmpty, let connection, connection.usesGateway else {
+            throw RPCError.rejected("Enter a name for the gateway.")
+        }
+        runtime.connection = try connection.validated()
+        guard models.allSatisfy({ !$0.isEmpty && !$0.contains(where: \.isWhitespace) }),
+              Set(models).count == models.count, defaultModel.map(models.contains) ?? true else {
+            throw RPCError.rejected("Enter distinct model IDs and choose a default from that list.")
+        }
+        return runtime
+    }
+}
+
+struct ClaudeRuntimeCatalog: Codable, Equatable, Sendable {
+    var gateways: [ClaudeRuntime]
+    let legacyGatewayFingerprint: String?
+
+    init(legacy: ClaudeConnection?) {
+        if let legacy {
+            var connection = legacy
+            connection.usesGateway = true
+            if let connection = try? connection.validated() {
+                let gateway = ClaudeRuntime(id: ClaudeRuntime.legacyGatewayID, name: "Custom gateway", connection: connection)
+                gateways = [gateway]
+                legacyGatewayFingerprint = legacy.usesGateway ? gateway.endpointFingerprint : nil
+                return
+            }
+        }
+        gateways = []
+        legacyGatewayFingerprint = nil
+    }
+
+    var runtimes: [ClaudeRuntime] { [.subscription] + gateways }
+
+    func runtime(_ id: String, expectedEndpoint: String? = nil) throws -> ClaudeRuntime {
+        guard let runtime = runtimes.first(where: { $0.id == id }) else {
+            throw RPCError.rejected("This Claude Code runtime is unavailable. Open Agent Configuration to check its setup.")
+        }
+        if let expectedEndpoint, runtime.endpointFingerprint != expectedEndpoint {
+            throw RPCError.rejected("This session’s gateway Base URL changed. Restore the original URL or start a new session.")
+        }
+        return runtime
+    }
+
+    func legacyRuntime() throws -> ClaudeRuntime? {
+        guard let legacyGatewayFingerprint else { return nil }
+        return try runtime(ClaudeRuntime.legacyGatewayID, expectedEndpoint: legacyGatewayFingerprint)
+    }
+
+    mutating func save(_ runtime: ClaudeRuntime) throws {
+        let updated = try runtime.validated()
+        guard updated.id != ClaudeRuntime.subscriptionID,
+              !runtimes.contains(where: { $0.id != updated.id && $0.name.caseInsensitiveCompare(updated.name) == .orderedSame })
+        else { throw RPCError.rejected("Choose a unique name for the gateway.") }
+        if let index = gateways.firstIndex(where: { $0.id == updated.id }) {
+            gateways[index] = updated
+        } else {
+            gateways.append(updated)
+        }
+    }
+}
+
+enum ClaudeRuntimeStore {
+    private static let queue = DispatchQueue(label: "com.norvyn.CodeShepherd.claude-keychain", qos: .userInitiated)
+
+    private static func perform<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result(catching: work)) }
+        }
+    }
+
+    private static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.norvyn.CodeShepherd.claude-connection",
+         kSecAttrAccount as String: account]
+    }
+
+    static func read() async throws -> ClaudeRuntimeCatalog {
+        try await perform { try readCatalog() }
+    }
+
+    private static func readCatalog() throws -> ClaudeRuntimeCatalog {
+        if let data = try readData("runtimes") {
+            return try JSONDecoder().decode(ClaudeRuntimeCatalog.self, from: data)
+        }
+        let legacy = try readData("gateway").map { try JSONDecoder().decode(ClaudeConnection.self, from: $0).validated() }
+        return ClaudeRuntimeCatalog(legacy: legacy)
+    }
+
+    static func resolve(_ id: String?, expectedEndpoint: String? = nil) async throws -> ClaudeRuntime? {
+        if id == ClaudeRuntime.subscriptionID { return .subscription }
+        let catalog = try await read()
+        if let id { return try catalog.runtime(id, expectedEndpoint: expectedEndpoint) }
+        return try catalog.legacyRuntime()
+    }
+
+    static func save(_ runtime: ClaudeRuntime) async throws -> ClaudeRuntimeCatalog {
+        try await perform {
+            var catalog = try readCatalog()
+            try catalog.save(runtime)
+            let query = query("runtimes")
+            let attributes = [kSecValueData as String: try JSONEncoder().encode(catalog)]
+            let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+            if updated == errSecItemNotFound {
+                let inserted = SecItemAdd(query.merging(attributes) { _, value in value } as CFDictionary, nil)
+                try check(inserted)
+            } else {
+                try check(updated)
+            }
+            return catalog
+        }
+    }
+
+    private static func readData(_ account: String) throws -> Data? {
+        var match = query(account)
         match[kSecReturnData as String] = true
         var stored: CFTypeRef?
         let status = SecItemCopyMatching(match as CFDictionary, &stored)
         if status == errSecItemNotFound { return nil }
         try check(status)
-        guard let data = stored as? Data else { throw RPCError.rejected("Couldn’t read the Claude Code connection.") }
-        return try JSONDecoder().decode(ClaudeConnection.self, from: data).validated()
-    }
-
-    static func save(_ connection: ClaudeConnection?) throws {
-        guard let connection else {
-            let status = SecItemDelete(query as CFDictionary)
-            if status != errSecItemNotFound { try check(status) }
-            return
-        }
-        let attributes = [kSecValueData as String: try JSONEncoder().encode(connection.validated())]
-        let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updated == errSecItemNotFound {
-            let inserted = SecItemAdd(query.merging(attributes) { _, value in value } as CFDictionary, nil)
-            if inserted == errSecDuplicateItem {
-                try check(SecItemUpdate(query as CFDictionary, attributes as CFDictionary))
-            } else {
-                try check(inserted)
-            }
-        } else {
-            try check(updated)
-        }
+        guard let data = stored as? Data else { throw RPCError.rejected("Couldn’t read Claude Code runtimes.") }
+        return data
     }
 
     private static func check(_ status: OSStatus) throws {

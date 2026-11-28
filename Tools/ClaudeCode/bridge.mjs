@@ -1,5 +1,10 @@
 import { createInterface } from 'node:readline';
-import { isAbsolute } from 'node:path';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { isAbsolute, join } from 'node:path';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { promisify } from 'node:util';
 import { getSessionMessages, listSessions, query } from '@anthropic-ai/claude-agent-sdk';
 
 const executable = process.argv[2];
@@ -8,18 +13,54 @@ if (!executable || !isAbsolute(executable)) throw new Error('Expected the absolu
 const sessions = new Map();
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const runCLI = promisify(execFile);
+
+async function terminalSessionStatuses() {
+    try {
+        const { stdout } = await runCLI(executable, ['agents', '--json'], { timeout: 5000 });
+        return new Map(JSON.parse(stdout)
+            .filter(({ kind, sessionId }) => kind === 'interactive' && typeof sessionId === 'string')
+            .map(({ sessionId, status }) => [sessionId.toLowerCase(), status ?? 'open']));
+    } catch {
+        // Older CLIs can still supply saved transcripts without a live session listing.
+        return new Map();
+    }
+}
 
 function requireString(value, name) {
     if (typeof value !== 'string' || !value.trim()) throw new Error(`Missing ${name}.`);
     return value;
 }
 
-async function* prompt(sessionId, text) {
-    yield { type: 'user', session_id: sessionId, parent_tool_use_id: null, message: { role: 'user', content: text } };
+function conversationInput(sessionId) {
+    const pending = [];
+    let wake;
+    let closed = false;
+    return {
+        get closed() { return closed; },
+        send(messageId, text) {
+            pending.push({ type: 'user', uuid: messageId, session_id: sessionId, parent_tool_use_id: null,
+                           message: { role: 'user', content: text } });
+            wake?.();
+        },
+        close() {
+            closed = true;
+            wake?.();
+        },
+        async *messages() {
+            while (!closed) {
+                if (!pending.length) await new Promise(resolve => { wake = resolve; });
+                wake = undefined;
+                if (closed) break;
+                yield pending.shift();
+            }
+        }
+    };
 }
 
 function permission(session, name, toolInput, context) {
-    if (context.signal.aborted) return { behavior: 'deny', message: 'Request cancelled.' };
+    const turn = session.active;
+    if (context.signal.aborted || !turn) return { behavior: 'deny', message: 'No foreground turn is active.' };
     return new Promise((resolve) => {
         const requestId = context.toolUseID;
         const finish = (result) => {
@@ -29,33 +70,69 @@ function permission(session, name, toolInput, context) {
         };
         const cancel = () => {
             finish({ behavior: 'deny', message: 'Request cancelled.' });
-            session.event('request/cancelled', { requestId });
+            turn.event('request/cancelled', { requestId });
         };
         session.requests.set(requestId, { name, toolInput, finish });
         context.signal.addEventListener('abort', cancel, { once: true });
-        session.event('request/pending', { requestId, name, input: toolInput });
+        turn.event('request/pending', { requestId, name, input: toolInput });
     });
 }
 
-function connectionEnvironment(overrides) {
-    if (!overrides) return undefined;
-    const env = { ...process.env };
-    for (const key of [
-        'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS',
-        'CLAUDE_CODE_GATEWAY_HINT_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN'
-    ]) {
-        delete env[key];
-        if (typeof overrides[key] === 'string') env[key] = overrides[key];
+const gatewayKeys = [
+    'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS',
+    'CLAUDE_CODE_GATEWAY_HINT_HEADERS'
+];
+const alternateProviderKeys = [
+    'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+    'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GCP'
+];
+
+function runtimeQueryOptions(overrides) {
+    if (!overrides) return {};
+    const gateway = typeof overrides.ANTHROPIC_BASE_URL === 'string';
+    const route = Object.fromEntries([...gatewayKeys, ...alternateProviderKeys].map(key => [key, '']));
+    route.ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
+    for (const key of gatewayKeys) {
+        if (typeof overrides[key] === 'string') route[key] = overrides[key];
     }
-    return env;
+    if (gateway) {
+        route.CLAUDE_CODE_OAUTH_TOKEN = '';
+        route.ANTHROPIC_MODEL = '';
+    }
+    const env = { ...process.env, ...route };
+    if (gateway) {
+        for (const key of Object.keys(env)) {
+            if (key.startsWith('ANTHROPIC_DEFAULT_') || key.startsWith('ANTHROPIC_CUSTOM_MODEL_OPTION')) delete env[key];
+        }
+    }
+
+    // Claude Code can apply a project's env after the process starts. Override
+    // the routing keys at the flag-settings layer and leave tool settings loaded.
+    // Use a private file so credentials never appear in process arguments.
+    const directory = mkdtempSync(join(tmpdir(), 'codeshepherd-claude-'));
+    const settings = join(directory, 'settings.json');
+    const cleanup = () => rmSync(directory, { recursive: true, force: true });
+    try {
+        writeFileSync(settings, JSON.stringify({ env: route }), { mode: 0o600, flag: 'wx' });
+        return { env, settings, cleanup };
+    } catch (error) {
+        cleanup();
+        throw error;
+    }
 }
 
-async function run(session, { cwd, text, resume, model, effort, connection }) {
+async function run(session, { cwd, resume, model, effort, connection }) {
+    let cleanup;
+    let stream;
+    let terminalResult;
+    let failure;
     try {
-        const stream = query({
-            prompt: prompt(session.id, text),
+        const runtime = runtimeQueryOptions(connection);
+        cleanup = runtime.cleanup;
+        stream = query({
+            prompt: session.input.messages(),
             options: {
-                cwd, model, effort, env: connectionEnvironment(connection), ...(resume ? { resume: session.id } : { sessionId: session.id }),
+                cwd, model, effort, env: runtime.env, settings: runtime.settings, ...(resume ? { resume: session.id } : { sessionId: session.id }),
                 pathToClaudeCodeExecutable: executable,
                 abortController: session.abort,
                 permissionMode: 'default',
@@ -64,24 +141,63 @@ async function run(session, { cwd, text, resume, model, effort, connection }) {
         });
         for await (const message of stream) {
             if (message.session_id !== session.id) continue;
-            // After a requested stop, the bridge's end event is authoritative.
-            if (session.abort.signal.aborted && message.type === 'result') continue;
-            session.event('turn/message', { message });
+            const turn = session.active;
+            if (message.type === 'result') {
+                if (!turn || session.abort.signal.aborted || message.parent_tool_use_id || message.agent_id) continue;
+                const ids = message.user_message_uuids ?? (message.user_message_uuid ? [message.user_message_uuid] : []);
+                const remaining = turn.awaitingResult.size;
+                for (const id of ids) turn.awaitingResult.delete(id);
+                if (ids.length && turn.awaitingResult.size === remaining) continue;
+                // A follow-up sent just as Claude finished can get its own result.
+                if (ids.length && turn.awaitingResult.size && !message.is_error) continue;
+                if (session.background.size) {
+                    session.active = undefined;
+                    session.lastTurn = turn;
+                    turn.event('turn/message', { message });
+                } else {
+                    terminalResult = message;
+                    session.input.close();
+                }
+                continue;
+            }
+            const taskId = message.type === 'system' ? message.task_id : undefined;
+            if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
+                session.background = new Set(message.tasks.filter(task => !task.ambient).map(task => task.task_id));
+            }
+            if (taskId && message.subtype === 'task_started' && turn) {
+                session.taskTurns.set(taskId, turn);
+                if (message.is_backgrounded && !message.ambient) session.background.add(taskId);
+            }
+            const owner = session.taskTurns.get(taskId) ?? turn ?? session.lastTurn;
+            owner?.event('turn/message', { message });
+            if (taskId && message.subtype === 'task_notification') {
+                session.background.delete(taskId);
+                session.taskTurns.delete(taskId);
+            }
+            if (!session.active && !session.background.size) session.input.close();
         }
-        session.event('turn/ended', { interrupted: session.abort.signal.aborted });
     } catch (error) {
-        session.event('turn/ended', { interrupted: session.abort.signal.aborted, error: error.message });
+        failure = error.message;
     } finally {
+        session.input.close();
+        try { stream?.close(); }
+        catch (error) { failure ??= error.message; }
+        try { cleanup?.(); }
+        catch (error) { failure ??= error.message; }
         for (const request of session.requests.values()) {
             request.finish({ behavior: 'deny', message: 'Session ended.' });
         }
         sessions.delete(session.id);
+        if (terminalResult) session.active?.event('turn/message', { message: terminalResult });
+        for (const turn of new Set([session.active, session.lastTurn, ...session.taskTurns.values()])) {
+            turn?.event('turn/ended', { interrupted: session.abort.signal.aborted, error: failure });
+        }
     }
 }
 
 function activeSession(params) {
     const session = sessions.get(params.sessionId);
-    if (!session || session.turnId !== params.turnId) throw new Error('The original Claude Code turn is no longer active.');
+    if (!session || session.active?.id !== params.turnId) throw new Error('The original Claude Code turn is no longer active.');
     return session;
 }
 
@@ -93,16 +209,32 @@ async function request(method, params) {
         const abortController = new AbortController();
         const timeout = setTimeout(() => abortController.abort(), 8000);
         async function* noPrompt() {}
-        const stream = query({
-            prompt: noPrompt(),
-            options: { cwd, env: connectionEnvironment(params.connectionEnvironment), pathToClaudeCodeExecutable: executable, abortController, persistSession: false },
-        });
-        try { return await stream.supportedModels(); }
-        finally { clearTimeout(timeout); stream.close(); }
+        let cleanup;
+        let stream;
+        try {
+            const runtime = runtimeQueryOptions(params.connectionEnvironment);
+            cleanup = runtime.cleanup;
+            stream = query({
+                prompt: noPrompt(),
+                options: { cwd, env: runtime.env, settings: runtime.settings, pathToClaudeCodeExecutable: executable,
+                           abortController, persistSession: false },
+            });
+            return await stream.supportedModels();
+        } finally {
+            clearTimeout(timeout);
+            stream?.close();
+            cleanup?.();
+        }
     }
-    case 'sessions/list':
-        return (await listSessions(params.cwd ? { dir: params.cwd } : {}))
-            .map(({ sessionId, summary, customTitle, lastModified, cwd }) => ({ sessionId, summary, customTitle, lastModified, cwd }));
+    case 'sessions/list': {
+        const [saved, terminalStatuses] = await Promise.all([
+            listSessions(params.cwd ? { dir: params.cwd } : {}), terminalSessionStatuses()
+        ]);
+        return saved.map(({ sessionId, summary, customTitle, lastModified, cwd }) => ({
+            sessionId, summary, customTitle, lastModified, cwd,
+            terminalStatus: terminalStatuses.get(sessionId.toLowerCase())
+        }));
+    }
     case 'sessions/read':
         return getSessionMessages(requireString(params.sessionId, 'session ID'), params.cwd ? { dir: params.cwd } : {});
     case 'turn/start': {
@@ -111,16 +243,45 @@ async function request(method, params) {
         const cwd = requireString(params.cwd, 'working directory');
         const text = requireString(params.text, 'prompt');
         if (!isAbsolute(cwd)) throw new Error('Expected an absolute working directory.');
-        if (sessions.has(id)) throw new Error('This Claude Code session is already running.');
         const event = (event, data) => emit({ event, sessionId: id, turnId, ...data });
-        const session = { id, turnId, event, requests: new Map(), abort: new AbortController() };
+        const messageId = randomUUID();
+        const turn = { id: turnId, awaitingResult: new Set([messageId]), event };
+        const existing = sessions.get(id);
+        if (existing) {
+            if (existing.active || !params.resume || existing.cwd !== cwd) {
+                throw new Error('This Claude Code session is already running.');
+            }
+            if (existing.input.closed) {
+                await existing.finished;
+                return request(method, params);
+            }
+            existing.active = turn;
+            existing.input.send(messageId, text);
+            return {};
+        }
+        const session = { id, cwd, active: turn, input: conversationInput(id), requests: new Map(),
+                          background: new Set(), taskTurns: new Map(), abort: new AbortController() };
+        session.input.send(messageId, text);
         sessions.set(id, session);
-        void run(session, { cwd, text, resume: params.resume === true, model: params.model, effort: params.effort,
-                            connection: params.connectionEnvironment });
+        session.finished = run(session, { cwd, resume: params.resume === true, model: params.model, effort: params.effort,
+                                          connection: params.connectionEnvironment });
+        return {};
+    }
+    case 'turn/steer': {
+        const session = activeSession(params);
+        if (session.input.closed || session.abort.signal.aborted) {
+            throw new Error('The original Claude Code turn is ending. Queue the message or send it after the turn ends.');
+        }
+        const messageId = requireString(params.messageId, 'message ID');
+        const text = requireString(params.text, 'prompt');
+        session.active.awaitingResult.add(messageId);
+        session.input.send(messageId, text);
         return {};
     }
     case 'turn/stop':
-        activeSession(params).abort.abort();
+        const session = activeSession(params);
+        session.input.close();
+        session.abort.abort();
         return {};
     case 'request/reply': {
         const session = activeSession(params);
@@ -165,5 +326,8 @@ input.on('line', async (line) => {
     }
 });
 input.on('close', () => {
-    for (const session of sessions.values()) session.abort.abort();
+    for (const session of sessions.values()) {
+        session.input.close();
+        session.abort.abort();
+    }
 });
