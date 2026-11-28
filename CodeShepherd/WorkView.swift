@@ -169,6 +169,8 @@ struct WorkView: View {
     @State private var showingNewSession = false
     @State private var showingLaunchProfiles = false
     @State private var inspectedShells: [String: UUID] = [:]
+    @State private var offscreenWorkflowCard: String?
+    @State private var workflowCardToLocate: String?
     @State private var composerFocus: (thread: String, request: UUID)?
     @State private var chatSending: Set<String> = []
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
@@ -657,6 +659,10 @@ struct WorkView: View {
                 inspectorSelection.isEmpty ? workspace.chatShellCommands[session.id]?.first { $0.id == id } : nil
             }
             let showsInspector = workspace.pane == .workflow && (shell != nil || !inspectorSelection.isEmpty)
+            let cardID = shell?.id.uuidString ?? workspace.selectedActivity ?? workspace.selectedRequest
+            let locateCard: (() -> Void)? = cardID.flatMap { id in
+                offscreenWorkflowCard == id ? { workflowCardToLocate = id } : nil
+            }
             let detailLayout = showsInspector ? AnyLayout(WorkbenchSidebarLayout(
                 sidebar: .inspector,
                 minimumFillPaneWidth: WorkbenchSidebarLayout.inspectorPreferred))
@@ -669,10 +675,14 @@ struct WorkView: View {
                     switch workspace.pane {
                     case .workflow:
                         WorkflowView(workspace: workspace, root: session.id, layoutCache: workflowLayout,
-                                     composer: composer(for: session), openShell: { command in
+                                     composer: composer(for: session), inspectedShellID: shell?.id, openShell: { command in
+                            if shell?.id == command.id {
+                                inspectedShells.removeValue(forKey: session.id)
+                                return
+                            }
                             workspace.clearInspectorSelection()
                             inspectedShells[session.id] = command.id
-                        }, explain: explainEvent)
+                        }, explain: explainEvent, cardToLocate: $workflowCardToLocate)
                     case .changes: changes(session.id)
                     case .review: review(session.id)
                     case .insight:
@@ -689,9 +699,12 @@ struct WorkView: View {
                     Divider()
                     Group {
                         if let shell {
-                            WorkflowShellInspector(command: shell) { inspectedShells.removeValue(forKey: session.id) }
+                            WorkflowShellInspector(command: shell, locateCard: locateCard) {
+                                inspectedShells.removeValue(forKey: session.id)
+                            }
                         } else {
-                            InspectorView(workspace: workspace, close: workspace.clearInspectorSelection, explain: explainEvent)
+                            InspectorView(workspace: workspace, close: workspace.clearInspectorSelection,
+                                          explain: explainEvent, locateCard: locateCard)
                         }
                     }
                     .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
@@ -699,6 +712,7 @@ struct WorkView: View {
                            maxWidth: WorkbenchSidebarLayout.inspectorPreferred)
                 }
             }
+            .onPreferenceChange(WorkflowView.OffscreenCard.self) { offscreenWorkflowCard = $0 }
             .environment(\.sessionViewState, workspace.sessionViewState(for: session.id))
             .id(session.id)
         } else {
@@ -1553,6 +1567,7 @@ final class SessionChatDraft: ObservableObject {
 
 private struct WorkflowShellInspector: View {
     let command: SessionShellCommand
+    let locateCard: (() -> Void)?
     let close: () -> Void
 
     var body: some View {
@@ -1560,6 +1575,7 @@ private struct WorkflowShellInspector: View {
             HStack {
                 Label("Local shell", systemImage: "terminal").font(Theme.Inspector.titleFont)
                 Spacer()
+                if let locateCard { WorkflowLocateCardButton(action: locateCard) }
                 Button("Close shell output", systemImage: "xmark", action: close)
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)

@@ -1550,6 +1550,8 @@ struct Verify {
     @MainActor
     static func renderWaterfall(at directory: URL, hookEvents: URL? = nil, verticalReview: Bool = false) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let anchorWidth = verticalReview
+            ? ProcessInfo.processInfo.environment["CODESHEPHERD_VERIFY_INSPECTOR_WIDTH"].flatMap(Double.init) : nil
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let rpc = RPC()
         defer { rpc.close() }
@@ -1643,6 +1645,19 @@ struct Verify {
                      fields: ["command": "swift test --filter " + id, "exitCode": 0, "status": "completed"])
             }
         }
+        if anchorWidth != nil {
+            let text = String(repeating: "Preserve the column order. ", count: 4)
+            for index in 0..<20 {
+                let time = 177 + Double(index) / 2
+                if index.isMultiple(of: 2) {
+                    item("wrap-details-\(index)", "agentMessage", thread: root, at: time, end: time,
+                         fields: ["phase": "commentary", "text": text])
+                } else {
+                    item("wrap-instructions-\(index)", "userMessage", thread: root, at: time, end: time,
+                         fields: ["content": [["type": "text", "text": text]]])
+                }
+            }
+        }
         let hook: JSONObject = ["id": "check-hook", "eventName": "preToolUse", "sourcePath": "/Projects/Exports/.codex/hooks.json"]
         emit("hook/started", ["threadId": root, "turnId": root + "-turn",
                               "run": hook.merging(["status": "running"]) { $1 }], at: 121)
@@ -1666,6 +1681,7 @@ struct Verify {
         var filter: CGPoint?
         var failure: CGPoint?
         var inspectorPoints: [InspectorView.InspectorTarget: CGPoint] = [:]
+        var inspectorLocateVisible = false
         var chartFocus: Workspace.WorkflowInspectorDestination?
         var blockFrames: [String: CGRect] = [:]
         var stopShowsRunning: Bool?
@@ -1677,6 +1693,9 @@ struct Verify {
         var layoutPickerFrame: CGRect?
         var cardFrames: [String: CGRect] = [:]
         var cardViewport = CGRect.zero
+        var returnedPositions: [CGFloat] = []
+        var finishedReturns: [String: Int] = [:]
+        var followPoint: CGPoint?
         var groupDisclosure: CGRect?
         var messageDisclosure: CGRect?
         var expandedMessageFrame: CGRect?
@@ -1700,12 +1719,19 @@ struct Verify {
             WorkflowView.verticalCardLayoutTarget = {
                 cardFrames = $0
                 cardViewport = $1
+                if anchorWidth != nil, workspace.workflowInspectorDestination == nil,
+                   let row = $0[secondCommandID] {
+                    let y = row.minY - $1.minY
+                    if returnedPositions.last != y { returnedPositions.append(y) }
+                }
             }
+            WorkflowView.verticalCardReturnFinished = { finishedReturns[$0, default: 0] += 1 }
+            WorkflowView.followTarget = { followPoint = $0 }
             WorkflowView.groupDisclosureTarget = ("group/" + firstCommandID, { groupDisclosure = $0 })
             WorkflowView.messageDisclosureTarget = (steerID, { messageDisclosure = $0 })
             WorkflowView.expandedMessageTarget = (steerID, { expandedMessageFrame = $0 })
             WorkflowView.connectorMotionTarget = { connectorSourceY = $0 }
-            WorkflowView.liveActivityFrameTarget = (selectedFixtureID, { pairedBubbleFrame = $0 })
+            WorkflowView.liveActivityFrameTarget = (firstCommandID, { pairedBubbleFrame = $0 })
             WorkflowView.connectorTarget = (selectedFixtureID, { point, end, _ in
                 connector = point
                 connectorEndpoint = end
@@ -1723,6 +1749,7 @@ struct Verify {
         WorkView.stopButtonTarget = { stopShowsRunning = $0 }
         WorkflowView.subagentsTarget = { subagentsExpanded = $0; subagentsPoint = $1 }
         InspectorView.interactionTarget = { inspectorPoints[$0] = $1 }
+        InspectorView.locateCardVisibility = { inspectorLocateVisible = $0 }
         WorkflowView.renderedInspectorFocus = { chartFocus = $0 }
         WorkflowView.plotBlockFrames = { blockFrames = $0 }
         WorkflowView.filterTarget = { filter = $0 }
@@ -1730,6 +1757,7 @@ struct Verify {
         WorkflowView.jumpToLatestTarget = { jumpFrame = $0 }
         defer {
             InspectorView.interactionTarget = nil
+            InspectorView.locateCardVisibility = nil
             WorkflowView.renderedInspectorFocus = nil
             WorkflowView.plotBlockFrames = nil
             WorkView.stopButtonTarget = nil
@@ -1742,6 +1770,8 @@ struct Verify {
                 WorkflowView.layoutPickerTarget = nil
                 WorkflowView.navigatorRange = nil
                 WorkflowView.verticalCardLayoutTarget = nil
+                WorkflowView.verticalCardReturnFinished = nil
+                WorkflowView.followTarget = nil
                 WorkflowView.groupDisclosureTarget = nil
                 WorkflowView.messageDisclosureTarget = nil
                 WorkflowView.expandedMessageTarget = nil
@@ -1752,7 +1782,7 @@ struct Verify {
                 WorkflowView.measurement = nil
             }
         }
-        let size = CGSize(width: 1600, height: verticalReview ? 1112 : 900)
+        let size = CGSize(width: anchorWidth ?? 1600, height: verticalReview ? 1112 : 900)
         filter = nil
         let window = makeRenderWindow(WorkView(workspace: workspace), size: size, scheme: .dark)
         defer { window.close() }
@@ -1813,11 +1843,48 @@ struct Verify {
             try pressWorkflowControl(CGPoint(x: disclosure.midX, y: disclosure.midY), in: window)
             let expandedCard = await wait(.seconds(2)) { memberFrame != nil }
             try require(expandedCard, "The left-side disclosure did not expand the grouped cards.")
+            // Let the disclosure's own scroll adjustment settle before measuring an Inspector click.
+            try await Task.sleep(for: .milliseconds(350))
             snapshot("Expanded-Group")
-            let member = try requireValue(memberFrame, "Missing the expanded command row.")
-            try pressWorkflowControl(CGPoint(x: member.midX, y: member.midY), in: window)
-            let memberOpened = await wait(.seconds(2)) { workspace.activity?.id == secondCommandID }
-            try require(memberOpened, "The expanded card did not open its original activity.")
+            let cardScroll = try requireValue(window.contentView.flatMap(sharedScroll), "Missing the card scroll view.")
+            _ = try await verifyInspectorCardClick("switch", frame: { memberFrame }, scroll: cardScroll, in: window) {
+                workspace.activity?.id == secondCommandID
+            }
+            if anchorWidth != nil {
+                try await verifyPinnedCardFlow(
+                    in: window, scroll: cardScroll, workspace: workspace, pinnedID: secondCommandID,
+                    row: { memberFrame }, layout: { (cardFrames, cardViewport) }, returnedPositions: { returnedPositions },
+                    completedReturns: { finishedReturns[secondCommandID, default: 0] },
+                    locateVisible: { inspectorLocateVisible }, locatePoint: { inspectorPoints[.locateCard] },
+                    pauseFollowing: {
+                        let position = try requireValue(followPoint, "Missing the Follow Live switch.")
+                        let host = try requireValue(window.contentView, "Missing the Workflow window.")
+                        let inset = window.frame.height - host.bounds.height
+                        let point = CGPoint(x: position.x, y: host.bounds.height - position.y + inset)
+                        let toggle = try requireValue(host.hitTest(point) as? NSSwitch, "Missing the native Follow Live switch.")
+                        toggle.state = .off
+                        try require(toggle.sendAction(toggle.action, to: toggle.target),
+                                    "The native Follow Live switch did not send its action.")
+                    },
+                    capture: snapshot
+                )
+                return
+            }
+            let beforeClose = finishedReturns[secondCommandID, default: 0]
+            _ = try await verifyInspectorCardClick("close", frame: { memberFrame }, scroll: cardScroll, in: window) {
+                workspace.workflowInspectorDestination == nil
+            }
+            let returned = await wait(.seconds(3)) { finishedReturns[secondCommandID, default: 0] > beforeClose }
+            try require(returned, "The closed Inspector card did not return to the list.")
+            snapshot("Inspector-Card-Closed")
+            _ = try await verifyInspectorCardClick("open", frame: { memberFrame }, scroll: cardScroll, in: window) {
+                workspace.activity?.id == secondCommandID
+            }
+            snapshot("Inspector-Card-Opened")
+            _ = try await verifyInspectorCardClick("switch back", frame: { pairedBubbleFrame }, scroll: cardScroll, in: window) {
+                workspace.activity?.id == firstCommandID
+            }
+            WorkflowView.liveActivityFrameTarget = (selectedFixtureID, { pairedBubbleFrame = $0 })
             if let groupDisclosure {
                 try pressWorkflowControl(CGPoint(x: groupDisclosure.midX, y: groupDisclosure.midY), in: window)
             }
@@ -1930,8 +1997,12 @@ struct Verify {
                 let clip = scroll.contentView
                 let direction: CGFloat = end == clip.isFlipped ? 1 : -1
                 let bounds = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: direction * clip.documentRect.height))
-                clip.scroll(to: bounds.origin)
-                scroll.reflectScrolledClipView(clip)
+                try scrollWithWheel(clip, to: bounds.minY)
+            }
+            func scrollWithWheel(_ clip: NSClipView, to offset: CGFloat) throws {
+                let direction: CGFloat = clip.isFlipped ? 1 : -1
+                let delta = Int32(((clip.bounds.minY - offset) * direction).rounded())
+                if delta != 0 { try wheel(delta, onChart: false) }
             }
             let motionScroll = try requireValue(wheelSurface(in: turnHost)?.enclosingScrollView,
                                                "Missing the chart and card viewport.")
@@ -1942,8 +2013,7 @@ struct Verify {
                 motionClip.bounds.offsetBy(dx: 0, dy: motionClip.documentRect.height)).minY
             let centerOffset = (atTop + atBottom) / 2
             func resetMotionOffset() async throws {
-                motionClip.scroll(to: CGPoint(x: motionClip.bounds.minX, y: centerOffset))
-                motionScroll.reflectScrolledClipView(motionClip)
+                try scrollWithWheel(motionClip, to: centerOffset)
                 try await Task.sleep(for: .milliseconds(50))
             }
             func verifyWheel(_ delta: Int32, onChart: Bool) async throws {
@@ -2000,40 +2070,60 @@ struct Verify {
             let slidingScroll = try requireValue(wheelSurface(in: turnHost)?.enclosingScrollView,
                                                 "Missing the timeline viewport.")
             let slidingClip = slidingScroll.contentView
+            func expectedConnectorSource(at viewport: CGRect) -> CGFloat {
+                let first = max(mark.minY, viewport.minY)
+                let last = min(mark.maxY, viewport.maxY)
+                return min(last, max(first, viewport.minY + viewport.height * 0.65))
+            }
+            func connectorAt(_ offset: CGFloat) -> Bool {
+                guard let source = connectorSourceY,
+                      abs(slidingClip.bounds.minY - offset) < 1,
+                      abs(cardViewport.minY - offset) < 1,
+                      abs(cardViewport.height - slidingClip.bounds.height) < 1 else { return false }
+                return abs(source - expectedConnectorSource(at: cardViewport)) < 1
+            }
+            func refreshOffscreenWorkflow() {
+                // Geometry probes run after the offscreen verification window lays out its pending changes.
+                turnHost.needsLayout = true
+                turnHost.layoutSubtreeIfNeeded()
+            }
+            func waitForConnector(at offset: CGFloat, label: String) async throws {
+                let matched = await wait(.seconds(2)) {
+                    refreshOffscreenWorkflow()
+                    return connectorAt(offset)
+                }
+                try require(matched, "The connector did not match the \(label) viewport at \(offset). Clip \(slidingClip.bounds.minY), rendered viewport \(cardViewport.minY), connector \(String(describing: connectorSourceY)).")
+            }
             var centeredMark = slidingClip.bounds
             centeredMark.origin.y = mark.midY - centeredMark.height * 0.65
-            slidingClip.scroll(to: slidingClip.constrainBoundsRect(centeredMark).origin)
-            slidingScroll.reflectScrolledClipView(slidingClip)
-            let onMark = await wait(.seconds(2)) {
-                connectorSourceY.map { $0 > mark.minY + 3 && $0 < mark.maxY - 3 } ?? false
-            }
-            try require(onMark, "The long block's connector did not attach within the bar.")
+            let desiredCenter = slidingClip.constrainBoundsRect(centeredMark)
+            try scrollWithWheel(slidingClip, to: desiredCenter.minY)
+            let center = slidingClip.bounds
+            try require(abs(center.minY - desiredCenter.minY) < 1, "The wheel did not center the long mark.")
+            try await waitForConnector(at: center.minY, label: "centered")
             let startingSource = try requireValue(connectorSourceY, "Missing the long block's connector source.")
-            let currentY = slidingClip.bounds.minY
-            let roomAbove = currentY - slidingClip.constrainBoundsRect(
-                slidingClip.bounds.offsetBy(dx: 0, dy: -35)).minY
-            let upFirst = roomAbove >= 5 && startingSource > mark.minY + 12
-            let delta: Int32 = upFirst ? 35 : -35
-            try wheel(delta, onChart: upFirst)
-            let slid = await wait(.seconds(2)) {
-                connectorSourceY.map {
-                    (upFirst ? startingSource - $0 : $0 - startingSource) > 3 &&
-                    $0 >= mark.minY - 1 && $0 <= mark.maxY + 1
-                } ?? false
-            }
-            try require(slid, "The connector did not slide along the bar (wheel \(delta), clip \(currentY) → \(slidingClip.bounds.minY), source \(startingSource) → \(connectorSourceY ?? .zero)).")
-            try await Task.sleep(for: .milliseconds(150))
+            try require(startingSource > mark.minY + 3 && startingSource < mark.maxY - 3,
+                        "The long block's connector did not attach within the bar.")
+            let forward = try requireValue([Int32(35), -35].first { delta in
+                let target = slidingClip.constrainBoundsRect(center.offsetBy(dx: 0, dy: -CGFloat(delta)))
+                return abs(target.minY - center.minY) > 34 &&
+                    abs(expectedConnectorSource(at: target) - startingSource) > 3
+            }, "The connector fixture has no full wheel step within the bar.")
+            let upFirst = forward > 0
+            let targetOffset = center.minY - CGFloat(forward)
+            try wheel(forward, onChart: upFirst)
+            try await waitForConnector(at: targetOffset, label: "forward")
             let movedSource = try requireValue(connectorSourceY, "Missing the moved connector source.")
-            let movedClip = slidingClip.bounds.minY
+            try require((upFirst ? startingSource - movedSource : movedSource - startingSource) > 3,
+                        "The connector did not move along the bar in the wheel direction.")
             snapshot("Connector-On-Scroll-Up")
-            try wheel(-delta, onChart: !upFirst)
-            let reversed = await wait(.seconds(2)) {
-                connectorSourceY.map { (upFirst ? $0 - movedSource : movedSource - $0) > 3 } ?? false
-            }
+            try await waitForConnector(at: targetOffset, label: "before reversing")
+            try wheel(-forward, onChart: !upFirst)
+            try await waitForConnector(at: center.minY, label: "reversed")
+            let reversedSource = try requireValue(connectorSourceY, "Missing the reversed connector source.")
+            try require(abs(reversedSource - startingSource) < 1,
+                        "The connector did not return to its initial position on the bar.")
             snapshot("Connector-On-Scroll-Down")
-            if !reversed {
-                print("Connector reverse: clip \(movedClip) → \(slidingClip.bounds.minY), viewport \(cardViewport), source \(movedSource) → \(connectorSourceY ?? .zero), mark \(blockFrames["test"] ?? .zero).")
-            }
             let lineStayedAttached = await wait(.seconds(2)) {
                 guard let end = connectorEndpoint, let card = pairedBubbleFrame else { return false }
                 return abs(end.x - card.minX) < 1 && abs(end.y - card.minY - 18) < 1
@@ -2045,7 +2135,10 @@ struct Verify {
             scrolledRange = nil
             try wheel(65, onChart: false)
             let earlier = try requireValue(scrolledRange, "Wheel at the top did not continue to older activity.")
-            let olderSeen = await wait(.seconds(2)) { blockFrames["older-read"] != nil }
+            let olderSeen = await wait(.seconds(2)) {
+                refreshOffscreenWorkflow()
+                return blockFrames["older-read"] != nil
+            }
             try require(olderSeen, "Upward scrolling stopped in the gap before older recorded history.")
             try moveScroll(toEnd: true)
             try await Task.sleep(for: .milliseconds(250))
@@ -2054,11 +2147,17 @@ struct Verify {
                 scrolledRange.map { $0.end > earlier.end } ?? false
             }
             try require(pannedLater, "Wheel at the bottom did not continue to newer activity.")
-            let newerSeen = await wait(.seconds(2)) { blockFrames["initial"] != nil && jumpFrame != nil }
+            let newerSeen = await wait(.seconds(2)) {
+                refreshOffscreenWorkflow()
+                return blockFrames["initial"] != nil && jumpFrame != nil
+            }
             try require(newerSeen, "Downward scrolling opened a range without the next recorded activity.")
             let jump = try requireValue(jumpFrame, "Missing Jump to latest message.")
             try pressWorkflowControl(CGPoint(x: jump.midX, y: jump.midY), in: window)
-            let liveEndVisible = await wait(.seconds(2)) { blockFrames["test"] != nil }
+            let liveEndVisible = await wait(.seconds(2)) {
+                refreshOffscreenWorkflow()
+                return blockFrames["test"] != nil
+            }
             try require(liveEndVisible, "Jump to latest did not restore recent activity.")
             try await Task.sleep(for: .milliseconds(350))
             try moveScroll(toEnd: true)
@@ -2157,7 +2256,6 @@ struct Verify {
                         blockFrames["later-message"] == nil,
                         "A new turn moved the paused time window away from the selected card.")
             snapshot("Paused-Restart")
-            try require(reversed, "Reversing the scroll did not move the observed connector source.")
             print("Verified time direction, parallel tracks, exact mark selection, retry, handoff, turn and range selection, question routing, synchronized scrolling, and both layout controls.")
             return
         }
@@ -3097,6 +3195,189 @@ struct Verify {
         }
         do { try data.write(to: URL(fileURLWithPath: path)); print("Rendered \(path)") }
         catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    private static func verifyPinnedCardFlow(
+        in window: NSWindow, scroll: NSScrollView, workspace: Workspace, pinnedID: String,
+        row: () -> CGRect?, layout: () -> ([String: CGRect], CGRect),
+        returnedPositions: () -> [CGFloat], completedReturns: () -> Int,
+        locateVisible: () -> Bool, locatePoint: () -> CGPoint?,
+        pauseFollowing: () throws -> Void, capture: (String) -> Void
+    ) async throws {
+        func wheelSurface(in view: NSView) -> WorkflowPanSurface.PlotView? {
+            if let surface = view as? WorkflowPanSurface.PlotView, case .sharedVertical = surface.mode {
+                return surface
+            }
+            return view.subviews.lazy.compactMap(wheelSurface).first
+        }
+        let initialCard = try requireValue(layout().0[pinnedID], "Missing the selected card position.")
+        let initialTop = initialCard.minY - layout().1.minY
+        let root = "review-export"
+        let turn = root + "-turn"
+        func id(_ item: String) -> String { root + "/" + turn + "/" + item }
+        func emit(_ item: String, type: String, fields: JSONObject) {
+            let value = fields.merging(["id": item, "type": type]) { _, new in new }
+            let params: JSONObject = ["threadId": root, "turnId": turn, "item": value]
+            workspace.consume(["method": "item/completed", "params": params], received: .now)
+        }
+        func frame(_ item: String) -> CGRect? { layout().0[id(item)] }
+        func clickFlowCard(_ item: String) throws {
+            let target = try requireValue(frame(item), "The requested activity card did not render.")
+            let clip = scroll.contentView
+            let origin = clip.convert(clip.bounds.origin, to: nil)
+            let point = CGPoint(x: origin.x + target.midX - layout().1.minX,
+                                y: window.frame.height - origin.y + target.midY - layout().1.minY)
+            try pressWorkflowControl(point, in: window)
+        }
+        func checkPin() throws {
+            let (cards, viewport) = layout()
+            let selected = try requireValue(cards[pinnedID], "The selected card left the viewport.")
+            try require(selected.minY >= viewport.minY - 1, "The selected card moved above the viewport.")
+            try require(!cards.contains { key, other in key != pinnedID && selected.intersects(other) },
+                        "A flowing card overlapped the selected card.")
+            try require(!locateVisible(), "The locate icon appeared while the selected card was visible.")
+        }
+        func bottom(_ item: String) -> Bool {
+            guard let target = frame(item) else { return false }
+            let (cards, viewport) = layout()
+            return target.maxY <= viewport.maxY && target.maxY >= viewport.maxY - 12 &&
+                cards.values.allSatisfy { $0.maxY <= target.maxY + 1 }
+        }
+        emit("flow-command", type: "commandExecution", fields: ["command": "printf flow", "status": "completed"])
+        let firstArrived = await wait(.seconds(2)) { frame("flow-command") != nil }
+        try require(firstArrived, "The new command did not reach Workflow.")
+        try checkPin()
+        emit("flow-agent", type: "agentMessage", fields: ["phase": "final_answer", "text": "Agent message at the bottom."])
+        let agentAtBottom = await wait(.seconds(2)) { bottom("flow-agent") }
+        if !agentAtBottom { capture("Agent-Message-Bottom-Failed") }
+        try require(agentAtBottom, "The latest agent message did not reach the bottom.")
+        emit("flow-after-agent", type: "commandExecution", fields: ["command": "printf after-agent", "status": "completed"])
+        let toolAfterAgent = await wait(.seconds(2)) { frame("flow-after-agent") != nil && bottom("flow-agent") }
+        try require(toolAfterAgent, "A later command displaced the agent message.")
+        emit("flow-user", type: "userMessage",
+             fields: ["content": [["type": "text", "text": "User message at the bottom."]]])
+        let userAtBottom = await wait(.seconds(2)) { bottom("flow-user") }
+        try require(userAtBottom, "The latest user message did not replace the agent message at the bottom.")
+        workspace.consume(["method": "hook/completed", "params": ["threadId": root, "turnId": turn,
+            "run": ["id": "flow-hook", "eventName": "preToolUse", "status": "completed", "durationMs": 20]]],
+            received: .now)
+        let hookAfterUser = await wait(.seconds(2)) {
+            layout().0.values.count > 3 && bottom("flow-user")
+                && workspace.activities(in: root).contains { $0.item == "hook:flow-hook" }
+        }
+        try require(hookAfterUser, "A later hook displaced the user message.")
+        emit("flow-followup-user", type: "userMessage", fields: [
+            "clientId": "codeshepherd-steer:flow-followup",
+            "content": [["type": "text", "text": "The next user message replaces the first."]]
+        ])
+        let followupAtBottom = await wait(.seconds(2)) { bottom("flow-followup-user") }
+        try require(followupAtBottom, "A second user message did not replace the previous message at the bottom.")
+        for index in 0..<10 {
+            emit("flow-more-\(index)", type: "agentMessage",
+                 fields: ["phase": index.isMultiple(of: 2) ? "commentary" : "final_answer", "text": "More activity \(index)."])
+            try await Task.sleep(for: .milliseconds(125))
+            try checkPin()
+        }
+        let atTop = await wait(.seconds(2)) {
+            layout().0[pinnedID].map { abs($0.minY - layout().1.minY) <= 1 } ?? false
+        }
+        try require(atTop && initialTop > 1, "The selected card did not drift to the viewport top.")
+        capture("Selected-Card-At-Top")
+        let beforeRelease = returnedPositions().count
+        let priorReturns = completedReturns()
+        let release = try requireValue(row(), "The selected card was missing at release.")
+        try pressWorkflowControl(CGPoint(x: release.midX, y: release.midY), in: window)
+        let released = await wait(.seconds(4)) {
+            workspace.workflowInspectorDestination == nil && completedReturns() > priorReturns &&
+                returnedPositions().dropFirst(beforeRelease).contains { $0 < -1 }
+        }
+        try require(released, "The released card did not move back above the viewport.")
+        capture("Inspector-Card-Returned")
+        emit("flow-history-command", type: "commandExecution", fields: ["command": "printf history", "status": "completed"])
+        let belowTool = await wait(.seconds(2)) { bottom("flow-more-9") && frame("flow-history-command") != nil }
+        try require(belowTool, "The final message did not stay below the newer command while following.")
+        let messageY = try requireValue(frame("flow-more-9"), "The latest message disappeared.").minY - layout().1.minY
+        try clickFlowCard("flow-more-9")
+        let selectedMessage = await wait(.seconds(2)) { workspace.activity?.id == id("flow-more-9") }
+        try require(selectedMessage, "The message at the bottom did not open in Inspector.")
+        emit("flow-pinned-command", type: "commandExecution", fields: ["command": "printf pinned", "status": "completed"])
+        let pinnedMessage = await wait(.seconds(2)) {
+            guard let message = frame("flow-more-9"), frame("flow-pinned-command") != nil else { return false }
+            return abs(message.minY - layout().1.minY - messageY) <= 1
+        }
+        try require(pinnedMessage, "Incoming activity moved the selected message.")
+        try clickFlowCard("flow-more-9")
+        let dockedAgain = await wait(.seconds(3)) {
+            workspace.workflowInspectorDestination == nil && bottom("flow-more-9")
+        }
+        try require(dockedAgain, "The released latest message did not remain at the bottom.")
+        try clickFlowCard("flow-more-9")
+        let repinnedMessage = await wait(.seconds(2)) { workspace.activity?.id == id("flow-more-9") }
+        try require(repinnedMessage, "The latest message could not be selected again.")
+        emit("flow-newest-user", type: "userMessage", fields: [
+            "clientId": "codeshepherd-steer:flow-newest",
+            "content": [["type": "text", "text": "The new message belongs below the selected message."]]
+        ])
+        let newMessageAtBottom = await wait(.seconds(2)) { bottom("flow-newest-user") }
+        if !newMessageAtBottom { capture("New-Message-Above-Previous") }
+        try require(newMessageAtBottom, "The previous selected message blocked the new message from reaching the bottom.")
+        try require(workspace.activity?.id == id("flow-more-9"), "Receiving a new message changed the Inspector selection.")
+        try pauseFollowing()
+        let historicalOrder = await wait(.seconds(2)) {
+            guard let command = frame("flow-history-command"), let message = frame("flow-more-9") else { return false }
+            return command.minY > message.minY
+        }
+        try require(historicalOrder, "Pausing Follow Live did not restore the newer command below the message.")
+        capture("Paused-Message-Order")
+        let visibleSelection = await wait(.seconds(2)) {
+            guard let target = frame("flow-more-9") else { return false }
+            return target.intersects(layout().1) && workspace.activity?.id == id("flow-more-9") && !locateVisible()
+        }
+        try require(visibleSelection, "The locate icon appeared while the selected message was visible.")
+        let surface = try requireValue(window.contentView.flatMap(wheelSurface), "Missing the active Workflow scroll surface.")
+        let beforeScroll = layout().1
+        let wheel = try requireValue(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                             wheel1: 1500, wheel2: 0, wheel3: 0), "Could not create history scroll input.")
+        let historyEvent = try requireValue(NSEvent(cgEvent: wheel), "Missing native history scroll input.")
+        let routed = surface.route(historyEvent, at: CGPoint(x: surface.visibleRect.midX, y: surface.visibleRect.midY))
+        try require(routed, "The visible Workflow scroll surface did not accept the history wheel event.")
+        let movedOut = await wait(.seconds(3)) {
+            layout().1.minY < beforeScroll.minY - 30 &&
+                (frame("flow-more-9").map { !$0.intersects(layout().1) } ?? true)
+        }
+        if !movedOut { capture("Inspector-Locate-Scroll-Failed") }
+        try require(movedOut, "The selected card did not scroll out of view. Viewport \(beforeScroll) → \(layout().1), card \(String(describing: frame("flow-more-9"))).")
+        let locateAvailable = await wait(.seconds(3)) { locateVisible() && locatePoint() != nil }
+        if !locateAvailable { capture("Inspector-Locate-Icon-Missing") }
+        try require(locateAvailable, "The locate icon did not appear after scrolling the selected message out of view.")
+        capture("Inspector-Locate-Offscreen")
+        try pressWorkflowControl(try requireValue(locatePoint(), "Missing the locate icon position."), in: window)
+        let located = await wait(.seconds(3)) {
+            guard let target = frame("flow-more-9") else { return false }
+            return target.intersects(layout().1) && !locateVisible() && workspace.activity?.id == id("flow-more-9")
+        }
+        try require(located, "Locating the message did not bring it into view and hide the icon.")
+        capture("Inspector-Locate-Returned")
+    }
+
+    @MainActor
+    private static func verifyInspectorCardClick(_ action: String, frame: () -> CGRect?, scroll: NSScrollView,
+                                                 in window: NSWindow, selected: () -> Bool) async throws -> CGFloat {
+        let before = try requireValue(frame(), "Missing the card before Inspector \(action).")
+        let offset = scroll.contentView.bounds.minY
+        try pressWorkflowControl(CGPoint(x: before.midX, y: before.midY), in: window)
+        let routed = await wait(.seconds(2), for: selected)
+        try require(routed, "The card click did not complete Inspector \(action).")
+        try await Task.sleep(for: .milliseconds(250))
+        let after = try requireValue(frame(), "Missing the card after Inspector \(action).")
+        let resized = action == "open" ? after.width < before.width : action == "close" ? after.width > before.width
+            : abs(after.width - before.width) <= 1
+        try require(resized, "Unexpected Workflow width after Inspector \(action): \(before.width) → \(after.width).")
+        if action != "close" {
+            try require(abs(after.minY - before.minY) <= 1, "Inspector \(action) moved the clicked card: \(before.minY) → \(after.minY).")
+        }
+        return scroll.contentView.bounds.minY - offset
     }
 
     @MainActor
