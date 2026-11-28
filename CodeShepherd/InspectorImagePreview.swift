@@ -1,10 +1,12 @@
 import AppKit
 import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct InspectorImagePreview: View {
     let path: String
     let directory: String?
+    var caption: String? = nil
     var openDocument: @MainActor (URL) async throws -> Void = { url in
         _ = try await InspectorImagePreview.openInPreview(url)
     }
@@ -35,7 +37,7 @@ struct InspectorImagePreview: View {
                 .buttonStyle(.plain)
                 .sessionControlHover()
                 .help("Open in Preview")
-                .accessibilityLabel("Open \(url.lastPathComponent) in Preview")
+                .accessibilityLabel("Open \(caption ?? url.lastPathComponent) in Preview")
             } else if loading {
                 ProgressView().controlSize(.small)
                     .accessibilityLabel("Loading image")
@@ -43,7 +45,7 @@ struct InspectorImagePreview: View {
                 Label("Image unavailable", systemImage: "photo")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            Text(path).font(.caption).foregroundStyle(.secondary)
+            Text(caption ?? path).font(.caption).foregroundStyle(.secondary)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             if let openError {
                 Text(openError).font(.caption).foregroundStyle(.secondary)
@@ -85,6 +87,20 @@ struct InspectorImagePreview: View {
             kCGImageSourceThumbnailMaxPixelSize: 640,
             kCGImageSourceShouldCacheImmediately: true
         ] as CFDictionary)
+    }
+
+    @MainActor
+    static func openLocalImageLink(_ url: URL) -> Bool {
+        guard url.scheme == nil || url.isFileURL,
+              url.host?.isEmpty != false,
+              url.path.hasPrefix("/"),
+              UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true else { return false }
+        let file = URL(fileURLWithPath: url.path, isDirectory: false)
+        Task {
+            do { _ = try await openInPreview(file) }
+            catch { NSApp.presentError(error) }
+        }
+        return true
     }
 
     @MainActor

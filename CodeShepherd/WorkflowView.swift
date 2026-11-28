@@ -1,7 +1,6 @@
 import AppKit
 import CoreFoundation
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct WorkflowView: View {
     @MainActor static var measurement: ((Measurement) -> Void)?
@@ -1813,7 +1812,16 @@ struct WorkflowView: View {
         if let request = span.request {
             return request.finished == nil ? request.waitLabel + " · " + request.title : request.title
         }
-        return messageText(block) ?? span.operationName
+        guard let message = messageText(block) else { return span.operationName }
+        guard span.item?.kind == "agentMessage", message.contains("!["),
+              let markdown = try? AttributedString(markdown: message, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)),
+              markdown.runs.contains(where: { $0.imageURL != nil }) else { return message }
+        let summary = markdown.runs.compactMap { run in
+            run.imageURL == nil ? String(markdown[run.range].characters) : nil
+        }.joined().split(whereSeparator: \.isNewline).joined(separator: "\n")
+        if !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return summary }
+        let description = String(markdown.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+        return description.isEmpty ? String(localized: "Image") : description
     }
 
     private func bubbleHeaderHeight(_ title: String, width: CGFloat) -> CGFloat {
@@ -4723,6 +4731,8 @@ private struct InspectorPages: View {
             inspectorSurface {
                 if item.kind == "userMessage", workspace.sessions[item.thread]?.isGuardianReview == true {
                     InspectorContent(raw: value, markdown: false)
+                } else if item.kind == "agentMessage" {
+                    InspectorMarkdownMessage(text: value)
                 } else {
                     WorkflowMarkdownMessage(text: value, fontSize: NSFont.systemFontSize)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -5986,12 +5996,64 @@ private struct ActivityScrollMetrics: Equatable {
     }
 }
 
+private struct InspectorMarkdownMessage: View {
+    let text: String
+
+    private enum Content {
+        case text(AttributedString)
+        case image(path: String, caption: String)
+    }
+
+    private var content: [Content] {
+        let options = AttributedString.MarkdownParsingOptions(appliesSourcePositionAttributes: true)
+        guard let parsed = try? AttributedString(markdown: text, options: options) else { return [] }
+        var sections: [Content] = []
+        var precedingText = parsed.startIndex
+        for run in parsed.runs {
+            guard let url = run.imageURL, url.host?.isEmpty != false,
+                  url.scheme == nil || url.isFileURL, url.path.hasPrefix("/") else { continue }
+            if precedingText < run.range.lowerBound {
+                sections.append(.text(AttributedString(parsed[precedingText..<run.range.lowerBound])))
+            }
+            sections.append(.image(path: url.path, caption: String(parsed[run.range].characters)))
+            precedingText = run.range.upperBound
+        }
+        guard !sections.isEmpty else { return [] }
+        if precedingText < parsed.endIndex {
+            sections.append(.text(AttributedString(parsed[precedingText..<parsed.endIndex])))
+        }
+        return sections
+    }
+
+    var body: some View {
+        let sections = content
+        if sections.isEmpty {
+            WorkflowMarkdownMessage(text: text, fontSize: NSFont.systemFontSize)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
+                    switch section {
+                    case .text(let markdown):
+                        WorkflowMarkdownMessage(text: String(markdown.characters),
+                                                fontSize: NSFont.systemFontSize, parsedMarkdown: markdown)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    case .image(let path, let caption):
+                        InspectorImagePreview(path: path, directory: nil, caption: caption.isEmpty ? nil : caption)
+                    }
+                }
+            }
+        }
+    }
+}
+
 private struct WorkflowMarkdownMessage: NSViewRepresentable {
     let text: String
     var sender: String? = nil
     var suffix: String? = nil
     let fontSize: CGFloat
     var openDetails: (() -> Void)? = nil
+    var parsedMarkdown: AttributedString? = nil
     @Environment(\.openURL) private var openURL
 
     func makeNSView(context: Context) -> MessageView {
@@ -6001,14 +6063,9 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
     func updateNSView(_ view: MessageView, context: Context) {
         view.openDetails = openDetails
         view.openLink = { url in
-            if url.scheme == nil, url.host == nil, url.path.hasPrefix("/"),
-               UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
-                openURL(URL(fileURLWithPath: url.path, isDirectory: false))
-            } else {
-                openURL(url)
-            }
+            if !InspectorImagePreview.openLocalImageLink(url) { openURL(url) }
         }
-        view.update(text: text, sender: sender, suffix: suffix, fontSize: fontSize)
+        view.update(text: text, sender: sender, suffix: suffix, fontSize: fontSize, parsedMarkdown: parsedMarkdown)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView view: MessageView, context: Context) -> CGSize? {
@@ -6022,6 +6079,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             let sender: String?
             let suffix: String?
             let fontSize: CGFloat
+            let parsedMarkdown: AttributedString?
         }
 
         private var content: Content?
@@ -6049,11 +6107,13 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
 
         required init?(coder: NSCoder) { nil }
 
-        func update(text: String, sender: String?, suffix: String?, fontSize: CGFloat) {
-            let next = Content(text: text, sender: sender, suffix: suffix, fontSize: fontSize)
+        func update(text: String, sender: String?, suffix: String?, fontSize: CGFloat,
+                    parsedMarkdown: AttributedString? = nil) {
+            let next = Content(text: text, sender: sender, suffix: suffix, fontSize: fontSize, parsedMarkdown: parsedMarkdown)
             guard content != next else { return }
             content = next
-            textStorage?.setAttributedString(WorkflowMarkdownMessage.render(text, sender: sender, suffix: suffix, fontSize: fontSize))
+            textStorage?.setAttributedString(WorkflowMarkdownMessage.render(text, sender: sender, suffix: suffix,
+                                                                            fontSize: fontSize, parsedMarkdown: parsedMarkdown))
             invalidateIntrinsicContentSize()
         }
 
@@ -6101,10 +6161,11 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
         return view.height(for: width)
     }
 
-    private static func render(_ text: String, sender: String?, suffix: String?, fontSize: CGFloat) -> NSAttributedString {
+    private static func render(_ text: String, sender: String?, suffix: String?, fontSize: CGFloat,
+                               parsedMarkdown: AttributedString?) -> NSAttributedString {
         let font = NSFont.systemFont(ofSize: fontSize)
         let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
-        guard let parsed = try? AttributedString(markdown: text), !parsed.characters.isEmpty else {
+        guard let parsed = parsedMarkdown ?? (try? AttributedString(markdown: text)), !parsed.characters.isEmpty else {
             return NSAttributedString(string: [sender, text, suffix].compactMap { $0 }.joined(separator: " · "), attributes: base)
         }
         let result = NSMutableAttributedString()
@@ -6382,11 +6443,7 @@ private struct InspectorContent: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .environment(\.openURL, OpenURLAction { url in
-                    guard url.scheme == nil, url.host == nil, url.path.hasPrefix("/"),
-                          UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true else {
-                        return .systemAction
-                    }
-                    return .systemAction(URL(fileURLWithPath: url.path, isDirectory: false))
+                    InspectorImagePreview.openLocalImageLink(url) ? .handled : .systemAction
                 })
         } else if monospaced && framedCode {
             code(text, wrap: true)

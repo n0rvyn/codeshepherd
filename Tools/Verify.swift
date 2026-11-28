@@ -53,6 +53,12 @@ struct Verify {
                 try await verifyInspectorMedia(at: URL(fileURLWithPath: args[1], isDirectory: true),
                                                image: URL(fileURLWithPath: args[2]))
             } catch { print(error.localizedDescription); exit(1) }
+        case "workflow-message-images":
+            guard args.count == 3 else { exit(2) }
+            do {
+                try await verifyWorkflowMessageImages(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                      image: URL(fileURLWithPath: args[2]))
+            } catch { print(error.localizedDescription); exit(1) }
         case "waterfall-render", "vertical-workflow-render":
             guard args.count == 2 || args.count == 3 else { exit(2) }
             do {
@@ -126,7 +132,7 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             await history(id: args[1], forkSession: args[0] == "history")
         default:
-            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | waterfall-render <fixture-directory> | vertical-workflow-render <fixture-directory> | workflow-stability <output-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | workflow-message-images <output-directory> <png> | waterfall-render <fixture-directory> | vertical-workflow-render <fixture-directory> | workflow-stability <output-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
         }
     }
@@ -1276,6 +1282,82 @@ struct Verify {
         try require(clicked && opened?.file == sample.standardizedFileURL && opened?.bundle == "com.apple.Preview",
                     "The thumbnail click did not open the recorded original in macOS Preview.")
         print("Verified native thumbnail click opened the original in com.apple.Preview.")
+    }
+
+    @MainActor
+    private static func verifyWorkflowMessageImages(at directory: URL, image: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let sample = directory.appending(path: "Export preview.png")
+        try FileManager.default.copyItem(at: image, to: sample)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let thread = "workflow-image-fixture"
+        let turn = "image-turn"
+        let item = "assistant-images"
+        let id = [thread, turn, item].joined(separator: "/")
+        let text = """
+        First, check the export preview.
+
+        ![Export preview](<\(sample.path)>)
+
+        The second preview is unavailable.
+
+        ![Missing export preview](<\(directory.appending(path: "Missing.png").path)>)
+
+        [Open the original](<\(sample.path)>).
+        """
+        let now = Date.now
+        workspace.consume(["method": "thread/started", "params": ["thread": [
+            "id": thread, "name": "Review export settings", "cwd": directory.path, "status": ["type": "active"]
+        ]]], received: now.addingTimeInterval(-20))
+        workspace.consume(["method": "turn/started", "params": [
+            "threadId": thread, "turn": ["id": turn, "status": "inProgress"]
+        ]], received: now.addingTimeInterval(-20))
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": thread, "turnId": turn,
+            "item": ["id": item, "type": "agentMessage", "text": text]
+        ]], received: now.addingTimeInterval(-10))
+        workspace.selectedSession = thread
+
+        var card: CGRect?
+        var mark: CGPoint?
+        let defaults = UserDefaults.standard
+        let originalOrientation = defaults.object(forKey: "workflow.orientation")
+        defer {
+            defaults.set(originalOrientation, forKey: "workflow.orientation")
+            WorkflowView.cardTarget = nil
+            WorkflowView.interactionTarget = nil
+        }
+        for orientation in ["vertical", "horizontal"] {
+            defaults.set(orientation, forKey: "workflow.orientation")
+            workspace.clearInspectorSelection()
+            card = nil
+            mark = nil
+            WorkflowView.cardTarget = (id, { frame, _ in card = frame })
+            WorkflowView.interactionTarget = (item, { mark = $0 })
+            let window = makeRenderWindow(WorkView(workspace: workspace),
+                                          size: CGSize(width: 1200, height: 730), scheme: .dark)
+            defer { window.close() }
+            let host = try requireValue(window.contentView, "Missing the Workflow host.")
+            let visible = await wait(.seconds(3)) {
+                orientation == "vertical" ? card != nil : mark != nil
+            }
+            try require(visible, "The assistant message did not render in \(orientation) Workflow.")
+            capture(window, path: directory.appending(path: "Workflow-\(orientation)-before.png").path)
+            if orientation == "vertical" {
+                let frame = try requireValue(card, "The assistant card has no frame.")
+                try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window)
+            } else {
+                let point = try requireValue(mark, "The assistant message has no timeline mark.")
+                try pressWorkflowControl(point, in: window)
+            }
+            let opened = await wait(.seconds(3)) { workspace.activity?.id == id }
+            try require(opened, "Selecting the assistant message in \(orientation) Workflow did not open Inspector.")
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(400))
+            capture(window, path: directory.appending(path: "Workflow-\(orientation)-inspector.png").path)
+        }
+        print("Verified assistant message selection in Vertical and Horizontal Workflow. Captured Inspector image previews.")
     }
 
     @MainActor
