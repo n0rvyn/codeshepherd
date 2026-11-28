@@ -158,6 +158,13 @@ struct WorkflowView: View {
                     frozen = defaultRange(in: full)
                 }
             }
+            .onChange(of: bounds.latest) { previous, latest in
+                // A local command adds activity without starting a live agent turn.
+                guard orientation == .vertical, !live, following, verticalAtLatest, zoom == nil,
+                      let frozen, frozen.end >= previous, latest > frozen.end,
+                      workspace.chatShellCommands[root]?.last?.started == latest else { return }
+                self.frozen = recentRange(in: full, duration: recentDuration)
+            }
             .onChange(of: root) {
                 zoom = nil
                 frozen = defaultRange(in: full)

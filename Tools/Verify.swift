@@ -78,6 +78,10 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             do { try await verifyWorkflowStability(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
             catch { print(error.localizedDescription); exit(1) }
+        case "workflow-shell":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifyIdleWorkflowShell(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { puts(error.localizedDescription); exit(1) }
         case "session-chat":
             guard args.count == 2 else { exit(2) }
             do { try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true)) }
@@ -419,6 +423,59 @@ struct Verify {
             return scroll !== editorScroll && frame.width >= editorFrame.width - 12 &&
                 abs(frame.midX - editorFrame.midX) < 35 && frame.minY >= editorFrame.maxY
         }.min { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }
+    }
+
+    @MainActor
+    private static func verifyIdleWorkflowShell(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        UserDefaults.standard.setVolatileDomain(["workflow.orientation": "vertical"], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        let thread = "idle-shell"
+        let previous = Date.now.addingTimeInterval(-600)
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": thread, "name": "Idle shell",
+            "cwd": directory.path, "status": ["type": "idle"]]]], received: previous)
+        workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": "finished",
+            "item": ["id": "prior-message", "type": "agentMessage", "text": "Previous activity"]]], received: previous)
+        workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
+            "turn": ["id": "finished", "status": "completed"]]], received: previous)
+        await workspace.select(thread)
+
+        var cards: [String: CGRect] = [:]
+        var viewport = CGRect.zero
+        var openedShell: SessionShellCommand?
+        WorkflowView.verticalCardLayoutTarget = { cards = $0; viewport = $1 }
+        WorkView.shellInspectorTarget = { openedShell = $0 }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 780), scheme: .dark)
+        defer { window.close(); WorkflowView.verticalCardLayoutTarget = nil; WorkView.shellInspectorTarget = nil }
+        let ready = await wait(.seconds(3)) { !cards.isEmpty && !viewport.isEmpty }
+        try require(ready, "The existing activity did not render in the idle Workflow.")
+        let host = try requireValue(window.contentView, "Missing native Workflow host.")
+        let editor = try requireValue(messageEditor(in: host), "Missing Workflow composer.")
+        let editorScroll = try requireValue(editor.enclosingScrollView, "Missing composer scroll view.")
+        try require(window.makeFirstResponder(editor), "Could not focus the Workflow composer.")
+        editor.insertText("!pwd; printf 'shell-ok\\n'", replacementRange: editor.selectedRange())
+        await Task.yield()
+        host.layoutSubtreeIfNeeded()
+        let composerFrame = editorScroll.convert(editorScroll.bounds, to: nil)
+        try press(window, fromTopLeft: CGPoint(x: composerFrame.maxX + 48, y: host.bounds.height - composerFrame.midY))
+        let finished = await wait(.seconds(3)) { workspace.chatShellCommands[thread]?.last?.result != nil }
+        try require(finished, "Run command did not capture a result.")
+        let command = try requireValue(workspace.chatShellCommands[thread]?.last, "Missing command receipt.")
+        let expected = directory.resolvingSymlinksInPath().path + "\nshell-ok\n"
+        try require(command.result?.exitStatus == 0 && command.result?.output == expected, "The shell result did not match.")
+        puts("Run command executed in the session folder and captured shell-ok with exit status 0.")
+        let visible = await wait(.seconds(3)) { cards[command.id.uuidString]?.intersects(viewport) == true }
+        capture(window, path: directory.appending(path: "Workflow-Shell.png").path)
+        try require(visible, "The completed shell command was absent from the visible vertical Workflow.")
+        let row = try requireValue(cards[command.id.uuidString], "Missing command card frame.")
+        let scroll = try requireValue(activityViewport(in: host), "Missing Workflow card scroll view.")
+        let point = scroll.contentView.convert(CGPoint(x: row.midX, y: row.midY), to: nil)
+        try press(window, fromTopLeft: CGPoint(x: point.x, y: host.bounds.height - point.y))
+        let opened = await wait(.seconds(3)) { openedShell?.id == command.id && openedShell?.result?.output == expected }
+        try require(opened, "The command card did not open its output in Inspector.")
+        capture(window, path: directory.appending(path: "Workflow-Shell-Inspector.png").path)
     }
 
     @MainActor
