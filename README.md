@@ -6,15 +6,16 @@ This project was previously named AgentTracter. The App keeps its existing bundl
 
 ## Run
 
-Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app requires macOS 15 or later. Codex uses the local Codex executable. If the executable is in a nonstandard location, set its path in Agent Configuration → Codex.
+Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app requires macOS 15 or later. Codex uses the local Codex executable. If the executable is in a nonstandard location, set its path in Settings → Runtime → Codex.
 
 - **Sessions** opens by default and reconnects to the local Codex App Server in the background. The session list keeps saved history and puts tasks waiting on you and recent failures first. Use **New Session** to start a task. Select a session to see its Workflow, Changes, Review, and available usage. **Session evidence** opens traces or source excerpts scoped to that session and its subagents. Live activity from external sessions requires a reachable control socket.
 - A blue dot marks a session whose turn finished while you were away. Opening the session clears the dot. Switching sessions preserves each session’s selected tab, inspector, timeline controls, open sections, and reading position. Running sessions start with **Follow Live** enabled. Change the default in **Settings → Workflow**.
 - In **Workflow → Live activity**, **Send** starts a turn and **Steer turn** sends to the running Codex turn. Use **Your messages** to show or hide your own messages. Click a message to open its details, drag over its text to select it, or click a link to open it. **Answer Question** opens the pending question beside the feed and keeps your draft available.
 - **Insights → Overview** starts with the last seven days of observed activity. Open approvals show their current age across dates for the selected project. Each failure dot opens a matching record from one affected session. Select a day in **Recorded waits** to see its requests and subagent waits. **Explore** links to detailed views and archived telemetry.
 - **New Session** takes a runtime, project folder, and task. Codex also supports a goal and starts a local App Server if needed. Claude Code uses the installed Claude Code CLI. Saved Claude Code sessions appear in **Sessions**, and their transcripts and reported usage load when opened. For interactive terminal sessions, `claude agents --json` supplies the current status when supported by the CLI. **Needs you** handles requests from Claude Code runs that CodeShepherd starts.
-- **Agent Configuration** opens with platform cards. Open Codex or Claude Code to manage its connection and check its model catalog. The Codex page also opens MCP Servers and Session Runtime. **Multi-Agent → Runs → Templates** opens Launch Profiles.
-- In **Agent Configuration → Claude Code**, use **Add Gateway** to save a named Base URL, model IDs, and an optional default model. **New Session** lists the subscription and each gateway in **Runtime**. Use **Remove** next to **Subscription** to hide it for new sessions, or **Add Subscription** to restore it. A session keeps its selected runtime and model when it resumes. Claude Code runtimes share the same tool configuration.
+- Open **Settings** from the sidebar, the CodeShepherd menu, the menu-bar status panel, or with **⌘,**. In **Runtime**, select Codex or Claude Code to manage its connection and check its model catalog. The Codex page also opens MCP Servers and Session Runtime. **Templates** links directly to **Settings → Launch Profiles**.
+- In **API Configuration**, add a Responses-compatible endpoint and its model IDs, or manage the Keychain credentials for a connection listed under **From Codex**. **Insight** uses an API connection selected from this list.
+- In **Settings → Runtime → Claude Code**, use **Add Gateway** to save a named Base URL, model IDs, and an optional default model. **New Session** lists the subscription and each gateway in **Runtime**. Use **Remove** next to **Subscription** to hide it for new sessions, or **Add Subscription** to restore it. A session keeps its selected runtime and model when it resumes. Claude Code runtimes share the same tool configuration.
 - **Multi-Agent → Runs** keeps versioned templates, one-time and daily schedules, and run history. Schedules run while the app is open and the Mac is awake. Missed occurrences are skipped. On a daylight-saving transition, a daily schedule keeps only the first instance of a repeated local time and skips a nonexistent time. A schedule retains the template version it was created with.
 - Open a run’s **Session** to follow the live activity and answer requests in **Needs you**. Run History distinguishes App Server session token counts, turn-linked telemetry, and exporter-wide averages. Select a final response to save an eval, then rerun the exact-match or contains check offline.
 - **Needs you** shows requests from connected sessions and rules triggered since launch. Select a request to answer the original question, permission request, or command in **Multi-Agent → Approvals** and see the server-confirmed outcome. Select a rule to inspect the exact turn. Dismissing a rule from **Needs you** leaves its entry in the FinOps journal.
@@ -35,7 +36,7 @@ See the [roadmap](docs/ROADMAP.md) for the planned Evaluation refactor and its d
 
 Open **Evaluation → Experiments** and select a reviewed dataset and grader. Choose the artifact type, add the baseline and candidate, and select a local model provider. Version Changes shows the saved source differences. Check the baseline on a sample, review the repeated result, and run the candidate. The case inspector shows why a result improved, regressed, tied, or could not be verified. Open a native event to see the exact saved fields. Experiment history and evidence reopen from the local operations database.
 
-For an advisory Python `PreToolUse` hook, choose **Hook → Responses API** to compare the registered script against an empty hook manifest. This runs in CodeShepherd’s isolated fixture runner and uses the model and API key from **Settings → Insight**. A reviewed case takes JSON such as `{"prompt":"Read {{workspace}}/source.txt first.","command":"ls"}` and expects the relative path `source.txt`. Add at least two shared fixture files. The command is synthetic hook input. The model selects a fixture path, and the evidence shows separately whether the hook ran and whether a reminder was sent.
+For an advisory Python `PreToolUse` hook, choose **Hook → Responses API** to compare the registered script against an empty hook manifest. This runs in CodeShepherd’s isolated fixture runner and uses the connection and model selected in **Settings → Insight**. Manage its credentials in **Settings → API Configuration**. A reviewed case takes JSON such as `{"prompt":"Read {{workspace}}/source.txt first.","command":"ls"}` and expects the relative path `source.txt`. Add at least two shared fixture files. The command is synthetic hook input. The model selects a fixture path, and the evidence shows separately whether the hook ran and whether a reminder was sent.
 
 **Local Hook Replay** runs without a provider. A first-edit case uses `{"kind":"firstEdit","prompt":"/fix-bug; fix the label","initial":"Broken","edited":"Ready"}` and expects the disposable file’s contents after the attempt. A Stop case uses `{"kind":"stop","reply":"Original reply","rewrite":"Revised reply"}` and expects the reply displayed after the scripted continuation. These cases compare hook and fixture behavior. The Skill case can also check the final reply after recording a skill read or invocation. For Codex AGENTS.md, **Isolated user** stages the imported rule in the experiment’s temporary Codex home.
 
@@ -51,6 +52,28 @@ xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherd \
 
 The resulting bundle is at `.build/Xcode/Build/Products/Debug/CodeShepherd.app`. The Xcode project can be regenerated from `project.yml` with XcodeGen when its file list changes. The app target builds directly in Xcode.
 
+### Session Evaluation
+
+Configure **Specification Generator** and **Evaluator** in **Settings → Evaluation Profiles**. The link in **Multi-Agent** opens the same settings page. Each profile can select a Codex or Claude Code runtime under **Runtime**, or a Responses connection under **API**. The profiles reference the saved connections and reuse their authentication. A profile test sends a small fixture using the selected connection.
+
+Open **Sessions → Evaluation**, select the original messages, and generate a specification. Review the interpreted goal and success criteria, resolve any clarification, then confirm. The app evaluates the retained terminal turn and shows per-criterion results, evidence and history. Enable automatic feedback separately to allow actionable failures to continue in the original Codex or app-managed Claude Code session.
+
+Each task starts with five model requests and permits at most three automatic attempts and two automatic repair rounds. A failed dispatched request counts against the request budget. The task preserves earlier criterion versions, delivery receipts and usage across relaunch. Manual re-evaluation uses the same model allowance and leaves the retry loop stopped. Unknown required criteria and unconfirmed feedback delivery surface human review. **Human Feedback** records an optional Yes/No label separately from the evaluator verdict.
+
+Reported token usage and costs are identified in **Evaluation Overview → Resource details**. Estimates use a matching saved rate when applicable. Missing usage or cost stays unavailable, and repair execution is reported separately. Platform-level QA is deferred.
+
+Build the `CodeShepherdVerify` scheme and use these probes with new, project-local output directories:
+
+```sh
+"$verify" session-evaluation-render .build/evaluation-renders
+python3 Tools/SessionEvaluationFixture.py "$verify" codex .build/evaluation-codex
+python3 Tools/SessionEvaluationFixture.py "$verify" claude .build/evaluation-claude
+```
+
+The Python probes use isolated execution sessions and a labeled evaluator fixture. For the Claude probe, point `AGENTTRACTER_CLAUDE_BRIDGE` at the prepared bridge and set `AGENTTRACTER_CLAUDE_NODE` to the locally working Node executable if needed.
+
+With a signed-in Codex connection that advertises `gpt-6-luna`, run `"$verify" session-evaluation-luna .build/evaluation-luna`. The probe uses an isolated CSV fixture with three planned check outcomes. It sends real execution and evaluation requests, confirms feedback delivery in the original session, and renders the saved results.
+
 For a project-local review build, pass `PRODUCT_BUNDLE_IDENTIFIER=com.norvyn.CodeShepherd.Preview` to the build command. Give each running build its own copied data profile and use the same review bundle identifier across builds so settings carry forward. The launcher seeds the review preferences once from the regular app. Previous review preference domains can be passed after the three paths, oldest first, for the initial import.
 
 ```sh
@@ -58,7 +81,7 @@ xcrun swiftc -parse-as-library Tools/OpenPreview.swift -o .build/open-preview
 .build/open-preview .build/review/CodeShepherd.app .build/review/home "${CODEX_HOME:-$HOME/.codex}"
 ```
 
-Use the path of the copied review bundle and its data profile in place of the example paths.
+Use the path of the copied review bundle and its data profile in place of the example paths. Seed ordinary review builds from the regular app's data. Keep verification fixture databases and homes separate from review builds.
 
 For Claude Code support in a development build, run `bash Tools/PrepareClaudeCode.sh`, then open `.build/ClaudeCodeRuntime/Project/CodeShepherd.xcodeproj`. Preparation uses Node.js, npm and XcodeGen to restore the pinned SDK. Xcode copies the prepared dependency into the app. At runtime, Claude Code requires its CLI and Node.js on the local Mac. `AGENTTRACTER_CLAUDE` and `AGENTTRACTER_CLAUDE_NODE` can specify their executable paths.
 

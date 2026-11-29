@@ -450,3 +450,13 @@ Experiments use a separate disposable client. Codex opens an isolated stdio App 
 | Hook and tool outcome | Native hook lifecycle evidence joined to a unique matching action and its outcome | A missing or ambiguous join. The installed Codex lifecycle event gives a category without a numeric exit status. |
 
 The reporter stores a redacted copy of selected native event fields with each attempt. The case inspector opens those fields and keeps unknown values distinct from measured zero or a confirmed block. Hook execution follows the runtime's trust policy. For up-to-date field definitions, see the [App Server protocol](https://learn.chatgpt.com/docs/app-server) and [Claude Code streamed hook response](https://code.claude.com/docs/en/agent-sdk/typescript#sdkhookresponsemessage).
+
+### Session Evaluation lifecycle
+
+Session Evaluation listens to settled Codex `turn/completed` notifications and managed Claude SDK foreground results through Workspace. A connection drop, imported transcript, or Idle status alone does not start an attempt. Recovery reads only a turn already associated with an evaluation. Workspace retains the actual user-message and tool-event identities.
+
+A Codex feedback receipt records the new turn ID returned by `turn/start`. If the reply was lost, recovery looks for the persisted `clientUserMessageId` in turn history. Managed Claude passes a stable input UUID through the existing bridge. Bridge acceptance is separate from delivery confirmation, which requires a correlated SDK result or the matching user message in retained runtime history. Uncertain delivery is never sent again automatically.
+
+Evidence snapshots use completed Workflow command results and reported file changes, supplemented by read-only Git comparisons against the task's baseline when attribution is available. A finished turn and the agent's final response are context. A missing native shell exit code, missing observation, or conflicting evidence stays Unknown. Evaluation prompts are structured requests with no execution tools.
+
+Evaluation Profiles reference the configured provider or runtime. Each Codex request opens an independent ephemeral App Server thread using the selected model and provider, an empty working directory, no tool environment, and a structured response schema. The Claude bridge uses a new non-persistent SDK session with strict MCP settings and an empty tool list. Direct API profiles send structured Responses API requests. The evaluation stores the selected route, the returned model identity, and the usage fields that the runtime provides.

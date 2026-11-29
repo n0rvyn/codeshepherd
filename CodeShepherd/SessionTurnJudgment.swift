@@ -215,7 +215,7 @@ enum SessionTurnJudgeError: LocalizedError {
         case .unconfigured: "Choose a provider and model in Settings → Insight."
         case .noFinalReply: "This turn has no recorded final reply to judge."
         case .invalidJudgment: "The judge returned a claim or references that could not be matched to the reviewed evidence."
-        case .missingKey: "Save an API key in Settings → Insight for this provider."
+        case .missingKey: "Save an API key for this connection in Settings → API Configuration."
         }
     }
 }
@@ -447,12 +447,7 @@ struct SessionTurnJudgeRoute: Equatable {
 
     @MainActor
     func target(in workspace: Workspace) async throws -> EvaluationJudgeTarget {
-        let providers = try await workspace.configuredProviders()
-        guard let selection = providers.first(where: { $0.id == provider }),
-              try await workspace.configuredModels(provider: provider).contains(where: { $0.id == model }) else {
-            throw EvaluationJudgeExecutionError.unsupportedProvider
-        }
-        return try EvaluationJudgeTarget(provider: selection)
+        try await workspace.evaluationAPITarget(provider: provider, model: model)
     }
 }
 

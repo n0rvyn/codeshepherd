@@ -44,6 +44,19 @@ struct Verify {
         case "platform-render":
             guard args.count == 2 else { exit(2) }
             await renderPlatform(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "session-evaluation-live":
+            guard args.count == 3, ["codex", "claude"].contains(args[1]) else { exit(2) }
+            do { try await verifySessionEvaluationLive(claude: args[1] == "claude",
+                at: URL(fileURLWithPath: args[2], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "session-evaluation-render":
+            guard args.count == 2 else { exit(2) }
+            do { try await renderSessionEvaluation(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "session-evaluation-luna":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifySessionEvaluationLuna(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
         case "workbench-render":
             guard args.count == 2 else { exit(2) }
             await renderWorkbench(at: URL(fileURLWithPath: args[1], isDirectory: true))
@@ -3150,7 +3163,7 @@ struct Verify {
             let destinations: [(Workspace.Page, CGFloat, String)] = [
                 (.projects, 195, "Projects"), (.insights, 229, "Insights"), (.finops, 264, "FinOps"),
                 (.security, 298, "Security"), (.evals, 332, "Evaluation"), (.runs, 367, "Multi-Agent"),
-                (.setup, 400, "Agent-Configuration"), (.work, 161, "Sessions")
+                (.work, 161, "Sessions")
             ]
             for (page, y, name) in destinations {
                 try press(window, fromTopLeft: NSPoint(x: 70, y: y))
@@ -3158,6 +3171,10 @@ struct Verify {
                 try require(workspace.page == page, "The \(name) navigation did not select its expected page.")
                 capture(window, path: directory.appending(path: name + ".png").path)
             }
+            let settings = makeRenderWindow(SettingsCenter(workspace: workspace, shortcut: CommandPaletteShortcut(),
+                                                           reminders: ApprovalReminders()),
+                                            size: CGSize(width: 900, height: 680))
+            capture(settings, path: directory.appending(path: "Agent-Configuration.png").path)
             let fixtureRequest: JSONObject = [
                 "id": 1, "method": "item/commandExecution/requestApproval", "params": [
                     "threadId": "trace-fixture", "turnId": "pending-turn", "itemId": "pending-item", "command": "/usr/bin/true"
@@ -3287,7 +3304,8 @@ struct Verify {
             try require(workspace.page == .runs, "Clicking the sidebar did not open Runs.")
             capture(window, path: directory.appending(path: "Runs.png").path)
             let detail = RunsView(operations: operations, workspace: workspace,
-                                  tab: .constant(.templates), selected: .constant(template.id))
+                                  tab: .constant(.templates), selected: .constant(template.id),
+                                  evaluationSection: .constant(.checks))
             renderView(detail.background(Color(nsColor: .textBackgroundColor)).tint(Theme.accent),
                        path: directory.appending(path: "Template.png").path)
             print("Clicked the native Runs sidebar action.")
@@ -3305,7 +3323,7 @@ struct Verify {
     }
 
     @MainActor
-    private static func makeRenderWindow<V: View>(_ content: V, size: CGSize = CGSize(width: 1380, height: 780),
+    static func makeRenderWindow<V: View>(_ content: V, size: CGSize = CGSize(width: 1380, height: 780),
                                                   scheme: ColorScheme = .light) -> NSWindow {
         let view = content
             .frame(width: size.width, height: size.height)
@@ -3322,7 +3340,7 @@ struct Verify {
     }
 
     @MainActor
-    private static func capture(_ window: NSWindow, path: String) {
+    static func capture(_ window: NSWindow, path: String) {
         guard let hosting = window.contentView else { exit(1) }
         hosting.layoutSubtreeIfNeeded()
         guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
@@ -3852,7 +3870,7 @@ struct Verify {
         }
     }
 
-    private static func require(_ predicate: @autoclosure () -> Bool, _ message: String) throws {
+    static func require(_ predicate: @autoclosure () -> Bool, _ message: String) throws {
         if !predicate() { throw RPCError.rejected(message) }
     }
 
@@ -4249,7 +4267,7 @@ struct Verify {
         rpc.close()
     }
 
-    private static func requireValue<T>(_ value: T?, _ message: String) throws -> T {
+    static func requireValue<T>(_ value: T?, _ message: String) throws -> T {
         guard let value else { throw RPCError.rejected(message) }
         return value
     }

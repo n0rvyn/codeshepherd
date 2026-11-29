@@ -1619,7 +1619,7 @@ struct WorkflowEventExplanationSheet: View {
             } else if let error {
                 Text(error).foregroundStyle(.secondary)
                 HStack {
-                    SettingsLink { Text("Open Settings") }
+                    SettingsSectionLink(title: "Open Settings", section: .insight, workspace: workspace)
                     Button("Try Again") { attempt += 1 }
                 }
             } else {
@@ -1702,7 +1702,7 @@ struct SessionInsightChartExplanation: View {
             } else if let error {
                 Text(error).foregroundStyle(.secondary)
                 HStack {
-                    SettingsLink { Text("Open Settings") }
+                    SettingsSectionLink(title: "Open Settings", section: .insight, workspace: workspace)
                     Button("Try Again") { retry += 1 }
                 }
             } else {

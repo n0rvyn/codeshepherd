@@ -1,114 +1,80 @@
 import SwiftUI
 
 struct SessionTurnJudgeSettings: View {
+    private typealias Design = Theme.Settings
+
     @ObservedObject var workspace: Workspace
     @AppStorage(SessionTurnJudgeRoute.providerKey) private var provider = ""
     @AppStorage(SessionTurnJudgeRoute.modelKey) private var model = ""
-    @State private var providers: [AgentProviderChoice] = []
+    @State private var connections: [SessionEvaluationCandidate] = []
     @State private var models: [AgentModelChoice] = []
     @State private var loading = false
     @State private var error: String?
-    @State private var keyDraft = ""
-    @State private var keySaved = false
-    @State private var keyError: String?
 
     var body: some View {
-        Form {
-            Picker("Provider", selection: Binding(get: { provider }, set: { value in
-                model = ""
-                resetKeyField()
-                provider = value
-            })) {
-                Text("Choose a provider").tag("")
-                if !provider.isEmpty && !providers.contains(where: { $0.id == provider }) {
-                    Text(provider).tag(provider)
-                }
-                ForEach(providers) { Text($0.name).tag($0.id) }
-            }
-            Picker("Model", selection: $model) {
-                Text("Choose a model").tag("")
-                if !model.isEmpty && !models.contains(where: { $0.id == model }) {
-                    Text(model).tag(model)
-                }
-                ForEach(models) { Text($0.name).tag($0.id) }
-            }
-            .disabled(provider.isEmpty || loading)
-            if loading { ProgressView().controlSize(.small) }
-            if let error { Text(error).foregroundStyle(.secondary) }
-            if let choice = providers.first(where: { $0.id == provider }),
-               let target = try? EvaluationJudgeTarget(provider: choice) {
-                LabeledContent("Endpoint", value: target.endpoint.absoluteString)
-                    .textSelection(.enabled)
-                if target.credentialEnvironment != nil {
-                    SecureField("API key", text: $keyDraft, prompt: Text(keySaved ? "Enter a replacement key" : "Paste API key"))
-                        .onSubmit { if !keyDraft.isEmpty { saveKey(for: target) } }
-                    HStack {
-                        if keySaved {
-                            Label("Key saved", systemImage: "checkmark.circle")
-                                .foregroundStyle(.secondary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: Design.sectionSpacing) {
+                Text("Explain and Judge this turn").font(.headline).accessibilityAddTraits(.isHeader)
+                VStack(alignment: .leading, spacing: Design.rowSpacing) {
+                    SettingsFieldRow(title: "API connection") {
+                        Picker("API connection", selection: Binding(get: { provider }, set: { value in
+                            model = ""
+                            provider = value
+                        })) {
+                            Text("Choose an API").tag("")
+                            if !provider.isEmpty && !connections.contains(where: { $0.provider == provider }) {
+                                Text("Unavailable connection").tag(provider)
+                            }
+                            ForEach(connections) { Text($0.name).tag($0.provider) }
                         }
-                        Spacer()
-                        if keySaved {
-                            Button("Remove Key", role: .destructive) { removeKey(for: target) }
-                        }
-                        Button("Save Key") { saveKey(for: target) }
-                            .disabled(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    if let keyError { Text(keyError).foregroundStyle(.red) }
+                    SettingsFieldRow(title: "Model") {
+                        Picker("Model", selection: $model) {
+                            Text("Choose a model").tag("")
+                            if !model.isEmpty && !models.contains(where: { $0.id == model }) {
+                                Text(model).tag(model)
+                            }
+                            ForEach(models) { Text($0.name).tag($0.id) }
+                        }
+                        .disabled(provider.isEmpty || loading)
+                    }
+                    if loading { ProgressView().controlSize(.small) }
+                    if let error { Text(error).foregroundStyle(.secondary) }
                 }
+                Button("Manage APIs") { workspace.settingsSection = .apiConfiguration }
+                    .buttonStyle(.link)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .settingsCard()
+            .frame(maxWidth: Design.detailWidth, alignment: .leading)
+            .padding(Design.contentInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .formStyle(.grouped)
         .task(id: provider) {
             let selection = provider
             loading = true
             error = nil
             models = []
-            resetKeyField()
+            connections = workspace.managedEvaluationAPIs
             do {
-                let choices = try await workspace.configuredProviders()
+                let inherited = try await workspace.legacyEvaluationAPIs()
                 try Task.checkCancellation()
-                providers = choices.filter { (try? EvaluationJudgeTarget(provider: $0)) != nil }
-                if !selection.isEmpty {
-                    if let choice = providers.first(where: { $0.id == selection }),
-                       let target = try? EvaluationJudgeTarget(provider: choice), target.credentialEnvironment != nil {
-                        do { keySaved = try SessionTurnJudgeKeychain.contains(target) }
-                        catch { keyError = error.localizedDescription }
-                    }
-                    let available = try await workspace.configuredModels(provider: selection)
+                connections += inherited.map { .init(route: .api, provider: $0.target.provider, name: $0.name) }
+            } catch {
+                if !Task.isCancelled, connections.isEmpty || (!selection.isEmpty && !selection.hasPrefix(ConfiguredLLMAPI.idPrefix)) {
+                    self.error = error.localizedDescription
+                }
+            }
+            if !selection.isEmpty, !Task.isCancelled {
+                do {
+                    let available = try await workspace.evaluationAPIModels(selection)
                     try Task.checkCancellation()
                     models = available
+                } catch {
+                    if !Task.isCancelled { self.error = error.localizedDescription }
                 }
-            } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
             }
             if !Task.isCancelled { loading = false }
-        }
-    }
-
-    private func resetKeyField() {
-        keyDraft = ""
-        keySaved = false
-        keyError = nil
-    }
-
-    private func saveKey(for target: EvaluationJudgeTarget) {
-        do {
-            try SessionTurnJudgeKeychain.save(keyDraft, for: target)
-            keyDraft = ""
-            keySaved = true
-            keyError = nil
-        } catch {
-            keyError = error.localizedDescription
-        }
-    }
-
-    private func removeKey(for target: EvaluationJudgeTarget) {
-        do {
-            try SessionTurnJudgeKeychain.remove(target)
-            resetKeyField()
-        } catch {
-            keyError = error.localizedDescription
         }
     }
 }
@@ -166,8 +132,10 @@ struct SessionTurnJudgePanel: View {
             }
             if let error = preparationError ?? judgments.errors[turn] {
                 Text(error).foregroundStyle(.red)
-                if SessionTurnJudgeRoute.selected == nil || error == SessionTurnJudgeError.missingKey.localizedDescription {
-                    SettingsLink { Text("Open Settings") }
+                if error == SessionTurnJudgeError.missingKey.localizedDescription {
+                    SettingsSectionLink(title: "Open API Configuration", section: .apiConfiguration, workspace: workspace)
+                } else if SessionTurnJudgeRoute.selected == nil || error == EvaluationJudgeExecutionError.unsupportedProvider.localizedDescription {
+                    SettingsSectionLink(title: "Open Settings", section: .insight, workspace: workspace)
                 }
             }
             if let report { findingCard(report) }
@@ -212,7 +180,8 @@ struct SessionTurnJudgePanel: View {
             defer { preparing = false }
             do {
                 let target = try await route.target(in: workspace)
-                if target.credentialEnvironment != nil, try !SessionTurnJudgeKeychain.contains(target) {
+                if target.credentialEnvironment != nil || (target.managedAPI == true && !target.allowsUnauthenticatedAPI),
+                   try !SessionTurnJudgeKeychain.contains(target) {
                     throw SessionTurnJudgeError.missingKey
                 }
                 let events = workspace.activities(in: turn.thread)

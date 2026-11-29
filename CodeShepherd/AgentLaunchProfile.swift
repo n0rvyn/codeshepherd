@@ -105,7 +105,7 @@ struct AgentLaunchProfilesView: View {
     private var applied: AgentLaunchProfile? { library.applied.first { $0.id == selection?.id } }
 
     var body: some View {
-        GroupBox("Launch Profiles") {
+        GroupBox {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     if !library.revisions.isEmpty {

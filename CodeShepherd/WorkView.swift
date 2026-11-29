@@ -164,10 +164,10 @@ struct WorkView: View {
     private static let inspectorSplitPreferredWidth = WorkbenchSidebarLayout.inspectorPreferred * 2
 
     @ObservedObject var workspace: Workspace
+    @Environment(\.openSettings) private var openSettings
     @State private var workflowLayout = WorkflowView.LayoutCache()
     @State private var sessionInsightProjection = SessionInsightView.ProjectionCache()
     @State private var showingNewSession = false
-    @State private var showingLaunchProfiles = false
     @State private var inspectedShells: [String: UUID] = [:]
     @State private var offscreenWorkflowCard: String?
     @State private var workflowCardToLocate: String?
@@ -179,6 +179,7 @@ struct WorkView: View {
     @State private var runTab: RunsView.Tab = .templates
     @State private var selectedRunRecord: UUID?
     @State private var selectedEval: UUID?
+    @State private var evaluationSection: RunsView.EvaluationSection = .checks
     @State private var sessionTraces: SessionTraces?
     @State private var eventExplanation: WorkflowEventExplanation?
     @State private var evidenceThreads: Set<String>?
@@ -194,7 +195,7 @@ struct WorkView: View {
 
     enum Module: String, CaseIterable {
         case sessions = "Sessions", projects = "Projects", insights = "Insights", finops = "FinOps", security = "Security"
-        case evaluation = "Evaluation", multiAgent = "Multi-Agent", configuration = "Agent Configuration"
+        case evaluation = "Evaluation", multiAgent = "Multi-Agent"
 
         var destination: Workspace.Page {
             switch self {
@@ -205,7 +206,6 @@ struct WorkView: View {
             case .security: .security
             case .evaluation: .evals
             case .multiAgent: .runs
-            case .configuration: .setup
             }
         }
 
@@ -218,7 +218,6 @@ struct WorkView: View {
             case .security: "shield"
             case .evaluation: "checkmark.seal"
             case .multiAgent: "point.3.connected.trianglepath.dotted"
-            case .configuration: "gearshape"
             }
         }
 
@@ -271,11 +270,6 @@ struct WorkView: View {
             SessionSwitchKeys(workspace: workspace)
         }
         .sheet(isPresented: $showingNewSession) { NewSessionSheet(workspace: workspace, directory: $directory) }
-        .sheet(isPresented: $showingLaunchProfiles) {
-            ConfigurationSheet(title: "Launch Profiles") {
-                AgentLaunchProfilesView(operations: workspace.operations, workspace: workspace)
-            }
-        }
         .onChange(of: inspectorSelection) { _, selection in
             if !selection.isEmpty, let thread = workspace.selectedSession {
                 inspectedShells.removeValue(forKey: thread)
@@ -349,10 +343,10 @@ struct WorkView: View {
         case .evals:
             AnyView(RunsView(operations: workspace.operations, workspace: workspace,
                              tab: .constant(.evals), selected: $selectedEval,
+                             evaluationSection: $evaluationSection,
                              evaluationOnly: true, navigate: openRunOrEval))
         case .finops: AnyView(finops)
         case .security: AnyView(security)
-        case .setup: AnyView(AgentConfigurationCenter(workspace: workspace))
         case .work: AnyView(EmptyView())
         }
     }
@@ -372,7 +366,7 @@ struct WorkView: View {
             .padding(.bottom, 15)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Theme.Sidebar.rowSpacing) {
                     let pending = workspace.pending
                     let ruleHits = workspace.attentionRuleHits
                     let attentionCount = pending.count + ruleHits.count
@@ -416,16 +410,69 @@ struct WorkView: View {
                             if !module.contains(workspace.page) { workspace.page = module.destination }
                         }
                     }
-                    if workspace.page == .work {
-                        Divider().padding(.vertical, 12)
-                        sessionList
+                    sideRow("Settings", icon: "gearshape", selected: false) { openSettings() }
+                    if workspace.page == .work || workspace.page == .evals || Module.multiAgent.contains(workspace.page) {
+                        Divider().padding(.vertical, Theme.Insight.sectionSpacing)
+                        if workspace.page == .work {
+                            sessionList
+                        } else if workspace.page == .evals {
+                            evaluationSidebar
+                        } else {
+                            multiAgentSidebar
+                        }
                     }
                 }
-                .padding(.horizontal, 11)
+                .padding(.horizontal, Theme.Sidebar.inset)
             }
         }
         .frame(width: Self.moduleSidebarWidth)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Theme.Sidebar.background)
+    }
+
+    private var evaluationSidebar: some View {
+        ForEach(RunsView.EvaluationSection.allCases) { section in
+            sideRow(section.rawValue, icon: section.icon, selected: evaluationSection == section) {
+                evaluationSection = section
+            }
+            .accessibilityAddTraits(evaluationSection == section ? .isSelected : [])
+        }
+    }
+
+    private var multiAgentSidebar: some View {
+        let sections: [(page: Workspace.Page, icon: String)] = [
+            (.workflows, "point.topleft.down.to.point.bottomright.curvepath"),
+            (.topology, "point.3.connected.trianglepath.dotted"),
+            (.approvals, "checkmark.shield")
+        ]
+        return Group {
+            Text("Runs")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, Theme.Inspector.rowPadding)
+            ForEach(RunsView.Tab.allCases.filter { $0 != .evals }) { section in
+                let selected = workspace.page == .runs && runTab == section
+                sideRow(section.rawValue, icon: section.icon, selected: selected) {
+                    if runTab != section {
+                        selectedRunRecord = nil
+                        runTab = section
+                    }
+                    if workspace.page != .runs { workspace.page = .runs }
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+            ForEach(sections, id: \.page) { section in
+                let selected = workspace.page == section.page
+                sideRow(section.page.rawValue, icon: section.icon, selected: selected) {
+                    if !selected { workspace.page = section.page }
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+            sideRow(SettingsSection.evaluationProfiles.rawValue, icon: SettingsSection.evaluationProfiles.icon,
+                    selected: false) {
+                workspace.settingsSection = .evaluationProfiles
+                openSettings()
+            }
+        }
     }
 
     private var sessionList: some View {
@@ -481,21 +528,23 @@ struct WorkView: View {
 
     private var multiAgent: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Multi-Agent").font(.title3.bold())
-                Spacer()
-                Picker("Multi-Agent section", selection: $workspace.page) {
-                    Text("Runs").tag(Workspace.Page.runs)
-                    Text("Workflows").tag(Workspace.Page.workflows)
-                    Text("Topology").tag(Workspace.Page.topology)
-                    Text("Approvals").tag(Workspace.Page.approvals)
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
-            }.padding(.horizontal, 16).padding(.vertical, 9)
-            Divider()
+            if workspace.page != .runs {
+                Text(workspace.page.rawValue)
+                    .font(.title3.bold())
+                    .accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Theme.Subtab.horizontalInset)
+                    .padding(.vertical, Theme.Insight.rowSpacing)
+                Divider()
+            }
             if workspace.page == .runs {
                 RunsView(operations: workspace.operations, workspace: workspace,
                          tab: $runTab, selected: $selectedRunRecord,
-                         openLaunchProfiles: { showingLaunchProfiles = true }, navigate: openRunOrEval)
+                         evaluationSection: $evaluationSection,
+                         openLaunchProfiles: {
+                             workspace.settingsSection = .launchProfiles
+                             openSettings()
+                         }, navigate: openRunOrEval)
             } else if workspace.page == .topology {
                 AgentTopologyView(workspace: workspace)
             } else if workspace.page == .workflows {
@@ -526,6 +575,7 @@ struct WorkView: View {
 
     private func openRunOrEval(_ target: RunsView.Tab, _ id: UUID) {
         if target == .evals {
+            evaluationSection = .checks
             selectedEval = id
             workspace.page = .evals
         } else {
@@ -548,69 +598,49 @@ struct WorkView: View {
                          notice: Int = 0, unread: Bool = false, sessionActivity: (() -> Date?)? = nil,
                          removeFavorite: (() -> Void)? = nil,
                          action: @escaping () -> Void) -> some View {
-        let spacing: CGFloat = 9
-        let horizontalInset: CGFloat = 9
+        let spacing = Theme.Sidebar.labelSpacing
+        let horizontalInset = Theme.Sidebar.rowInset
         let unreadSize: CGFloat = 7
         let favoriteHitPadding: CGFloat = 5
-        return Button(action: action) {
-            HStack(spacing: spacing) {
-                Image(systemName: icon).font(.system(size: active ? 8 : 13, weight: .medium))
-                    .foregroundStyle(active ? Color.green : attention ? Color.orange : Color.secondary)
-                    .frame(width: 20)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
-                    if let detail {
-                        HStack(spacing: 4) {
-                            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            if let sessionActivity {
-                                Spacer(minLength: 0)
-                                SessionActivityAge(date: sessionActivity).font(.caption2)
-                            }
+        return SidebarRow(icon: icon, selected: selected, attention: attention, active: active,
+                          multiline: detail != nil, sessionSelection: sessionActivity != nil, action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(Theme.Sidebar.titleFont(selected: selected)).lineLimit(1)
+                if let detail {
+                    HStack(spacing: 4) {
+                        Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        if let sessionActivity {
+                            Spacer(minLength: 0)
+                            SessionActivityAge(date: sessionActivity).font(.caption2)
                         }
                     }
-                    if let summary { Text(summary).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(summary) }
                 }
-                Spacer(minLength: 0)
-                if removeFavorite != nil {
-                    Image(systemName: "star.fill")
-                        .font(.caption2)
-                        .hidden()
-                        .accessibilityHidden(true)
-                }
-                if unread {
-                    Image(systemName: "circle.fill")
-                        .font(.system(size: unreadSize))
-                        .foregroundStyle(Color(nsColor: .systemBlue))
-                        .frame(width: unreadSize)
-                        .accessibilityLabel("Unread")
-                        .help("Unread")
-                }
-                if notice > 0 {
-                    Text(notice, format: .number)
-                        .font(.caption.monospacedDigit().bold())
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.17), in: RoundedRectangle(cornerRadius: 4))
-                        .accessibilityLabel("\(notice) rule alerts")
-                }
-                if showArrow { Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary) }
+                if let summary { Text(summary).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(summary) }
             }
-            .padding(.horizontal, horizontalInset).padding(.vertical, detail == nil ? 7 : 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                if selected {
-                    let shape = RoundedRectangle(cornerRadius: 7)
-                    if sessionActivity != nil {
-                        shape.fill(Theme.SessionSelection.fill)
-                            .overlay { shape.strokeBorder(Theme.SessionSelection.border) }
-                    } else {
-                        shape.fill(attention ? Color.orange.opacity(0.15) : Theme.accent.opacity(0.15))
-                    }
-                }
+            Spacer(minLength: 0)
+            if removeFavorite != nil {
+                Image(systemName: "star.fill")
+                    .font(.caption2)
+                    .hidden()
+                    .accessibilityHidden(true)
             }
-            .contentShape(Rectangle())
+            if unread {
+                Image(systemName: "circle.fill")
+                    .font(.system(size: unreadSize))
+                    .foregroundStyle(Color(nsColor: .systemBlue))
+                    .frame(width: unreadSize)
+                    .accessibilityLabel("Unread")
+                    .help("Unread")
+            }
+            if notice > 0 {
+                Text(notice, format: .number)
+                    .font(.caption.monospacedDigit().bold())
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.17), in: RoundedRectangle(cornerRadius: 4))
+                    .accessibilityLabel("\(notice) rule alerts")
+            }
+            if showArrow { Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary) }
         }
-        .buttonStyle(.plain)
-        .sessionControlHover()
         .accessibilityAddTraits(selected && sessionActivity != nil ? .isSelected : [])
         .help(title)
         .overlay(alignment: .trailing) {
@@ -693,6 +723,9 @@ struct WorkView: View {
                             workspace.revealWorkflowActivity(item)
                         }
                         .id(session.id)
+                    case .evaluation:
+                        SessionEvaluationView(coordinator: workspace.sessionEvaluation, workspace: workspace, session: session.id)
+                            .id(session.id)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -735,7 +768,8 @@ struct WorkView: View {
         let badge = StatusBadge(title: status, tint: tint)
         return HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
-                SessionHeaderTitle(title: session.title, canRename: workspace.canRenameSession(session.id)) { name in
+                SessionHeaderTitle(title: session.title, compact: workspace.pane == .evaluation,
+                                   canRename: workspace.canRenameSession(session.id)) { name in
                     do { _ = try await workspace.renameConfiguredSession(session.id, name: name) }
                     catch { workspace.error = error.localizedDescription }
                 }
@@ -881,7 +915,7 @@ struct WorkView: View {
 
     private func tabs(_ session: Session) -> some View {
         let count = workspace.changeCount(for: session.id)
-        return HStack(spacing: 13) {
+        return HStack(spacing: Theme.Subtab.spacing) {
             ForEach(Workspace.Pane.allCases.filter { workspace.supports(.review, for: session.id) || $0 != .review }, id: \.self) { pane in
                 SessionTabButton(title: pane == .changes && count > 0 ? "Changes (\(count))" : pane.rawValue,
                                  selected: workspace.pane == pane) {
@@ -913,7 +947,7 @@ struct WorkView: View {
                 }
             }.labelStyle(.iconOnly).fixedSize().help("Session evidence").sessionControlHover()
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Theme.Subtab.horizontalInset)
     }
 
     @ViewBuilder
@@ -2248,6 +2282,7 @@ private struct SessionTitleEditBounds: PreferenceKey {
 
 private struct SessionHeaderTitle: View {
     let title: String
+    let compact: Bool
     let canRename: Bool
     let rename: (String) async -> Void
     @State private var editing = false
@@ -2285,7 +2320,7 @@ private struct SessionHeaderTitle: View {
                 titleLabel
             }
         }
-        .font(.system(size: 24, weight: .semibold))
+        .font(compact ? .title2.weight(.semibold) : .system(size: 24, weight: .semibold))
         .alert("Rename Session?", isPresented: $confirming) {
             Button("Cancel", role: .cancel) {}
             Button("Rename") {
@@ -2302,7 +2337,9 @@ private struct SessionHeaderTitle: View {
     }
 
     private var titleLabel: some View {
-        Text(title).lineLimit(2).help(title)
+        Text(title).lineLimit(compact ? 1 : 2)
+            .frame(maxWidth: compact ? Theme.Evaluation.sessionTitleWidth : nil, alignment: .leading)
+            .help(title)
     }
 
     private func beginEditing() {
@@ -2327,11 +2364,11 @@ private struct SessionTabButton: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 9) {
+            VStack(spacing: Theme.Subtab.underlineSpacing) {
                 Text(title)
-                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                    .font(.system(size: Theme.Subtab.labelSize, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? Theme.accent : hovered ? Color.primary : Color.secondary)
-                Rectangle().fill(selected ? Theme.accent : .clear).frame(height: 2)
+                Rectangle().fill(selected ? Theme.accent : .clear).frame(height: Theme.Subtab.underlineHeight)
             }
             .fixedSize(horizontal: true, vertical: false)
             .contentShape(Rectangle())

@@ -12,10 +12,33 @@ enum Theme {
         static let border = tint.opacity(0.55)
     }
 
+    enum Sidebar {
+        static let background = Color(nsColor: .windowBackgroundColor)
+        static let inset: CGFloat = 11
+        static let rowSpacing: CGFloat = 4
+        static let groupSpacing = Insight.sectionSpacing
+        static let groupHeadingFont: Font = .caption.weight(.medium)
+        static let labelSpacing: CGFloat = 9
+        static let rowInset: CGFloat = 9
+        static let singleLineInset: CGFloat = 7
+        static let multilineInset: CGFloat = 8
+        static let rowRadius: CGFloat = 7
+        static let iconWidth: CGFloat = 20
+        static let iconSize: CGFloat = 13
+        static let activeIconSize: CGFloat = 8
+        static let selectionOpacity = 0.15
+
+        static func titleFont(selected: Bool) -> Font {
+            .system(size: iconSize, weight: selected ? .semibold : .regular)
+        }
+    }
+
     enum AgentConfiguration {
         static let contentWidth: CGFloat = 920
         static let contentInset: CGFloat = 28
         static let sectionSpacing: CGFloat = 22
+        static let platformCardMinimumWidth: CGFloat = 300
+        static let platformCardSpacing = Projects.sectionSpacing
 
         enum Claude {
             static let widthFraction: CGFloat = 0.42
@@ -28,6 +51,28 @@ enum Theme {
             static let actionSpacing: CGFloat = 8
             static let controlSize: ControlSize = .small
         }
+    }
+
+    enum Settings {
+        static let sidebarWidth: CGFloat = 208
+        static let minimumWidth: CGFloat = 900
+        static let minimumHeight: CGFloat = 600
+        static let contentInset = Projects.inset
+        static let detailWidth = AgentConfiguration.contentWidth
+        static let sectionSpacing = Projects.sectionSpacing
+        static let rowSpacing = Insight.rowSpacing
+        static let cardInset = Projects.cardInset
+        static let cardRadius = Projects.cardRadius
+        static let fieldLabelWidth: CGFloat = 108
+        static let profileInstructionLines = 3...6
+        static let profileSpacing = Sidebar.groupSpacing
+        static let connectionEditorWidth = NewSession.width
+    }
+
+    enum StatusPanel {
+        static let width: CGFloat = 286
+        static let inset = Projects.cardInset
+        static let rowSpacing = Insight.sectionSpacing
     }
 
     enum NewSession {
@@ -52,6 +97,25 @@ enum Theme {
         static let iconRadius: CGFloat = 9
         static let badgeInset: CGFloat = 8
         static let labelSpacing: CGFloat = 4
+    }
+
+    enum Subtab {
+        static let horizontalInset = Inspector.pagePadding
+        static let spacing: CGFloat = 13
+        static let labelSize: CGFloat = 14
+        static let underlineSpacing: CGFloat = 9
+        static let underlineHeight: CGFloat = 2
+    }
+
+    enum Runs {
+        static let contentInset = Projects.inset
+        static let contentSpacing = Projects.sectionSpacing
+        static let rowSpacing = Insight.titleSpacing
+        static let listMinimumWidth: CGFloat = 218
+        static let listIdealWidth: CGFloat = 248
+        static let listMaximumWidth: CGFloat = 335
+        static let detailMinimumWidth: CGFloat = 420
+        static let detailMaximumWidth: CGFloat = 740
     }
 
     enum SlashCompletion {
@@ -106,6 +170,71 @@ enum Theme {
         static let evidenceHeight: CGFloat = 365
     }
 
+    enum Evaluation {
+        static let spacing = Insight.sectionSpacing
+        static let labelSpacing = Insight.titleSpacing
+        static let rowSpacing = Insight.rowSpacing
+        static let pageInset = spacing + labelSpacing
+        static let cardInset = spacing
+        static let rowInset = rowSpacing
+        static let cardRadius = Insight.cardRadius
+        static let rowRadius = Inspector.rowRadius
+        static let cardOpacity = Insight.cardOpacity
+        static let emphasisOpacity = Inspector.badgeOpacity
+        static let alternateRowOpacity = emphasisOpacity / 4
+
+        static let intentMinimumWidth: CGFloat = 240
+        static let railMinimumWidth: CGFloat = 220
+        static let criterionMinimumWidth: CGFloat = 160
+        static let attemptMinimumWidth: CGFloat = 88
+        static let intentShare: CGFloat = 0.22
+        static let railShare: CGFloat = 0.18
+        static let criterionShare: CGFloat = 0.44
+        static let matrixShare: CGFloat = 1 - intentShare - railShare
+        static let wideLayoutScale: CGFloat = 1.5
+        static let rowHeight = spacing * 3
+        static let chartSize = attemptMinimumWidth
+        static let chartRingShare: CGFloat = 0.74
+        static let iconWidth = labelSpacing * 4
+        static let chipInset = labelSpacing * 1.5
+        static let sourcePreviewLines = 3
+        static let sourceRowHeight = rowHeight * CGFloat(sourcePreviewLines)
+        static let criterionPreviewLines = 2
+        static let disclosureHitHeight = rowHeight - rowInset
+        static let resourceBarHeight = Insight.barHeight
+        static let requestTint = Color.blue
+        static let generatorTint = Color.cyan
+        static let flowStepHeight = disclosureHitHeight - labelSpacing
+        static let flowConnectorWidth = iconWidth
+        static let flowStrokeWidth = StopIndicator.lineWidth
+        static let sheetWidth = dashboardMaximumWidth / 2
+        static let sheetHeight = sheetWidth * (intentShare + matrixShare)
+        @MainActor static let disclosure = FullWidthDisclosureGroupStyle(minimumHeaderHeight: disclosureHitHeight)
+
+        static func minimumDashboardWidth(attempts: Int) -> CGFloat {
+            let matrixWidth = criterionMinimumWidth + CGFloat(attempts) * attemptMinimumWidth
+                + 2 * cardInset
+            return intentMinimumWidth + matrixWidth + railMinimumWidth + 2 * spacing
+        }
+
+        static let dashboardMinimumWidth = minimumDashboardWidth(attempts: SessionEvaluation.attemptLimit)
+        static let dashboardMaximumWidth = dashboardMinimumWidth * wideLayoutScale
+        static let sessionTitleWidth = dashboardMaximumWidth * matrixShare
+        static let taskPickerWidth = dashboardMaximumWidth * (intentShare + railShare)
+
+        static func pass(in scheme: ColorScheme) -> Color {
+            WorkflowPalette.color(scheme == .dark ? 0x76C791 : 0x217644)
+        }
+
+        static func fail(in scheme: ColorScheme) -> Color {
+            WorkflowPalette.color(scheme == .dark ? 0xF09A91 : 0xAD362E)
+        }
+
+        static func unknown(in scheme: ColorScheme) -> Color {
+            WorkflowPalette.color(scheme == .dark ? 0xE9B465 : 0x89540A)
+        }
+    }
+
     enum Conversation {
         static let composerInset: CGFloat = 7
         static let composerRadius: CGFloat = 8
@@ -143,9 +272,78 @@ enum Theme {
     }
 }
 
+struct SettingsFieldRow<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: Theme.Settings.rowSpacing) {
+            Text(title)
+                .frame(width: Theme.Settings.fieldLabelWidth, alignment: .leading)
+                .accessibilityHidden(true)
+            content()
+                .labelsHidden()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+extension View {
+    func settingsCard() -> some View {
+        padding(Theme.Settings.cardInset)
+            .background(.quaternary.opacity(Theme.Insight.cardOpacity),
+                        in: RoundedRectangle(cornerRadius: Theme.Settings.cardRadius))
+    }
+}
+
+struct SidebarRow<Content: View>: View {
+    let icon: String
+    let selected: Bool
+    var attention = false
+    var active = false
+    var multiline = false
+    var sessionSelection = false
+    let action: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    private typealias Design = Theme.Sidebar
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: Design.labelSpacing) {
+                Image(systemName: icon)
+                    .font(.system(size: active ? Design.activeIconSize : Design.iconSize, weight: .medium))
+                    .foregroundStyle(active ? Color.green : attention ? Color.orange : Color.secondary)
+                    .frame(width: Design.iconWidth)
+                    .accessibilityHidden(true)
+                content()
+            }
+            .padding(.horizontal, Design.rowInset)
+            .padding(.vertical, multiline ? Design.multilineInset : Design.singleLineInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                if selected {
+                    let shape = RoundedRectangle(cornerRadius: Design.rowRadius)
+                    if sessionSelection {
+                        shape.fill(Theme.SessionSelection.fill)
+                            .overlay { shape.strokeBorder(Theme.SessionSelection.border) }
+                    } else {
+                        shape.fill((attention ? Color.orange : Theme.accent).opacity(Design.selectionOpacity))
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sessionControlHover()
+    }
+}
+
 struct FullWidthDisclosureGroupStyle: DisclosureGroupStyle {
     var indentsContent = true
     var animatesExpansion = true
+    var minimumHeaderHeight: CGFloat? = nil
+    var alignsIndicatorToFirstLine = false
     private let indicatorWidth: CGFloat = 12
     private let spacing: CGFloat = 6
 
@@ -154,7 +352,7 @@ struct FullWidthDisclosureGroupStyle: DisclosureGroupStyle {
             Button {
                 withAnimation(animatesExpansion ? .default : nil) { configuration.isExpanded.toggle() }
             } label: {
-                HStack(spacing: spacing) {
+                HStack(alignment: alignsIndicatorToFirstLine ? .firstTextBaseline : .center, spacing: spacing) {
                     Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -164,6 +362,7 @@ struct FullWidthDisclosureGroupStyle: DisclosureGroupStyle {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, Theme.disclosureHeaderPadding)
+                .frame(minHeight: minimumHeaderHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

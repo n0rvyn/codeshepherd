@@ -466,6 +466,7 @@ struct TurnSpan: Identifiable, Codable, Equatable {
     let status: String
     var errorMessage: String? = nil
     var retryMessage: String? = nil
+    var claudeForegroundResult: Bool? = nil
 }
 
 struct HumanRequest: Identifiable {
@@ -649,13 +650,13 @@ struct ProjectInventory {
 @MainActor
 final class Workspace: ObservableObject {
     enum Page: String {
-        case work = "Sessions", runs = "Runs", insights = "Insights", setup = "Project Setup", topology = "Topology"
+        case work = "Sessions", runs = "Runs", insights = "Insights", topology = "Topology"
         case projects = "Projects"
         case workflows = "Workflows"
         case finops = "FinOps", security = "Security", evals = "Evals", approvals = "Approvals"
     }
     enum Pane: String, CaseIterable {
-        case workflow = "Workflow", changes = "Changes", review = "Review", insight = "Insight"
+        case workflow = "Workflow", changes = "Changes", review = "Review", insight = "Insight", evaluation = "Evaluation"
     }
     enum SessionInput: String, CaseIterable {
         case task = "Task"
@@ -677,6 +678,10 @@ final class Workspace: ObservableObject {
     @Published private(set) var workflowFocus: UUID?
     @Published private(set) var agentFocus: String?
     @Published var showingCommandPalette = false
+    @Published var settingsSection: SettingsSection = .runtime
+    @Published private(set) var configuredLLMAPIs =
+        UserDefaults.standard.data(forKey: ConfiguredLLMAPI.preferenceKey)
+            .flatMap { try? JSONDecoder().decode([ConfiguredLLMAPI].self, from: $0) } ?? []
     @Published var pane: Pane = .workflow
     @Published var selectedSession: String? {
         didSet {
@@ -984,9 +989,218 @@ final class Workspace: ObservableObject {
     private var connectionRevision = UUID()
     @Published private(set) var codexSkillCatalogRevision = UUID()
     private var codexSkillCatalogs: [String: Task<[CodexSlashCommand], Error>] = [:]
-    lazy var operations = OperationsCoordinator(
-        workspace: self, store: OperationsStore(directory: TelemetryArchive.defaultDirectory)
-    )
+    private lazy var operationsStore = OperationsStore(directory: TelemetryArchive.defaultDirectory)
+    lazy var operations = OperationsCoordinator(workspace: self, store: operationsStore)
+    lazy var sessionEvaluation = SessionEvaluationCoordinator(workspace: self, store: operationsStore)
+    private var evaluationStarted = false
+    private var claudeEvaluationReceipts: [String: UUID] = [:]
+    private var evaluationCodexTokens: [String: Int] = [:]
+
+    func startSessionEvaluation() async {
+        guard !evaluationStarted else { return }
+        evaluationStarted = true
+        await sessionEvaluation.start()
+    }
+
+    var evaluationConnectionIdentity: String? {
+        evaluationConnectionIdentity(mode ?? .managed)
+    }
+
+    private func evaluationConnectionIdentity(_ mode: RPC.Mode) -> String {
+        let source = mode == .existing ? RPC.existingSocketPath(override: socketPath) :
+            executable + "\n" + (ProcessInfo.processInfo.environment["CODEX_HOME"] ?? "~/.codex")
+        return SourceEvidence.hash(Data((mode.rawValue + "\n" + source).utf8))
+    }
+
+    func evaluateWithCodex(_ input: SessionEvaluationRuntimeInput, model: String,
+                           target: EvaluationJudgeTarget) async throws -> EvaluationJudgeExecutor.Receipt {
+        guard connected, let mode, evaluationConnectionIdentity == target.connectionIdentity else {
+            throw EvaluationJudgeExecutionError.routeChanged
+        }
+        let wire = RPC()
+        let options = CodexEvaluationEvents()
+        wire.onMessage = { [weak wire] event in
+            if let wire { options.consume(event, wire: wire) }
+        }
+        wire.onDisconnect = { _ in options.disconnected = true }
+        defer { wire.close() }
+        let directory = FileManager.default.temporaryDirectory.appending(path: "codeshepherd-decider-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await wire.connect(mode: mode, executable: executable, telemetry: nil, socketPath: socketPath)
+        let original = try await wire.request("config/read", ["cwd": directory.path]).object("config")
+        let disabled = ["shell_tool", "unified_exec", "hooks", "multi_agent", "multi_agent_v2", "sleep_tool",
+                        "plugins", "apps", "skill_mcp_dependency_install"]
+        var config: JSONObject = ["web_search": "disabled", "features": Dictionary(uniqueKeysWithValues: disabled.map { ($0, false) })]
+        if let servers = original?.object("mcp_servers") {
+            config["mcp_servers"] = servers.mapValues { _ in ["command": "/usr/bin/false", "enabled": false] as JSONObject }
+        }
+        let opened = try await wire.request("thread/start", [
+            "cwd": directory.path, "model": model, "modelProvider": target.provider,
+            "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
+            "environments": [], "dynamicTools": [], "config": config,
+            "baseInstructions": input.instructions
+        ])
+        guard let thread = opened.object("thread")?.string("id"),
+              opened.string("model") == model, opened.string("modelProvider") == target.provider else {
+            throw EvaluationJudgeExecutionError.routeChanged
+        }
+        options.thread = thread
+        do {
+            let started = try await wire.request("turn/start", [
+                "threadId": thread, "input": [["type": "text", "text": input.context, "text_elements": []]],
+                "environments": [], "outputSchema": input.schema
+            ])
+            guard let turn = started.object("turn")?.string("id") else { throw EvaluationJudgeExecutionError.invalidEnvelope }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+            while options.completed[turn] == nil, !options.disconnected, ContinuousClock.now < deadline {
+                if options.unsafeTurnIDs.contains(turn) { break }
+                try await Task.sleep(for: .milliseconds(75))
+            }
+            guard options.completed[turn] == "completed", !options.unsafeTurnIDs.contains(turn),
+                  let replies = options.responses[turn], replies.count == 1, let text = replies.values.first else {
+                _ = try? await wire.request("turn/interrupt", ["threadId": thread, "turnId": turn], timeout: .seconds(2))
+                if options.unsafeTurnIDs.contains(turn) {
+                    throw RPCError.rejected("The Codex runtime exposed an execution tool during evaluation.")
+                }
+                throw RPCError.rejected("Codex did not complete a structured evaluation. Status: " +
+                                        (options.completed[turn] ?? (options.disconnected ? "Disconnected" : "Timed out")))
+            }
+            _ = try? await wire.request("thread/unsubscribe", ["threadId": thread], timeout: .seconds(2))
+            return .init(id: turn, model: model, text: text,
+                         inputTokens: options.usage[turn]?.number("inputTokens").flatMap(Int.init(exactly:)),
+                         outputTokens: options.usage[turn]?.number("outputTokens").flatMap(Int.init(exactly:)),
+                         cachedInputTokens: options.usage[turn]?.number("cachedInputTokens").flatMap(Int.init(exactly:)))
+        } catch {
+            _ = try? await wire.request("thread/unsubscribe", ["threadId": thread], timeout: .seconds(2))
+            throw error
+        }
+    }
+
+    func evaluateWithClaude(_ input: SessionEvaluationRuntimeInput, model: String,
+                            runtime: ClaudeRuntime) async throws -> EvaluationJudgeExecutor.Receipt {
+        try await sessionManager.claude.evaluate(input, model: model, runtime: runtime)
+    }
+
+    func evaluationOrigin(_ session: String) -> SessionOrigin { sessionManager.origin(for: session) }
+
+    func evaluationSources(_ session: String) -> [SessionEvaluation.Source] {
+        activities(in: session).compactMap { activity in
+            guard activity.kind == "userMessage", let message = activity.detail, !message.isEmpty,
+                  !message.hasPrefix(SessionEvaluation.feedbackPrefix),
+                  activity.clientMessageID?.hasPrefix(SessionEvaluation.feedbackPrefix) != true
+            else { return nil }
+            let text = EvaluationPrivacy.redact(message)
+            return .init(id: activity.id, turn: activity.turn, text: text, redacted: text != message)
+        }
+    }
+
+    func evaluationTerminal(session: String, turn: String) -> SessionEvaluation.Terminal? {
+        guard let span = turns[turn], span.thread == session, let end = span.finished,
+              ["completed", "failed", "interrupted", "cancelled"].contains(span.status),
+              evaluationOrigin(session).platform != .claudeCode || span.claudeForegroundResult == true
+        else { return nil }
+        let items = activities(in: session, turn: turn).filter { $0.finished != nil && $0.finishedWithTurn != true }
+        let evidence: [SessionEvaluation.Evidence] = items.flatMap { activity -> [SessionEvaluation.Evidence] in
+            let redact = EvaluationPrivacy.redact
+            if activity.kind == "fileChange" {
+                return activity.changes.enumerated().compactMap { index, change in
+                    guard let path = change.string("path") else { return nil }
+                    return .init(id: activity.id + "#change-\(index)", turn: turn, kind: activity.kind, title: redact(path),
+                                 detail: change.string("diff").map(redact), command: nil, exitCode: nil)
+                }
+            }
+            guard ["commandExecution", "agentMessage", "dynamicToolCall", "mcpToolCall"].contains(activity.kind)
+            else { return [] }
+            let detail = activity.commandOutput ?? activity.detail ?? activity.diagnostics?.output
+            return [.init(id: activity.id, turn: turn, kind: activity.kind, title: redact(activity.title),
+                          detail: detail.map(redact), command: activity.command.map(redact), exitCode: activity.exitCode,
+                          cwd: activity.commandWorkingDirectory.map(redact))]
+        }
+        let feedback = items.compactMap { activity -> UUID? in
+            guard activity.kind == "userMessage", let id = activity.clientMessageID,
+                  id.hasPrefix(SessionEvaluation.feedbackPrefix)
+            else { return nil }
+            return UUID(uuidString: String(id.dropFirst(SessionEvaluation.feedbackPrefix.count)))
+        }
+        let correlated = claudeEvaluationReceipts[turn].map { [$0] } ?? []
+        let delivered = evaluationOrigin(session).platform == .codex ? feedback : correlated
+        return .init(turn: turn, status: span.status, ended: end, evidence: evidence,
+                     deliveryIDs: Array(Set(delivered)),
+                     executionDuration: span.started.map { max(0, end.timeIntervalSince($0)) })
+    }
+
+    func canSendEvaluation(_ session: String, origin: SessionOrigin) -> Bool {
+        evaluationOrigin(session) == origin && sessionChatAction(for: session) == .send &&
+            !pending.contains { $0.thread == session }
+    }
+
+    func sendEvaluationFeedback(session: String, origin: SessionOrigin, dispatch: SessionEvaluation.Dispatch,
+                                willSend: @escaping () -> Bool) async -> (state: SessionEvaluation.Dispatch.State, turn: String?, issue: String?) {
+        if origin.platform == .codex && !subscribed.contains(session) {
+            await subscribe(session, quiet: true)
+        }
+        guard willSend(), canSendEvaluation(session, origin: origin),
+              origin.platform != .codex || subscribed.contains(session)
+        else { return (.rejected, nil, "The original session is busy or unavailable.") }
+        let messageID = SessionEvaluation.feedbackPrefix + dispatch.id.uuidString.lowercased()
+        let text = messageID + "\n\n" + dispatch.prompt
+        do {
+            switch origin.platform {
+            case .codex:
+                guard let turn = try await send(text, thread: session, clientMessageID: messageID, requiresIdle: true)
+                else { return (.uncertain, nil, "Codex did not return a feedback turn ID.") }
+                return (.confirmed, turn, nil)
+            case .claudeCode:
+                let turn = try await startClaudeTurn(thread: session, prompt: text, resume: true, evaluationID: dispatch.id,
+                                                     evaluationMaySend: { willSend() && self.canSendEvaluation(session, origin: origin) })
+                return (.accepted, turn, nil)
+            }
+        } catch RPCError.rejected(let reason) {
+            return (.rejected, nil, EvaluationPrivacy.redact(reason))
+        } catch {
+            return (.uncertain, nil, "Feedback delivery is unconfirmed. Review the original conversation.")
+        }
+    }
+
+    func reconcileEvaluationDispatch(_ task: SessionEvaluation, dispatch: SessionEvaluation.Dispatch) async -> String? {
+        guard evaluationOrigin(task.session) == task.origin else { return nil }
+        let clientID = SessionEvaluation.feedbackPrefix + dispatch.id.uuidString.lowercased()
+        if let match = task.terminals.first(where: { $0.deliveryIDs.contains(dispatch.id) }) { return match.turn }
+        switch task.origin.platform {
+        case .codex:
+            guard connected else { return nil }
+            return try? await refreshOperationTurn(thread: task.session, turn: nil, clientMessageID: clientID)?.id
+        case .claudeCode:
+            if let turn = dispatch.turn, claudeEvaluationReceipts[turn] == dispatch.id { return turn }
+            guard let history = try? await sessionManager.claude.history(task.origin.nativeID, cwd: sessions[task.session]?.cwd)
+            else { return nil }
+            if history.contains(where: { $0.string("uuid")?.lowercased() == dispatch.id.uuidString.lowercased() }) {
+                return dispatch.turn ?? "claude-history:" + dispatch.id.uuidString.lowercased()
+            }
+            return nil
+        }
+    }
+
+    func recoverEvaluationTerminal(_ task: SessionEvaluation, turn: String) async -> SessionEvaluation.Terminal? {
+        guard evaluationOrigin(task.session) == task.origin else { return nil }
+        await restoreCachedHistory(task.session)
+        if let terminal = evaluationTerminal(session: task.session, turn: turn) { return terminal }
+        if task.origin.platform == .codex, connected {
+            _ = try? await refreshOperationTurn(thread: task.session, turn: turn, clientMessageID: "")
+            return evaluationTerminal(session: task.session, turn: turn)
+        }
+        return nil
+    }
+
+    private func observeEvaluationTerminal(session: String, turn: String, tokens: Int? = nil, cost: Decimal? = nil) {
+        guard evaluationStarted, sessionEvaluation.active(session) != nil || sessionEvaluation.working.contains(session),
+              var terminal = evaluationTerminal(session: session, turn: turn) else { return }
+        terminal.executionTokens = tokens
+        terminal.executionCost = cost
+        claudeEvaluationReceipts.removeValue(forKey: turn)
+        sessionEvaluation.observed(terminal, session: session)
+    }
     private let rpc: RPC
     private var receiver: TelemetryReceiver?
     private var telemetryStartup: Task<Void, Never>?
@@ -1561,6 +1775,11 @@ final class Workspace: ObservableObject {
             await loadSessions(quietly: quietly)
             if let loaded = await discoverLoaded() { await hideUnavailableCachedSessions(loaded: loaded) }
             if let selectedSession { await history(selectedSession) }
+            if evaluationStarted {
+                for session in sessionEvaluation.records.keys where evaluationOrigin(session).platform == .codex {
+                    Task { await self.sessionEvaluation.reconcile(session) }
+                }
+            }
             refreshTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(3))
@@ -2716,20 +2935,77 @@ final class Workspace: ObservableObject {
     }
 
     func configuredProviders() async throws -> [AgentProviderChoice] {
-        guard connected else { throw RPCError.offline }
+        try await configuredProviders(allowOffline: false)
+    }
+
+    func saveLLMAPI(_ api: ConfiguredLLMAPI, key: String) throws {
+        let previous = configuredLLMAPIs.first { $0.id == api.id }
+        let keyTarget = api.target
+        let changedEndpoint = previous.map { $0.endpoint != api.endpoint } ?? false
+        let hasNewKey = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hasNewKey && !keyTarget.allowsUnauthenticatedAPI {
+            guard !changedEndpoint, try SessionTurnJudgeKeychain.contains(keyTarget) else {
+                throw ConfiguredLLMAPIError.keyRequired
+            }
+        }
+        var records = configuredLLMAPIs.filter { $0.id != api.id }
+        records.append(api)
+        records.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let encoded = try JSONEncoder().encode(records)
+        if hasNewKey { try SessionTurnJudgeKeychain.save(key, for: keyTarget) }
+        if changedEndpoint, let previous {
+            do {
+                try SessionTurnJudgeKeychain.remove(previous.target)
+            } catch {
+                if hasNewKey { try? SessionTurnJudgeKeychain.remove(keyTarget) }
+                throw error
+            }
+        }
+        UserDefaults.standard.set(encoded, forKey: ConfiguredLLMAPI.preferenceKey)
+        configuredLLMAPIs = records
+    }
+
+    func removeLLMAPI(_ api: ConfiguredLLMAPI) throws {
+        guard configuredLLMAPIs.contains(api) else { return }
+        let records = configuredLLMAPIs.filter { $0.id != api.id }
+        let encoded = try JSONEncoder().encode(records)
+        try SessionTurnJudgeKeychain.remove(api.target)
+        UserDefaults.standard.set(encoded, forKey: ConfiguredLLMAPI.preferenceKey)
+        configuredLLMAPIs = records
+    }
+
+    func configuredProviders(allowOffline: Bool) async throws -> [AgentProviderChoice] {
+        try await withProviderCatalog(allowOffline: allowOffline) { catalog in
+            try await self.readConfiguredProviders(catalog)
+        }
+    }
+
+    private func withProviderCatalog<T>(allowOffline: Bool, _ read: (RPC) async throws -> T) async throws -> T {
+        if !connected {
+            guard allowOffline else { throw RPCError.offline }
+            let catalog = RPC()
+            defer { catalog.close() }
+            _ = try await catalog.connect(mode: .managed, executable: executable, telemetry: nil)
+            return try await read(catalog)
+        }
         let connection = connectionRevision
-        let result: JSONObject
-        do { result = try await rpc.request("modelProvider/list") }
-        catch { throw AgentModelRouteError.providerListUnavailable }
+        let value = try await read(rpc)
         guard connected, connection == connectionRevision else { throw RPCError.offline }
+        return value
+    }
+
+    private func readConfiguredProviders(_ catalog: RPC) async throws -> [AgentProviderChoice] {
+        let result: JSONObject
+        do { result = try await catalog.request("modelProvider/list") }
+        catch { throw AgentModelRouteError.providerListUnavailable }
         guard let rows = result["data"] as? [JSONObject] else { throw AgentModelRouteError.providerListUnavailable }
         let providers = rows.compactMap(AgentProviderChoice.init)
         guard Set(providers.map(\.id)).count == providers.count else { throw AgentModelRouteError.providerListUnavailable }
         return providers.sorted { $0.id < $1.id }
     }
 
-    func configuredModels(provider: String) async throws -> [AgentModelChoice] {
-        try await configuredModels(provider: provider, includeHidden: true)
+    func configuredModels(provider: String, allowOffline: Bool = false) async throws -> [AgentModelChoice] {
+        try await configuredModels(provider: provider, includeHidden: true, allowOffline: allowOffline)
     }
 
     private static let claudeSubscriptionPreference = "claude-runtime.subscription-enabled"
@@ -2766,9 +3042,13 @@ final class Workspace: ObservableObject {
         return models.map { .init(id: $0.id, name: $0.name, efforts: $0.efforts, isDefault: $0.id == configured) }
     }
 
-    private func configuredModels(provider: String?, includeHidden: Bool) async throws -> [AgentModelChoice] {
-        guard connected else { throw RPCError.offline }
-        let connection = connectionRevision
+    private func configuredModels(provider: String?, includeHidden: Bool, allowOffline: Bool = false) async throws -> [AgentModelChoice] {
+        try await withProviderCatalog(allowOffline: allowOffline) { catalog in
+            try await self.readConfiguredModels(catalog, provider: provider, includeHidden: includeHidden)
+        }
+    }
+
+    private func readConfiguredModels(_ catalog: RPC, provider: String?, includeHidden: Bool) async throws -> [AgentModelChoice] {
         let error = AgentModelRouteError.modelListUnavailable(provider ?? "default provider")
         var params: JSONObject = ["includeHidden": includeHidden]
         if let provider { params["modelProvider"] = provider }
@@ -2776,9 +3056,8 @@ final class Workspace: ObservableObject {
         var models: [AgentModelChoice] = []
         repeat {
             let result: JSONObject
-            do { result = try await rpc.request("model/list", params) }
+            do { result = try await catalog.request("model/list", params) }
             catch { throw error }
-            guard connected, connection == connectionRevision else { throw RPCError.offline }
             guard let rows = result["data"] as? [JSONObject] else { throw error }
             models += rows.compactMap(AgentModelChoice.init)
             guard let cursor = result.string("nextCursor") else { break }
@@ -3428,7 +3707,8 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func startClaudeTurn(thread: String, prompt: String, resume: Bool, queuedMessageID: UUID? = nil) async throws -> String {
+    func startClaudeTurn(thread: String, prompt: String, resume: Bool, queuedMessageID: UUID? = nil,
+                         evaluationID: UUID? = nil, evaluationMaySend: (() -> Bool)? = nil) async throws -> String {
         guard liveTurns[thread] == nil, let cwd = sessions[thread]?.cwd, !cwd.isEmpty else {
             throw RPCError.rejected("This Claude Code session cannot start another turn.")
         }
@@ -3436,7 +3716,7 @@ final class Workspace: ObservableObject {
         var options = sessions[thread]?.claudeLaunchOptions ?? .init()
         let runtimeID = origin.connection == "local" ? options.claudeRuntimeID : origin.connection
         let runtime = try await ClaudeRuntimeStore.resolve(runtimeID, expectedEndpoint: sessions[thread]?.claudeRuntimeEndpoint)
-        guard liveTurns[thread] == nil, sessions[thread]?.cwd == cwd else {
+        guard liveTurns[thread] == nil, sessions[thread]?.cwd == cwd, evaluationMaySend?() != false else {
             throw RPCError.rejected("This Claude Code session cannot start another turn.")
         }
         if let runtime, origin.connection == "local" {
@@ -3448,16 +3728,20 @@ final class Workspace: ObservableObject {
             sessions[thread]?.origin = .init(platform: .claudeCode, connection: runtime.id, nativeID: origin.nativeID)
         }
         let turn = UUID().uuidString
+        if evaluationID != nil, claudeMessageQueues[thread]?.isEmpty == false {
+            throw RPCError.rejected("This session has a queued message.")
+        }
         liveTurns[thread] = turn
         sessions[thread]?.status = "active"
         recordTurn(["id": turn, "status": "inProgress"], thread: thread, began: .now)
         var input: JSONObject = ["id": turn + "-prompt", "type": "userMessage", "content": [["type": "text", "text": prompt]]]
         input["clientId"] = queuedMessageID.map { Activity.queuedMessagePrefix + $0.uuidString }
+            ?? evaluationID.map { SessionEvaluation.feedbackPrefix + $0.uuidString.lowercased() }
         let submittedAt = Date.now
         if queuedMessageID == nil { add(input, thread: thread, turn: turn, start: submittedAt, end: submittedAt) }
         do {
             try await sessionManager.claude.send(origin.nativeID, turn: turn, cwd: cwd, text: prompt,
-                                                 resume: resume, options: options, runtime: runtime)
+                                                 resume: resume, options: options, runtime: runtime, messageID: evaluationID)
             if queuedMessageID != nil { add(input, thread: thread, turn: turn, start: submittedAt, end: submittedAt) }
             if !claudeConnected { claudeConnected = true }
             return turn
@@ -3538,9 +3822,16 @@ final class Workspace: ObservableObject {
             }
         case .hook(let run, let started):
             observeHook(run, thread: origin, turn: turn, isStart: started, received: .now)
-        case .result(let status, let diagnostic, let reportedUsage):
-            if let count = claudeTokens(reportedUsage) { usage[thread] = ["total": ["totalTokens": count]] }
-            finishClaudeTurn(thread: thread, turn: turn, status: status, message: diagnostic)
+        case .result(let status, let diagnostic, let reportedUsage, let messageIDs, let cost):
+            let count = claudeTokens(reportedUsage)
+            if let count { usage[thread] = ["total": ["totalTokens": count]] }
+            if evaluationStarted, let task = sessionEvaluation.active(thread),
+               let dispatch = task.dispatches.last(where: { messageIDs.contains($0.id) }) {
+                claudeEvaluationReceipts[turn] = dispatch.id
+            }
+            finishClaudeTurn(thread: thread, turn: turn, status: status, message: diagnostic,
+                            evaluationTokens: count.flatMap(Int.init(exactly:)), evaluationCost: cost,
+                            foregroundResult: true)
         }
     }
 
@@ -3609,13 +3900,16 @@ final class Workspace: ObservableObject {
         return counts.count == 4 ? counts.reduce(0, +) : nil
     }
 
-    private func finishClaudeTurn(thread: String, turn: String, status: String, message: String?) {
+    private func finishClaudeTurn(thread: String, turn: String, status: String, message: String?,
+                                  evaluationTokens: Int? = nil, evaluationCost: Decimal? = nil,
+                                  foregroundResult: Bool = false) {
         guard liveTurns[thread] == turn else { return }
         liveTurns.removeValue(forKey: thread)
         sessions[thread]?.status = status == "failed" ? "systemError" : "idle"
         sessions[thread]?.updated = .now
         recordTurn(["id": turn, "status": status, "error": ["message": message ?? "Claude Code ended before returning a result."]],
                    thread: thread, ended: .now)
+        if foregroundResult { turns[turn]?.claudeForegroundResult = true }
         markSessionUnread(thread)
         settleClaudeRequest(thread: thread, turn: turn, toolID: nil, resolved: false, endedWithTurn: true)
         for value in activities(in: thread) where value.turn == turn && value.finished == nil && value.delegation == nil {
@@ -3624,6 +3918,11 @@ final class Workspace: ObservableObject {
         }
         loadedClaudeHistory.remove(thread)
         if status == "completed" { sendNextQueuedClaudeMessage(for: thread) }
+        if foregroundResult {
+            observeEvaluationTerminal(session: thread, turn: turn, tokens: evaluationTokens, cost: evaluationCost)
+        } else if evaluationStarted && sessionEvaluation.active(thread) != nil {
+            Task { await self.sessionEvaluation.reconcile(thread) }
+        }
     }
 
     private func settleClaudeRequest(thread: String, turn: String, toolID: String?, resolved: Bool, endedWithTurn: Bool = false) {
@@ -3871,7 +4170,7 @@ final class Workspace: ObservableObject {
                              finished: end ?? ended ?? previous?.finished, status: status,
                              errorMessage: status == "failed" ?
                                  turn.object("error")?.string("message") ?? previous?.errorMessage : nil,
-                             retryMessage: previous?.retryMessage)
+                             retryMessage: previous?.retryMessage, claudeForegroundResult: previous?.claudeForegroundResult)
         scheduleCacheWrite(history: thread, checkpoint: false)
     }
 
@@ -3990,6 +4289,7 @@ final class Workspace: ObservableObject {
                     serverVersions[thread] = Date(timeIntervalSince1970: completed)
                 }
                 loadedHistory.remove(thread)
+                observeEvaluationTerminal(session: thread, turn: id, tokens: evaluationCodexTokens.removeValue(forKey: id))
             }
             sessions[thread]?.updated = received
             if cacheReady { lastRefreshed = received }
@@ -4050,6 +4350,10 @@ final class Workspace: ObservableObject {
                 usage[thread] = tokens
                 scheduleCacheWrite(history: thread, checkpoint: false)
                 if let turn = params.string("turnId") {
+                    if evaluationStarted, sessionEvaluation.active(thread) != nil,
+                       let count = tokens.object("last")?.number("totalTokens").flatMap(Int.init(exactly:)), count >= 0 {
+                        evaluationCodexTokens[turn] = count
+                    }
                     operationsObserver?.observeExecutionTokens(thread: thread, turn: turn, usage: tokens, at: received)
                 }
             }

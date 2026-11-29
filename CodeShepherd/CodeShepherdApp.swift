@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct CodeShepherdApp: App {
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @StateObject private var workspace = Workspace()
     @NSApplicationDelegateAdaptor private var lifecycle: AppLifecycle
 
@@ -18,6 +19,7 @@ struct CodeShepherdApp: App {
                     lifecycle.shortcut.openPalette = showCommandPalette
                     lifecycle.shortcut.registerIfEnabled()
                     workspace.operations.start()
+                    await workspace.startSessionEvaluation()
                     await workspace.open()
                 }
         }
@@ -29,27 +31,17 @@ struct CodeShepherdApp: App {
                 }.keyboardShortcut("k", modifiers: .command)
             }
             CommandGroup(replacing: .help) {
-                Button("CodeShepherd Help") { workspace.page = .setup }
+                Button("CodeShepherd Help") {
+                    workspace.settingsSection = .runtime
+                    openSettings()
+                }
             }
         }
         MenuBarExtra("CodeShepherd", systemImage: "square.3.layers.3d") {
             StatusPanel(workspace: workspace, showWorkspace: showWorkspace)
         }.menuBarExtraStyle(.window)
         Settings {
-            TabView {
-                AgentConfigurationCenter(workspace: workspace)
-                    .tabItem { Label("Agent Configuration", systemImage: "gearshape") }
-                WorkflowSettingsView()
-                    .tabItem { Label("Workflow", systemImage: "chart.bar.xaxis") }
-                SessionTurnJudgeSettings(workspace: workspace)
-                    .tabItem { Label("Insight", systemImage: "text.magnifyingglass") }
-                CommandPaletteShortcutSettings(shortcut: lifecycle.shortcut)
-                    .tabItem { Label("Shortcuts", systemImage: "keyboard") }
-                ApprovalReminderSettings(reminders: lifecycle.reminders)
-                    .tabItem { Label("Notifications", systemImage: "bell") }
-            }
-            .frame(width: 640, height: 480)
-            .disclosureGroupStyle(Theme.disclosureGroup)
+            SettingsCenter(workspace: workspace, shortcut: lifecycle.shortcut, reminders: lifecycle.reminders)
         }
     }
 

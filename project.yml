@@ -65,7 +65,7 @@ targets:
     sources: [Tools/Performance.swift, Tools/WorkflowPerformance.swift]
   CodeShepherdVerify:
     templates: [CodeShepherdProbe]
-    sources: [Tools/Verify.swift]
+    sources: [Tools/Verify.swift, Tools/SessionEvaluationVerify.swift]
 schemes:
   CodeShepherd:
     build:

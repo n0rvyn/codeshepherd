@@ -503,7 +503,320 @@ private struct AgentConfigurationPanelStyle: GroupBoxStyle {
     }
 }
 
-struct AgentConfigurationCenter: View {
+enum SettingsSection: String, Hashable {
+    case workflow = "Workflow", insight = "Insight", shortcuts = "Shortcuts", notifications = "Notifications"
+    case runtime = "Runtime", launchProfiles = "Launch Profiles"
+    case apiConfiguration = "API Configuration"
+    case evaluationProfiles = "Evaluation Profiles"
+
+    var icon: String {
+        switch self {
+        case .workflow: "chart.bar.xaxis"
+        case .insight: "text.magnifyingglass"
+        case .shortcuts: "keyboard"
+        case .notifications: "bell"
+        case .runtime: "gearshape"
+        case .apiConfiguration: "network"
+        case .launchProfiles: "slider.horizontal.3"
+        case .evaluationProfiles: "list.bullet.clipboard"
+        }
+    }
+}
+
+struct SettingsCenter: View {
+    @ObservedObject var workspace: Workspace
+    let shortcut: CommandPaletteShortcut
+    let reminders: ApprovalReminders
+
+    private typealias Design = Theme.Settings
+
+    var body: some View {
+        HStack(spacing: .zero) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.Sidebar.groupSpacing) {
+                    group("Agents", sections: [.runtime, .apiConfiguration, .launchProfiles, .evaluationProfiles])
+                    group("Workspace", sections: [.workflow, .insight, .shortcuts, .notifications])
+                }
+                .padding(Theme.Sidebar.inset)
+            }
+            .frame(width: Design.sidebarWidth)
+            .background(Theme.Sidebar.background)
+            .accessibilityLabel("Settings categories")
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: .zero) {
+                Text(workspace.settingsSection.rawValue)
+                    .font(Theme.Inspector.titleFont)
+                    .accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(Design.contentInset)
+                Divider()
+                detail
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+        }
+        .frame(minWidth: Design.minimumWidth, minHeight: Design.minimumHeight)
+        .tint(Theme.accent)
+        .disclosureGroupStyle(Theme.disclosureGroup)
+    }
+
+    private func group(_ title: String, sections: [SettingsSection]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Sidebar.rowSpacing) {
+            Text(title)
+                .font(Theme.Sidebar.groupHeadingFont)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, Theme.Sidebar.rowInset)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(sections, id: \.self) { section in
+                let selected = workspace.settingsSection == section
+                SidebarRow(icon: section.icon, selected: selected, action: {
+                    workspace.settingsSection = section
+                }) {
+                    Text(section.rawValue).font(Theme.Sidebar.titleFont(selected: selected))
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch workspace.settingsSection {
+        case .runtime:
+            AgentConfigurationCenter(workspace: workspace)
+        case .apiConfiguration:
+            APIConfigurationView(workspace: workspace)
+        case .launchProfiles:
+            ScrollView {
+                AgentLaunchProfilesView(operations: workspace.operations, workspace: workspace)
+                    .padding(Design.contentInset)
+            }
+        case .evaluationProfiles:
+            SessionEvaluationProfilesView(coordinator: workspace.sessionEvaluation, workspace: workspace)
+        case .workflow:
+            WorkflowSettingsView()
+                .scrollContentBackground(.hidden)
+        case .insight:
+            SessionTurnJudgeSettings(workspace: workspace)
+        case .shortcuts:
+            CommandPaletteShortcutSettings(shortcut: shortcut)
+                .scrollContentBackground(.hidden)
+        case .notifications:
+            ApprovalReminderSettings(reminders: reminders)
+                .scrollContentBackground(.hidden)
+        }
+    }
+}
+
+struct SettingsSectionLink: View {
+    @Environment(\.openSettings) private var openSettings
+    let title: String
+    let section: SettingsSection
+    let workspace: Workspace
+
+    var body: some View {
+        Button(title) {
+            workspace.settingsSection = section
+            openSettings()
+        }
+    }
+}
+
+private struct APIConfigurationView: View {
+    private typealias Design = Theme.Settings
+    @ObservedObject var workspace: Workspace
+    @State private var inherited: [(name: String, target: EvaluationJudgeTarget)] = []
+    @State private var editor: APIConfigurationEditor.Destination?
+    @State private var error: String?
+    @State private var removing: ConfiguredLLMAPI?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Design.sectionSpacing) {
+                HStack {
+                    Text("Saved APIs").font(.headline).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Add API", systemImage: "plus") { editor = .managed(nil) }
+                        .buttonStyle(PrimaryButtonStyle())
+                }
+                if workspace.configuredLLMAPIs.isEmpty {
+                    Text("No APIs added").foregroundStyle(.secondary)
+                }
+                ForEach(workspace.configuredLLMAPIs) { api in
+                    connectionRow(api.name, target: api.target, models: api.models) {
+                        Button("Edit") { editor = .managed(api) }
+                            .accessibilityLabel("Edit \(api.name)")
+                        Button("Remove", role: .destructive) { removing = api }
+                            .accessibilityLabel("Remove \(api.name)")
+                    }
+                }
+                if !inherited.isEmpty {
+                    Text("From Codex").font(.headline).accessibilityAddTraits(.isHeader)
+                    ForEach(inherited, id: \.target.provider) { connection in
+                        connectionRow(connection.name, target: connection.target, models: []) {
+                            if connection.target.credentialEnvironment != nil {
+                                Button("Manage Key") { editor = .inherited(connection.name, connection.target) }
+                                    .accessibilityLabel("Manage \(connection.name) Key")
+                            }
+                        }
+                    }
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .frame(maxWidth: Design.detailWidth, alignment: .leading)
+            .padding(Design.contentInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: workspace.connected) {
+            do { inherited = try await workspace.legacyEvaluationAPIs() }
+            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+        .sheet(item: $editor) { APIConfigurationEditor(workspace: workspace, destination: $0) }
+        .confirmationDialog("Remove API?", isPresented: Binding(get: { removing != nil }, set: { showing in
+            if !showing { removing = nil }
+        }), titleVisibility: .visible, presenting: removing) { api in
+            Button("Remove \(api.name)", role: .destructive) {
+                do { try workspace.removeLLMAPI(api) }
+                catch { self.error = error.localizedDescription }
+            }
+        } message: { api in
+            Text("The saved key will be removed. Profiles using \(api.name) will need another connection.")
+        }
+    }
+
+    private func connectionRow<Actions: View>(_ name: String, target: EvaluationJudgeTarget, models: [String],
+                                               @ViewBuilder actions: () -> Actions) -> some View {
+        HStack(alignment: .top, spacing: Design.rowSpacing) {
+            VStack(alignment: .leading, spacing: Design.rowSpacing) {
+                Label(name, systemImage: "network").font(.headline)
+                Text(target.endpoint.absoluteString).foregroundStyle(.secondary).textSelection(.enabled)
+                if !models.isEmpty {
+                    Text(models.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: Design.rowSpacing)
+            HStack(spacing: Design.rowSpacing, content: actions)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .settingsCard()
+    }
+}
+
+private struct APIConfigurationEditor: View {
+    enum Destination: Identifiable {
+        case managed(ConfiguredLLMAPI?)
+        case inherited(String, EvaluationJudgeTarget)
+
+        var id: String {
+            switch self {
+            case .managed(let api): api?.id ?? "new"
+            case .inherited(_, let target): target.provider
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .managed(nil): "Add API"
+            case .managed: "Edit API"
+            case .inherited(let name, _): name + " API Key"
+            }
+        }
+
+        var savedTarget: EvaluationJudgeTarget? {
+            switch self {
+            case .managed(let api): api?.target
+            case .inherited(_, let target): target
+            }
+        }
+    }
+
+    private typealias Design = Theme.Settings
+    @Environment(\.dismiss) private var dismiss
+    let workspace: Workspace
+    let destination: Destination
+    @State private var name: String
+    @State private var endpoint: String
+    @State private var models: String
+    @State private var key = ""
+    @State private var hasKey = false
+    @State private var error: String?
+    @State private var newID = ConfiguredLLMAPI.idPrefix + UUID().uuidString
+
+    init(workspace: Workspace, destination: Destination) {
+        self.workspace = workspace
+        self.destination = destination
+        if case .managed(let api) = destination {
+            _name = State(initialValue: api?.name ?? "")
+            _endpoint = State(initialValue: api?.endpoint.absoluteString ?? "")
+            _models = State(initialValue: api?.models.joined(separator: ", ") ?? "")
+        } else {
+            _name = State(initialValue: "")
+            _endpoint = State(initialValue: "")
+            _models = State(initialValue: "")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Design.sectionSpacing) {
+            Text(destination.title).font(Theme.Inspector.titleFont).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: Design.rowSpacing) {
+                if case .managed = destination {
+                    SettingsFieldRow(title: "Name") {
+                        TextField("Name", text: $name, prompt: Text("Connection name"))
+                    }
+                    SettingsFieldRow(title: "Responses URL") {
+                        TextField("Responses URL", text: $endpoint, prompt: Text("https://api.example.com/v1/responses"))
+                    }
+                    SettingsFieldRow(title: "Model IDs") {
+                        TextField("Model IDs", text: $models, prompt: Text("Separate model IDs with commas"))
+                    }
+                } else if let target = destination.savedTarget {
+                    Text(target.endpoint.absoluteString).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                SettingsFieldRow(title: "API key") {
+                    SecureField("API key", text: $key, prompt: Text(hasKey ? "Leave blank to keep the saved key" : "API key"))
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .textFieldStyle(.roundedBorder)
+            HStack(spacing: Design.rowSpacing) {
+                if case .inherited(_, let target) = destination, hasKey {
+                    Button("Remove Key", role: .destructive) {
+                        do { try SessionTurnJudgeKeychain.remove(target); dismiss() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }.buttonStyle(.bordered).keyboardShortcut(.cancelAction)
+                Button("Save", action: save).buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(Design.contentInset)
+        .frame(width: Design.connectionEditorWidth)
+        .onAppear {
+            if let target = destination.savedTarget {
+                do { hasKey = try SessionTurnJudgeKeychain.contains(target) }
+                catch { self.error = error.localizedDescription }
+            }
+        }
+    }
+
+    private func save() {
+        do {
+            switch destination {
+            case .managed(let previous):
+                let api = try ConfiguredLLMAPI(id: previous?.id ?? newID, name: name, endpoint: endpoint, models: models)
+                try workspace.saveLLMAPI(api, key: key)
+            case .inherited(_, let target):
+                try SessionTurnJudgeKeychain.save(key, for: target)
+            }
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct AgentConfigurationCenter: View {
     private enum PlatformPage: String, CaseIterable, Identifiable {
         case codex = "Codex"
         case claudeCode = "Claude Code"
@@ -569,9 +882,9 @@ struct AgentConfigurationCenter: View {
                 if let page {
                     detail(page)
                 } else {
-                    Text("Agent Configuration").font(.system(size: 30, weight: .semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 16)], spacing: 16) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: Style.platformCardMinimumWidth),
+                                                spacing: Style.platformCardSpacing)],
+                              spacing: Style.platformCardSpacing) {
                         ForEach(PlatformPage.allCases, content: platformCard)
                     }
                 }
@@ -709,10 +1022,10 @@ struct AgentConfigurationCenter: View {
 
     private var backToConfiguration: some View {
         Button { page = nil } label: {
-            Label("Agent Configuration", systemImage: "chevron.left")
+            Label("Runtime", systemImage: "chevron.left")
         }
         .buttonStyle(.link)
-        .accessibilityLabel("Back to Agent Configuration")
+        .accessibilityLabel("Back to Runtime")
     }
 
     private var claudeActions: some View {

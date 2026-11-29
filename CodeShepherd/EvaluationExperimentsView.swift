@@ -5,6 +5,7 @@ struct EvaluationExperimentsView: View {
     private typealias Experiment = EvaluationExperiment
 
     let operations: OperationsCoordinator
+    let workspace: Workspace
     @State private var library: EvaluationLibrary?
     @State private var experiments: [Experiment] = []
     @State private var profiles: [AgentLaunchProfile] = []
@@ -314,8 +315,8 @@ struct EvaluationExperimentsView: View {
                 Picker("Reasoning effort", selection: binding(\.effort)) {
                     ForEach(Experiment.reasoningEfforts, id: \.self) { Text($0).tag($0) }
                 }
-                LabeledContent("Provider", value: SessionTurnJudgeRoute.selected?.provider ?? "Choose in Settings → Insight")
-                Text("Uses the API key saved in Settings → Insight. Sends the case prompt, fixture paths, and any hook reminder.")
+                LabeledContent("API connection", value: insightConnectionName)
+                Text("Sends the case prompt, fixture paths, and any hook reminder to the selected API connection.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 TextField("Exact model ID", text: binding(\.model))
@@ -323,6 +324,14 @@ struct EvaluationExperimentsView: View {
                     .help("Enter the HTTP address of a local Responses or Messages provider, including its port.")
             }
         }.textFieldStyle(.roundedBorder)
+    }
+
+    private var insightConnectionName: String {
+        guard let provider = SessionTurnJudgeRoute.selected?.provider else { return "Choose in Settings → Insight" }
+        if provider.hasPrefix(ConfiguredLLMAPI.idPrefix) {
+            return workspace.configuredLLMAPIs.first(where: { $0.id == provider })?.name ?? "Unavailable connection"
+        }
+        return provider
     }
 
     private func revisionEditor(title: String, name: Binding<String>, content: Binding<String>, target: ImportTarget) -> some View {

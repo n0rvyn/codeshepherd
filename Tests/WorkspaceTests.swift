@@ -255,7 +255,7 @@ final class WorkspaceTests: XCTestCase {
         let message = try XCTUnwrap(ClaudeSessionAdapter.Message([
             "type": "result", "subtype": "success", "is_error": true, "result": detail
         ]))
-        guard case .result(let status, let diagnostic, _) = message.content else { return XCTFail("Expected a result") }
+        guard case .result(let status, let diagnostic, _, _, _) = message.content else { return XCTFail("Expected a result") }
         XCTAssertEqual(status, "failed")
         XCTAssertEqual(diagnostic, detail)
         XCTAssertEqual(ClaudeSessionAdapter.savedFailure(in: [

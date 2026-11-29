@@ -3,6 +3,7 @@ import SwiftUI
 struct CommandPalette: View {
     @ObservedObject var workspace: Workspace
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openSettings) private var openSettings
     @FocusState private var searchFocused: Bool
     @State private var query = ""
     @State private var selected: String?
@@ -12,6 +13,7 @@ struct CommandPalette: View {
     private struct Result: Identifiable {
         enum Destination {
             case module(WorkView.Module), session(String), agent(String), trace(String), lookup(String)
+            case settings(SettingsSection?)
         }
 
         let id: String
@@ -28,6 +30,15 @@ struct CommandPalette: View {
         let commands = WorkView.Module.allCases.filter { text.isEmpty || $0.rawValue.localizedCaseInsensitiveContains(text) }
         var matches = commands.map {
             Result(id: "module-\($0.rawValue)", title: $0.rawValue, detail: nil, icon: $0.icon, destination: .module($0))
+        }
+        if text.isEmpty || "Settings".localizedCaseInsensitiveContains(text) {
+            matches.append(Result(id: "settings", title: "Settings", detail: nil, icon: "gearshape",
+                                  destination: .settings(nil)))
+        }
+        for section in [SettingsSection.runtime, .apiConfiguration, .launchProfiles, .evaluationProfiles]
+            where !text.isEmpty && section.rawValue.localizedCaseInsensitiveContains(text) {
+            matches.append(Result(id: section.rawValue, title: section.rawValue, detail: "Settings", icon: section.icon,
+                                  destination: .settings(section)))
         }
         guard !text.isEmpty else { return matches }
         let sessions = workspace.sessions.values.filter {
@@ -130,6 +141,9 @@ struct CommandPalette: View {
         dismiss()
         switch destination {
         case .module(let module): workspace.page = module.destination
+        case .settings(let section):
+            if let section { workspace.settingsSection = section }
+            openSettings()
         case .session(let id): Task { await workspace.select(id) }
         case .agent(let id): workspace.openAgent(id)
         case .trace(let id): workspace.openTrace(.init(traceID: id))
@@ -143,7 +157,7 @@ struct StatusPanel: View {
     let showWorkspace: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.StatusPanel.rowSpacing) {
             HStack {
                 Text("CodeShepherd").font(.headline)
                 Spacer()
@@ -164,8 +178,9 @@ struct StatusPanel: View {
                 }
             }
             Button("Open CodeShepherd", action: showWorkspace)
+            SettingsLink { Label("Settings…", systemImage: "gearshape") }
         }
-        .padding(16)
-        .frame(width: 286)
+        .padding(Theme.StatusPanel.inset)
+        .frame(width: Theme.StatusPanel.width)
     }
 }

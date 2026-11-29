@@ -280,7 +280,7 @@ final class ClaudeSessionAdapter {
             case activities([(item: JSONObject, editPath: String?, finished: Bool)])
             case toolResults([ToolResult])
             case hook(JSONObject, started: Bool)
-            case result(status: String, diagnostic: String?, usage: JSONObject?)
+            case result(status: String, diagnostic: String?, usage: JSONObject?, messageIDs: [UUID], cost: Decimal?)
         }
 
         let agentID: String?
@@ -332,7 +332,10 @@ final class ClaudeSessionAdapter {
                 let subtype = message.string("subtype")
                 let status = subtype == "success" && message["is_error"] as? Bool != true ? "completed" : "failed"
                 let diagnostic = status == "failed" ? ClaudeSessionAdapter.failureDiagnostic(message) : nil
-                content = .result(status: status, diagnostic: diagnostic, usage: message.object("usage"))
+                let ids = message["user_message_uuids"] as? [String] ?? message.string("user_message_uuid").map { [$0] } ?? []
+                content = .result(status: status, diagnostic: diagnostic, usage: message.object("usage"),
+                                  messageIDs: ids.compactMap(UUID.init(uuidString:)),
+                                  cost: message.number("total_cost_usd").flatMap { $0.isFinite && $0 >= 0 ? Decimal($0) : nil })
             default:
                 return nil
             }
@@ -538,6 +541,23 @@ final class ClaudeSessionAdapter {
         try await client.call("sessions/list") as? [JSONObject]
     }
 
+    func evaluate(_ input: SessionEvaluationRuntimeInput, model: String,
+                  runtime: ClaudeRuntime) async throws -> EvaluationJudgeExecutor.Receipt {
+        let response = try await client.call("evaluation/run", [
+            "instructions": input.instructions, "context": input.context, "schema": input.schema,
+            "model": model, "connectionEnvironment": runtime.environment
+        ])
+        guard let result = response as? JSONObject, let id = result.string("id"),
+              let served = result.string("model"), let output = result.string("output") else {
+            throw EvaluationJudgeExecutionError.invalidEnvelope
+        }
+        return .init(id: id, model: served, text: output,
+                     inputTokens: result.number("inputTokens").flatMap(Int.init(exactly:)),
+                     outputTokens: result.number("outputTokens").flatMap(Int.init(exactly:)),
+                     reportedCostUSD: result.number("costUSD").flatMap { $0.isFinite && $0 >= 0 ? Decimal($0) : nil },
+                     costEstimated: true)
+    }
+
     func history(_ id: String, cwd: String?) async throws -> [JSONObject]? {
         var params: JSONObject = ["sessionId": id]
         if let cwd, !cwd.isEmpty { params["cwd"] = cwd }
@@ -545,8 +565,9 @@ final class ClaudeSessionAdapter {
     }
 
     func send(_ id: String, turn: String, cwd: String, text: String, resume: Bool,
-              options: SessionLaunchOptions?, runtime: ClaudeRuntime?) async throws {
+              options: SessionLaunchOptions?, runtime: ClaudeRuntime?, messageID: UUID? = nil) async throws {
         var params: JSONObject = ["sessionId": id, "turnId": turn, "cwd": cwd, "text": text, "resume": resume]
+        params["messageId"] = messageID?.uuidString.lowercased()
         if let model = options?.model { params["model"] = model }
         if let effort = options?.effort { params["effort"] = effort }
         params["connectionEnvironment"] = runtime?.environment

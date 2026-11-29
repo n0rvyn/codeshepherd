@@ -1229,6 +1229,65 @@ actor OperationsStore {
                          [try encode(hit), .text(hit.id.uuidString)])
     }
 
+    func sessionEvaluationProfiles() throws -> [SessionEvaluationProfile] {
+        try rows(open(), """
+            SELECT payload FROM session_evaluation_profiles AS p WHERE version = (
+                SELECT MAX(version) FROM session_evaluation_profiles WHERE role = p.role)
+            """)
+    }
+
+    func saveSessionEvaluationProfile(_ draft: SessionEvaluationProfile) throws -> SessionEvaluationProfile {
+        try draft.validate()
+        let db = try open()
+        return try db.transaction {
+            let revisions: [SessionEvaluationProfile] = try rows(db, """
+                SELECT payload FROM session_evaluation_profiles WHERE role = ? ORDER BY version DESC LIMIT 1
+                """, [.text(draft.role.rawValue)])
+            guard draft.version == (revisions.first?.version ?? 0) else { throw SessionEvaluationError.stale }
+            var value = draft
+            value.version += 1
+            try db.query("INSERT INTO session_evaluation_profiles VALUES (?, ?, ?)",
+                         [.text(value.role.rawValue), .integer(Int64(value.version)), try encode(value)])
+            return value
+        }
+    }
+
+    func sessionEvaluations(session: String? = nil) throws -> [SessionEvaluation] {
+        if let session {
+            return try rows(open(), "SELECT payload FROM session_evaluations WHERE session = ? ORDER BY rowid DESC",
+                            [.text(session)])
+        }
+        return try rows(open(), "SELECT payload FROM session_evaluations ORDER BY rowid DESC")
+    }
+
+    func createSessionEvaluation(_ value: SessionEvaluation, replacing prior: SessionEvaluation?) throws -> SessionEvaluation {
+        let db = try open()
+        return try db.transaction {
+            if var prior {
+                guard prior.session == value.session else { throw SessionEvaluationError.stale }
+                prior.archived = true
+                _ = try saveSessionEvaluation(prior)
+            }
+            let existing: [SessionEvaluation] = try rows(db,
+                "SELECT payload FROM session_evaluations WHERE session = ? AND active = 1", [.text(value.session)])
+            guard existing.isEmpty else { throw SessionEvaluationError.stale }
+            try db.query("INSERT INTO session_evaluations VALUES (?, ?, 1, ?, ?)",
+                         [.text(value.id.uuidString), .text(value.session), .integer(Int64(value.revision)), try encode(value)])
+            return value
+        }
+    }
+
+    func saveSessionEvaluation(_ edited: SessionEvaluation) throws -> SessionEvaluation {
+        var value = edited
+        value.revision += 1
+        let changed = try open().query("""
+            UPDATE session_evaluations SET active = ?, revision = ?, payload = ? WHERE id = ? AND revision = ?
+            """, [.integer(value.archived ? 0 : 1), .integer(Int64(value.revision)), try encode(value),
+                  .text(value.id.uuidString), .integer(Int64(edited.revision))])
+        guard changed == 1 else { throw SessionEvaluationError.stale }
+        return value
+    }
+
     private func encode<T: Encodable>(_ value: T) throws -> Database.Value {
         .blob(try encoder.encode(value))
     }
@@ -1317,6 +1376,12 @@ actor OperationsStore {
                 DELETE FROM workflow_capture WHERE run_id = NEW.id;
             END;
             CREATE TABLE IF NOT EXISTS eval_results (id TEXT PRIMARY KEY, payload BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_evaluation_profiles (
+                role TEXT NOT NULL, version INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(role, version));
+            CREATE TABLE IF NOT EXISTS session_evaluations (
+                id TEXT PRIMARY KEY, session TEXT NOT NULL, active INTEGER NOT NULL,
+                revision INTEGER NOT NULL, payload BLOB NOT NULL);
+            CREATE UNIQUE INDEX IF NOT EXISTS session_evaluation_active ON session_evaluations(session) WHERE active = 1;
             CREATE TABLE IF NOT EXISTS evaluation_datasets (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS evaluation_graders (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS evaluation_candidates (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));

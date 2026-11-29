@@ -86,7 +86,7 @@ final class RPC {
             }
         }
         guard FileManager.default.isExecutableFile(atPath: executable) else {
-            throw RPCError.launch("Codex executable is unavailable at \(executable). Set its path in Project Setup.")
+            throw RPCError.launch("Codex executable is unavailable at \(executable). Set its path in Settings → Runtime.")
         }
 
         let child = Process()

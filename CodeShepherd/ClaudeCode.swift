@@ -212,7 +212,7 @@ struct ClaudeRuntimeCatalog: Codable, Equatable, Sendable {
 
     func runtime(_ id: String, expectedEndpoint: String? = nil) throws -> ClaudeRuntime {
         guard let runtime = runtimes.first(where: { $0.id == id }) else {
-            throw RPCError.rejected("This Claude Code runtime is unavailable. Open Agent Configuration to check its setup.")
+            throw RPCError.rejected("This Claude Code runtime is unavailable. Open Settings → Runtime to check its setup.")
         }
         if let expectedEndpoint, runtime.endpointFingerprint != expectedEndpoint {
             throw RPCError.rejected("This session’s gateway Base URL changed. Restore the original URL or start a new session.")

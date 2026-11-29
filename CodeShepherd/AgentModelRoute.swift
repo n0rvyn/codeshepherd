@@ -89,6 +89,51 @@ struct AgentModelChoice: Identifiable {
     }
 }
 
+struct ConfiguredLLMAPI: Codable, Identifiable, Equatable {
+    static let idPrefix = "codeshepherd-api:"
+    static let preferenceKey = "llm-api.connections"
+
+    let id: String
+    let name: String
+    let endpoint: URL
+    let models: [String]
+
+    init(id: String, name: String, endpoint: String, models: String) throws {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let models = models.split(whereSeparator: { $0 == "," || $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !name.isEmpty, !models.isEmpty, Set(models).count == models.count,
+              ([name, endpoint] + models).allSatisfy({ EvaluationPrivacy.redact($0) == $0 }),
+              let base = TracePropagationProbe.endpoint(endpoint),
+              URLComponents(url: base, resolvingAgainstBaseURL: false)?.query == nil else {
+            throw ConfiguredLLMAPIError.invalid
+        }
+        self.id = id
+        self.name = name
+        self.endpoint = base.lastPathComponent == "responses" ? base : base.appending(path: "responses")
+        self.models = models
+    }
+
+    var target: EvaluationJudgeTarget {
+        .init(runtime: .api, provider: id, endpoint: endpoint, managedAPI: true)
+    }
+
+    var modelChoices: [AgentModelChoice] {
+        models.map { .init(id: $0, name: $0, efforts: [], isDefault: $0 == models.first) }
+    }
+}
+
+enum ConfiguredLLMAPIError: LocalizedError {
+    case invalid, keyRequired
+
+    var errorDescription: String? {
+        switch self {
+        case .invalid: "Enter a name, a valid Responses URL, and unique model IDs."
+        case .keyRequired: "Enter an API key for this endpoint."
+        }
+    }
+}
+
 enum AgentModelRouteError: LocalizedError {
     case providerMissing(String), endpointChanged(String), modelMissing(AgentModelRoute), unsupportedEffort(AgentModelRoute, String)
     case providerListUnavailable, modelListUnavailable(String)

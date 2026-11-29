@@ -2,28 +2,50 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct RunsView: View {
+    private typealias Design = Theme.Runs
+
     enum Tab: String, CaseIterable, Identifiable {
         case templates = "Templates", schedules = "Schedules", runs = "Run History", evals = "Evals"
         var id: Self { self }
+
+        var icon: String {
+            switch self {
+            case .templates: "doc.text"
+            case .schedules: "calendar"
+            case .runs: "clock.arrow.circlepath"
+            case .evals: "checkmark.seal"
+            }
+        }
     }
 
     @ObservedObject var operations: OperationsCoordinator
     @ObservedObject var workspace: Workspace
     @Binding var tab: Tab
     @Binding var selected: UUID?
+    @Binding var evaluationSection: EvaluationSection
     var evaluationOnly = false
     var openLaunchProfiles: (() -> Void)?
     var navigate: ((Tab, UUID) -> Void)?
     @State private var editor: Editor?
     @State private var working = false
-    @State private var evaluationSection: EvaluationSection = .checks
     @State private var promotedCase: EvaluationDataset.Example?
     @State private var openedDataset: EvaluationRevisionKey?
 
-    private enum EvaluationSection: String, CaseIterable, Identifiable {
+    enum EvaluationSection: String, CaseIterable, Identifiable {
         case checks = "Checks", datasets = "Datasets", graders = "Graders", scores = "Scores"
         case traceExtractor = "Trace Extractor", experiments = "Experiments"
         var id: Self { self }
+
+        var icon: String {
+            switch self {
+            case .checks: "checkmark.seal"
+            case .datasets: "tray.full"
+            case .graders: "list.bullet.clipboard"
+            case .scores: "chart.bar"
+            case .traceExtractor: "doc.text.magnifyingglass"
+            case .experiments: "flask"
+            }
+        }
     }
 
     private enum Editor: Equatable {
@@ -32,36 +54,30 @@ struct RunsView: View {
         case eval(OperationRun, RunResponse, RunEval?)
     }
 
+    private var templatesAreEmpty: Bool {
+        !evaluationOnly && tab == .templates && operations.records.templates.isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 18) {
-                Text(evaluationOnly ? "Evaluation" : "Runs").font(.title2.bold())
-                if evaluationOnly {
-                    Picker("Evaluation section", selection: $evaluationSection) {
-                        ForEach(EvaluationSection.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 550)
-                } else {
-                    Picker("Runs section", selection: Binding(get: { tab }, set: {
-                        tab = $0
-                        selected = nil
-                        editor = nil
-                    })) {
-                        ForEach(Tab.allCases.filter { $0 != .evals }) { Text($0.rawValue).tag($0) }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 460)
-                }
+            HStack(spacing: Design.rowSpacing) {
+                Text(evaluationOnly ? evaluationSection.rawValue : tab.rawValue)
+                    .font(.title3.bold())
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
-                if !evaluationOnly, tab == .templates, let openLaunchProfiles {
-                    Button("Launch Profiles…", systemImage: "slider.horizontal.3", action: openLaunchProfiles)
+                if !evaluationOnly, tab == .templates {
+                    HStack(spacing: Design.rowSpacing) {
+                        if let openLaunchProfiles {
+                            Button("Launch Profiles…", systemImage: "slider.horizontal.3", action: openLaunchProfiles)
+                        }
+                        Button("New Template", systemImage: "plus", action: newTemplate)
+                            .buttonStyle(PrimaryButtonStyle())
+                            .disabled(working || editor != nil)
+                    }
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 14)
+            .padding(.horizontal, Theme.Subtab.horizontalInset)
+            .padding(.vertical, Theme.Insight.rowSpacing)
             Divider()
             if evaluationOnly, evaluationSection == .scores {
                 EvaluationScoresView(telemetry: workspace.telemetry, openTrace: workspace.openTrace)
@@ -71,27 +87,65 @@ struct RunsView: View {
                     evaluationSection = .datasets
                 }
             } else if evaluationOnly, evaluationSection == .experiments {
-                EvaluationExperimentsView(operations: operations)
+                EvaluationExperimentsView(operations: operations, workspace: workspace)
             } else if evaluationOnly, evaluationSection != .checks {
                 EvaluationLibraryView(operations: operations, gradersOnly: evaluationSection == .graders,
                                       promotedCase: $promotedCase, initialDataset: openedDataset)
+            } else if evaluationOnly, operations.records.evals.isEmpty {
+                ContentUnavailableView {
+                    Label("No saved checks", systemImage: "checkmark.seal")
+                } description: {
+                    Text("Create a check from a response in Run History.")
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if templatesAreEmpty {
+                if editor == nil {
+                    ContentUnavailableView {
+                        Label("No run templates", systemImage: "doc.text")
+                    } description: {
+                        Text("Save a prompt and project folder to run on demand or on a schedule.")
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    detailPane
+                }
+            } else if tab == .schedules, operations.records.schedules.isEmpty {
+                ContentUnavailableView {
+                    Label("No schedules", systemImage: "calendar")
+                } description: {
+                    Text("Open a run template to schedule it once or daily.")
+                } actions: {
+                    Button("Open Templates") {
+                        selected = nil
+                        tab = .templates
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if tab == .runs, operations.records.runs.isEmpty {
+                ContentUnavailableView {
+                    Label("No runs yet", systemImage: "clock.arrow.circlepath")
+                } description: {
+                    Text("Completed and in-progress runs appear here.")
+                } actions: {
+                    Button("Open Templates") {
+                        selected = nil
+                        tab = .templates
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HSplitView {
                     recordsList
-                        .frame(minWidth: 218, idealWidth: 248, maxWidth: 335, maxHeight: .infinity)
-                    ScrollView {
-                        detail
-                            .frame(maxWidth: 740, alignment: .topLeading)
-                            .padding(24)
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                    }
-                    .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: Design.listMinimumWidth, idealWidth: Design.listIdealWidth,
+                               maxWidth: Design.listMaximumWidth, maxHeight: .infinity)
+                    detailPane.frame(minWidth: Design.detailMinimumWidth)
                 }
             }
         }
         .onChange(of: selected) { _, _ in
             if evaluationOnly { evaluationSection = .checks }
         }
+        .onChange(of: tab) { _, _ in editor = nil }
         .task { await showErrors { try await operations.reload() } }
         .alert("Runs", isPresented: Binding(get: { operations.error != nil }, set: {
             if !$0 { operations.error = nil }
@@ -100,6 +154,21 @@ struct RunsView: View {
         } message: {
             Text(operations.error ?? "")
         }
+    }
+
+    private var detailPane: some View {
+        ScrollView {
+            detail
+                .frame(maxWidth: Design.detailMaximumWidth, alignment: .topLeading)
+                .padding(Design.contentInset)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func newTemplate() {
+        selected = nil
+        editor = .template(RunTemplate(id: UUID(), version: 0, name: "", directory: "", prompt: ""))
     }
 
     private var recordsList: some View {
@@ -127,15 +196,6 @@ struct RunsView: View {
             }
             .listStyle(.inset)
             .accessibilityLabel(tab.rawValue)
-            if tab == .templates {
-                Divider()
-                Button("New Template", systemImage: "plus") {
-                    selected = nil
-                    editor = .template(RunTemplate(id: UUID(), version: 0, name: "", directory: "", prompt: ""))
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
         }
         .onChange(of: selected) { _, value in
             // Selecting another list row closes the previous draft.
@@ -146,12 +206,12 @@ struct RunsView: View {
 
     private func row(_ title: String, detail: String, icon: String) -> some View {
         Label {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: Design.rowSpacing) {
                 Text(title).lineLimit(1)
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         } icon: { Image(systemName: icon).foregroundStyle(.secondary) }
-        .padding(.vertical, 3)
+        .padding(.vertical, Design.rowSpacing)
     }
 
     @ViewBuilder
@@ -188,7 +248,7 @@ struct RunsView: View {
             case .templates:
                 if let template = operations.records.templates.first(where: { $0.id == selected }) {
                     templateDetail(template)
-                } else { empty("Select or create a template", icon: "doc.text") }
+                } else { empty("Select a template", icon: "doc.text") }
             case .schedules:
                 if let schedule = operations.records.schedules.first(where: { $0.id == selected }) {
                     scheduleDetail(schedule)
@@ -375,7 +435,7 @@ private struct TemplateEditor: View {
     @State private var profileError: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: Theme.Runs.contentSpacing) {
             Text(draft.version == 0 ? "New Template" : "Edit Template").font(.title2.bold())
             TextField("Name", text: $draft.name)
             HStack {
@@ -395,8 +455,8 @@ private struct TemplateEditor: View {
             Text("Prompt").font(.headline)
             TextEditor(text: $draft.prompt)
                 .font(.body)
-                .frame(minHeight: 120)
-                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary))
+                .frame(minHeight: Theme.NewSession.editorHeight)
+                .overlay(RoundedRectangle(cornerRadius: Theme.Inspector.rowRadius).strokeBorder(.quaternary))
                 .accessibilityLabel("Prompt")
             HStack {
                 Button("Save Template") { save(draft) }

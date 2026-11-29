@@ -203,6 +203,52 @@ function activeSession(params) {
 
 async function request(method, params) {
     switch (method) {
+    case 'evaluation/run': {
+        const model = requireString(params.model, 'model');
+        const instructions = requireString(params.instructions, 'instructions');
+        const context = requireString(params.context, 'context');
+        if (!params.schema || typeof params.schema !== 'object') throw new Error('Missing JSON schema.');
+        const runtime = runtimeQueryOptions(params.connectionEnvironment);
+        const cwd = mkdtempSync(join(tmpdir(), 'codeshepherd-evaluation-'));
+        const abortController = new AbortController();
+        const deadline = setTimeout(() => abortController.abort(), 120000);
+        try {
+            const stream = query({
+                prompt: context,
+                options: {
+                    cwd, model, env: runtime.env, settings: runtime.settings, systemPrompt: instructions,
+                    pathToClaudeCodeExecutable: executable, abortController, persistSession: false,
+                    tools: [], mcpServers: {}, strictMcpConfig: true, settingSources: [],
+                    permissionMode: 'dontAsk', canUseTool: async () => ({ behavior: 'deny', message: 'Evaluation is read-only.' }),
+                    outputFormat: { type: 'json_schema', schema: params.schema }
+                }
+            });
+            let served;
+            for await (const message of stream) {
+                if (message.type === 'assistant') {
+                    served = message.message?.model ?? served;
+                    const items = message.message?.content ?? [];
+                    if (items.some(item => item.type === 'tool_use' && item.name !== 'StructuredOutput')) {
+                        abortController.abort();
+                        throw new Error('Claude Code exposed an execution tool during evaluation.');
+                    }
+                }
+                if (message.type !== 'result') continue;
+                if (message.is_error || message.subtype !== 'success' || message.structured_output == null || !served) {
+                    throw new Error('Claude Code did not return a structured evaluation.');
+                }
+                return { id: message.uuid, model: served, output: JSON.stringify(message.structured_output),
+                         inputTokens: message.usage?.input_tokens, outputTokens: message.usage?.output_tokens,
+                         costUSD: message.total_cost_usd };
+            }
+            throw new Error('Claude Code ended before returning an evaluation.');
+        } finally {
+            clearTimeout(deadline);
+            runtime.cleanup?.();
+            rmSync(cwd, { recursive: true, force: true });
+        }
+    }
+
     case 'models/list': {
         const cwd = requireString(params.cwd, 'working directory');
         if (!isAbsolute(cwd)) throw new Error('Expected an absolute working directory.');
@@ -244,7 +290,7 @@ async function request(method, params) {
         const text = requireString(params.text, 'prompt');
         if (!isAbsolute(cwd)) throw new Error('Expected an absolute working directory.');
         const event = (event, data) => emit({ event, sessionId: id, turnId, ...data });
-        const messageId = randomUUID();
+        const messageId = params.messageId === undefined ? randomUUID() : requireString(params.messageId, 'message ID');
         const turn = { id: turnId, awaitingResult: new Set([messageId]), event };
         const existing = sessions.get(id);
         if (existing) {
