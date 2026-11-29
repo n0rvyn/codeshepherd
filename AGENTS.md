@@ -29,6 +29,7 @@ xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherd \
 
 ## Visual communication
 
+- Treat `Theme.swift` as the shared app design system. Reuse its semantic layout, typography, colors, and interaction styles across screens. Extend a shared token or component when the same UI role needs a new treatment. Check the rendered control, its alignment, and its hit area in the app.
 - Use the shared `Theme.disclosureGroup` style for standard SwiftUI disclosure groups. Workbench and Settings already apply it to their descendants. Keep independent buttons outside the disclosure label.
 
 - Prefer a diagram, flow, chart, or other visual when it makes relationships, dependencies, sequences, or comparisons easier to understand. Apply this across CodeShepherd’s interface and project documentation. Show the actual direction and state of connections so people can follow them at a glance.
