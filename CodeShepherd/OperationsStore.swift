@@ -1297,7 +1297,7 @@ actor OperationsStore {
                   attempt.id == dispatch.attempt, value.canRepair(attempt),
                   value.watchedTurn == attempt.turn, dispatch.version == attempt.version,
                   dispatch.state == .reserved else { throw SessionEvaluationError.stale }
-            guard !value.needsEvaluatorRequest || value.remainingRequests > 0 else { throw SessionEvaluationError.exhausted }
+            guard value.remainingRequests > 0 else { throw SessionEvaluationError.exhausted }
             value.dispatches.append(dispatch)
             value.issue = nil
             return try writeSessionEvaluation(value, db: db)

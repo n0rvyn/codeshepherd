@@ -48,7 +48,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                 "relationship": None,
                 "criteria": [{
                     "id": "green", "assertion": "Use the shell tool to print SESSION_EVAL_RESULT_GREEN.",
-                    "required": True, "method": "semantic", "command": None,
+                    "required": True,
                     "evidence": "Shell tool output", "judgment": "GREEN passes and RED fails.",
                     "evidenceRequirements": ["Recorded shell output"],
                     "passCondition": "Recorded output contains GREEN.",

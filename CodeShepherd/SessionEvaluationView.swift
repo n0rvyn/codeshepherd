@@ -449,7 +449,7 @@ struct SessionEvaluationView: View {
             VStack(alignment: .leading, spacing: Design.spacing) {
                 VStack(alignment: .leading, spacing: Design.labelSpacing) {
                     Text("Review Evaluation Destinations").font(.title3.weight(.semibold))
-                    Text("Approve where this task’s future evaluation requests will send data.")
+                    Text("Approve where future requests will send task instructions and evidence from the session.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 ForEach(SessionEvaluationRole.allCases) { role in
@@ -490,7 +490,7 @@ struct SessionEvaluationView: View {
             }
         } message: {
             if let value = reviewedActivation {
-                Text("\(value.evaluatorTarget.destination) · \(value.evaluator.model)\n\(value.remainingRequests) of \(value.requestAllowance) model requests and \(value.remainingRepairs) automatic repair rounds remaining. Feedback continues in this session.")
+                Text("\(value.evaluatorTarget.destination) · \(value.evaluator.model)\n\(value.remainingRequests) of \(value.requestAllowance) model requests and \(value.remainingRepairs) automatic repair rounds remaining. The evaluator receives evidence from the entire session. Feedback continues in this session.")
             }
         }
         .confirmationDialog("Add five model requests?", isPresented: $confirmingBudget, titleVisibility: .visible) {
@@ -642,6 +642,10 @@ struct SessionEvaluationView: View {
             if let issue = value.issue { Label(issue, systemImage: "exclamationmark.circle").font(.caption) }
             if let issue = result?.issue, issue != value.issue {
                 Label(issue, systemImage: "exclamationmark.circle").font(.caption)
+                    .foregroundStyle(verdictColor(.unknown))
+            }
+            if let warning = result?.specificationWarning, warning != result?.issue, warning != value.issue {
+                Label(warning, systemImage: "exclamationmark.circle").font(.caption)
                     .foregroundStyle(verdictColor(.unknown))
             }
         }
@@ -1181,8 +1185,7 @@ struct SessionEvaluationView: View {
                     ForEach(Array(specification.criteria.enumerated()), id: \.element.id) { index, criterion in
                         DisclosureGroup {
                             VStack(alignment: .leading, spacing: Design.rowSpacing) {
-                                Text(criterion.method == .semantic ? "Model judgment" : criterion.method == .hybrid
-                                     ? "Command exit and model judgment" : "Command exit")
+                                Text("Model judgment")
                                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                                 detailField("Evidence", criterion.evidence)
                                 detailField("Decision rule", criterion.judgment)
@@ -1402,13 +1405,21 @@ struct SessionEvaluationView: View {
                                 }.frame(maxWidth: .infinity).frame(height: rowHeight)
                                     .background(.quaternary.opacity(Design.cardOpacity))
                                 ForEach(Array(version.criteria.enumerated()), id: \.element.id) { row, criterion in
-                                    let verdict = attempt.results.first { $0.criterion == criterion.id }?.verdict ?? .pending
+                                    let result = attempt.results.first { $0.criterion == criterion.id }
+                                    let verdict = result?.verdict ?? .pending
+                                    let unvalidated = result == nil && attempt.ended != nil && attempt.issue != nil
                                     Button { inspecting = .init(attempt: attempt, criterion: criterion.id) } label: {
-                                        verdictLabel(verdict, subduedPass: !current)
+                                        Group {
+                                            if unvalidated {
+                                                Text("Unvalidated").font(.caption).foregroundStyle(.secondary)
+                                            } else {
+                                                verdictLabel(verdict, subduedPass: !current)
+                                            }
+                                        }
                                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                                             .contentShape(Rectangle())
                                     }.buttonStyle(.plain).frame(height: rowHeight)
-                                        .accessibilityLabel("\(criterion.assertion) \(verdict.title), attempt \(index)")
+                                        .accessibilityLabel("\(criterion.assertion) \(unvalidated ? "Unvalidated" : verdict.title), attempt \(index)")
                                         .sessionControlHover()
                                         .background(matrixRowTint(row))
                                 }
@@ -1511,8 +1522,10 @@ struct SessionEvaluationView: View {
     private func visualization(_ value: SessionEvaluation) -> some View {
         let criteria = value.specification?.criteria ?? []
         let verdicts: [SessionEvaluation.Verdict] = [.pass, .fail, .unknown, .pending]
+        let latestAttempt = value.latestAttempt
+        let pendingLabel = latestAttempt?.ended != nil && latestAttempt?.issue != nil ? "Unvalidated" : "Pending"
         let statuses = Dictionary(grouping: criteria) { criterion in
-            value.latestAttempt?.results.first(where: { $0.criterion == criterion.id })?.verdict ?? .pending
+            latestAttempt?.results.first(where: { $0.criterion == criterion.id })?.verdict ?? .pending
         }
         let finished = value.attempts.enumerated().filter { $0.element.version == value.specification?.version && $0.element.ended != nil }
         let trend = finished.filter { $0.element.issue == nil }
@@ -1525,7 +1538,7 @@ struct SessionEvaluationView: View {
                     Chart {
                         ForEach(verdicts, id: \.self) { verdict in
                             if let count = statuses[verdict]?.count, count > 0 {
-                                SectorMark(angle: .value(verdict.title, count), innerRadius: .ratio(Design.chartRingShare))
+                                SectorMark(angle: .value(verdict == .pending ? pendingLabel : verdict.title, count), innerRadius: .ratio(Design.chartRingShare))
                                     .foregroundStyle(verdictColor(verdict))
                             }
                         }
@@ -1545,7 +1558,7 @@ struct SessionEvaluationView: View {
                             HStack(spacing: Design.labelSpacing) {
                                 Circle().fill(verdictColor(verdict))
                                     .frame(width: Design.chipInset, height: Design.chipInset)
-                                Text(verdict.title)
+                                Text(verdict == .pending ? pendingLabel : verdict.title)
                                 Spacer(minLength: 0)
                                 Text((statuses[verdict]?.count ?? 0).formatted()).monospacedDigit()
                             }.font(.caption)
@@ -1604,10 +1617,8 @@ struct SessionEvaluationView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                if let reviewed = reviewedReevaluation, reviewed.needsEvaluatorRequest {
-                    Text("This uses 1 of \(reviewed.remainingRequests) remaining model requests with \(reviewed.evaluatorTarget.destination) · \(reviewed.evaluator.model). No automatic repair will run.")
-                } else {
-                    Text("This reruns the checks against the saved evidence. No model request or automatic repair will run.")
+                if let reviewed = reviewedReevaluation {
+                    Text("This sends evidence from the entire session to \(reviewed.evaluatorTarget.destination) · \(reviewed.evaluator.model) and uses 1 of \(reviewed.remainingRequests) remaining model requests. No automatic repair will run.")
                 }
             }
             Button { editing = value.specification } label: {
@@ -1802,7 +1813,7 @@ struct SessionEvaluationView: View {
                     Text(SessionEvaluation.initialRequestAllowance.formatted()).monospacedDigit()
                 }
             }
-            Text("Only selected messages define the task. Previously assigned messages shown above are reference context.")
+            Text("Selected messages define the task. Previously assigned messages shown above are reference context. The evaluator receives evidence from the entire session.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .font(.callout)
@@ -1839,6 +1850,10 @@ struct SessionEvaluationView: View {
                         .padding(Design.rowInset)
                         .background(verdictColor(.unknown).opacity(Design.emphasisOpacity),
                                     in: RoundedRectangle(cornerRadius: Design.rowRadius))
+                    }
+                    if let warning = inspection.attempt.specificationWarning, warning != inspection.attempt.issue {
+                        Label(warning, systemImage: "exclamationmark.circle").font(.callout)
+                            .foregroundStyle(verdictColor(.unknown)).textSelection(.enabled)
                     }
                     if !results.isEmpty {
                         VStack(alignment: .leading, spacing: Design.rowSpacing) {
@@ -1955,15 +1970,6 @@ struct SessionEvaluationView: View {
                                 VStack(alignment: .leading, spacing: 6) {
                                     TextField("Assertion", text: $criterion.assertion, axis: .vertical)
                                     Toggle("Required", isOn: $criterion.required)
-                                    Picker("Validation", selection: $criterion.method) {
-                                        Text("Command exit").tag(SessionEvaluation.Criterion.Method.commandExit)
-                                        Text("Command exit and model judgment").tag(SessionEvaluation.Criterion.Method.hybrid)
-                                        Text("Model judgment").tag(SessionEvaluation.Criterion.Method.semantic)
-                                    }
-                                    if criterion.method != .semantic {
-                                        TextField("Exact command", text: Binding(get: { criterion.command ?? "" },
-                                            set: { criterion.command = $0 }))
-                                    }
                                     TextField("Evidence requirement", text: $criterion.evidence)
                                     TextField("Judgment conditions", text: $criterion.judgment)
                                     Button("Remove Criterion", role: .destructive) {

@@ -1127,6 +1127,16 @@ final class Workspace: ObservableObject {
          activity.id)
     }
 
+    func evaluationHistory(session: String, origin: SessionOrigin) async -> [SessionEvaluation.Terminal] {
+        guard sessions[session] != nil, evaluationOrigin(session) == origin else { return [] }
+        await restoreCachedHistory(session)
+        await history(session)
+        guard evaluationOrigin(session) == origin else { return [] }
+        return turns.values.filter { $0.thread == session && $0.finished != nil }.compactMap {
+            evaluationTerminal(session: session, turn: $0.id)
+        }
+    }
+
     func evaluationTerminal(session: String, turn: String) -> SessionEvaluation.Terminal? {
         guard let span = turns[turn], span.thread == session, let end = span.finished,
               ["completed", "failed", "interrupted", "cancelled"].contains(span.status),

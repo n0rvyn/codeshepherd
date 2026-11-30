@@ -217,6 +217,29 @@ final class SessionEvaluationTests: XCTestCase {
               sources: [source.id], command: "check-target")
     }
 
+    private func evaluatorFixture(_ body: Data, model: String) throws -> EvaluationJudgeExecutor.Receipt {
+        let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? JSONObject)
+        let input = try XCTUnwrap(request.objects("input").last?.string("content"))
+        let context = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(input.utf8)) as? JSONObject)
+        let observation = context.objects("evidence").last { $0.string("kind") == "commandExecution" }
+        let verdict = observation?.number("exitCode").map { $0 == 0 ? "pass" : "fail" } ?? "unknown"
+        let output: JSONObject = ["specificationIssues": [], "results": context.objects("criteria").map { row in
+            ["criterion": row.string("id") ?? "", "verdict": verdict, "evidence": [observation?.string("id")].compactMap { $0 },
+             "rationale": "Fixture judgment", "missingEvidence": [String](),
+             "correctiveFeedback": verdict == "fail" ? "Run the check again after fixing the failure." as Any : NSNull()]
+        }]
+        return .init(id: UUID().uuidString, model: model,
+                     text: String(decoding: try JSONSerialization.data(withJSONObject: output), as: UTF8.self),
+                     inputTokens: 6, outputTokens: 5)
+    }
+
+    @MainActor
+    private func evaluatorCoordinator(_ workspace: Workspace, store: OperationsStore) throws -> SessionEvaluationCoordinator {
+        let target = try makeTask().evaluatorTarget
+        return SessionEvaluationCoordinator(workspace: workspace, store: store, resolveTarget: { _, _ in target },
+            request: { body, model, _ in try self.evaluatorFixture(body, model: model) })
+    }
+
     private func makeTask(session: String = "root", turn: String? = "initial") throws -> SessionEvaluation {
         let provider = try XCTUnwrap(AgentProviderChoice(["id": "openai", "settings": ["type": "openai"]]))
         let target = try EvaluationJudgeTarget(provider: provider)
@@ -418,6 +441,24 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertEqual(fields?.object("evidence")?.object("items")?["enum"] as? [String], [observed.id])
     }
 
+    func testGeneratorSchemaAndSavedEvaluatorTemplateUseRubricOnly() throws {
+        let generator = SessionEvaluationProfile(role: .generator, provider: "openai", model: "fixture")
+        let body = try SessionEvaluationDecision.makeRequest(profile: generator, input: "{}")
+        let outer = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? JSONObject)
+        let schema = outer.object("text")?.object("format")?.object("schema")
+        let fields = try XCTUnwrap(schema?.object("properties")?.object("criteria")?.object("items")?.object("properties"))
+        XCTAssertNil(fields["method"])
+        XCTAssertNil(fields["command"])
+        XCTAssertNotNil(fields["passCondition"])
+        var evaluator = SessionEvaluationProfile(role: .evaluator, provider: "openai", model: "fixture")
+        evaluator.userPromptTemplate = SessionEvaluationDecision.template(for: .evaluator) + "\n{{verification_results}}"
+        let legacyBody = try SessionEvaluationDecision.makeRequest(profile: evaluator, input: #"{"verificationResults":[{"verdict":"pass"}]}"#)
+        let legacyRequest = try XCTUnwrap(try JSONSerialization.jsonObject(with: legacyBody) as? JSONObject)
+        let context = try XCTUnwrap(legacyRequest.objects("input").last?.string("content"))
+        XCTAssertFalse(context.contains("verificationResults"))
+        XCTAssertFalse(context.contains("{{verification_results}}"))
+    }
+
     func testUnknownAndManualResultsDoNotTriggerRepair() throws {
         var value = try makeTask()
         value.autoFeedback = true
@@ -425,8 +466,15 @@ final class SessionEvaluationTests: XCTestCase {
                                                 started: .now, ended: .now, evidence: [])
         attempt.results = [.init(criterion: criterion.id, verdict: .unknown, evidence: [], rationale: "Missing")]
         XCTAssertFalse(value.canRepair(attempt))
-        attempt.results = [.init(criterion: criterion.id, verdict: .fail, evidence: ["command"], rationale: "Exited 1")]
+        attempt.results = [.init(criterion: criterion.id, verdict: .fail, evidence: ["command"], rationale: "Exited 1", correctiveFeedback: "Fix and rerun")]
+        attempt.judgmentSchemaVersion = SessionEvaluation.judgmentSchemaVersion
         XCTAssertTrue(value.canRepair(attempt))
+        attempt.issue = "Evaluation incomplete."
+        XCTAssertFalse(value.canRepair(attempt))
+        attempt.issue = nil
+        attempt.judgmentSchemaVersion = nil
+        XCTAssertFalse(value.canRepair(attempt))
+        attempt.judgmentSchemaVersion = SessionEvaluation.judgmentSchemaVersion
         let humanCheck = SessionEvaluation.Attempt(version: 1, turn: "initial", automatic: false,
             started: .now, ended: .now, evidence: [], results: attempt.results)
         XCTAssertFalse(value.canRepair(humanCheck))
@@ -439,8 +487,8 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertFalse(value.canRepair(attempt))
     }
 
-    func testRepairReservationIsAtomicAndHoldsTheLastRequestForBothModelMethods() async throws {
-        for method in [SessionEvaluation.Criterion.Method.semantic, .hybrid] {
+    func testRepairReservationIsAtomicAndHoldsTheLastRequestForLegacyMethods() async throws {
+        for method in SessionEvaluation.Criterion.Method.allCases {
             let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }
             let store = OperationsStore(directory: directory)
@@ -449,9 +497,9 @@ final class SessionEvaluationTests: XCTestCase {
             task.specifications[0].criteria[0].method = method
             task.autoFeedback = true
             task.requestAllowance = 0
-            let fail = SessionEvaluation.Result(criterion: criterion.id, verdict: .fail, evidence: ["check"], rationale: "Fail")
+            let fail = SessionEvaluation.Result(criterion: criterion.id, verdict: .fail, evidence: ["check"], rationale: "Fail", correctiveFeedback: "Fix and rerun")
             let attempt = SessionEvaluation.Attempt(version: 1, turn: source.turn, automatic: true, started: .now,
-                ended: .now, evidence: [], results: [fail])
+                ended: .now, evidence: [], results: [fail], judgmentSchemaVersion: SessionEvaluation.judgmentSchemaVersion)
             task.attempts = [attempt]
             task = try await store.createSessionEvaluation(task, replacing: nil)
             let repair = SessionEvaluation.Dispatch(attempt: attempt.id, version: 1, prompt: "Retry", started: .now, state: .reserved)
@@ -489,7 +537,7 @@ final class SessionEvaluationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = OperationsStore(directory: directory)
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
-        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store)
+        let coordinator = try evaluatorCoordinator(workspace, store: store)
         var task = try makeTask()
         task.automaticStopped = true
         let evidence = SessionEvaluation.Evidence(id: "check", turn: source.turn, kind: "commandExecution",
@@ -570,7 +618,7 @@ final class SessionEvaluationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = OperationsStore(directory: directory)
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
-        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store)
+        let coordinator = try evaluatorCoordinator(workspace, store: store)
         workspace.sessionEvaluation = coordinator
 
         var old = try makeTask()
@@ -605,42 +653,53 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertTrue(archived.dispatches.isEmpty)
     }
 
-    func testClaimsAndSpoofedEvidenceCannotPass() throws {
-        let narration = SessionEvaluation.Evidence(id: "reply", turn: "initial", kind: "agentMessage",
-            title: "Agent reply", detail: "Everything passed", command: nil, exitCode: nil)
-        let observed = SessionEvaluation.Evidence(id: "command", turn: "initial", kind: "commandExecution",
-            title: "Actual test", detail: "PASS", command: "check-target", exitCode: 0)
-        func data(_ ids: [String], verdict: String = "pass") throws -> Data {
-            try JSONSerialization.data(withJSONObject: ["results": [
-                ["criterion": "test", "verdict": verdict, "evidence": ids, "rationale": "Observed condition"]
-            ]])
+    func testStructuralValidationLeavesEvidenceInterpretationToEvaluator() throws {
+        let observations = [
+            SessionEvaluation.Evidence(id: "pwd", turn: "initial", kind: "commandExecution",
+                title: "Working directory", detail: "/tmp/project", command: "pwd", exitCode: 0),
+            .init(id: "build-old", turn: "initial", kind: "commandExecution",
+                  title: "Build failed", detail: "Compilation failed", command: "check-target", exitCode: 1),
+            .init(id: "build-new", turn: "later", kind: "commandExecution",
+                  title: "Build succeeded", detail: "Build succeeded", command: "swift build --package-path /tmp/project", exitCode: 0)
+        ]
+        func validate(_ verdict: String, references: [String], missing: [String] = []) throws -> SessionEvaluationDecision.Judgment {
+            let row: JSONObject = ["criterion": criterion.id, "verdict": verdict, "evidence": references,
+                                   "rationale": "Evaluator rationale", "missingEvidence": missing, "correctiveFeedback": NSNull()]
+            let data = try JSONSerialization.data(withJSONObject: ["results": [row], "specificationIssues": ["Review rubric"]])
+            return try SessionEvaluationDecision.validateJudgmentEnvelope(data, criteria: [criterion], evidence: observations)
         }
-        for invalid in [[], ["missing"], ["reply"]] {
-            XCTAssertThrowsError(try SessionEvaluationDecision.validateJudgment(data(invalid),
-                criteria: [criterion], evidence: [narration, observed]))
-        }
-        XCTAssertEqual(try SessionEvaluationDecision.validateJudgment(data(["command"]),
-            criteria: [criterion], evidence: [narration, observed]).first?.verdict, .pass)
-        XCTAssertEqual(try SessionEvaluationDecision.validateJudgment(data([], verdict: "unknown"),
-            criteria: [criterion], evidence: []).first?.verdict, .unknown)
+        XCTAssertEqual(try validate("unknown", references: ["pwd"]).results.first?.verdict, .unknown)
+        // The platform accepts a well-formed citation even when the underlying judgment is disputable.
+        XCTAssertEqual(try validate("pass", references: ["pwd"]).results.first?.verdict, .pass)
+        XCTAssertEqual(try validate("unknown", references: ["build-old", "build-new"]).results.first?.verdict, .unknown)
+        XCTAssertEqual(try validate("pass", references: ["build-old", "build-new"]).results.first?.verdict, .pass)
+        XCTAssertEqual(try validate("pass", references: ["build-new"]).results.first?.verdict, .pass)
+        XCTAssertEqual(try validate("pass", references: ["build-new"], missing: ["Optional log"]).results.first?.verdict, .pass)
+        let fabricated = try validate("pass", references: ["another-session"])
+        XCTAssertTrue(fabricated.incomplete)
+        XCTAssertTrue(fabricated.results.isEmpty)
     }
 
-    func testMissingAndConflictingEvidenceCannotPass() throws {
-        let green = SessionEvaluation.Evidence(id: "green", turn: "initial", kind: "commandExecution",
-            title: "Check", detail: "Passed", command: "check-target", exitCode: 0)
-        let red = SessionEvaluation.Evidence(id: "red", turn: "initial", kind: "commandExecution",
-            title: "Check", detail: "Failed", command: "check-target", exitCode: 1)
-        XCTAssertEqual(SessionEvaluation.deterministic(criterion, evidence: [red, green])?.verdict, .unknown)
-        XCTAssertEqual(SessionEvaluation.deterministic(criterion, evidence: [green])?.verdict, .pass)
-
-        for (missing, issues) in [(["No build receipt"], []), ([], ["Conflicting requirements"]), ([], [])] {
-            let row: JSONObject = ["criterion": criterion.id, "verdict": "pass", "evidence": [green.id],
-                "rationale": "The build succeeded.", "missingEvidence": missing, "correctiveFeedback": NSNull()]
-            let data = try JSONSerialization.data(withJSONObject: ["results": [row], "specificationIssues": issues])
-            let result = try SessionEvaluationDecision.validateJudgmentEnvelope(data, criteria: [criterion],
-                evidence: [green], requireV1Fields: true)
-            XCTAssertEqual(result.results.first?.verdict, missing.isEmpty && issues.isEmpty ? .pass : .unknown)
+    func testDuplicateAndMalformedRowsDoNotDiscardIndependentVerdicts() throws {
+        var duplicate = criterion
+        duplicate.id = "duplicate"
+        var malformed = criterion
+        malformed.id = "malformed"
+        var missing = criterion
+        missing.id = "missing"
+        func row(_ id: String, verdict: String) -> JSONObject {
+            ["criterion": id, "verdict": verdict, "evidence": [String](), "rationale": "Reported observation",
+             "missingEvidence": [String](), "correctiveFeedback": NSNull()]
         }
+        let data = try JSONSerialization.data(withJSONObject: ["specificationIssues": [], "results": [
+            row(criterion.id, verdict: "unknown"), row(duplicate.id, verdict: "pass"),
+            row(duplicate.id, verdict: "fail"), row(malformed.id, verdict: "invalid")
+        ]])
+        let judgment = try SessionEvaluationDecision.validateJudgmentEnvelope(data,
+            criteria: [criterion, duplicate, malformed, missing], evidence: [])
+        XCTAssertTrue(judgment.incomplete)
+        XCTAssertEqual(judgment.results.map(\.criterion), [criterion.id])
+        XCTAssertEqual(judgment.results.map(\.verdict), [.unknown])
     }
 
     @MainActor
@@ -687,7 +746,7 @@ final class SessionEvaluationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = OperationsStore(directory: directory)
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
-        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store)
+        let coordinator = try evaluatorCoordinator(workspace, store: store)
         var task = try makeTask()
         task.reviewedVersion = nil
         task.specifications[0].question = "Do you need additional output?"
@@ -711,7 +770,7 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertEqual(saved.sources, [source])
         XCTAssertEqual(saved.specification?.question, task.specification?.question)
         XCTAssertEqual(saved.pendingSources, task.pendingSources)
-        XCTAssertTrue(saved.invocations.isEmpty)
+        XCTAssertEqual(saved.invocations.count, 1)
         XCTAssertTrue(saved.dispatches.isEmpty)
         XCTAssertFalse(saved.needsSpecificationConfirmation)
     }
@@ -722,7 +781,7 @@ final class SessionEvaluationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = OperationsStore(directory: directory)
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
-        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store)
+        let coordinator = try evaluatorCoordinator(workspace, store: store)
         workspace.sessionEvaluation = coordinator
         let task = try makeTask()
         _ = try await store.createSessionEvaluation(task, replacing: nil)
@@ -777,7 +836,7 @@ final class SessionEvaluationTests: XCTestCase {
             histories: [session: .init(activities: [try .init(command)], turns: [confirmed, unrelated], requests: [],
                 diffs: [:], usage: nil, reviewTurns: [], version: nil, complete: false, includesPrompts: false)], removing: [])
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
-        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store)
+        let coordinator = try evaluatorCoordinator(workspace, store: store)
         workspace.sessionEvaluation = coordinator
         await workspace.restoreSavedData()
         await workspace.startSessionEvaluation()
@@ -851,9 +910,10 @@ final class SessionEvaluationTests: XCTestCase {
         let target = try EvaluationJudgeTarget(provider: provider)
         var calls = 0
         let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store,
-            resolveTarget: { _, _ in target }, request: { _, model, _ in
+            resolveTarget: { _, _ in target }, request: { body, model, _ in
                 calls += 1
-                if calls > 2 { throw RPCError.rejected("Fixture invocation failed.") }
+                if calls == 3 { return try self.evaluatorFixture(body, model: model) }
+                if calls > 3 { throw RPCError.rejected("Fixture invocation failed.") }
                 let draft: JSONObject = ["goal": "Run the check", "requirements": [], "assumptions": [],
                     "criteria": [["id": "test", "assertion": "The target check passes.", "required": true,
                         "method": "commandExit", "evidence": "Exit status", "judgment": "Zero passes.",
@@ -887,12 +947,12 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertEqual(coordinator.active("root")?.attempts.first?.turn, "initial")
         XCTAssertEqual(coordinator.active("root")?.attempts.first?.results.first?.verdict, .fail)
         XCTAssertEqual(coordinator.active("root")?.autoFeedback, false)
-        XCTAssertEqual(coordinator.active("root")?.remainingRequests, 3)
+        XCTAssertEqual(coordinator.active("root")?.remainingRequests, 2)
 
         for _ in 0..<4 { try await coordinator.generateAgain("root", clarification: nil) }
         XCTAssertEqual(calls, 5)
         XCTAssertEqual(coordinator.active("root")?.remainingRequests, 0)
-        XCTAssertEqual(coordinator.active("root")?.invocations.filter { $0.issue != nil }.count, 3)
+        XCTAssertEqual(coordinator.active("root")?.invocations.filter { $0.issue != nil }.count, 2)
         try await coordinator.renew("root")
         XCTAssertEqual(coordinator.active("root")?.remainingRequests, 5)
         let saved = try await OperationsStore(directory: directory).sessionEvaluations(session: "root")
@@ -901,15 +961,77 @@ final class SessionEvaluationTests: XCTestCase {
     }
 
     @MainActor
-    func testOnlyCurrentToolEvidenceCanSupportAnAttempt() throws {
-        let pass = SessionEvaluation.Evidence(id: "before", turn: "first", kind: "commandExecution",
-            title: "Check", detail: "Previously green", command: "check-target", exitCode: 0)
-        let failure = SessionEvaluation.Evidence(id: "after", turn: "second", kind: "commandExecution",
-            title: "Check", detail: "Regression", command: "check-target", exitCode: 1)
-        let fresh = SessionEvaluationCoordinator.currentEvidence([pass, failure], currentTurn: "second")
-        let result = try XCTUnwrap(SessionEvaluation.deterministic(criterion, evidence: fresh))
-        XCTAssertEqual(result.verdict, .fail)
-        XCTAssertEqual(result.evidence, ["after"])
+    func testIncompleteAutomaticEvaluationKeepsIndependentVerdictsAndBlocksRepair() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = OperationsStore(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        var task = try makeTask(turn: "launch")
+        task.sources = [.init(id: source.id, turn: "launch", text: "Launch the new build.", redacted: false)]
+        task.autoFeedback = true
+        task.specifications[0].criteria = [
+            .init(id: "copy", assertion: "The message changed.", required: true, method: .hybrid,
+                  evidence: "Source diff", judgment: "Show the new copy.", sources: [source.id], command: "inspect-copy"),
+            .init(id: "launch", assertion: "The app was launched.", required: true, method: .commandExit,
+                  evidence: "Launch receipt", judgment: "Find the running window.", sources: [source.id], command: "launch-app"),
+            .init(id: "latest", assertion: "The launched app is the latest version.", required: false, method: .semantic,
+                  evidence: "Build identity", judgment: "Identify the latest build.", sources: [source.id]),
+            .init(id: "theme", assertion: "The copy is visible in dark mode.", required: true, method: .semantic,
+                  evidence: "Dark mode render", judgment: "Read the render.", sources: [source.id])
+        ]
+        let target = task.evaluatorTarget
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store, resolveTarget: { _, _ in target },
+            request: { body, model, _ in
+                let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? JSONObject)
+                let inputText = try XCTUnwrap(request.objects("input").last?.string("content"))
+                let input = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(inputText.utf8)) as? JSONObject)
+                XCTAssertEqual(input.objects("criteria").compactMap { $0.string("id") }, ["copy", "launch", "latest", "theme"])
+                XCTAssertTrue(input.objects("criteria").allSatisfy { $0["method"] == nil })
+                XCTAssertNil(input["verificationResults"])
+                let evidence = input.objects("evidence")
+                XCTAssertEqual(evidence.compactMap { $0.string("turn") }, ["edit", "launch"])
+                let edit = try XCTUnwrap(evidence.first { $0.string("turn") == "edit" }?.string("id"))
+                let launch = try XCTUnwrap(evidence.first { $0.string("turn") == "launch" }?.string("id"))
+                func result(_ id: String, _ verdict: String, _ refs: [String], _ missing: [String] = []) -> JSONObject {
+                    ["criterion": id, "verdict": verdict, "evidence": refs, "rationale": "Fixture observation",
+                     "missingEvidence": missing, "correctiveFeedback": verdict == "fail" ? "Correct the copy." as Any : NSNull()]
+                }
+                let output: JSONObject = ["specificationIssues": ["latest: no build identifier was specified."], "results": [
+                    result("copy", "fail", [edit]), result("launch", "pass", [launch]),
+                    result("latest", "unknown", [], ["Build identifier"]), result("theme", "pass", ["fabricated-id"])
+                ]]
+                let data = try JSONSerialization.data(withJSONObject: output)
+                return .init(id: "session-judgment", model: model, text: String(decoding: data, as: UTF8.self),
+                             inputTokens: nil, outputTokens: nil)
+            })
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": "root"]]])
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": "other"]]])
+        let start = Date.now.addingTimeInterval(-20)
+        for (index, thread, turn) in [(0, "root", "edit"), (1, "other", "foreign"), (2, "root", "launch")] {
+            let timestamp = start.addingTimeInterval(Double(index))
+            workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": turn,
+                "item": ["type": "commandExecution", "id": turn, "command": "review-" + turn,
+                         "status": "completed", "exitCode": 0]]], received: timestamp)
+            workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
+                "turn": ["id": turn, "status": "completed"]]], received: timestamp)
+        }
+        task.terminals = [try XCTUnwrap(workspace.evaluationTerminal(session: task.session, turn: "launch"))]
+        _ = try await store.createSessionEvaluation(task, replacing: nil)
+        await coordinator.start()
+        await coordinator.reconcile(task.session)
+
+        let saved = try XCTUnwrap(coordinator.active(task.session))
+        let attempt = try XCTUnwrap(saved.latestAttempt)
+        XCTAssertEqual(attempt.results.map(\.verdict), [.fail, .pass, .unknown])
+        XCTAssertEqual(attempt.evidence.map(\.turn), ["edit", "launch"])
+        XCTAssertEqual(attempt.specificationIssues?.count, 1)
+        XCTAssertNotNil(attempt.issue)
+        XCTAssertFalse(saved.completed)
+        XCTAssertTrue(attempt.automatic)
+        XCTAssertFalse(saved.canRepair(attempt))
+        XCTAssertTrue(saved.dispatches.isEmpty)
+        XCTAssertEqual(saved.invocations.count, 1)
+        XCTAssertEqual(saved.remainingRequests, 4)
     }
 
     @MainActor
@@ -985,7 +1107,8 @@ final class SessionEvaluationTests: XCTestCase {
         let task = try makeTask()
         _ = try await store.createSessionEvaluation(task, replacing: nil)
         let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store,
-            resolveTarget: { _, _ in task.evaluatorTarget })
+            resolveTarget: { _, _ in task.evaluatorTarget },
+            request: { body, model, _ in try self.evaluatorFixture(body, model: model) })
         workspace.sessionEvaluation = coordinator
         await workspace.startSessionEvaluation()
 
@@ -1034,7 +1157,8 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertEqual(actual.attempts.map { $0.results.first?.verdict }, [.fail, .fail, .pass])
         XCTAssertEqual(actual.dispatches.map(\.turn), ["repair-1", "repair-2"])
         XCTAssertTrue(actual.dispatches.allSatisfy { $0.state == .confirmed && $0.receipt != nil })
-        XCTAssertEqual(actual.invocations.count, 0)
+        XCTAssertEqual(actual.invocations.count, 3)
+        XCTAssertEqual(actual.remainingRequests, 2)
         let attempt = try XCTUnwrap(actual.latestAttempt)
         try await workspace.sessionEvaluation.humanFeedback("root", task: actual.id, attempt: attempt.id, resolved: false)
         let reopened = try await OperationsStore(directory: directory).sessionEvaluations(session: "root")

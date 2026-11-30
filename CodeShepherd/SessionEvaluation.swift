@@ -70,6 +70,7 @@ enum SessionEvaluationError: LocalizedError, Equatable {
 }
 
 struct SessionEvaluation: Codable, Identifiable {
+    static let judgmentSchemaVersion = 2
     static let attemptLimit = 3
     static let repairLimit = 2
     static let initialRequestAllowance = 5
@@ -187,6 +188,12 @@ struct SessionEvaluation: Codable, Identifiable {
         var specificationIssues: [String]? = nil
         var repairDispatchID: UUID? = nil
         var evidenceLimitations: [String]? = nil
+        var judgmentSchemaVersion: Int? = nil
+
+        var specificationWarning: String? {
+            guard let specificationIssues, !specificationIssues.isEmpty else { return nil }
+            return "Review specification issues: " + specificationIssues.joined(separator: " ")
+        }
     }
 
     struct Dispatch: Codable, Identifiable {
@@ -315,15 +322,15 @@ struct SessionEvaluation: Codable, Identifiable {
         guard let specification, reviewedVersion == specification.version,
               terminals.contains(where: { $0.turn == watchedTurn }),
               !attempts.contains(where: { $0.ended == nil }),
-              destinationReviewRequired != true || !needsEvaluatorRequest else { return false }
-        return !needsEvaluatorRequest || remainingRequests > 0
+              destinationReviewRequired != true else { return false }
+        return remainingRequests > 0
     }
 
     var canResume: Bool {
         autoFeedback && paused && !archived && !completed && !automaticStopped && destinationReviewRequired != true &&
             specification?.question == nil && reviewedVersion != nil &&
             reviewedVersion == specification?.version && remainingAttempts > 0 &&
-            (!needsEvaluatorRequest || requestsAvailable(for: watchedTurn, automatic: true) > 0)
+            requestsAvailable(for: watchedTurn, automatic: true) > 0
     }
 
     var specification: Specification? { specifications.last }
@@ -339,7 +346,6 @@ struct SessionEvaluation: Codable, Identifiable {
               context.followUp == nil else { return nil }
         return .init(request: request, context: context)
     }
-    var needsEvaluatorRequest: Bool { specification?.criteria.contains { $0.method != .commandExit } == true }
     var automaticAttempts: Int { attempts.filter(\.automatic).count }
     var remainingAttempts: Int { max(0, Self.attemptLimit - automaticAttempts) }
     var repairRounds: Int { dispatches.count { $0.state != .rejected } }
@@ -355,9 +361,7 @@ struct SessionEvaluation: Codable, Identifiable {
 
     func requestsAvailable(for turn: String?, automatic: Bool) -> Int {
         let held = pendingRepair.map { dispatch in
-            !(automatic && dispatch.state == .confirmed && dispatch.turn == turn) &&
-                specifications.first(where: { $0.version == dispatch.version })?.criteria
-                    .contains(where: { $0.method != .commandExit }) == true
+            !(automatic && dispatch.state == .confirmed && dispatch.turn == turn)
         } == true
         return max(0, requestAllowance - usedRequestCount - (held ? 1 : 0))
     }
@@ -399,24 +403,12 @@ struct SessionEvaluation: Codable, Identifiable {
         return autoFeedback && !paused && !automaticStopped && !completed && !archived && specification?.question == nil &&
             destinationReviewRequired != true && pendingRepair == nil &&
             attempt.automatic && attempt.version == reviewedVersion && attempt.issue == nil &&
+            attempt.judgmentSchemaVersion == Self.judgmentSchemaVersion && attempt.ended != nil &&
             !required.isEmpty && required.allSatisfy { [.pass, .fail].contains($0?.verdict ?? .unknown) } &&
             required.contains { $0?.verdict == .fail } &&
-            attempt.results.contains { $0.verdict == .fail && ($0.method != "Model judgment" || $0.correctiveFeedback != nil) } &&
+            attempt.results.contains { $0.verdict == .fail && !$0.evidence.isEmpty && $0.correctiveFeedback?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false } &&
             remainingRepairs > 0 && remainingAttempts > 0 &&
             !dispatches.contains { $0.attempt == attempt.id }
     }
 
-    static func deterministic(_ criterion: Criterion, evidence: [Evidence]) -> Result? {
-        guard criterion.method != .semantic else { return nil }
-        let matching = evidence.filter { $0.kind == "commandExecution" && $0.command == criterion.command }
-        let locations = Set(matching.map(\.cwd))
-        let outcomes = Set(matching.map { $0.exitCode.map { $0 == 0 } })
-        guard let command = matching.last, let exit = command.exitCode,
-              locations.count == 1, outcomes == [exit == 0] else {
-            return .init(criterion: criterion.id, verdict: .unknown, evidence: matching.map(\.id),
-                         rationale: "The specified command has missing or conflicting exit evidence.", method: "Command exit")
-        }
-        return .init(criterion: criterion.id, verdict: exit == 0 ? .pass : .fail, evidence: [command.id],
-                     rationale: "The latest matching command exited with status \(exit).", method: "Command exit")
-    }
 }

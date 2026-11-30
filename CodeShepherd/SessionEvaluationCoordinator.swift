@@ -132,8 +132,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
                     assumptions: draft.assumptions, criteria: draft.criteria, question: nil, sourceIDs: [source.id]).validate()
             }
         } else {
-            _ = try SessionEvaluationDecision.validateJudgmentEnvelope(data, criteria: [criterion],
-                                                                       evidence: [evidence], requireV1Fields: true)
+            let judgment = try SessionEvaluationDecision.validateJudgmentEnvelope(data, criteria: [criterion], evidence: [evidence])
+            guard !judgment.incomplete else { throw SessionEvaluationError.invalidJudgment }
         }
         return "Validated by \(receipt.model)"
     }
@@ -319,7 +319,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 reviewed.watchedTurn != value.watchedTurn {
                 throw SessionEvaluationError.stale
             }
-            guard !value.needsEvaluatorRequest || value.remainingRequests > 0 else {
+            guard value.remainingRequests > 0 else {
                 throw SessionEvaluationError.exhausted
             }
             guard value.canReEvaluate else { throw SessionEvaluationError.unavailable }
@@ -471,7 +471,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 try await repair(value, attempt: attempt)
             }
         } else if value.remainingAttempts > 0 && value.issue == nil {
-            if value.needsEvaluatorRequest && value.requestsAvailable(for: terminal.turn, automatic: true) == 0 {
+            if value.requestsAvailable(for: terminal.turn, automatic: true) == 0 {
                 var exhausted = value
                 exhausted.issue = SessionEvaluationError.exhausted.localizedDescription
                 _ = try await save(exhausted)
@@ -574,52 +574,32 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard let version = value.specification, value.reviewedVersion == version.version,
               !automatic || (!value.archived && !value.completed && !value.automaticStopped && !value.paused && value.remainingAttempts > 0)
         else { throw SessionEvaluationError.invalidSpecification }
-        let scoped = value.terminals.filter { candidate in
-            candidate.ended <= terminal.ended && (candidate.turn == terminal.turn ||
-                value.sources.contains { $0.turn == candidate.turn } ||
-                value.dispatches.contains { $0.state == .confirmed && $0.turn == candidate.turn })
-        }
-        let evidence = scoped.flatMap { $0.evidence + ($0.gitEvidence ?? []) }
+        let history = await workspace?.evaluationHistory(session: value.session, origin: value.origin) ?? []
+        let evidence = Self.sessionEvidence(value.terminals + [terminal] + history)
         var attempt = SessionEvaluation.Attempt(version: version.version, turn: terminal.turn,
                                                 automatic: automatic, started: .now, evidence: evidence)
         if automatic, let dispatch = value.pendingRepair, dispatch.state == .confirmed, dispatch.turn == terminal.turn {
             attempt.repairDispatchID = dispatch.id
         }
-        let available = Self.currentEvidence(evidence, currentTurn: terminal.turn)
-        var limitations = available.isEmpty ? ["No evidence is attributable to the current turn."] : []
+        var limitations = evidence.isEmpty ? ["No evidence is available from this session."] : []
         if let gitLimitation = terminal.gitLimitation { limitations.append(gitLimitation) }
         else if terminal.gitEvidence == nil { limitations.append(SessionEvaluationGit.unavailable) }
+        if terminal.status != "completed" {
+            limitations.append("The execution turn ended with status \(terminal.status).")
+        }
         attempt.evidenceLimitations = limitations
-        let checks = version.criteria.compactMap { SessionEvaluation.deterministic($0, evidence: available) }
-        let semantic = version.criteria.filter { $0.method != .commandExit }
-        let semanticIDs = Set(semantic.map(\.id))
-        let deterministic = checks.filter { !semanticIDs.contains($0.criterion) }
+        attempt.judgmentSchemaVersion = SessionEvaluation.judgmentSchemaVersion
         do {
-            if semantic.isEmpty { attempt.results = deterministic }
-            else {
-                let input = try SessionEvaluationDecision.encode(SessionEvaluationDecision.JudgingInput(
-                    messages: value.sources + (value.clarifications ?? []), goal: version.goal, criteria: semantic, evidence: available,
-                    specificationVersion: version.version, verificationResults: checks,
-                    evidenceLimitations: limitations))
-                let judgment = try await invoke(&value, role: .evaluator, input: input, automatic: automatic, attempt: attempt) {
-                    try SessionEvaluationDecision.validateJudgmentEnvelope($0, criteria: semantic,
-                                                                           evidence: available, requireV1Fields: true)
-                }
-                attempt.results = deterministic + judgment.results.map { result in
-                    guard let check = checks.first(where: { $0.criterion == result.criterion }) else { return result }
-                    if check.verdict == .unknown { return check }
-                    if check.verdict == .fail && result.verdict == .pass {
-                        return .init(criterion: result.criterion, verdict: .unknown,
-                                     evidence: check.evidence + result.evidence.filter { !check.evidence.contains($0) },
-                                     rationale: "The model verdict conflicts with the recorded command outcome.")
-                    }
-                    if check.verdict == .fail && result.verdict == .fail { return check }
-                    return result
-                }
-                if let issues = judgment.specificationIssues, !issues.isEmpty {
-                    attempt.specificationIssues = issues
-                    attempt.issue = "Review specification issues: " + issues.joined(separator: " ")
-                }
+            let input = try SessionEvaluationDecision.encode(SessionEvaluationDecision.JudgingInput(
+                messages: value.sources + (value.clarifications ?? []), goal: version.goal, criteria: version.criteria,
+                evidence: evidence, specificationVersion: version.version, evidenceLimitations: limitations))
+            let judgment = try await invoke(&value, role: .evaluator, input: input, automatic: automatic, attempt: attempt) {
+                try SessionEvaluationDecision.validateJudgmentEnvelope($0, criteria: version.criteria, evidence: evidence)
+            }
+            attempt.results = judgment.results
+            attempt.specificationIssues = judgment.specificationIssues
+            if judgment.incomplete {
+                attempt.issue = "Evaluation incomplete. The evaluator returned missing, duplicate, or invalid criterion results."
             }
         } catch SessionEvaluationError.busy {
             return
@@ -634,14 +614,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 return
             }
             attempt.issue = EvaluationPrivacy.redact(error.localizedDescription)
-            attempt.results = deterministic + semantic.map {
-                .init(criterion: $0.id, verdict: .unknown, evidence: [], rationale: "No validated model verdict is available.")
-            }
         }
         attempt.ended = .now
-        if terminal.status != "completed" {
-            attempt.issue = "The execution turn ended with status \(terminal.status). Review the recorded evidence."
-        }
         if let index = value.attempts.firstIndex(where: { $0.id == attempt.id }) {
             value.attempts[index] = attempt
         } else {
@@ -670,9 +644,17 @@ final class SessionEvaluationCoordinator: ObservableObject {
         if automatic && value.canRepair(attempt) { try await repair(value, attempt: attempt) }
     }
 
-    static func currentEvidence(_ evidence: [SessionEvaluation.Evidence], currentTurn: String) -> [SessionEvaluation.Evidence] {
-        // An earlier success cannot prove a property survived a subsequent execution turn.
-        evidence.filter { $0.turn == currentTurn }
+    private static func sessionEvidence(_ terminals: [SessionEvaluation.Terminal]) -> [SessionEvaluation.Evidence] {
+        let byTurn = Dictionary(grouping: terminals, by: \.turn)
+        return byTurn.values.sorted {
+            ($0[0].ended, $0[0].turn) < ($1[0].ended, $1[0].turn)
+        }.flatMap { copies in
+            let evidence = copies.flatMap { $0.evidence + ($0.gitEvidence ?? []) }
+            let unique = Dictionary(evidence.map { ($0.id, $0) }, uniquingKeysWith: { saved, observed in
+                observed.detail == nil && saved.detail != nil ? saved : observed
+            })
+            return unique.values.sorted { ($0.capturedAt ?? .distantPast, $0.id) < ($1.capturedAt ?? .distantPast, $1.id) }
+        }
     }
 
     private func repair(_ original: SessionEvaluation, attempt: SessionEvaluation.Attempt) async throws {
@@ -686,24 +668,22 @@ final class SessionEvaluationCoordinator: ObservableObject {
             _ = try await save(value)
             return
         }
-        guard !value.needsEvaluatorRequest || value.remainingRequests > 0 else {
+        guard value.remainingRequests > 0 else {
             value.issue = SessionEvaluationError.exhausted.localizedDescription
             _ = try await save(value)
             return
         }
-        if value.needsEvaluatorRequest {
-            do { try await verifyDestination(value, role: .evaluator) }
-            catch SessionEvaluationError.destinationChanged {
-                markDestinationChanged(&value)
-                _ = try await save(value)
-                return
-            }
+        do { try await verifyDestination(value, role: .evaluator) }
+        catch SessionEvaluationError.destinationChanged {
+            markDestinationChanged(&value)
+            _ = try await save(value)
+            return
         }
         guard !pausing.contains(value.session), active(value.session)?.revision == value.revision else { return }
         let failures = attempt.results.filter { $0.verdict == .fail && !$0.evidence.isEmpty }
         let lines = failures.compactMap { result -> String? in
             guard let criterion = version.criteria.first(where: { $0.id == result.criterion }),
-                  let guidance = result.method == "Model judgment" ? result.correctiveFeedback : result.rationale
+                  let guidance = result.correctiveFeedback
             else { return nil }
             return "- \(criterion.assertion) — \(guidance) [\(result.evidence.joined(separator: ", "))]"
         }
@@ -743,6 +723,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
               value.autoFeedback, value.reviewedVersion == dispatch.version, !value.paused,
               !pausing.contains(value.session), !value.completed, !value.automaticStopped,
               queuedTerminals[value.session]?.isEmpty != false else { return }
+        guard let attempt = value.attempts.first(where: { $0.id == dispatch.attempt }),
+              attempt.judgmentSchemaVersion == SessionEvaluation.judgmentSchemaVersion,
+              attempt.issue == nil else {
+            value.cancelUnsentRepair()
+            _ = try await save(value)
+            return
+        }
         if let blocker = workspace.evaluationFeedbackBlocker(value.session, origin: value.origin) {
             guard value.issue != blocker else { return }
             value.issue = blocker
@@ -754,13 +741,11 @@ final class SessionEvaluationCoordinator: ObservableObject {
             _ = try await save(value)
             return
         }
-        if value.needsEvaluatorRequest {
-            do { try await verifyDestination(value, role: .evaluator) }
-            catch SessionEvaluationError.destinationChanged {
-                markDestinationChanged(&value)
-                _ = try await save(value)
-                return
-            }
+        do { try await verifyDestination(value, role: .evaluator) }
+        catch SessionEvaluationError.destinationChanged {
+            markDestinationChanged(&value)
+            _ = try await save(value)
+            return
         }
         guard !pausing.contains(value.session), active(value.session)?.revision == value.revision else { return }
         guard let index = value.dispatches.firstIndex(where: { $0.id == dispatch.id }) else { return }
@@ -808,7 +793,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
         var entry = SessionEvaluation.Invocation(role: role, profileVersion: profile.version, promptVersion: profile.version,
             provider: target.provider, route: EvaluationPrivacy.redact(target.destination), model: profile.model,
             version: value.specification?.version, attempt: attempt?.id, input: input, started: .now,
-            runtime: target.runtime ?? .api, schemaVersion: 1)
+            runtime: target.runtime ?? .api, schemaVersion: SessionEvaluation.judgmentSchemaVersion)
         if let current = records[value.session]?.first(where: { $0.id == value.id }), current.revision != value.revision {
             if automatic && current.paused { throw SessionEvaluationError.busy }
             throw SessionEvaluationError.stale
