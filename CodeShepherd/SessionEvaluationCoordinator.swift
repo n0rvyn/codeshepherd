@@ -251,14 +251,19 @@ final class SessionEvaluationCoordinator: ObservableObject {
     func enable(_ session: String, confirmedTarget: EvaluationJudgeTarget, task: UUID? = nil,
                 profileVersion: Int? = nil, specificationVersion: Int? = nil) async throws {
         try await perform(session) {
-            guard var value = active(session), let specification = value.specification,
-                  specification.question == nil, value.reviewedVersion == specification.version,
-                  !value.completed, !value.automaticStopped,
-                  let workspace, workspace.canSendEvaluation(session, origin: value.origin),
+            guard var value = active(session), !value.completed, !value.automaticStopped,
                   confirmedTarget == value.evaluatorTarget, task == nil || task == value.id,
                   profileVersion == nil || profileVersion == value.evaluator.version,
-                  specificationVersion == nil || specificationVersion == specification.version
-            else { throw SessionEvaluationError.unavailable }
+                  specificationVersion == nil || specificationVersion == value.specification?.version
+            else { throw SessionEvaluationError.stale }
+            guard let specification = value.specification, specification.question == nil,
+                  value.reviewedVersion == specification.version else {
+                throw SessionEvaluationError.feedbackBlocked("Confirm the success criteria in Evaluation, then enable automatic feedback.")
+            }
+            guard let workspace else { throw SessionEvaluationError.unavailable }
+            if let blocker = workspace.evaluationFeedbackBlocker(session, origin: value.origin) {
+                throw SessionEvaluationError.feedbackBlocked(blocker)
+            }
             do { try await verifyDestination(value, role: .evaluator) }
             catch SessionEvaluationError.destinationChanged {
                 markDestinationChanged(&value)
@@ -675,8 +680,9 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard value.canRepair(attempt), !pausing.contains(value.session),
               queuedTerminals[value.session]?.isEmpty != false, let workspace, let version = value.specification else { return }
         guard canRepairCurrentConversation(value, workspace: workspace) else { return }
-        guard workspace.canSendEvaluation(value.session, origin: value.origin) else {
-            value.issue = "The original session has pending work or is unavailable. Resume when it is idle."
+        if let blocker = workspace.evaluationFeedbackBlocker(value.session, origin: value.origin) {
+            guard value.issue != blocker else { return }
+            value.issue = blocker
             _ = try await save(value)
             return
         }
@@ -736,8 +742,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard let workspace, value.pendingRepair?.id == dispatch.id, dispatch.state == .reserved,
               value.autoFeedback, value.reviewedVersion == dispatch.version, !value.paused,
               !pausing.contains(value.session), !value.completed, !value.automaticStopped,
-              workspace.canSendEvaluation(value.session, origin: value.origin),
               queuedTerminals[value.session]?.isEmpty != false else { return }
+        if let blocker = workspace.evaluationFeedbackBlocker(value.session, origin: value.origin) {
+            guard value.issue != blocker else { return }
+            value.issue = blocker
+            _ = try await save(value)
+            return
+        }
         guard canRepairCurrentConversation(value, workspace: workspace) else {
             value.cancelUnsentRepair()
             _ = try await save(value)

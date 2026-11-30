@@ -230,6 +230,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.workbenchTasks.first(where: { $0.session.id == secondID })?.status, "Idle")
         XCTAssertTrue(try XCTUnwrap(workspace.sessions[secondID]).isIdleClaudeTerminal)
         XCTAssertEqual(workspace.sessionChatAction(for: firstID), .unavailable("This Claude Code transcript is read-only."))
+        XCTAssertEqual(workspace.evaluationFeedbackBlocker(firstID, origin: workspace.evaluationOrigin(firstID)),
+                       "Automatic feedback is unavailable in read-only conversations.")
 
         workspace.mergeClaudeSessionRecords([["sessionId": first], ["sessionId": second, "terminalStatus": "busy"]])
         XCTAssertEqual(workspace.workbenchStatus(try XCTUnwrap(workspace.sessions[firstID])), "History")

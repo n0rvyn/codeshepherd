@@ -1282,10 +1282,14 @@ struct SessionEvaluationView: View {
     private func reviewControls(_ value: SessionEvaluation) -> some View {
         if let specification = value.specification, value.reviewedVersion == specification.version,
            specification.question == nil, !value.completed, !value.automaticStopped, !value.autoFeedback {
+            let controlsAvailable = workspace.sessionControlsAvailable(for: session)
             Button("Enable automatic feedback") {
                 reviewedActivation = value
                 approval = true
-            }.disabled(busy || value.destinationReviewRequired == true || !workspace.sessionControlsAvailable(for: session))
+            }.disabled(busy || value.destinationReviewRequired == true || !controlsAvailable)
+            if !controlsAvailable, let blocker = workspace.evaluationFeedbackBlocker(session, origin: value.origin) {
+                Text(blocker).font(.caption).foregroundStyle(.secondary)
+            }
         } else if value.specification == nil && value.issue != nil {
             if value.invocations.isEmpty {
                 LabeledContent("Specification Generator", value: "\(value.generatorTarget.destination) · \(value.generator.model)")

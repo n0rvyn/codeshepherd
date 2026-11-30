@@ -982,14 +982,41 @@ final class SessionEvaluationTests: XCTestCase {
         defer { rpc.close(); UserDefaults.standard.set(previous, forKey: "codexExecutable") }
         workspace.executable = executable.path
         let store = OperationsStore(directory: directory)
-        var task = try makeTask()
-        task.autoFeedback = true
+        let task = try makeTask()
         _ = try await store.createSessionEvaluation(task, replacing: nil)
-        workspace.sessionEvaluation = SessionEvaluationCoordinator(workspace: workspace, store: store)
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store,
+            resolveTarget: { _, _ in task.evaluatorTarget })
+        workspace.sessionEvaluation = coordinator
         await workspace.startSessionEvaluation()
+
+        func expectActivationBlocked(_ message: String) async {
+            do {
+                try await coordinator.enable(task.session, confirmedTarget: task.evaluatorTarget)
+                XCTFail("Automatic feedback was enabled while blocked.")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, message)
+            }
+            XCTAssertEqual(coordinator.active(task.session)?.autoFeedback, false)
+        }
+
+        let threadStarted: JSONObject = ["method":"thread/started", "params":["thread":["id":"root", "name":"Fixture", "cwd":"/tmp"]]]
+        workspace.consume(threadStarted)
+        await expectActivationBlocked("Reconnect to Codex to enable automatic feedback.")
         await workspace.connect(.managed)
         XCTAssertTrue(workspace.connected, workspace.error ?? "")
-        workspace.consume(["method":"thread/started", "params":["thread":["id":"root", "name":"Fixture", "cwd":"/tmp"]]])
+        workspace.consume(threadStarted)
+        workspace.consume(["method":"turn/started", "params":["threadId":"root", "turn":["id":"preflight", "status":"inProgress"]]])
+        await expectActivationBlocked("This conversation is still running. Try again when the current turn finishes.")
+        workspace.consume(["id":"question", "method":"item/tool/requestUserInput", "params":[
+            "threadId":"root", "turnId":"preflight", "itemId":"choice",
+            "questions":[["id":"option", "question":"Continue?", "options":[["label":"Yes"]]]]]])
+        await expectActivationBlocked("This conversation needs your input. Check Needs You, then try again.")
+        workspace.consume(["method":"serverRequest/resolved", "params":["threadId":"root", "requestId":"question"]])
+        workspace.consume(["method":"turn/completed", "params":["threadId":"root", "turn":["id":"preflight", "status":"completed"]]])
+        await coordinator.reconcile(task.session)
+        try await coordinator.enable(task.session, confirmedTarget: task.evaluatorTarget)
+        XCTAssertEqual(coordinator.active(task.session)?.autoFeedback, true)
+
         workspace.consume(["method":"turn/started", "params":["threadId":"root", "turn":["id":"initial", "status":"inProgress"]]])
         workspace.consume(["method":"item/completed", "params":["threadId":"root", "turnId":"initial",
             "item":["id":"message", "type":"userMessage", "content":[["type":"text", "text":source.text]]]]])

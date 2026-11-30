@@ -1209,9 +1209,33 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func canSendEvaluation(_ session: String, origin: SessionOrigin) -> Bool {
-        evaluationOrigin(session) == origin && sessionChatAction(for: session) == .send &&
-            !pending.contains { $0.thread == session }
+    func evaluationFeedbackBlocker(_ session: String, origin: SessionOrigin) -> String? {
+        guard sessions[session] != nil, evaluationOrigin(session) == origin, sessionManager.owns(origin) else {
+            return "The original conversation is unavailable. Open it in its original connection and try again."
+        }
+        if pending.contains(where: { $0.thread == session }) {
+            return "This conversation needs your input. Check Needs You, then try again."
+        }
+        switch sessionChatAction(for: session) {
+        case .send:
+            return nil
+        case .steer, .sendNow:
+            return "This conversation is still running. Try again when the current turn finishes."
+        case .queue:
+            if liveTurns[session] != nil {
+                return "This conversation is still running. Try again when the current turn finishes."
+            }
+            return "This conversation has queued messages. Try again when they finish."
+        case .unavailable(let reason):
+            if origin.platform == .codex {
+                return connected ? "This conversation is still running. Try again when the current turn finishes."
+                                 : "Reconnect to Codex to enable automatic feedback."
+            }
+            if sessions[session]?.claudeManaged != true {
+                return "Automatic feedback is unavailable in read-only conversations."
+            }
+            return reason
+        }
     }
 
     func sendEvaluationFeedback(session: String, origin: SessionOrigin, dispatch: SessionEvaluation.Dispatch,
@@ -1219,9 +1243,15 @@ final class Workspace: ObservableObject {
         if origin.platform == .codex && !subscribed.contains(session) {
             await subscribe(session, quiet: true)
         }
-        guard willSend(), canSendEvaluation(session, origin: origin),
-              origin.platform != .codex || subscribed.contains(session)
-        else { return (.reserved, nil, "The original session is busy or unavailable.") }
+        if let blocker = evaluationFeedbackBlocker(session, origin: origin) {
+            return (.reserved, nil, blocker)
+        }
+        guard willSend() else {
+            return (.reserved, nil, "The evaluation or conversation changed before feedback was sent. Review Evaluation to continue.")
+        }
+        guard origin.platform != .codex || subscribed.contains(session) else {
+            return (.reserved, nil, "CodeShepherd could not reopen this conversation in Codex. Open it in Conversation and try again.")
+        }
         let messageID = SessionEvaluation.feedbackPrefix + dispatch.id.uuidString.lowercased()
         let text = messageID + "\n\n" + dispatch.prompt
         do {
@@ -1232,7 +1262,7 @@ final class Workspace: ObservableObject {
                 return (.confirmed, turn, nil)
             case .claudeCode:
                 let turn = try await startClaudeTurn(thread: session, prompt: text, resume: true, evaluationID: dispatch.id,
-                                                     evaluationMaySend: { willSend() && self.canSendEvaluation(session, origin: origin) })
+                                                     evaluationMaySend: { willSend() && self.evaluationFeedbackBlocker(session, origin: origin) == nil })
                 return (.accepted, turn, nil)
             }
         } catch RPCError.rejected(let reason) {

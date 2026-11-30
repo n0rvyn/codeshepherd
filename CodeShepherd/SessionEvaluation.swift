@@ -50,8 +50,9 @@ struct SessionEvaluationProfile: Codable, Equatable {
     }
 }
 
-enum SessionEvaluationError: LocalizedError {
+enum SessionEvaluationError: LocalizedError, Equatable {
     case invalidProfile, invalidSpecification, invalidJudgment, stale, busy, exhausted, unavailable, destinationChanged
+    case feedbackBlocked(String)
 
     var errorDescription: String? {
         switch self {
@@ -61,7 +62,8 @@ enum SessionEvaluationError: LocalizedError {
         case .stale: "The evaluation changed. Reload the latest record."
         case .busy: "An evaluation operation is already in progress."
         case .exhausted: "The model request allowance is exhausted."
-        case .unavailable: "The original session cannot accept automatic feedback."
+        case .unavailable: "This evaluation action is no longer available. Reopen Evaluation and try again."
+        case .feedbackBlocked(let reason): reason
         case .destinationChanged: "Review the evaluation destinations before sending more task data."
         }
     }
