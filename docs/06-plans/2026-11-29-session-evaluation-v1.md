@@ -12,6 +12,8 @@ Add a fifth tab to Session details so users can see whether a particular task me
 
 **Review sources:** Session Evaluation V1 specification, dashboard reference, the November 28 implementation addendum, and the user’s approval requirements. The existing Session Insight and Evaluation library design provides local component and evidence-navigation precedents.
 
+[Implementation follow-up](session-evaluation-v1/01-session-evaluation-v1-codex-followup.md) · [Profile defaults](session-evaluation-v1/02-session-evaluation-v1-profiles.md) · [Schema contract](session-evaluation-v1/03-session-evaluation-v1-schema.md) · [November 28 addendum](session-evaluation-v1/code-shepherd-evaluation-addendum.md) · [Original spec (archived)](session-evaluation-v1/archive/code-shepherd-session-evaluation-spec.md)
+
 **Architecture:** SwiftUI Workbench, Workspace and SessionManager, and the existing SQLite OperationsStore. Normalize SDK events at the Workspace and SessionManager boundary. The core coordinator owns task state, budget and dispatch. Multi-Agent hosts two versioned profiles that reference an existing Codex provider, Claude Code runtime or compatible Responses API endpoint. The selected connection supplies its existing authentication. Both profiles use independent invocations without execution tools.
 
 **Direct OpenAI streaming.** Enable SSE for the official OpenAI Responses endpoint. Compatible gateways own provider-specific compatibility. Evaluation errors surface the observed stop reason and progress, including the effective request idle timeout when one occurs.

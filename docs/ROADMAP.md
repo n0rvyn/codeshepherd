@@ -2,6 +2,11 @@
 
 ## Planned
 
+### Project instructions in Session Evaluation
+
+- Include applicable project documentation and rules, including `AGENTS.md` and `CLAUDE.md`, in Session Evaluation. Show which files and revisions apply to the session. Preserve selected user messages as the source of task intent and use applicable project rules to interpret constraints and judge compliance.
+- Add a focused evaluation for `AGENTS.md` and `CLAUDE.md`. Compare baseline and proposed rules on the same reviewed tasks with the runtime, model, and inputs held constant. Show which rules affected observable behavior and link to the supporting session evidence.
+
 ### Shared platform adapters for Runs, Evaluation, and usage
 
 **Deferred.** Route Runs and scheduled workflows through the session adapters for launch and recovery. Reuse those adapters for isolated Evaluation runs with a recorded effective configuration. Associate SDK usage and OTLP signals with the same platform-scoped session identity, preserving native units and counting overlapping reports only once where the evidence identifies the same work.
