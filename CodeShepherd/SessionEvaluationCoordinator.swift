@@ -28,6 +28,15 @@ final class SessionEvaluationCoordinator: ObservableObject {
 
     func active(_ session: String) -> SessionEvaluation? { records[session]?.first { !$0.archived } }
 
+    func evidenceExport(for task: SessionEvaluation, attemptID: UUID) async throws -> Data {
+        let invocations = SessionEvaluationExport.invocations(for: task, attemptID: attemptID)
+        var revisions: [Int: SessionEvaluationProfile] = [:]
+        for revision in Set(invocations.map(\.profileVersion)) where revision != task.evaluator.version {
+            revisions[revision] = try await store.sessionEvaluationProfile(role: .evaluator, version: revision)
+        }
+        return try SessionEvaluationExport.make(task: task, attemptID: attemptID, profileRevisions: revisions)
+    }
+
     func start() async {
         do {
             profiles = try await store.sessionEvaluationProfiles()

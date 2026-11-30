@@ -1236,6 +1236,13 @@ actor OperationsStore {
             """)
     }
 
+    func sessionEvaluationProfile(role: SessionEvaluationRole, version: Int) throws -> SessionEvaluationProfile? {
+        let profiles: [SessionEvaluationProfile] = try rows(open(), """
+            SELECT payload FROM session_evaluation_profiles WHERE role = ? AND version = ?
+            """, [.text(role.rawValue), .integer(Int64(version))])
+        return profiles.first
+    }
+
     func saveSessionEvaluationProfile(_ draft: SessionEvaluationProfile) throws -> SessionEvaluationProfile {
         try draft.validate()
         let db = try open()

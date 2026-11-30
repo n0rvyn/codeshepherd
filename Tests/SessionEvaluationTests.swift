@@ -2,6 +2,102 @@ import XCTest
 @testable import CodeShepherd
 
 final class SessionEvaluationTests: XCTestCase {
+    func testEvidenceExportUsesSelectedAttemptAndKeepsUnavailableJudgmentsSeparate() throws {
+        var task = try makeTask()
+        var secondCriterion = criterion
+        secondCriterion.id = "second"
+        task.specifications[0].criteria.append(secondCriterion)
+        var latestSpecification = task.specifications[0]
+        latestSpecification.version = 2
+        task.specifications.append(latestSpecification)
+
+        let secretID = "sk-proj-fictionalreference0000"
+        let command = SessionEvaluation.Evidence(id: secretID, turn: "earlier", kind: "command",
+            title: "Build", detail: #"{"headers":{"authorization":"synthetic-bearer-value"}}"#,
+            command: "make", exitCode: 0)
+        let additional = SessionEvaluation.Evidence(id: "second-evidence", turn: "initial", kind: "message",
+            title: "Additional", detail: "Saved output", command: nil, exitCode: nil)
+        let attempt = SessionEvaluation.Attempt(version: 1, turn: "initial", automatic: false, started: .now, ended: .now,
+            evidence: [command, additional], results: [
+                .init(criterion: criterion.id, verdict: .pass, evidence: [secretID], rationale: "Observed")
+            ], issue: "One row was rejected.")
+        let latest = SessionEvaluation.Attempt(version: 2, turn: "newer", automatic: false,
+            started: .now, ended: .now, evidence: [])
+        task.attempts = [attempt, latest]
+        var invocation = SessionEvaluation.Invocation(role: .evaluator, profileVersion: 1, promptVersion: 1,
+            provider: "openai", route: "https://user:url-credential@example.test/v1?key=query-credential#fragment-credential",
+            model: "old-model", version: 1, attempt: attempt.id, input: #"{"evidence":[{"id":"sk-proj-fictionalreference0000"}],"api_key":"embedded-key-value"}"#,
+            started: .now, runtime: .api, schemaVersion: 1)
+        invocation.output = #"{"verdict":"pass","evidence":["sk-proj-fictionalreference0000"],"refresh_token":"response-credential"}"#
+        invocation.responseID = "response-1"
+        invocation.ended = .now
+        task.invocations = [invocation, .init(role: .evaluator, profileVersion: 2, promptVersion: 2,
+            provider: "openai", route: "unused", model: "fixture", version: 2, attempt: latest.id,
+            input: "unrelated invocation", started: .now)]
+        let history = SessionEvaluationProfile(role: .evaluator, version: 1, provider: "openai", model: "old-model")
+        let data = try SessionEvaluationExport.make(task: task, attemptID: attempt.id, profileRevisions: [1: history])
+        let body = String(decoding: data, as: UTF8.self)
+        for secret in [secretID, "synthetic-bearer-value", "url-credential", "query-credential",
+                       "fragment-credential", "embedded-key-value", "response-credential", "unrelated invocation"] {
+            XCTAssertFalse(body.contains(secret))
+        }
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? JSONObject)
+        let saved = try XCTUnwrap(envelope["persisted"] as? JSONObject)
+        XCTAssertEqual((saved["task"] as? JSONObject)?["id"] as? String, task.id.uuidString)
+        XCTAssertEqual((saved["specification"] as? JSONObject)?["version"] as? Int, 1)
+        let exportedAttempt = try XCTUnwrap(saved["attempt"] as? JSONObject)
+        XCTAssertEqual(exportedAttempt["id"] as? String, attempt.id.uuidString)
+        XCTAssertEqual(exportedAttempt["issue"] as? String, attempt.issue)
+        let records = try XCTUnwrap(exportedAttempt["evidence"] as? [JSONObject])
+        let verdicts = try XCTUnwrap(exportedAttempt["results"] as? [JSONObject])
+        let alias = try XCTUnwrap(records.first?["id"] as? String)
+        XCTAssertEqual(records.count, 2)
+        XCTAssertEqual(verdicts.count, 1)
+        XCTAssertEqual(verdicts.first?["verdict"] as? String, "pass")
+        XCTAssertEqual(verdicts.first?["evidence"] as? [String], [alias])
+        let exportedInvocation = try XCTUnwrap((saved["evaluatorInvocations"] as? [JSONObject])?.first)
+        XCTAssertTrue((exportedInvocation["input"] as? String)?.contains(alias) == true)
+        XCTAssertTrue((exportedInvocation["output"] as? String)?.contains(alias) == true)
+        XCTAssertEqual(exportedInvocation["responseID"] as? String, invocation.responseID)
+        XCTAssertEqual((saved["evaluatorProfiles"] as? [JSONObject])?.first?["source"] as? String, "storedProfileRevision")
+        let reconstruction = try XCTUnwrap(envelope["reconstructed"] as? JSONObject)
+        XCTAssertEqual(reconstruction["criterionIDsWithoutSavedVerdicts"] as? [String], ["second"])
+        XCTAssertEqual((reconstruction["evaluatorRequests"] as? [JSONObject])?.count, 0)
+        XCTAssertEqual(task.attempts[0].evidence, [command, additional])
+        XCTAssertEqual(task.invocations[0].output, invocation.output)
+        XCTAssertThrowsError(try SessionEvaluationExport.make(task: makeTask(session: "other"), attemptID: attempt.id))
+    }
+
+    func testEvidenceExportReconstructsOnlyCompatibleRequestsAndHandlesLocalOnlyAttempts() throws {
+        var task = try makeTask()
+        let current = SessionEvaluation.Attempt(version: 1, turn: "initial", automatic: false,
+            started: .now, ended: .now, evidence: [])
+        let localOnly = SessionEvaluation.Attempt(version: 1, turn: "older", automatic: true,
+            started: .now, ended: .now, evidence: [])
+        task.attempts = [localOnly, current]
+        let input = #"{"criteria":[],"evidence":[]}"#
+        task.invocations = [.init(role: .evaluator, profileVersion: 2, promptVersion: 2, provider: "openai",
+            route: task.evaluatorTarget.destination, model: "fixture", version: 1, attempt: current.id,
+            input: input, started: .now, runtime: .api, schemaVersion: SessionEvaluation.judgmentSchemaVersion)]
+
+        let data = try SessionEvaluationExport.make(task: task, attemptID: current.id)
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? JSONObject)
+        let timestamp = try XCTUnwrap(document["exportedAt"] as? String)
+        XCTAssertNoThrow(try Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(timestamp))
+        let reconstruction = try XCTUnwrap(document["reconstructed"] as? JSONObject)
+        let request = try XCTUnwrap((reconstruction["evaluatorRequests"] as? [JSONObject])?.first)
+        XCTAssertEqual(request["invocationID"] as? String, task.invocations[0].id.uuidString)
+        XCTAssertEqual((request["applicationRequest"] as? JSONObject)?["model"] as? String, "fixture")
+        let saved = try XCTUnwrap(document["persisted"] as? JSONObject)
+        XCTAssertEqual((saved["evaluatorInvocations"] as? [JSONObject])?.first?["input"] as? String, input)
+
+        let legacy = try SessionEvaluationExport.make(task: task, attemptID: localOnly.id)
+        let historical = try XCTUnwrap(JSONSerialization.jsonObject(with: legacy) as? JSONObject)
+        XCTAssertNotNil((historical["unavailable"] as? JSONObject)?["evaluatorInvocations"])
+        XCTAssertEqual(((historical["persisted"] as? JSONObject)?["attempt"] as? JSONObject)?["id"] as? String,
+                       localOnly.id.uuidString)
+    }
+
     func testOpenAIResponsesRequestsStreamingWhileCustomEndpointsKeepTheirRequestBody() throws {
         let body = Data(#"{"model":"fixture","store":false,"stream":false}"#.utf8)
         let target = try openAIResponsesTarget()

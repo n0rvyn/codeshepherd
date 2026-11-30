@@ -1,5 +1,6 @@
 import SwiftUI
 import Charts
+import UniformTypeIdentifiers
 
 struct SessionEvaluationProfilesView: View {
     @ObservedObject var coordinator: SessionEvaluationCoordinator
@@ -332,13 +333,18 @@ struct SessionEvaluationView: View {
     @State private var editing: SessionEvaluation.Specification?
     @State private var matrixSelection: (task: UUID, latest: Int, version: Int)?
     @State private var inspecting: Inspection?
+    @State private var evidenceDocument: EvaluationDocument?
+    @State private var exportingEvidence = false
+    @State private var preparingEvidence = false
+    @State private var evidenceExportError: String?
     @State private var confirmingBudget = false
     @State private var budgetTask: UUID?
     @State private var confirmingReevaluation = false
     @State private var reviewedReevaluation: SessionEvaluation?
 
     private struct Inspection: Identifiable {
-        var id: UUID { attempt.id }
+        let id = UUID()
+        let task: SessionEvaluation
         let attempt: SessionEvaluation.Attempt
         let criterion: String?
     }
@@ -1408,7 +1414,7 @@ struct SessionEvaluationView: View {
                                     let result = attempt.results.first { $0.criterion == criterion.id }
                                     let verdict = result?.verdict ?? .pending
                                     let unvalidated = result == nil && attempt.ended != nil && attempt.issue != nil
-                                    Button { inspecting = .init(attempt: attempt, criterion: criterion.id) } label: {
+                                    Button { inspecting = .init(task: value, attempt: attempt, criterion: criterion.id) } label: {
                                         Group {
                                             if unvalidated {
                                                 Text("Unvalidated").font(.caption).foregroundStyle(.secondary)
@@ -1488,7 +1494,7 @@ struct SessionEvaluationView: View {
                         .background(.quaternary.opacity(Design.cardOpacity), in: RoundedRectangle(cornerRadius: Design.rowRadius))
                 }
                 Button("View Evidence", systemImage: "doc.text.magnifyingglass") {
-                    inspecting = .init(attempt: attempt, criterion: nil)
+                    inspecting = .init(task: value, attempt: attempt, criterion: nil)
                 }.controlSize(.small)
                 if let review = value.outcomes.last(where: { $0.attempt == attempt.id }) {
                     LabeledContent("Human feedback", value: review.resolved ? "Resolved" : "Unresolved")
@@ -1598,7 +1604,7 @@ struct SessionEvaluationView: View {
     private func actions(_ value: SessionEvaluation) -> some View {
         panel("Actions") {
             Button {
-                if let attempt = value.latestAttempt { inspecting = .init(attempt: attempt, criterion: nil) }
+                if let attempt = value.latestAttempt { inspecting = .init(task: value, attempt: attempt, criterion: nil) }
             } label: {
                 actionLabel("View Evidence & Logs", systemImage: "doc.text.magnifyingglass")
             }.buttonStyle(.bordered).disabled(value.latestAttempt == nil)
@@ -1823,8 +1829,8 @@ struct SessionEvaluationView: View {
         let results = inspection.attempt.results.filter { inspection.criterion == nil || $0.criterion == inspection.criterion }
         let ids = Set(results.flatMap(\.evidence))
         let evidence = inspection.attempt.evidence.filter { inspection.criterion == nil || ids.contains($0.id) }
-        let criteria = current?.specifications.first { $0.version == inspection.attempt.version }?.criteria ?? []
-        let index = (current?.attempts.firstIndex { $0.id == inspection.attempt.id }).map { $0 + 1 }
+        let criteria = inspection.task.specifications.first { $0.version == inspection.attempt.version }?.criteria ?? []
+        let index = inspection.task.attempts.firstIndex { $0.id == inspection.attempt.id }.map { $0 + 1 }
         let sharedUnknown = inspection.attempt.issue != nil && results.allSatisfy {
             $0.verdict == .unknown && $0.rationale == results.first?.rationale
         }
@@ -1895,8 +1901,45 @@ struct SessionEvaluationView: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack { Spacer(); Button("Done") { inspecting = nil }.keyboardShortcut(.cancelAction) }
+            if let evidenceExportError {
+                Text(evidenceExportError).font(.callout).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Download Evidence & Logs") { downloadEvidence(inspection) }
+                    .disabled(inspection.attempt.ended == nil || preparingEvidence || exportingEvidence)
+                Button("Done") { inspecting = nil }.keyboardShortcut(.cancelAction)
+            }
         }.padding(Design.pageInset).frame(width: Design.sheetWidth, height: Design.sheetHeight)
+            .fileExporter(isPresented: $exportingEvidence, document: evidenceDocument, contentType: .json,
+                          defaultFilename: "evaluation-evidence-" + inspection.attempt.id.uuidString.lowercased()) { result in
+                evidenceDocument = nil
+                if case let .failure(failure) = result, (failure as? CocoaError)?.code != .userCancelled {
+                    evidenceExportError = "Couldn’t save Evidence & Logs. " + failure.localizedDescription
+                }
+            }
+            .onDisappear {
+                evidenceDocument = nil
+                evidenceExportError = nil
+                preparingEvidence = false
+            }
+    }
+
+    private func downloadEvidence(_ inspection: Inspection) {
+        evidenceExportError = nil
+        preparingEvidence = true
+        Task {
+            do {
+                let data = try await coordinator.evidenceExport(for: inspection.task, attemptID: inspection.attempt.id)
+                guard inspecting?.id == inspection.id else { return }
+                evidenceDocument = EvaluationDocument(data: data, contentType: .json)
+                exportingEvidence = true
+            } catch {
+                guard inspecting?.id == inspection.id else { return }
+                evidenceExportError = "Couldn’t prepare Evidence & Logs. " + error.localizedDescription
+            }
+            preparingEvidence = false
+        }
     }
 
     private func activityID(_ evidence: String) -> String {
