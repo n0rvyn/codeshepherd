@@ -505,7 +505,7 @@ private struct AgentConfigurationPanelStyle: GroupBoxStyle {
 
 enum SettingsSection: String, Hashable {
     case workflow = "Workflow", insight = "Insight", shortcuts = "Shortcuts", notifications = "Notifications"
-    case runtime = "Runtime", launchProfiles = "Launch Profiles"
+    case runtime = "Runtime"
     case apiConfiguration = "API Configuration"
     case evaluationProfiles = "Evaluation Profiles"
 
@@ -517,7 +517,6 @@ enum SettingsSection: String, Hashable {
         case .notifications: "bell"
         case .runtime: "gearshape"
         case .apiConfiguration: "network"
-        case .launchProfiles: "slider.horizontal.3"
         case .evaluationProfiles: "list.bullet.clipboard"
         }
     }
@@ -534,7 +533,7 @@ struct SettingsCenter: View {
         HStack(spacing: .zero) {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Sidebar.groupSpacing) {
-                    group("Agents", sections: [.runtime, .apiConfiguration, .launchProfiles, .evaluationProfiles])
+                    group("Agents", sections: [.runtime, .apiConfiguration, .evaluationProfiles])
                     group("Workspace", sections: [.workflow, .insight, .shortcuts, .notifications])
                 }
                 .padding(Theme.Sidebar.inset)
@@ -587,11 +586,6 @@ struct SettingsCenter: View {
             AgentConfigurationCenter(workspace: workspace)
         case .apiConfiguration:
             APIConfigurationView(workspace: workspace)
-        case .launchProfiles:
-            ScrollView {
-                AgentLaunchProfilesView(operations: workspace.operations, workspace: workspace)
-                    .padding(Design.contentInset)
-            }
         case .evaluationProfiles:
             SessionEvaluationProfilesView(coordinator: workspace.sessionEvaluation, workspace: workspace)
         case .workflow:

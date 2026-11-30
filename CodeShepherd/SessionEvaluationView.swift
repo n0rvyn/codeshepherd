@@ -6,45 +6,142 @@ struct SessionEvaluationProfilesView: View {
     @ObservedObject var workspace: Workspace
 
     private typealias Design = Theme.Settings
+    @State private var editingRole: SessionEvaluationRole?
+    @State private var connections: [SessionEvaluationCandidate] = []
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Design.sectionSpacing) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: Theme.Runs.listMaximumWidth),
+                                         spacing: Design.sectionSpacing)], spacing: Design.sectionSpacing) {
                 ForEach(SessionEvaluationRole.allCases) { role in
-                    let profile = coordinator.profiles.first { $0.role == role } ?? .init(role: role)
-                    ProfileEditor(coordinator: coordinator, workspace: workspace, draft: profile)
-                        .id("\(role.rawValue)/\(profile.version)")
+                    roleCard(profile(role))
                 }
             }
-            .frame(maxWidth: Design.detailWidth, alignment: .leading)
+            .frame(maxWidth: Design.detailWidth)
             .padding(Design.contentInset)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task(id: "\(workspace.connected)/\(workspace.claudeConnectionRevision)") {
+            if let candidates = try? await workspace.sessionEvaluationCandidates(), !Task.isCancelled {
+                connections = candidates
+            }
+        }
+        .sheet(item: $editingRole) { role in
+            ProfileEditor(coordinator: coordinator, workspace: workspace, draft: profile(role)) {
+                editingRole = nil
+            }
+        }
+    }
+
+    private func profile(_ role: SessionEvaluationRole) -> SessionEvaluationProfile {
+        coordinator.profiles.first { $0.role == role } ?? .init(role: role)
+    }
+
+    private func roleCard(_ profile: SessionEvaluationProfile) -> some View {
+        let configured = profile.version > 0
+        let connection = connections.first { $0.id == profile.candidateID }?.name ?? profile.provider
+        return VStack(alignment: .leading, spacing: Design.sectionSpacing) {
+            VStack(alignment: .leading, spacing: Design.rowSpacing) {
+                HStack(alignment: .top) {
+                    Label(profile.role.title, systemImage: profile.role == .generator ? "list.bullet.clipboard" : "checkmark.seal")
+                        .font(.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    Text(configured ? "Version \(profile.version)" : "Not configured")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(profile.displayDescription)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(Theme.Evaluation.criterionPreviewLines, reservesSpace: true)
+            }
+            Grid(alignment: .leading, horizontalSpacing: Design.rowSpacing, verticalSpacing: Design.rowSpacing) {
+                GridRow {
+                    Text("Connection").foregroundStyle(.secondary)
+                    Text(configured ? connection : "—")
+                }
+                GridRow {
+                    Text("Model").foregroundStyle(.secondary)
+                    Text(configured ? profile.model : "—")
+                }
+            }
+            .font(.callout)
+            Divider()
+            Button(configured ? "Edit Profile…" : "Configure…") { editingRole = profile.role }
+                .buttonStyle(.bordered)
+                .accessibilityLabel(configured ? "Edit \(profile.role.title) profile" : "Configure \(profile.role.title)")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .settingsCard()
     }
 
     private struct ProfileEditor: View {
         let coordinator: SessionEvaluationCoordinator
         @ObservedObject var workspace: Workspace
         @State var draft: SessionEvaluationProfile
+        let close: () -> Void
+        @State private var promptsExpanded: Bool
         @State private var candidates: [SessionEvaluationCandidate] = []
         @State private var models: [AgentModelChoice] = []
         @State private var busy = false
         @State private var message: String?
         @State private var failed = false
+
+        init(coordinator: SessionEvaluationCoordinator, workspace: Workspace, draft: SessionEvaluationProfile,
+             close: @escaping () -> Void) {
+            self.coordinator = coordinator
+            self.workspace = workspace
+            self.close = close
+            _draft = State(initialValue: draft)
+            _promptsExpanded = State(initialValue: draft.version == 0)
+        }
+
         private var candidate: SessionEvaluationCandidate? {
             candidates.first { $0.id == draft.candidateID }
         }
 
-        var body: some View {
-            VStack(alignment: .leading, spacing: Design.profileSpacing) {
-                HStack {
-                    Text(draft.role.title).font(.headline).accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Text(draft.version > 0 ? "Version \(draft.version)" : "Not configured")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+        private var officialAPI: Bool {
+            guard let candidate, candidate.route == .api else { return false }
+            if let api = workspace.configuredLLMAPIs.first(where: { $0.id == candidate.provider }) {
+                return api.target.endpoint.host == "api.openai.com"
+            }
+            return candidate.provider == "openai"
+        }
 
+        var body: some View {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    VStack(alignment: .leading, spacing: Theme.Evaluation.labelSpacing) {
+                        Text(draft.role.title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                        Text(draft.displayDescription).font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if draft.version > 0 {
+                        Text("Version \(draft.version)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(Design.cardInset)
+                Divider()
+                ScrollView {
+                    form
+                        .padding(Design.cardInset)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Divider()
+                footer
+                    .padding(Design.cardInset)
+            }
+            .frame(width: Theme.Evaluation.sheetWidth, height: Theme.Evaluation.sheetHeight + Theme.Runs.listMinimumWidth)
+            .interactiveDismissDisabled(busy)
+            .disclosureGroupStyle(Theme.disclosureGroup)
+            .task(id: "\(workspace.connected)/\(workspace.claudeConnectionRevision)/\(draft.candidateID)") {
+                await loadChoices()
+            }
+        }
+
+        private var form: some View {
+            VStack(alignment: .leading, spacing: Design.profileSpacing) {
                 VStack(spacing: Design.rowSpacing) {
                     SettingsFieldRow(title: "Connection") {
                         Picker("Connection", selection: Binding(get: { draft.provider.isEmpty ? "" : draft.candidateID }, set: { id in
@@ -52,6 +149,9 @@ struct SessionEvaluationProfilesView: View {
                             draft.route = selected?.route
                             draft.provider = selected?.provider ?? ""
                             draft.model = ""
+                            draft.reasoningEffort = nil
+                            draft.temperature = nil
+                            draft.maxOutputTokens = nil
                             models = []
                         })) {
                             Text("Select configured connection").tag("")
@@ -67,7 +167,12 @@ struct SessionEvaluationProfilesView: View {
                         }
                     }
                     SettingsFieldRow(title: "Model") {
-                        Picker("Model", selection: $draft.model) {
+                        Picker("Model", selection: Binding(get: { draft.model }, set: { model in
+                            draft.model = model
+                            draft.reasoningEffort = nil
+                            draft.temperature = nil
+                            draft.maxOutputTokens = nil
+                        })) {
                             Text("Select model").tag("")
                             if !draft.model.isEmpty, !models.contains(where: { $0.id == draft.model }) {
                                 Text(draft.model).tag(draft.model)
@@ -78,30 +183,94 @@ struct SessionEvaluationProfilesView: View {
                     }
                 }
 
-                DisclosureGroup("Additional instructions") {
-                    TextField("Additional instructions", text: $draft.prompt,
-                              prompt: Text("Optional"), axis: .vertical)
-                        .lineLimit(Design.profileInstructionLines)
+                DisclosureGroup("Profile details") {
+                    VStack(alignment: .leading, spacing: Design.rowSpacing) {
+                        SettingsFieldRow(title: "Name") {
+                            TextField("Name", text: Binding(get: { draft.displayName }, set: { draft.name = $0 }))
+                                .labelsHidden()
+                        }
+                        SettingsFieldRow(title: "Description") {
+                            TextField("Description", text: Binding(get: { draft.displayDescription }, set: { draft.description = $0 }))
+                                .labelsHidden()
+                        }
+                    }.padding(.top, Design.rowSpacing)
+                }
+                DisclosureGroup("Prompts", isExpanded: $promptsExpanded) {
+                    VStack(alignment: .leading, spacing: Design.rowSpacing) {
+                        Text("System instructions").font(.caption.weight(.semibold))
+                        TextField("System instructions", text: Binding(
+                            get: { draft.systemInstructions ?? SessionEvaluationDecision.instructions(for: draft.role) },
+                            set: { draft.systemInstructions = $0 }), axis: .vertical)
+                            .lineLimit(Design.profileInstructionLines)
+                        Text("User prompt template").font(.caption.weight(.semibold))
+                        TextField("User prompt template", text: Binding(
+                            get: { draft.userPromptTemplate ?? SessionEvaluationDecision.template(for: draft.role) },
+                            set: { draft.userPromptTemplate = $0 }), axis: .vertical)
+                            .lineLimit(Design.profileInstructionLines)
+                        Text("Additional instructions").font(.caption.weight(.semibold))
+                        TextField("Additional instructions", text: $draft.prompt, prompt: Text("Optional"), axis: .vertical)
+                            .lineLimit(Design.profileInstructionLines)
+                    }.padding(.top, Design.rowSpacing)
+                }
+                if candidate?.route == .codex, let model = models.first(where: { $0.id == draft.model }), !model.efforts.isEmpty {
+                    SettingsFieldRow(title: "Reasoning effort") {
+                        Picker("Reasoning effort", selection: Binding(
+                            get: { draft.reasoningEffort ?? (model.efforts.contains("medium") ? "medium" : "") },
+                            set: { draft.reasoningEffort = $0.isEmpty ? nil : $0 })) {
+                            if !model.efforts.contains("medium") { Text("Provider default").tag("") }
+                            ForEach(model.efforts, id: \.self) { Text($0.capitalized).tag($0) }
+                        }
+                    }
+                }
+                if officialAPI {
+                    SettingsFieldRow(title: "Max output tokens") {
+                        TextField("Max output tokens", value: Binding(get: { draft.maxOutputTokens ?? 8192 },
+                                                                      set: { draft.maxOutputTokens = $0 }), format: .number)
+                            .labelsHidden()
+                    }
+                    if Workspace.evaluationSupportsTemperature(draft.model) {
+                        SettingsFieldRow(title: "Temperature") {
+                            TextField("Temperature", value: Binding(
+                                get: { draft.temperature ?? (draft.role == .generator ? 0.2 : 0) },
+                                set: { draft.temperature = $0 }), format: .number)
+                                .labelsHidden()
+                        }
+                    }
+                }
+                DisclosureGroup("Output schema · V1") {
+                    Text(SessionEvaluationDecision.schemaDescription(for: draft.role))
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, Design.rowSpacing)
                 }
 
-                Divider()
+            }
+        }
+
+        private var footer: some View {
+            VStack(alignment: .leading, spacing: Design.rowSpacing) {
+                if let message {
+                    Label(message, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle")
+                        .foregroundStyle(failed ? Color.red : .secondary)
+                        .textSelection(.enabled)
+                }
                 HStack(spacing: Design.rowSpacing) {
+                    Button("Cancel", role: .cancel, action: close).disabled(busy)
                     Spacer()
                     if busy { ProgressView().controlSize(.small) }
-                    HStack(spacing: Design.rowSpacing) {
-                        Button("Test Profile") { run { try await coordinator.testProfile(draft) } }
-                            .buttonStyle(.bordered)
-                        Button("Save") { run { try await coordinator.saveProfile(draft); return "Profile saved." } }
-                            .buttonStyle(.borderedProminent)
+                    Button("Test Profile") { run { try await coordinator.testProfile(draft) } }
+                        .disabled(busy || candidate == nil || draft.model.isEmpty)
+                    Button("Save") {
+                        run {
+                            try await coordinator.saveProfile(draft)
+                            close()
+                            return "Profile saved."
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
                     .disabled(busy || candidate == nil || draft.model.isEmpty)
                 }
-                if let message { Text(message).foregroundStyle(failed ? Color.red : Color.secondary) }
-            }
-            .settingsCard()
-            .task(id: "\(workspace.connected)/\(workspace.claudeConnectionRevision)/\(draft.candidateID)") {
-                await loadChoices()
             }
         }
 
@@ -137,26 +306,36 @@ struct SessionEvaluationProfilesView: View {
 
 struct SessionEvaluationView: View {
     private typealias Design = Theme.Evaluation
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var coordinator: SessionEvaluationCoordinator
     @ObservedObject var workspace: Workspace
     let session: String
 
-    @State private var selectedTask: UUID?
+    private var selectedTask: Binding<UUID?> {
+        let selection = workspace.sessionViewState(for: session).value("evaluation/selection", initial: Optional<UUID>.none)
+        return Binding(get: { selection.current }, set: { selection.current = $0 })
+    }
+    @State private var replacingTask: UUID?
+    @State private var reviewedProfiles: [SessionEvaluationProfile] = []
     @State private var selectedSources: Set<String> = []
     @State private var preparing = false
     @State private var preparationError: (message: String, opensProfiles: Bool)?
     @State private var destinations: [SessionEvaluationRole: EvaluationJudgeTarget] = [:]
     @State private var approval = false
+    @State private var reviewedActivation: SessionEvaluation?
+    @State private var destinationReview: SessionEvaluationCoordinator.DestinationReview?
     @State private var clarification = ""
     @State private var error: String?
     @State private var feedback = false
     @State private var toast = false
     @State private var editing: SessionEvaluation.Specification?
+    @State private var matrixSelection: (task: UUID, latest: Int, version: Int)?
     @State private var inspecting: Inspection?
     @State private var confirmingBudget = false
+    @State private var budgetTask: UUID?
     @State private var confirmingReevaluation = false
+    @State private var reviewedReevaluation: SessionEvaluation?
 
     private struct Inspection: Identifiable {
         var id: UUID { attempt.id }
@@ -200,11 +379,11 @@ struct SessionEvaluationView: View {
 
     private var records: [SessionEvaluation] { coordinator.records[session] ?? [] }
     private var active: SessionEvaluation? { records.first { !$0.archived } }
-    private var current: SessionEvaluation? { records.first { $0.id == selectedTask } ?? active }
+    private var current: SessionEvaluation? { records.first { $0.id == selectedTask.wrappedValue } ?? active }
     private var busy: Bool { coordinator.working.contains(session) }
     private var unassignedSources: [SessionEvaluation.Source] {
-        let assigned = Set(records.flatMap { ($0.sources + $0.pendingSources).map(\.id) })
-        return workspace.evaluationSources(session).filter { !assigned.contains($0.id) }
+        let owners = coordinator.sourceOwners(session)
+        return workspace.evaluationSources(session).filter { owners[$0.id] == nil }
     }
 
     var body: some View {
@@ -218,9 +397,7 @@ struct SessionEvaluationView: View {
                             .textSelection(.enabled)
                     }
                     if let value = current {
-                        if records.count > 1 || !unassignedSources.isEmpty {
-                            taskPicker(value)
-                        }
+                        taskPicker(value)
                         hero(value, width: contentWidth)
                         if contentWidth >= Design.dashboardMinimumWidth {
                             HStack(alignment: .top, spacing: Design.spacing) {
@@ -254,11 +431,6 @@ struct SessionEvaluationView: View {
                 .frame(maxWidth: .infinity)
             }
             .rememberSessionScroll("evaluation")
-            .safeAreaInset(edge: .bottom, spacing: .zero) {
-                if let value = current, needsSpecificationConfirmation(value) {
-                    specificationConfirmation
-                }
-            }
         }
         .disclosureGroupStyle(Design.disclosure)
         .task(id: session) {
@@ -273,17 +445,58 @@ struct SessionEvaluationView: View {
         .sheet(item: $inspecting) { inspection in
             inspectionSheet(inspection)
         }
+        .sheet(item: $destinationReview) { review in
+            VStack(alignment: .leading, spacing: Design.spacing) {
+                VStack(alignment: .leading, spacing: Design.labelSpacing) {
+                    Text("Review Evaluation Destinations").font(.title3.weight(.semibold))
+                    Text("Approve where this task’s future evaluation requests will send data.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(SessionEvaluationRole.allCases) { role in
+                    if let profile = review.profiles.first(where: { $0.role == role }), let target = review.targets[role] {
+                        VStack(alignment: .leading, spacing: Design.rowSpacing) {
+                            HStack {
+                                Text(role.title).font(.headline)
+                                Spacer()
+                                Text("Version \(profile.version)").font(.caption).foregroundStyle(.secondary)
+                            }
+                            LabeledContent("Connection", value: target.destination)
+                            LabeledContent("Model", value: profile.model)
+                        }
+                        .font(.callout)
+                        .settingsCard()
+                    }
+                }
+                HStack {
+                    Button("Cancel", role: .cancel) { destinationReview = nil }
+                    Spacer()
+                    Button("Approve destinations") {
+                        destinationReview = nil
+                        perform { try await coordinator.approveDestinations(review, session: session) }
+                    }.buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(Design.cardInset)
+            .frame(width: Design.sheetWidth)
+        }
         .confirmationDialog("Enable automatic feedback?", isPresented: $approval, titleVisibility: .visible) {
             Button("Enable automatic feedback") {
-                if let value = active { perform { try await coordinator.enable(session, confirmedTarget: value.evaluatorTarget) } }
+                if let value = reviewedActivation {
+                    perform {
+                        try await coordinator.enable(session, confirmedTarget: value.evaluatorTarget, task: value.id,
+                            profileVersion: value.evaluator.version, specificationVersion: value.reviewedVersion)
+                    }
+                }
             }
         } message: {
-            if let value = active {
+            if let value = reviewedActivation {
                 Text("\(value.evaluatorTarget.destination) · \(value.evaluator.model)\n\(value.remainingRequests) of \(value.requestAllowance) model requests and \(value.remainingRepairs) automatic repair rounds remaining. Feedback continues in this session.")
             }
         }
         .confirmationDialog("Add five model requests?", isPresented: $confirmingBudget, titleVisibility: .visible) {
-            Button("Add five requests") { perform { try await coordinator.renew(session) } }
+            Button("Add five requests") {
+                if let budgetTask { perform { try await coordinator.renew(session, task: budgetTask) } }
+            }
         }
         .overlay(alignment: .bottom) {
             if toast {
@@ -296,57 +509,69 @@ struct SessionEvaluationView: View {
     }
 
     private func taskPicker(_ value: SessionEvaluation) -> some View {
+        ViewThatFits(in: .horizontal) {
+            taskPickerRow(value) { taskMenu(value).fixedSize(horizontal: true, vertical: false) }
+            taskPickerRow(value) { taskMenu(value) }
+        }
+        .frame(maxWidth: Design.taskPickerWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func taskPickerRow<Picker: View>(_ value: SessionEvaluation, @ViewBuilder picker: () -> Picker) -> some View {
         HStack(spacing: Design.spacing) {
-            if records.count > 1 {
-                ViewThatFits(in: .horizontal) {
-                    taskMenu(value).fixedSize(horizontal: true, vertical: false)
-                    taskMenu(value)
+            picker()
+            if value.needsSpecificationConfirmation, let specification = value.specification {
+                Button("Confirm specification") {
+                    perform { try await coordinator.review(session, task: value.id, version: specification.version) }
                 }
-                .frame(maxWidth: Design.taskPickerWidth, alignment: .leading)
-            }
-            Spacer()
-            if !unassignedSources.isEmpty {
-                Button("New task") { beginPreparing() }.disabled(busy)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy)
+                    .fixedSize()
             }
         }
     }
 
     private func taskMenu(_ value: SessionEvaluation) -> some View {
-        HStack(spacing: Design.rowSpacing) {
-            Text("Task").font(.caption).foregroundStyle(.secondary)
-            Menu {
-                ForEach(records) { task in
-                    Button {
-                        if value.id != task.id { clarification = "" }
-                        selectedTask = task.id
-                    } label: {
-                        if value.id == task.id {
-                            Label(taskTitle(task), systemImage: "checkmark")
-                        } else {
-                            Text(taskTitle(task))
-                        }
+        Menu {
+            ForEach(records) { task in
+                Button {
+                    if value.id != task.id {
+                        clarification = ""
+                        inspecting = nil
+                        feedback = false
+                        confirmingReevaluation = false
+                    }
+                    selectedTask.wrappedValue = task.id
+                } label: {
+                    if value.id == task.id {
+                        Label(taskTitle(task) + " · " + task.status, systemImage: "checkmark")
+                    } else {
+                        Text(taskTitle(task) + " · " + task.status)
                     }
                 }
-            } label: {
-                Label(taskTitle(value), systemImage: attachmentOnly(value) ? "paperclip" : "checklist")
-                    .lineLimit(1)
             }
-            .font(.caption)
-            .tint(.primary)
-            .menuStyle(.borderlessButton)
-            .padding(.horizontal, Design.rowInset)
-            .frame(minHeight: Design.disclosureHitHeight)
-            .background(.quaternary.opacity(Design.cardOpacity),
-                        in: RoundedRectangle(cornerRadius: Design.rowRadius))
-            .overlay {
-                RoundedRectangle(cornerRadius: Design.rowRadius)
-                    .strokeBorder(.quaternary, lineWidth: Design.flowStrokeWidth)
-                    .allowsHitTesting(false)
-            }
-            .accessibilityLabel("Evaluation task")
-            .accessibilityValue(taskTitle(value))
-            .help(taskTitle(value))
+            Divider()
+            Button("New Evaluation") { beginPreparing() }
+                .disabled(busy || unassignedSources.isEmpty)
+        } label: {
+            Label(taskTitle(value), systemImage: attachmentOnly(value) ? "paperclip" : "checklist")
+                .lineLimit(1)
         }
+        .font(.caption)
+        .tint(.primary)
+        .menuStyle(.borderlessButton)
+        .padding(.horizontal, Design.rowInset)
+        .frame(minHeight: Design.disclosureHitHeight)
+        .background(.quaternary.opacity(Design.cardOpacity),
+                    in: RoundedRectangle(cornerRadius: Design.rowRadius))
+        .overlay {
+            RoundedRectangle(cornerRadius: Design.rowRadius)
+                .strokeBorder(.quaternary, lineWidth: Design.flowStrokeWidth)
+                .allowsHitTesting(false)
+        }
+        .accessibilityLabel("Evaluation task")
+        .accessibilityValue(taskTitle(value))
+        .help(taskTitle(value))
     }
 
     private func attachmentOnly(_ value: SessionEvaluation) -> Bool {
@@ -356,12 +581,12 @@ struct SessionEvaluationView: View {
     }
 
     private func taskTitle(_ value: SessionEvaluation) -> String {
-        let title = value.specification?.goal ?? value.sources.first?.text ?? "New task"
+        var title = value.specification?.goal ?? value.sources.first?.text ?? "New task"
         if title.trimmingCharacters(in: .whitespacesAndNewlines) == "Attachment" {
-            return value.sources.first { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) != "Attachment" }?.text
+            title = value.sources.first { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) != "Attachment" }?.text
                 ?? "Attachment task"
         }
-        return title
+        return title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     @ViewBuilder
@@ -392,7 +617,8 @@ struct SessionEvaluationView: View {
     private func overview(_ value: SessionEvaluation) -> some View {
         let required = value.specification?.criteria.filter(\.required).count ?? 0
         let result = value.latestAttempt
-        let verified = result?.issue == nil ? result : value.attempts.last {
+        let hasCurrentResult = result?.ended != nil && result?.issue == nil
+        let verified = hasCurrentResult ? result : value.attempts.last {
             $0.version == value.specification?.version && $0.ended != nil && $0.issue == nil
         }
         let passed = verified.map { value.requiredResults(in: $0).filter { $0?.verdict == .pass }.count }
@@ -405,9 +631,9 @@ struct SessionEvaluationView: View {
                     .foregroundStyle(value.completed ? verdictColor(.pass) : Color.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(alignment: .top, spacing: Design.rowSpacing) {
-                    metric(result?.issue == nil ? "Criteria Passed" : "Last Validated", passed.map { "\($0) / \(required)" } ?? "—")
+                    metric(hasCurrentResult || verified == nil ? "Criteria Passed" : "Last Validated", passed.map { "\($0) / \(required)" } ?? "—")
                     metric("Attempts", "\(value.automaticAttempts) / \(SessionEvaluation.attemptLimit)")
-                    metric("Repair Rounds", "\(value.dispatches.count) / \(SessionEvaluation.repairLimit)")
+                    metric("Repair Rounds", "\(value.repairRounds) / \(SessionEvaluation.repairLimit)")
                 }
             }
             .padding(Design.rowInset)
@@ -426,11 +652,13 @@ struct SessionEvaluationView: View {
         let showUsage = disclosure.wrappedValue
         let tokens = value.invocations.compactMap { invocation -> (role: SessionEvaluationRole, count: Int)? in
             guard let input = invocation.inputTokens, let output = invocation.outputTokens else { return nil }
-            return (invocation.role, input + output)
+            let (total, overflow) = input.addingReportingOverflow(output)
+            return overflow ? nil : (invocation.role, total)
         }
         let durations = value.invocations.compactMap { entry in entry.ended?.timeIntervalSince(entry.started) }
         let cost = evaluatorCost(value.invocations)
         let duration = durations.isEmpty ? "Duration unavailable" : seconds(durations.reduce(0, +))
+            + (durations.count == value.invocations.count ? "" : " (partial)")
         let running = !value.archived && value.invocations.contains(where: isRunning)
         return VStack(alignment: .leading, spacing: Design.rowSpacing) {
             ViewThatFits(in: .horizontal) {
@@ -471,7 +699,7 @@ struct SessionEvaluationView: View {
     }
 
     private func resourceBudget(_ value: SessionEvaluation) -> some View {
-        let used = value.invocations.count
+        let used = value.usedRequestCount
         let allowance = value.requestAllowance
         return VStack(alignment: .leading, spacing: Design.labelSpacing) {
             resourceHeadline("Model Requests", "\(value.remainingRequests) remaining")
@@ -570,91 +798,136 @@ struct SessionEvaluationView: View {
         let repairTurns = value.terminals.filter { terminal in
             value.dispatches.contains { $0.state == .confirmed && $0.turn == terminal.turn }
         }
-        return VStack(alignment: .leading, spacing: Design.rowSpacing) {
+        let retry = value.specificationRetry?.request.id
+        return VStack(alignment: .leading, spacing: 0) {
             if value.invocations.isEmpty && repairTurns.isEmpty {
                 Text("No requests yet").foregroundStyle(.secondary)
+                    .padding(Design.rowInset)
             } else {
-                Grid(alignment: Alignment(horizontal: .leading, vertical: .top),
-                     horizontalSpacing: Design.rowSpacing, verticalSpacing: Design.rowSpacing) {
-                    GridRow {
-                        Text("Request")
-                        Text("Connection / Model").frame(maxWidth: .infinity, alignment: .leading)
-                        Text("Status")
-                        Text("Tokens")
-                        Text("Duration")
-                    }.foregroundStyle(.secondary)
-                    Divider().gridCellUnsizedAxes(.horizontal)
-                    ForEach(value.invocations) { call in
-                        requestRow(call, running: !value.archived && isRunning(call))
-                    }
-                    if !repairTurns.isEmpty {
-                        Divider().gridCellUnsizedAxes(.horizontal)
-                        GridRow {
-                            Text("Repair execution").fontWeight(.medium)
-                            Text("Original session").foregroundStyle(.secondary)
-                            Text("Recorded").foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: Design.labelSpacing) {
-                                Text(reported(repairTurns.compactMap(\.executionTokens), count: repairTurns.count))
-                                let costs = repairTurns.compactMap(\.executionCost)
-                                if !costs.isEmpty {
-                                    Text(usd(costs.reduce(0, +)) + " reported").foregroundStyle(.secondary)
-                                }
-                            }
-                            let durations = repairTurns.compactMap(\.executionDuration)
-                            Text(durations.isEmpty ? "—" : seconds(durations.reduce(0, +))).monospacedDigit()
-                        }
-                    }
+                resourceColumns {
+                    Text("Request")
+                } status: {
+                    Text("Status")
+                } usage: {
+                    Text("Tokens")
+                } duration: {
+                    Text("Duration")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .fontWeight(.semibold)
+                .foregroundStyle(.secondary)
+                .padding(Design.rowInset)
+                .background(.primary.opacity(Design.alternateRowOpacity))
+                ForEach(value.invocations) { call in
+                    Divider()
+                    requestRow(call, value: value, canRetry: call.id == retry)
+                }
+                if !repairTurns.isEmpty {
+                    Divider()
+                    let durations = repairTurns.compactMap(\.executionDuration)
+                    resourceColumns {
+                        resourceRequest("Repair execution", detail: "Original session")
+                    } status: {
+                        Label("Recorded", systemImage: "doc.text").foregroundStyle(.secondary)
+                    } usage: {
+                        VStack(alignment: .trailing, spacing: Design.labelSpacing) {
+                            Text(reported(repairTurns.compactMap(\.executionTokens), count: repairTurns.count))
+                            let costs = repairTurns.filter { $0.executionCostEstimated != nil }.compactMap(\.executionCost)
+                            let suffix = costs.count == repairTurns.count ? "" : " (partial)"
+                            let kind = repairTurns.contains { $0.executionCostEstimated == true } ? "estimated" : "reported"
+                            Text(costs.isEmpty ? "Cost unavailable" : usd(costs.reduce(0, +)) + " " + kind + suffix)
+                                .foregroundStyle(.secondary)
+                        }.monospacedDigit()
+                    } duration: {
+                        Text(durations.isEmpty ? "—" : seconds(durations.reduce(0, +))).monospacedDigit()
+                    }
+                    .padding(Design.rowInset)
+                }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .padding(Design.rowInset)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(Design.cardOpacity), in: RoundedRectangle(cornerRadius: Design.rowRadius))
+        .background(.quaternary.opacity(Design.cardOpacity))
+        .clipShape(RoundedRectangle(cornerRadius: Design.rowRadius))
+        .overlay(RoundedRectangle(cornerRadius: Design.rowRadius).strokeBorder(.quaternary).allowsHitTesting(false))
     }
 
-    @ViewBuilder
-    private func requestRow(_ call: SessionEvaluation.Invocation, running: Bool) -> some View {
+    private func resourceColumns<Request: View, Status: View, Usage: View, Duration: View>(
+        @ViewBuilder request: () -> Request, @ViewBuilder status: () -> Status,
+        @ViewBuilder usage: () -> Usage, @ViewBuilder duration: () -> Duration
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Design.rowSpacing) {
+            request().frame(maxWidth: .infinity, alignment: .leading)
+            status().frame(width: Design.attemptMinimumWidth, alignment: .leading)
+            usage().frame(width: Design.attemptMinimumWidth + Design.rowSpacing, alignment: .trailing)
+            duration().frame(width: Design.rowHeight * 2, alignment: .trailing)
+        }
+    }
+
+    private func resourceRequest(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: Design.labelSpacing) {
+            Text(title).fontWeight(.semibold)
+            Text(detail).foregroundStyle(.secondary).lineLimit(2).help(detail)
+        }
+    }
+
+    private func requestRow(_ call: SessionEvaluation.Invocation, value: SessionEvaluation, canRetry: Bool) -> some View {
+        let running = !value.archived && isRunning(call)
         let status = requestStatus(call, running: running)
-        GridRow {
-            Text(call.role.title).fontWeight(.medium)
-            VStack(alignment: .leading, spacing: Design.labelSpacing) {
-                Text(requestConnection(call))
-                Text(call.servedModel ?? call.model)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .help(call.servedModel ?? call.model)
+        return VStack(alignment: .leading, spacing: Design.rowSpacing) {
+            resourceColumns {
+                resourceRequest(call.role.title, detail: requestConnection(call) + " · " + (call.servedModel ?? call.model))
+            } status: {
+                Label(status.title, systemImage: status.icon).foregroundStyle(status.tint)
+            } usage: {
+                VStack(alignment: .trailing, spacing: Design.labelSpacing) {
+                    if let input = call.inputTokens { Text("\(input.formatted()) in") }
+                    if let output = call.outputTokens { Text("\(output.formatted()) out") }
+                    if call.inputTokens == nil && call.outputTokens == nil { Text("—").foregroundStyle(.secondary) }
+                    if call.cost != nil { Text(evaluatorCost([call])).foregroundStyle(.secondary) }
+                }.monospacedDigit()
+            } duration: {
+                Group {
+                    if running { Text(call.started, style: .timer) }
+                    else if let end = call.ended { Text(seconds(end.timeIntervalSince(call.started))) }
+                    else { Text("—") }
+                }.monospacedDigit()
             }
-            Text(status.title).foregroundStyle(status.tint)
-            VStack(alignment: .leading, spacing: Design.labelSpacing) {
-                if let input = call.inputTokens { Text("\(input.formatted()) in") }
-                if let output = call.outputTokens { Text("\(output.formatted()) out") }
-                if call.inputTokens == nil && call.outputTokens == nil { Text("—") }
-                if call.cost != nil { Text(evaluatorCost([call])).foregroundStyle(.secondary) }
-            }.monospacedDigit()
-            Group {
-                if running { Text(call.started, style: .timer) }
-                else if let end = call.ended { Text(seconds(end.timeIntervalSince(call.started))) }
-                else { Text("—") }
-            }.monospacedDigit()
-        }
-        if let issue = call.issue {
-            GridRow {
-                Text(issue).foregroundStyle(.secondary).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .gridCellColumns(5)
+            if let issue = call.issue {
+                HStack(alignment: .firstTextBaseline, spacing: Design.rowSpacing) {
+                    Text(issue).foregroundStyle(.secondary).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if canRetry {
+                        Button {
+                            perform { try await coordinator.retrySpecification(session, task: value.id, request: call.id) }
+                        } label: {
+                            Label("Retry", systemImage: "arrow.clockwise").fontWeight(.semibold)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(busy || value.remainingRequests == 0 ? Color.secondary : Design.requestTint)
+                        .sessionControlHover()
+                        .fixedSize()
+                        .disabled(busy || value.remainingRequests == 0)
+                        .accessibilityLabel("Retry specification request")
+                    }
+                }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Design.rowInset)
+        .background(call.requestTimedOut ? verdictColor(.unknown).opacity(Design.alternateRowOpacity) : .clear)
     }
 
-    private func requestStatus(_ call: SessionEvaluation.Invocation, running: Bool) -> (title: String, tint: Color) {
-        if running { return ("Running", Design.requestTint) }
-        if let issue = call.issue {
-            return (issue.localizedCaseInsensitiveContains("timed out") ? "Timed out" : "Failed", verdictColor(.fail))
+    private func requestStatus(_ call: SessionEvaluation.Invocation, running: Bool) -> (title: String, icon: String, tint: Color) {
+        if running { return ("Running", "hourglass", Design.requestTint) }
+        if call.requestTimedOut { return ("Timed out", "clock", verdictColor(.unknown)) }
+        if call.issue?.localizedCaseInsensitiveContains("timed out") == true {
+            return ("Timed out", "clock", verdictColor(.unknown))
         }
-        if call.ended == nil { return ("Interrupted", verdictColor(.unknown)) }
-        return ("Completed", verdictColor(.pass))
+        if call.issue != nil {
+            return ("Failed", "xmark.circle", verdictColor(.fail))
+        }
+        if call.ended == nil { return ("Interrupted", "exclamationmark.circle", verdictColor(.unknown)) }
+        return ("Completed", "checkmark", verdictColor(.pass))
     }
 
     private func requestConnection(_ call: SessionEvaluation.Invocation) -> String {
@@ -854,9 +1127,10 @@ struct SessionEvaluationView: View {
 
     private func intent(_ value: SessionEvaluation) -> some View {
         panel("Intent & Goals") {
-            let question = !value.archived && value.pendingSources.isEmpty ? value.specification?.question : nil
+            let question = !value.archived && value.reviewedVersion != value.specification?.version
+                ? value.specification?.question : nil
             if let question { clarificationCard(question, value: value) }
-            intentSection("Original Intent", icon: "text.bubble", key: "intent") {
+            intentSection("Original Intent", icon: "text.bubble", key: "intent", remembersExpansion: true) {
                 VStack(alignment: .leading, spacing: Design.rowSpacing) {
                     ForEach(value.sources) { source in
                         Button { openEvidence(source.id) } label: {
@@ -868,11 +1142,23 @@ struct SessionEvaluationView: View {
                         }
                         .buttonStyle(.plain).sessionControlHover().help("Open original message")
                         if source.redacted { Text("Sensitive text omitted").font(.caption).foregroundStyle(.secondary) }
+                        if source.parts?.contains(where: { $0.type != "text" }) == true {
+                            Text("Attachment contents omitted").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if let references = value.referenceSources, !references.isEmpty {
+                intentSection("Reference Context", icon: "link", key: "references", count: references.count) {
+                    ForEach(references) { reference in
+                        Button { openEvidence(reference.id) } label: {
+                            Text(reference.text).font(.callout).lineLimit(Design.sourcePreviewLines)
+                        }.buttonStyle(.plain).sessionControlHover()
                     }
                 }
             }
             if let specification = value.specification {
-                intentSection("Interpreted Goal", icon: "scope", key: "goal") {
+                intentSection("Interpreted Goal", icon: "scope", key: "goal", remembersExpansion: true) {
                     Text(specification.goal).font(.callout.weight(.semibold)).textSelection(.enabled)
                     if !specification.requirements.isEmpty {
                         DisclosureGroup("Requirements") {
@@ -895,10 +1181,13 @@ struct SessionEvaluationView: View {
                     ForEach(Array(specification.criteria.enumerated()), id: \.element.id) { index, criterion in
                         DisclosureGroup {
                             VStack(alignment: .leading, spacing: Design.rowSpacing) {
-                                Text(criterion.method == .semantic ? "Model judgment" : "Command exit")
+                                Text(criterion.method == .semantic ? "Model judgment" : criterion.method == .hybrid
+                                     ? "Command exit and model judgment" : "Command exit")
                                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                                 detailField("Evidence", criterion.evidence)
                                 detailField("Decision rule", criterion.judgment)
+                                if let pass = criterion.passCondition { detailField("Pass", pass) }
+                                if let fail = criterion.failCondition { detailField("Fail", fail) }
                             }.padding(.vertical, Design.labelSpacing)
                         } label: {
                             HStack(alignment: .firstTextBaseline, spacing: Design.rowSpacing) {
@@ -917,9 +1206,11 @@ struct SessionEvaluationView: View {
     }
 
     private func intentSection<Content: View>(_ title: String, icon: String, key: String, count: Int? = nil,
+                                              remembersExpansion: Bool = false,
                                               @ViewBuilder content: @escaping () -> Content) -> some View {
         DisclosureGroup(isExpanded: workspace.sessionViewState(for: session)
-            .disclosure("evaluation/" + key, initiallyExpanded: true)) {
+            .disclosure("evaluation/" + key, initiallyExpanded: !remembersExpansion,
+                        preferenceKey: remembersExpansion ? "sessionEvaluation.disclosure.\(key).\(session)" : nil)) {
             VStack(alignment: .leading, spacing: Design.labelSpacing, content: content)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(Design.rowInset)
@@ -942,35 +1233,10 @@ struct SessionEvaluationView: View {
             .frame(minWidth: Design.iconWidth, alignment: .leading)
     }
 
-    private func needsSpecificationConfirmation(_ value: SessionEvaluation) -> Bool {
-        guard !value.archived, !value.completed, value.pendingSources.isEmpty,
-              let specification = value.specification, specification.question == nil else { return false }
-        return value.reviewedVersion != specification.version
-    }
-
-    private var specificationConfirmation: some View {
-        VStack(spacing: .zero) {
-            Divider()
-            HStack(alignment: .firstTextBaseline, spacing: Design.spacing) {
-                Text("Confirm the success criteria to start the evaluation.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: .zero)
-                Button("Confirm specification") { perform { try await coordinator.review(session) } }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy)
-            }
-            .frame(maxWidth: Design.dashboardMaximumWidth)
-            .padding(.horizontal, Design.pageInset)
-            .padding(.vertical, Design.rowInset)
-            .frame(maxWidth: .infinity)
-        }
-        .background(Color(nsColor: .textBackgroundColor))
-    }
-
     private func clarificationCard(_ question: String, value: SessionEvaluation) -> some View {
         VStack(alignment: .leading, spacing: Design.rowSpacing) {
-            Label("Clarification needed", systemImage: "pause.circle.fill")
+            Label(value.needsSpecificationConfirmation ? "Optional clarification" : "Clarification needed",
+                  systemImage: "pause.circle.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(verdictColor(.unknown))
             if value.sources.contains(where: { $0.text.components(separatedBy: .newlines).contains("Attachment") }) {
@@ -1014,49 +1280,29 @@ struct SessionEvaluationView: View {
 
     @ViewBuilder
     private func reviewControls(_ value: SessionEvaluation) -> some View {
-        if !value.pendingSources.isEmpty {
-            Text("Assign follow-up messages").font(.subheadline.weight(.semibold))
-            ForEach(value.pendingSources) { Text($0.text).font(.caption).textSelection(.enabled) }
-            HStack {
-                if !value.completed {
-                    Button("Extend task") { perform { try await coordinator.assignFollowUp(session, extend: true) } }
-                }
-                Button("Start new task") { perform { try await coordinator.assignFollowUp(session, extend: false) } }
-            }.disabled(busy)
-        } else if !needsSpecificationConfirmation(value), !value.completed, !value.automaticStopped,
-                  !value.autoFeedback, value.specification != nil {
-            Button("Enable automatic feedback") { approval = true }
-                .disabled(busy || !workspace.sessionControlsAvailable(for: session))
+        if let specification = value.specification, value.reviewedVersion == specification.version,
+           specification.question == nil, !value.completed, !value.automaticStopped, !value.autoFeedback {
+            Button("Enable automatic feedback") {
+                reviewedActivation = value
+                approval = true
+            }.disabled(busy || value.destinationReviewRequired == true || !workspace.sessionControlsAvailable(for: session))
         } else if value.specification == nil && value.issue != nil {
             if value.invocations.isEmpty {
-                LabeledContent("Specification Generator", value: value.generatorTarget.destination)
-                LabeledContent("Evaluator", value: value.evaluatorTarget.destination)
+                LabeledContent("Specification Generator", value: "\(value.generatorTarget.destination) · \(value.generator.model)")
+                LabeledContent("Evaluator", value: "\(value.evaluatorTarget.destination) · \(value.evaluator.model)")
                 LabeledContent("Model request allowance", value: "\(value.requestAllowance)")
                 Button("Generate Specification") { perform { try await coordinator.generateAgain(session, clarification: nil) } }
-                    .disabled(busy || value.remainingRequests == 0)
-            } else {
+                    .disabled(busy || value.remainingRequests == 0 || value.destinationReviewRequired == true)
+            } else if value.specificationRetry == nil {
                 Button("Retry specification") { perform { try await coordinator.generateAgain(session, clarification: nil) } }
-                    .disabled(busy || value.remainingRequests == 0)
+                    .disabled(busy || value.remainingRequests == 0 || value.destinationReviewRequired == true)
             }
         }
     }
 
     private func center(_ value: SessionEvaluation) -> some View {
         VStack(spacing: Design.spacing) {
-            panel("Evaluation Matrix") {
-                if let version = value.specifications.first, value.specifications.count == 1 {
-                    matrix(value, version: version)
-                } else {
-                    if value.specifications.isEmpty { Text("Waiting for a specification").foregroundStyle(.secondary) }
-                    ForEach(value.specifications.reversed()) { version in
-                        let disclosure = workspace.sessionViewState(for: session).disclosure(
-                            "evaluation/version/\(value.id)/\(version.version)", initiallyExpanded: version.version == value.specification?.version)
-                        DisclosureGroup("Specification \(version.version)", isExpanded: disclosure) {
-                            matrix(value, version: version)
-                        }
-                    }
-                }
-            }
+            evaluationMatrix(value)
             panel("Evaluation History") {
                 if value.attempts.isEmpty { Text("No evaluation attempts").foregroundStyle(.secondary) }
                 VStack(spacing: 0) {
@@ -1065,6 +1311,38 @@ struct SessionEvaluationView: View {
                         history(value, attempt: attempt)
                     }
                 }
+            }
+        }
+    }
+
+    private func evaluationMatrix(_ value: SessionEvaluation) -> some View {
+        let latest = value.specification
+        let selected = matrixSelection.flatMap { selection -> SessionEvaluation.Specification? in
+            guard selection.task == value.id, selection.latest == latest?.version else { return nil }
+            return value.specifications.first { $0.version == selection.version }
+        } ?? latest
+        return panel(header: {
+            HStack(spacing: Design.spacing) {
+                Text("Evaluation Matrix").font(.headline).accessibilityAddTraits(.isHeader)
+                if let selected, let latest {
+                    Picker("Specification version", selection: Binding(
+                        get: { selected.version },
+                        set: { matrixSelection = (value.id, latest.version, $0) }
+                    )) {
+                        ForEach(value.specifications.reversed()) { version in
+                            Text("Specification \(version.version)").tag(version.version)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                }
+            }
+        }) {
+            if let selected {
+                matrix(value, version: selected)
+            } else {
+                Text("Waiting for a specification").foregroundStyle(.secondary)
             }
         }
     }
@@ -1307,17 +1585,23 @@ struct SessionEvaluationView: View {
             } label: {
                 actionLabel("View Evidence & Logs", systemImage: "doc.text.magnifyingglass")
             }.buttonStyle(.bordered).disabled(value.latestAttempt == nil)
-            Button { confirmingReevaluation = true } label: {
+            Button {
+                reviewedReevaluation = value
+                confirmingReevaluation = true
+            } label: {
                 actionLabel("Re-evaluate", systemImage: "arrow.clockwise")
             }
-            .disabled(value.archived || busy || value.reviewedVersion == nil || value.latestAttempt?.ended == nil ||
-                      (value.needsEvaluatorRequest && value.remainingRequests == 0))
+            .disabled(busy || !value.canReEvaluate)
             .confirmationDialog("Re-evaluate this task?", isPresented: $confirmingReevaluation, titleVisibility: .visible) {
-                Button("Re-evaluate") { perform { try await coordinator.reEvaluate(session) } }
+                Button("Re-evaluate") {
+                    if let reviewed = reviewedReevaluation {
+                        perform { try await coordinator.reEvaluate(session, task: reviewed.id, reviewed: reviewed) }
+                    }
+                }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                if value.needsEvaluatorRequest {
-                    Text("This uses 1 of \(value.remainingRequests) remaining model requests with \(value.evaluatorTarget.destination) · \(value.evaluator.model). No automatic repair will run.")
+                if let reviewed = reviewedReevaluation, reviewed.needsEvaluatorRequest {
+                    Text("This uses 1 of \(reviewed.remainingRequests) remaining model requests with \(reviewed.evaluatorTarget.destination) · \(reviewed.evaluator.model). No automatic repair will run.")
                 } else {
                     Text("This reruns the checks against the saved evidence. No model request or automatic repair will run.")
                 }
@@ -1329,7 +1613,8 @@ struct SessionEvaluationView: View {
                 perform { try await coordinator.pause(session, paused: !value.paused) }
             } label: {
                 actionLabel(value.paused ? "Resume Auto-loop" : "Pause Auto-loop", systemImage: value.paused ? "play" : "pause")
-            }.disabled(value.archived || !value.autoFeedback || value.completed || value.automaticStopped)
+            }.disabled(value.archived || !value.autoFeedback || value.completed || value.automaticStopped ||
+                       (value.paused && !value.canResume))
             Button { feedback = true } label: { actionLabel("Human Feedback", systemImage: "person.crop.circle.badge.checkmark") }
                 .disabled(busy || value.latestAttempt?.ended == nil)
                 .popover(isPresented: $feedback) {
@@ -1341,8 +1626,21 @@ struct SessionEvaluationView: View {
                         }
                     }.padding(Design.cardInset)
                 }
-            if value.remainingRequests == 0 && !value.archived {
-                Button { confirmingBudget = true } label: {
+            if value.destinationReviewRequired == true || coordinator.profiles.contains(where: { profile in
+                let pinned = profile.role == .generator ? value.generator : value.evaluator
+                return profile.version != pinned.version
+            }) {
+                Button {
+                    perform { destinationReview = try await coordinator.destinationReview(for: value.id) }
+                } label: {
+                    actionLabel("Review Destinations", systemImage: "network")
+                }.disabled(busy)
+            }
+            if value.remainingRequests == 0 {
+                Button {
+                    budgetTask = value.id
+                    confirmingBudget = true
+                } label: {
                     actionLabel("Renew Model Budget", systemImage: "plus.circle")
                 }.disabled(busy)
             }
@@ -1362,10 +1660,11 @@ struct SessionEvaluationView: View {
     }
 
     private var prepareSheet: some View {
-        let sources = unassignedSources
-        let sourceIDs = Set(sources.map(\.id))
+        let sources = workspace.evaluationSources(session)
+        let owners = coordinator.sourceOwners(session)
+        let sourceIDs = Set(sources.filter { owners[$0.id] == nil }.map(\.id))
         let selection = selectedSources.intersection(sourceIDs)
-        let allSelected = !sourceIDs.isEmpty && selection == sourceIDs
+        let references = coordinator.referenceSources(session, selected: selection)
         return VStack(alignment: .leading, spacing: Design.spacing) {
             Text("Prepare specification").font(.title3.weight(.semibold))
             VStack(alignment: .leading, spacing: Design.rowSpacing) {
@@ -1374,10 +1673,10 @@ struct SessionEvaluationView: View {
                     Text("\(selection.count) of \(sourceIDs.count) selected")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
-                    Button(allSelected ? "Clear Selection" : "Select All") {
-                        selectedSources = allSelected ? [] : sourceIDs
-                    }
-                    .disabled(sourceIDs.isEmpty)
+                    Button("Select All") { selectedSources = sourceIDs }
+                        .disabled(sourceIDs.isEmpty || selection == sourceIDs)
+                    Button("Deselect All") { selectedSources = [] }
+                        .disabled(selection.isEmpty)
                 }
                 if sources.isEmpty {
                     Text("No unassigned source messages in this session.").font(.callout).foregroundStyle(.secondary)
@@ -1385,7 +1684,7 @@ struct SessionEvaluationView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: Design.rowSpacing) {
                             ForEach(sources) { source in
-                                prepareSourceRow(source)
+                                prepareSourceRow(source, owner: owners[source.id])
                             }
                         }
                     }
@@ -1395,14 +1694,30 @@ struct SessionEvaluationView: View {
             }
             Divider()
             preparationDestinations
+            if let prior = records.first(where: { $0.id == replacingTask }) {
+                Text("Generating this evaluation archives “\(taskTitle(prior))” and stops its automatic workflow.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if !references.isEmpty {
+                DisclosureGroup("Reference context (\(references.count) previously assigned messages)") {
+                    ForEach(references) { Text($0.text).font(.callout).textSelection(.enabled) }
+                }.font(.caption)
+            }
             HStack {
                 Button("Cancel", role: .cancel) { preparing = false }
                 Spacer()
                 Button("Generate Specification") {
                     let approved = destinations
                     preparing = false
-                    selectedTask = nil
-                    perform { try await coordinator.prepare(session: session, sourceIDs: selection, approved: approved) }
+                    let previous = replacingTask
+                    let profiles = reviewedProfiles
+                    let selectedBeforeSubmit = selectedTask.wrappedValue
+                    perform {
+                        try await coordinator.prepare(session: session, sourceIDs: selection, approved: approved,
+                                                      replacing: previous, reviewedProfiles: profiles,
+                                                      reviewedReferenceIDs: Set(references.map(\.id)))
+                        if selectedTask.wrappedValue == selectedBeforeSubmit { selectedTask.wrappedValue = nil }
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(destinations.count != SessionEvaluationRole.allCases.count || selection.isEmpty || busy)
@@ -1410,8 +1725,10 @@ struct SessionEvaluationView: View {
         }.padding(Design.pageInset).frame(width: Design.sheetWidth)
             .task {
                 do {
+                    let profiles = coordinator.profiles
                     let resolved = try await coordinator.destinations()
                     try Task.checkCancellation()
+                    reviewedProfiles = profiles
                     destinations = resolved
                 } catch {
                     guard !Task.isCancelled else { return }
@@ -1421,7 +1738,7 @@ struct SessionEvaluationView: View {
             }
     }
 
-    private func prepareSourceRow(_ source: SessionEvaluation.Source) -> some View {
+    private func prepareSourceRow(_ source: SessionEvaluation.Source, owner: SessionEvaluation?) -> some View {
         VStack(alignment: .leading, spacing: Design.labelSpacing) {
             Toggle(isOn: Binding(get: { selectedSources.contains(source.id) }, set: { selected in
                 if selected { selectedSources.insert(source.id) } else { selectedSources.remove(source.id) }
@@ -1432,7 +1749,12 @@ struct SessionEvaluationView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .toggleStyle(.checkbox)
+            .disabled(owner != nil)
             .frame(maxWidth: .infinity, alignment: .leading)
+            if let owner {
+                Text("Assigned to \(taskTitle(owner))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             DisclosureGroup("Full message") {
                 Text(source.text).font(.callout).foregroundStyle(.primary).textSelection(.enabled)
             }
@@ -1476,7 +1798,7 @@ struct SessionEvaluationView: View {
                     Text(SessionEvaluation.initialRequestAllowance.formatted()).monospacedDigit()
                 }
             }
-            Text("The generator uses selected messages and later requests in this session to identify task follow-ups.")
+            Text("Only selected messages define the task. Previously assigned messages shown above are reference context.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .font(.callout)
@@ -1544,8 +1866,9 @@ struct SessionEvaluationView: View {
                             ForEach(evidence) { record in
                                 DisclosureGroup {
                                     Text(record.detail ?? "No recorded output").font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                                    if workspace.workflowActivity(activityID(record.id)) != nil {
-                                        Button("Open in Workflow") { inspecting = nil; openEvidence(activityID(record.id)) }
+                                    let source = record.sourceActivity ?? activityID(record.id)
+                                    if workspace.workflowActivity(source) != nil {
+                                        Button("Open in Workflow") { inspecting = nil; openEvidence(source) }
                                     }
                                 } label: { Text(record.title).font(.callout) }
                             }
@@ -1567,7 +1890,10 @@ struct SessionEvaluationView: View {
 
     private func beginPreparing() {
         destinations = [:]
-        selectedSources = []
+        let sources = unassignedSources
+        selectedSources = active == nil ? Set(sources.map(\.id)) : Set(sources.suffix(1).map(\.id))
+        replacingTask = active?.id
+        reviewedProfiles = []
         preparationError = nil
         error = nil
         preparing = true
@@ -1593,8 +1919,15 @@ struct SessionEvaluationView: View {
     }
 
     private func panel<Content: View>(_ title: String, fillsHeight: Bool = false, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: Design.rowSpacing) {
+        panel(fillsHeight: fillsHeight, header: {
             Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+        }, content: content)
+    }
+
+    private func panel<Header: View, Content: View>(fillsHeight: Bool = false,
+        @ViewBuilder header: () -> Header, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: Design.rowSpacing) {
+            header()
             content()
         }.padding(Design.cardInset)
             .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil, alignment: .topLeading)
@@ -1620,9 +1953,10 @@ struct SessionEvaluationView: View {
                                     Toggle("Required", isOn: $criterion.required)
                                     Picker("Validation", selection: $criterion.method) {
                                         Text("Command exit").tag(SessionEvaluation.Criterion.Method.commandExit)
+                                        Text("Command exit and model judgment").tag(SessionEvaluation.Criterion.Method.hybrid)
                                         Text("Model judgment").tag(SessionEvaluation.Criterion.Method.semantic)
                                     }
-                                    if criterion.method == .commandExit {
+                                    if criterion.method != .semantic {
                                         TextField("Exact command", text: Binding(get: { criterion.command ?? "" },
                                             set: { criterion.command = $0 }))
                                     }

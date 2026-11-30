@@ -335,7 +335,7 @@ final class ClaudeSessionAdapter {
                 let ids = message["user_message_uuids"] as? [String] ?? message.string("user_message_uuid").map { [$0] } ?? []
                 content = .result(status: status, diagnostic: diagnostic, usage: message.object("usage"),
                                   messageIDs: ids.compactMap(UUID.init(uuidString:)),
-                                  cost: message.number("total_cost_usd").flatMap { $0.isFinite && $0 >= 0 ? Decimal($0) : nil })
+                                  cost: message.number("codeshepherd_turn_cost_usd").flatMap { $0.isFinite && $0 >= 0 ? Decimal($0) : nil })
             default:
                 return nil
             }
@@ -489,11 +489,17 @@ final class ClaudeSessionAdapter {
                     }
                 }
                 var prompt: [JSONObject] = []
-                if let text = textContent(message["content"]), !text.isEmpty {
-                    prompt.append(["type": "text", "text": text])
+                if let text = message.string("content"), !text.isEmpty {
+                    prompt.append(["type": "text", "text": EvaluationPrivacy.redact(text)])
+                } else {
+                    prompt = message.objects("content").compactMap { block in
+                        guard let kind = block.string("type"), kind != "tool_result" else { return nil }
+                        if kind == "text", let text = block.string("text") {
+                            return ["type": kind, "text": EvaluationPrivacy.redact(text)]
+                        }
+                        return ["type": kind]
+                    }
                 }
-                prompt += message.objects("content").filter { $0.string("type") == "image" }
-                    .map { _ in ["type": "image"] }
                 guard !prompt.isEmpty else { continue }
                 finishTurn()
                 let newTurn = "claude-history:" + uuid
@@ -501,7 +507,9 @@ final class ClaudeSessionAdapter {
                 began = date
                 ended = nil
                 toolIndices.removeAll(keepingCapacity: true)
-                append(["id": uuid, "type": "userMessage", "content": prompt],
+                append(["id": uuid, "type": "userMessage", "content": prompt,
+                        "evaluationSynthetic": row["isMeta"] as? Bool == true ||
+                            row["isSynthetic"] as? Bool == true || row["isCompactSummary"] as? Bool == true],
                        turn: newTurn, date: date)
             } else if row.string("type") == "assistant" {
                 if turnID == nil {

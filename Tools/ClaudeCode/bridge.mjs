@@ -11,6 +11,7 @@ const executable = process.argv[2];
 if (!executable || !isAbsolute(executable)) throw new Error('Expected the absolute path to Claude Code.');
 
 const sessions = new Map();
+const lastForegroundCost = new Map();
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const runCLI = promisify(execFile);
@@ -150,6 +151,16 @@ async function run(session, { cwd, resume, model, effort, connection }) {
                 if (ids.length && turn.awaitingResult.size === remaining) continue;
                 // A follow-up sent just as Claude finished can get its own result.
                 if (ids.length && turn.awaitingResult.size && !message.is_error) continue;
+                const cost = message.total_cost_usd;
+                const baseline = lastForegroundCost.get(session.id);
+                if (!message.is_error && !session.background.size && Number.isFinite(cost) && cost >= 0) {
+                    if (baseline !== undefined && cost >= baseline) {
+                        message.codeshepherd_turn_cost_usd = cost - baseline;
+                    }
+                    lastForegroundCost.set(session.id, cost);
+                } else {
+                    lastForegroundCost.delete(session.id);
+                }
                 if (session.background.size) {
                     session.active = undefined;
                     session.lastTurn = turn;
@@ -211,12 +222,19 @@ async function request(method, params) {
         const runtime = runtimeQueryOptions(params.connectionEnvironment);
         const cwd = mkdtempSync(join(tmpdir(), 'codeshepherd-evaluation-'));
         const abortController = new AbortController();
-        const deadline = setTimeout(() => abortController.abort(), 120000);
+        const timeoutMS = 120000;
+        let timedOut = false;
+        const deadline = setTimeout(() => {
+            timedOut = true;
+            abortController.abort();
+        }, timeoutMS);
+        let stream;
         try {
-            const stream = query({
+            stream = query({
                 prompt: context,
                 options: {
-                    cwd, model, env: runtime.env, settings: runtime.settings, systemPrompt: instructions,
+                    cwd, model, env: { ...(runtime.env ?? process.env), ENABLE_TOOL_SEARCH: 'false' },
+                    settings: runtime.settings, systemPrompt: instructions,
                     pathToClaudeCodeExecutable: executable, abortController, persistSession: false,
                     tools: [], mcpServers: {}, strictMcpConfig: true, settingSources: [],
                     permissionMode: 'dontAsk', canUseTool: async () => ({ behavior: 'deny', message: 'Evaluation is read-only.' }),
@@ -234,18 +252,30 @@ async function request(method, params) {
                     }
                 }
                 if (message.type !== 'result') continue;
-                if (message.is_error || message.subtype !== 'success' || message.structured_output == null || !served) {
-                    throw new Error('Claude Code did not return a structured evaluation.');
+                if (message.is_error || message.subtype !== 'success') {
+                    const status = Number.isInteger(message.api_error_status) ? ` (HTTP ${message.api_error_status})` : '';
+                    throw new Error(`Claude Code evaluation ended with ${message.subtype ?? 'an error'}${status}.`);
                 }
+                if (message.structured_output == null) {
+                    const reason = message.stop_reason ? ` Stop reason: ${message.stop_reason}.` : '';
+                    throw new Error(`Claude Code finished without validated structured output.${reason}`);
+                }
+                if (!served) throw new Error('Claude Code did not identify the model that served the evaluation.');
                 return { id: message.uuid, model: served, output: JSON.stringify(message.structured_output),
                          inputTokens: message.usage?.input_tokens, outputTokens: message.usage?.output_tokens,
                          costUSD: message.total_cost_usd };
             }
             throw new Error('Claude Code ended before returning an evaluation.');
+        } catch (error) {
+            if (timedOut) throw new Error(`Claude Code evaluation timed out after ${timeoutMS / 1000} s.`);
+            throw error;
         } finally {
             clearTimeout(deadline);
-            runtime.cleanup?.();
-            rmSync(cwd, { recursive: true, force: true });
+            try { stream?.close(); }
+            finally {
+                runtime.cleanup?.();
+                rmSync(cwd, { recursive: true, force: true });
+            }
         }
     }
 
@@ -307,6 +337,7 @@ async function request(method, params) {
         }
         const session = { id, cwd, active: turn, input: conversationInput(id), requests: new Map(),
                           background: new Set(), taskTurns: new Map(), abort: new AbortController() };
+        if (!params.resume) lastForegroundCost.set(id, 0);
         session.input.send(messageId, text);
         sessions.set(id, session);
         session.finished = run(session, { cwd, resume: params.resume === true, model: params.model, effort: params.effort,

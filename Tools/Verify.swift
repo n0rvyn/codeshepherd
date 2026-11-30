@@ -445,6 +445,21 @@ struct Verify {
     }
 
     @MainActor
+    private static func verticalWorkflowViewport(in view: NSView) -> NSScrollView? {
+        if let surface = view as? WorkflowPanSurface.PlotView, case .sharedVertical = surface.mode {
+            return surface.enclosingScrollView
+        }
+        return view.subviews.lazy.compactMap(verticalWorkflowViewport).first
+    }
+
+    @MainActor
+    private static func scrollConversationTowardHistory(_ scroll: NSScrollView, pixels: Int32) throws {
+        let wheel = try requireValue(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                             wheel1: pixels, wheel2: 0, wheel3: 0), "Could not create a conversation wheel event.")
+        scroll.scrollWheel(with: try requireValue(NSEvent(cgEvent: wheel), "Could not route the conversation wheel event."))
+    }
+
+    @MainActor
     private static func verifyIdleWorkflowShell(at directory: URL) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -489,7 +504,7 @@ struct Verify {
         capture(window, path: directory.appending(path: "Workflow-Shell.png").path)
         try require(visible, "The completed shell command was absent from the visible vertical Workflow.")
         let row = try requireValue(cards[command.id.uuidString], "Missing command card frame.")
-        let scroll = try requireValue(activityViewport(in: host), "Missing Workflow card scroll view.")
+        let scroll = try requireValue(verticalWorkflowViewport(in: host), "Missing Workflow card scroll view.")
         let point = scroll.contentView.convert(CGPoint(x: row.midX, y: row.midY), to: nil)
         try press(window, fromTopLeft: CGPoint(x: point.x, y: host.bounds.height - point.y))
         let opened = await wait(.seconds(3)) { openedShell?.id == command.id && openedShell?.result?.output == expected }
@@ -501,6 +516,9 @@ struct Verify {
     static func verifySessionChat(directory: URL) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // The standalone Live Activity feed is available in the horizontal Workflow layout.
+        UserDefaults.standard.setVolatileDomain(["workflow.orientation": "horizontal"], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
         let rpc = RPC()
         let cache = SessionCache(directory: directory.appending(path: "cache"))
         let claude = Session(id: "claude:chat-shell", title: "Claude Code shell fixture", cwd: directory.path)
@@ -797,6 +815,8 @@ struct Verify {
                                         "Could not isolate Workflow preferences.")
         let key = WorkflowSettingsView.followLiveKey
         defer { defaults.removeObject(forKey: key) }
+        defaults.set("horizontal", forKey: "workflow.orientation")
+        defer { defaults.removeObject(forKey: "workflow.orientation") }
         var row: CGPoint?
         var filters: CGPoint?
         var tabs: [Workspace.Pane: CGRect] = [:]
@@ -836,10 +856,11 @@ struct Verify {
         let chat = try requireValue(activityViewport(in: host), "No Live activity viewport.")
         let draft = aState.value("workflow.draft", initial: SessionChatDraft()).current
         draft.edit("First session draft")
-        chat.contentView.scroll(to: CGPoint(x: 0, y: 190))
-        chat.reflectScrolledClipView(chat.contentView)
+        let offset = chat.contentView.bounds.minY
+        try scrollConversationTowardHistory(chat, pixels: Int32(max(1, offset - min(190, offset / 2))))
         let readingHistory = await wait(.seconds(3)) {
-            !aState.value("/workflow.activity.follow", initial: true).current &&
+            host.layoutSubtreeIfNeeded()
+            return !aState.value("/workflow.activity.follow", initial: true).current &&
                 aState.value("/scroll/workflow-activity", initial: SessionScrollOffset()).current.point
                     .map { abs($0.y - chat.contentView.bounds.minY) < 1 } == true
         }
@@ -967,12 +988,11 @@ struct Verify {
                 && scroll.contentView.bounds.minY > 0
         }
         try require(initiallyLatest, "Live activity did not initially show its latest row. Viewport: \(scroll.contentView.bounds), document: \(String(describing: scroll.documentView?.bounds)).")
-        func move(to y: CGFloat) {
-            scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
-            scroll.reflectScrolledClipView(scroll.contentView)
+        try scrollConversationTowardHistory(scroll, pixels: Int32(ceil(scroll.contentView.bounds.minY)))
+        let reading = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return !follow.current && scroll.contentView.bounds.minY < 2
         }
-        move(to: 0)
-        let reading = await wait(.seconds(2)) { !follow.current && scroll.contentView.bounds.minY < 2 }
         try require(reading, "Scrolling up did not pause following. Viewport: \(scroll.contentView.bounds), following: \(follow.current).")
         append(81...85)
         try await Task.sleep(for: .milliseconds(200))

@@ -16,6 +16,7 @@ struct SessionEvaluationRuntimeInput {
     let instructions: String
     let context: String
     let schema: JSONObject
+    let effort: String?
 
     init(_ body: Data) throws {
         guard let request = try JSONSerialization.jsonObject(with: body) as? JSONObject,
@@ -27,6 +28,7 @@ struct SessionEvaluationRuntimeInput {
         self.instructions = instructions
         self.context = context
         self.schema = schema
+        effort = request.object("reasoning")?.string("effort")
     }
 }
 
@@ -97,6 +99,42 @@ extension Workspace {
         }
     }
 
+    func appliedEvaluationProfile(_ draft: SessionEvaluationProfile,
+                                  target: EvaluationJudgeTarget) async throws -> SessionEvaluationProfile {
+        try draft.validate()
+        var profile = draft
+        profile.name = draft.displayName
+        profile.description = draft.displayDescription
+        profile.systemInstructions = draft.systemInstructions ?? SessionEvaluationDecision.instructions(for: draft.role)
+        profile.userPromptTemplate = draft.userPromptTemplate ?? SessionEvaluationDecision.template(for: draft.role)
+        if target.runtime == .codex {
+            let efforts = try await configuredModels(provider: target.provider, allowOffline: true)
+                .first(where: { $0.id == profile.model })?.efforts ?? []
+            if let effort = profile.reasoningEffort, !efforts.contains(effort) {
+                throw SessionEvaluationError.invalidProfile
+            }
+            profile.reasoningEffort = profile.reasoningEffort ?? (efforts.contains("medium") ? "medium" : nil)
+        } else {
+            profile.reasoningEffort = nil
+        }
+        if target.runtime != .codex, target.runtime != .claude, target.endpoint.host == "api.openai.com" {
+            profile.maxOutputTokens = profile.maxOutputTokens ?? 8192
+            guard let limit = profile.maxOutputTokens, limit >= 16 else { throw SessionEvaluationError.invalidProfile }
+            let model = profile.model
+            if Self.evaluationSupportsTemperature(model) {
+                profile.temperature = profile.temperature ?? (profile.role == .generator ? 0.2 : 0)
+            } else { profile.temperature = nil }
+        } else {
+            profile.maxOutputTokens = nil
+            profile.temperature = nil
+        }
+        return profile
+    }
+
+    nonisolated static func evaluationSupportsTemperature(_ model: String) -> Bool {
+        model.range(of: #"^gpt-4o(?:-mini)?(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?$"#, options: .regularExpression) != nil
+    }
+
     func sessionEvaluationTarget(_ profile: SessionEvaluationProfile) async throws -> EvaluationJudgeTarget {
         switch profile.route ?? .api {
         case .api:
@@ -130,16 +168,23 @@ extension Workspace {
         }
     }
 
-    func requestSessionEvaluation(_ body: Data, model: String, target: EvaluationJudgeTarget) async throws -> EvaluationJudgeExecutor.Receipt {
+    func requestSessionEvaluation(_ body: Data, model: String, target: EvaluationJudgeTarget, role: SessionEvaluationRole,
+                                  maySend: () -> Bool) async throws -> EvaluationJudgeExecutor.Receipt {
+        guard maySend() else { throw SessionEvaluationError.busy }
         switch target.runtime {
         case .codex:
-            return try await evaluateWithCodex(SessionEvaluationRuntimeInput(body), model: model, target: target)
+            return try await evaluateWithCodex(SessionEvaluationRuntimeInput(body), model: model, target: target, maySend: maySend)
         case .claude:
             guard let runtime = try await ClaudeRuntimeStore.resolve(target.provider, expectedEndpoint: target.connectionIdentity) else {
                 throw EvaluationJudgeExecutionError.routeChanged
             }
+            guard maySend() else { throw SessionEvaluationError.busy }
             return try await evaluateWithClaude(SessionEvaluationRuntimeInput(body), model: model, runtime: runtime)
         case .api, nil:
+            if role == .generator {
+                return try await EvaluationJudgeExecutor.requestDecision(body: body, model: model, target: target,
+                                                                         idleTimeout: 300)
+            }
             return try await EvaluationJudgeExecutor.requestDecision(body: body, model: model, target: target)
         }
     }

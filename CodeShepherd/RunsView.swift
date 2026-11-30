@@ -24,7 +24,6 @@ struct RunsView: View {
     @Binding var selected: UUID?
     @Binding var evaluationSection: EvaluationSection
     var evaluationOnly = false
-    var openLaunchProfiles: (() -> Void)?
     var navigate: ((Tab, UUID) -> Void)?
     @State private var editor: Editor?
     @State private var working = false
@@ -66,14 +65,9 @@ struct RunsView: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !evaluationOnly, tab == .templates {
-                    HStack(spacing: Design.rowSpacing) {
-                        if let openLaunchProfiles {
-                            Button("Launch Profiles…", systemImage: "slider.horizontal.3", action: openLaunchProfiles)
-                        }
-                        Button("New Template", systemImage: "plus", action: newTemplate)
-                            .buttonStyle(PrimaryButtonStyle())
-                            .disabled(working || editor != nil)
-                    }
+                    Button("New Template", systemImage: "plus", action: newTemplate)
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(working || editor != nil)
                 }
             }
             .padding(.horizontal, Theme.Subtab.horizontalInset)
@@ -110,27 +104,13 @@ struct RunsView: View {
                     detailPane
                 }
             } else if tab == .schedules, operations.records.schedules.isEmpty {
-                ContentUnavailableView {
-                    Label("No schedules", systemImage: "calendar")
-                } description: {
-                    Text("Open a run template to schedule it once or daily.")
-                } actions: {
-                    Button("Open Templates") {
-                        selected = nil
-                        tab = .templates
-                    }
-                }
+                ContentUnavailableView("No schedules", systemImage: "calendar")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if tab == .runs, operations.records.runs.isEmpty {
                 ContentUnavailableView {
                     Label("No runs yet", systemImage: "clock.arrow.circlepath")
                 } description: {
                     Text("Completed and in-progress runs appear here.")
-                } actions: {
-                    Button("Open Templates") {
-                        selected = nil
-                        tab = .templates
-                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {

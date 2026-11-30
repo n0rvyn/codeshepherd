@@ -17,9 +17,13 @@ final class SessionViewState {
         return saved
     }
 
-    func disclosure(_ key: String, initiallyExpanded: Bool = false) -> Binding<Bool> {
-        let value = value(key, initial: initiallyExpanded)
-        return Binding(get: { value.current }, set: { value.current = $0 })
+    func disclosure(_ key: String, initiallyExpanded: Bool = false, preferenceKey: String? = nil) -> Binding<Bool> {
+        let state = value(key, initial: preferenceKey.flatMap { UserDefaults.standard.object(forKey: $0) as? Bool }
+            ?? initiallyExpanded)
+        return Binding(get: { state.current }, set: { expanded in
+            state.current = expanded
+            if let preferenceKey { UserDefaults.standard.set(expanded, forKey: preferenceKey) }
+        })
     }
 }
 
@@ -168,6 +172,8 @@ struct WorkView: View {
     @State private var workflowLayout = WorkflowView.LayoutCache()
     @State private var sessionInsightProjection = SessionInsightView.ProjectionCache()
     @State private var showingNewSession = false
+    @State private var showingLaunchProfiles = false
+    @State private var launchProfilesAfterPalette = false
     @State private var inspectedShells: [String: UUID] = [:]
     @State private var offscreenWorkflowCard: String?
     @State private var workflowCardToLocate: String?
@@ -176,7 +182,7 @@ struct WorkView: View {
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var confirmStop = false
     @State private var showReviewSheet = false
-    @State private var runTab: RunsView.Tab = .templates
+    @State private var runTab: RunsView.Tab = .runs
     @State private var selectedRunRecord: UUID?
     @State private var selectedEval: UUID?
     @State private var evaluationSection: RunsView.EvaluationSection = .checks
@@ -270,6 +276,11 @@ struct WorkView: View {
             SessionSwitchKeys(workspace: workspace)
         }
         .sheet(isPresented: $showingNewSession) { NewSessionSheet(workspace: workspace, directory: $directory) }
+        .sheet(isPresented: $showingLaunchProfiles) {
+            ConfigurationSheet(title: "Launch Profiles") {
+                AgentLaunchProfilesView(operations: workspace.operations, workspace: workspace)
+            }
+        }
         .onChange(of: inspectorSelection) { _, selection in
             if !selection.isEmpty, let thread = workspace.selectedSession {
                 inspectedShells.removeValue(forKey: thread)
@@ -306,7 +317,13 @@ struct WorkView: View {
             SourceEvidenceView(operations: workspace.operations, workspace: workspace,
                                sessionThreads: evidenceThreads, library: EvidenceLibrary())
         }
-        .sheet(isPresented: $workspace.showingCommandPalette) { CommandPalette(workspace: workspace) }
+        .sheet(isPresented: $workspace.showingCommandPalette, onDismiss: {
+            guard launchProfilesAfterPalette else { return }
+            launchProfilesAfterPalette = false
+            showingLaunchProfiles = true
+        }) {
+            CommandPalette(workspace: workspace, openLaunchProfiles: { launchProfilesAfterPalette = true })
+        }
         .sheet(item: $eventExplanation) { request in
             WorkflowEventExplanationSheet(workspace: workspace, request: request) { selection in
                 eventExplanation = nil
@@ -449,7 +466,7 @@ struct WorkView: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, Theme.Inspector.rowPadding)
-            ForEach(RunsView.Tab.allCases.filter { $0 != .evals }) { section in
+            ForEach([RunsView.Tab.schedules, .runs]) { section in
                 let selected = workspace.page == .runs && runTab == section
                 sideRow(section.rawValue, icon: section.icon, selected: selected) {
                     if runTab != section {
@@ -466,11 +483,6 @@ struct WorkView: View {
                     if !selected { workspace.page = section.page }
                 }
                 .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-            sideRow(SettingsSection.evaluationProfiles.rawValue, icon: SettingsSection.evaluationProfiles.icon,
-                    selected: false) {
-                workspace.settingsSection = .evaluationProfiles
-                openSettings()
             }
         }
     }
@@ -540,11 +552,7 @@ struct WorkView: View {
             if workspace.page == .runs {
                 RunsView(operations: workspace.operations, workspace: workspace,
                          tab: $runTab, selected: $selectedRunRecord,
-                         evaluationSection: $evaluationSection,
-                         openLaunchProfiles: {
-                             workspace.settingsSection = .launchProfiles
-                             openSettings()
-                         }, navigate: openRunOrEval)
+                         evaluationSection: $evaluationSection, navigate: openRunOrEval)
             } else if workspace.page == .topology {
                 AgentTopologyView(workspace: workspace)
             } else if workspace.page == .workflows {

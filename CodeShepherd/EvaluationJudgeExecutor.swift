@@ -111,7 +111,8 @@ enum EvaluationJudgeExecutor {
                 : "no HTTP response headers received"
             let lastEvent = lastEventAt.map { ", last event \(seconds($0.duration(to: now))) s ago" } ?? ""
             if (error as? URLError)?.code == .timedOut {
-                return OpenAIStreamFailure(message: "OpenAI request timed out after \(elapsed) s (\(stage)\(lastEvent)). Request idle limit: \(idleLimit.formatted()) s.")
+                return OpenAIStreamFailure(message: "OpenAI request timed out after \(elapsed) s (\(stage)\(lastEvent)). Request idle limit: \(idleLimit.formatted()) s.",
+                                           timedOut: true)
             }
             return OpenAIStreamFailure(message: "\(error.localizedDescription) Elapsed: \(elapsed) s (\(stage)\(lastEvent)).")
         }
@@ -125,7 +126,13 @@ enum EvaluationJudgeExecutor {
 
     private struct OpenAIStreamFailure: LocalizedError {
         let message: String
+        var timedOut = false
         var errorDescription: String? { message }
+    }
+
+    static func isRequestTimeout(_ error: Error) -> Bool {
+        if case .timedOut = error as? EvaluationJudgeExecutionError { return true }
+        return (error as? OpenAIStreamFailure)?.timedOut == true
     }
 
     static func run(_ input: EvaluationJudgeInput, target: EvaluationJudgeTarget) async throws
@@ -185,15 +192,16 @@ enum EvaluationJudgeExecutor {
         return Data(result.text.utf8)
     }
 
-    static func requestDecision(body: Data, model: String, target: EvaluationJudgeTarget) async throws -> Receipt {
+    static func requestDecision(body: Data, model: String, target: EvaluationJudgeTarget,
+                                idleTimeout: TimeInterval = requestIdleTimeout) async throws -> Receipt {
         let credential = try target.managedAPI == true ? managedCredential(target) : target.credentialEnvironment.map { variable in
             if let saved = try SessionTurnJudgeKeychain.key(for: target) { return saved }
             guard let key = ProcessInfo.processInfo.environment[variable], !key.isEmpty,
                   !key.contains(where: \.isWhitespace) else { throw SessionTurnJudgeError.missingKey }
             return key
         }
-        let request = try makeRequest(body, target: target, credential: credential)
-        let client = makeClient()
+        let request = try makeRequest(body, target: target, credential: credential, idleTimeout: idleTimeout)
+        let client = makeClient(idleTimeout: idleTimeout)
         defer { client.invalidateAndCancel() }
         return try await response(request, client: client, model: model)
     }
@@ -254,9 +262,10 @@ enum EvaluationJudgeExecutor {
         throw SessionTurnJudgeError.missingKey
     }
 
-    static func makeRequest(_ body: Data, target: EvaluationJudgeTarget, credential: String?) throws -> URLRequest {
+    static func makeRequest(_ body: Data, target: EvaluationJudgeTarget, credential: String?,
+                            idleTimeout: TimeInterval = requestIdleTimeout) throws -> URLRequest {
         var request = URLRequest(url: target.endpoint, cachePolicy: .reloadIgnoringLocalCacheData,
-                                 timeoutInterval: requestIdleTimeout)
+                                 timeoutInterval: idleTimeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let credential {
@@ -281,9 +290,9 @@ enum EvaluationJudgeExecutor {
             && (url.port ?? 443) == 443 && url.path == "/v1/responses"
     }
 
-    private static func makeClient() -> URLSession {
+    private static func makeClient(idleTimeout: TimeInterval = requestIdleTimeout) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = requestIdleTimeout
+        configuration.timeoutIntervalForRequest = idleTimeout
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil

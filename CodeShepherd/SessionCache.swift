@@ -21,6 +21,8 @@ actor SessionCache {
             let kind: String
             let messagePhase: String?
             let clientMessageID: String?
+            let evaluationSynthetic: Bool?
+            let evaluationSourceParts: [SessionEvaluation.Source.Part]?
             let title: String
             let detail: String?
             let command: String?
@@ -47,6 +49,8 @@ actor SessionCache {
                 kind = activity.kind
                 messagePhase = activity.messagePhase
                 clientMessageID = activity.clientMessageID
+                evaluationSynthetic = activity.evaluationSynthetic
+                evaluationSourceParts = activity.evaluationSourceParts
                 title = activity.title
                 detail = activity.detail
                 command = activity.command

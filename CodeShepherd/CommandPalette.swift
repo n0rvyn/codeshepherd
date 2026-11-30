@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CommandPalette: View {
     @ObservedObject var workspace: Workspace
+    let openLaunchProfiles: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openSettings) private var openSettings
     @FocusState private var searchFocused: Bool
@@ -14,6 +15,7 @@ struct CommandPalette: View {
         enum Destination {
             case module(WorkView.Module), session(String), agent(String), trace(String), lookup(String)
             case settings(SettingsSection?)
+            case launchProfiles
         }
 
         let id: String
@@ -35,10 +37,14 @@ struct CommandPalette: View {
             matches.append(Result(id: "settings", title: "Settings", detail: nil, icon: "gearshape",
                                   destination: .settings(nil)))
         }
-        for section in [SettingsSection.runtime, .apiConfiguration, .launchProfiles, .evaluationProfiles]
+        for section in [SettingsSection.runtime, .apiConfiguration, .evaluationProfiles]
             where !text.isEmpty && section.rawValue.localizedCaseInsensitiveContains(text) {
             matches.append(Result(id: section.rawValue, title: section.rawValue, detail: "Settings", icon: section.icon,
                                   destination: .settings(section)))
+        }
+        if !text.isEmpty && "Launch Profiles".localizedCaseInsensitiveContains(text) {
+            matches.append(Result(id: "launch-profiles", title: "Launch Profiles", detail: nil,
+                                  icon: "slider.horizontal.3", destination: .launchProfiles))
         }
         guard !text.isEmpty else { return matches }
         let sessions = workspace.sessions.values.filter {
@@ -141,6 +147,7 @@ struct CommandPalette: View {
         dismiss()
         switch destination {
         case .module(let module): workspace.page = module.destination
+        case .launchProfiles: openLaunchProfiles()
         case .settings(let section):
             if let section { workspace.settingsSection = section }
             openSettings()

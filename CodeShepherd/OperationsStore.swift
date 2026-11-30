@@ -1266,11 +1266,13 @@ actor OperationsStore {
             if var prior {
                 guard prior.session == value.session else { throw SessionEvaluationError.stale }
                 prior.archived = true
-                _ = try saveSessionEvaluation(prior)
+                prior.cancelUnsentRepair()
+                _ = try writeSessionEvaluation(prior, db: db)
             }
             let existing: [SessionEvaluation] = try rows(db,
                 "SELECT payload FROM session_evaluations WHERE session = ? AND active = 1", [.text(value.session)])
             guard existing.isEmpty else { throw SessionEvaluationError.stale }
+            try validateEvaluationSources(value, db: db)
             try db.query("INSERT INTO session_evaluations VALUES (?, ?, 1, ?, ?)",
                          [.text(value.id.uuidString), .text(value.session), .integer(Int64(value.revision)), try encode(value)])
             return value
@@ -1278,9 +1280,48 @@ actor OperationsStore {
     }
 
     func saveSessionEvaluation(_ edited: SessionEvaluation) throws -> SessionEvaluation {
+        let db = try open()
+        return try db.transaction {
+            try validateEvaluationSources(edited, db: db)
+            return try writeSessionEvaluation(edited, db: db)
+        }
+    }
+
+    func reserveSessionEvaluationRepair(_ dispatch: SessionEvaluation.Dispatch, for task: UUID, revision: Int) throws -> SessionEvaluation {
+        let db = try open()
+        return try db.transaction {
+            let records: [SessionEvaluation] = try rows(db,
+                "SELECT payload FROM session_evaluations WHERE id = ? AND revision = ? AND active = 1",
+                [.text(task.uuidString), .integer(Int64(revision))])
+            guard var value = records.first, let attempt = value.attempts.last,
+                  attempt.id == dispatch.attempt, value.canRepair(attempt),
+                  value.watchedTurn == attempt.turn, dispatch.version == attempt.version,
+                  dispatch.state == .reserved else { throw SessionEvaluationError.stale }
+            guard !value.needsEvaluatorRequest || value.remainingRequests > 0 else { throw SessionEvaluationError.exhausted }
+            value.dispatches.append(dispatch)
+            value.issue = nil
+            return try writeSessionEvaluation(value, db: db)
+        }
+    }
+
+    private func validateEvaluationSources(_ value: SessionEvaluation, db: Database) throws {
+        let siblings: [SessionEvaluation] = try rows(db,
+            "SELECT payload FROM session_evaluations WHERE session = ?", [.text(value.session)])
+        let identifiers = Set(value.sources.map(\.id))
+        let prior = siblings.first { $0.id == value.id }
+        let additions = identifiers.subtracting(prior?.sources.map(\.id) ?? [])
+        guard identifiers.count == value.sources.count,
+              prior.map({ $0.origin == value.origin && Set($0.sources.map(\.id)).isSubset(of: identifiers) }) ?? true,
+              !siblings.contains(where: { task in
+                  task.id != value.id && task.origin == value.origin &&
+                      task.sources.contains { additions.contains($0.id) }
+              }) else { throw SessionEvaluationError.stale }
+    }
+
+    private func writeSessionEvaluation(_ edited: SessionEvaluation, db: Database) throws -> SessionEvaluation {
         var value = edited
         value.revision += 1
-        let changed = try open().query("""
+        let changed = try db.query("""
             UPDATE session_evaluations SET active = ?, revision = ?, payload = ? WHERE id = ? AND revision = ?
             """, [.integer(value.archived ? 0 : 1), .integer(Int64(value.revision)), try encode(value),
                   .text(value.id.uuidString), .integer(Int64(edited.revision))])

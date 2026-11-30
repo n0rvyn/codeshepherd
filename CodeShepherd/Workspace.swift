@@ -252,6 +252,8 @@ struct Activity: Identifiable {
     let kind: String
     let messagePhase: String?
     let clientMessageID: String?
+    let evaluationSynthetic: Bool?
+    let evaluationSourceParts: [SessionEvaluation.Source.Part]?
     let title: String
     let detail: String?
     let command: String?
@@ -317,6 +319,8 @@ struct Activity: Identifiable {
         self.kind = kind
         messagePhase = kind == "agentMessage" ? value.string("phase") : nil
         clientMessageID = kind == "userMessage" ? value.string("clientId") : nil
+        evaluationSynthetic = value["evaluationSynthetic"] as? Bool ?? previous?.evaluationSynthetic
+        evaluationSourceParts = kind == "userMessage" ? value.objects("content").compactMap(SessionEvaluation.Source.Part.init) : nil
         self.started = started
         self.finished = finished
         finishedWithTurn = nil
@@ -467,6 +471,11 @@ struct TurnSpan: Identifiable, Codable, Equatable {
     var errorMessage: String? = nil
     var retryMessage: String? = nil
     var claudeForegroundResult: Bool? = nil
+    var evaluationDeliveryID: UUID? = nil
+    var evaluationExecutionTokens: Int? = nil
+    var evaluationExecutionCost: Decimal? = nil
+    var evaluationGitEvidence: [SessionEvaluation.Evidence]? = nil
+    var evaluationGitLimitation: String? = nil
 }
 
 struct HumanRequest: Identifiable {
@@ -993,7 +1002,14 @@ final class Workspace: ObservableObject {
     lazy var operations = OperationsCoordinator(workspace: self, store: operationsStore)
     lazy var sessionEvaluation = SessionEvaluationCoordinator(workspace: self, store: operationsStore)
     private var evaluationStarted = false
-    private var claudeEvaluationReceipts: [String: UUID] = [:]
+    private struct EvaluationGitStart {
+        let session: String
+        let directory: String
+        let origin: SessionOrigin
+        let snapshot: SessionEvaluationGit.Snapshot
+        var overlapsAnotherTurn = false
+    }
+    private var evaluationGitStarts: [String: EvaluationGitStart] = [:]
     private var evaluationCodexTokens: [String: Int] = [:]
 
     func startSessionEvaluation() async {
@@ -1013,7 +1029,7 @@ final class Workspace: ObservableObject {
     }
 
     func evaluateWithCodex(_ input: SessionEvaluationRuntimeInput, model: String,
-                           target: EvaluationJudgeTarget) async throws -> EvaluationJudgeExecutor.Receipt {
+                           target: EvaluationJudgeTarget, maySend: () -> Bool = { true }) async throws -> EvaluationJudgeExecutor.Receipt {
         guard connected, let mode, evaluationConnectionIdentity == target.connectionIdentity else {
             throw EvaluationJudgeExecutionError.routeChanged
         }
@@ -1047,10 +1063,13 @@ final class Workspace: ObservableObject {
         }
         options.thread = thread
         do {
-            let started = try await wire.request("turn/start", [
+            var request: JSONObject = [
                 "threadId": thread, "input": [["type": "text", "text": input.context, "text_elements": []]],
                 "environments": [], "outputSchema": input.schema
-            ])
+            ]
+            if let effort = input.effort { request["effort"] = effort }
+            guard maySend() else { throw SessionEvaluationError.busy }
+            let started = try await wire.request("turn/start", request)
             guard let turn = started.object("turn")?.string("id") else { throw EvaluationJudgeExecutionError.invalidEnvelope }
             let deadline = ContinuousClock.now.advanced(by: .seconds(120))
             while options.completed[turn] == nil, !options.disconnected, ContinuousClock.now < deadline {
@@ -1085,14 +1104,27 @@ final class Workspace: ObservableObject {
     func evaluationOrigin(_ session: String) -> SessionOrigin { sessionManager.origin(for: session) }
 
     func evaluationSources(_ session: String) -> [SessionEvaluation.Source] {
-        activities(in: session).compactMap { activity in
+        let messages = activities(in: session).filter { activity in
             guard activity.kind == "userMessage", let message = activity.detail, !message.isEmpty,
+                  activity.evaluationSynthetic != true, activity.result != "queued",
                   !message.hasPrefix(SessionEvaluation.feedbackPrefix),
+                  activity.clientMessageID?.hasPrefix(SessionEvaluation.syntheticPrefix) != true,
                   activity.clientMessageID?.hasPrefix(SessionEvaluation.feedbackPrefix) != true
-            else { return nil }
-            let text = EvaluationPrivacy.redact(message)
-            return .init(id: activity.id, turn: activity.turn, text: text, redacted: text != message)
+            else { return false }
+            return true
         }
+        return messages.sorted { evaluationActivityOrder($0) < evaluationActivityOrder($1) }.compactMap { activity in
+            guard let message = activity.detail else { return nil }
+            let text = EvaluationPrivacy.redact(message)
+            return .init(id: activity.id, turn: activity.turn, text: text,
+                         redacted: text != message || activity.evaluationSourceParts?.contains(where: \.redacted) == true,
+                         parts: activity.evaluationSourceParts)
+        }
+    }
+
+    private func evaluationActivityOrder(_ activity: Activity) -> (Date, String) {
+        (activity.started ?? activity.finished ?? turns[activity.turn]?.started ?? turns[activity.turn]?.finished ?? .distantPast,
+         activity.id)
     }
 
     func evaluationTerminal(session: String, turn: String) -> SessionEvaluation.Terminal? {
@@ -1101,13 +1133,15 @@ final class Workspace: ObservableObject {
               evaluationOrigin(session).platform != .claudeCode || span.claudeForegroundResult == true
         else { return nil }
         let items = activities(in: session, turn: turn).filter { $0.finished != nil && $0.finishedWithTurn != true }
+            .sorted { evaluationActivityOrder($0) < evaluationActivityOrder($1) }
         let evidence: [SessionEvaluation.Evidence] = items.flatMap { activity -> [SessionEvaluation.Evidence] in
             let redact = EvaluationPrivacy.redact
             if activity.kind == "fileChange" {
                 return activity.changes.enumerated().compactMap { index, change in
                     guard let path = change.string("path") else { return nil }
                     return .init(id: activity.id + "#change-\(index)", turn: turn, kind: activity.kind, title: redact(path),
-                                 detail: change.string("diff").map(redact), command: nil, exitCode: nil)
+                                 detail: change.string("diff").map(redact), command: nil, exitCode: nil,
+                                 capturedAt: activity.finished)
                 }
             }
             guard ["commandExecution", "agentMessage", "dynamicToolCall", "mcpToolCall"].contains(activity.kind)
@@ -1115,7 +1149,7 @@ final class Workspace: ObservableObject {
             let detail = activity.commandOutput ?? activity.detail ?? activity.diagnostics?.output
             return [.init(id: activity.id, turn: turn, kind: activity.kind, title: redact(activity.title),
                           detail: detail.map(redact), command: activity.command.map(redact), exitCode: activity.exitCode,
-                          cwd: activity.commandWorkingDirectory.map(redact))]
+                          cwd: activity.commandWorkingDirectory.map(redact), capturedAt: activity.finished)]
         }
         let feedback = items.compactMap { activity -> UUID? in
             guard activity.kind == "userMessage", let id = activity.clientMessageID,
@@ -1123,11 +1157,56 @@ final class Workspace: ObservableObject {
             else { return nil }
             return UUID(uuidString: String(id.dropFirst(SessionEvaluation.feedbackPrefix.count)))
         }
-        let correlated = claudeEvaluationReceipts[turn].map { [$0] } ?? []
+        let correlated = span.evaluationDeliveryID.map { [$0] } ?? []
         let delivered = evaluationOrigin(session).platform == .codex ? feedback : correlated
         return .init(turn: turn, status: span.status, ended: end, evidence: evidence,
                      deliveryIDs: Array(Set(delivered)),
-                     executionDuration: span.started.map { max(0, end.timeIntervalSince($0)) })
+                     executionTokens: span.evaluationExecutionTokens, executionCost: span.evaluationExecutionCost,
+                     executionCostEstimated: span.evaluationExecutionCost == nil ? nil : true,
+                     executionDuration: span.started.map { max(0, end.timeIntervalSince($0)) },
+                     gitEvidence: span.evaluationGitEvidence, gitLimitation: span.evaluationGitLimitation)
+    }
+
+    private func startEvaluationGit(session: String, turn: String, newSession: Bool = false) {
+        guard evaluationStarted, evaluationGitStarts[turn] == nil,
+              newSession || selectedSession == session || sessionEvaluation.active(session) != nil || sessionEvaluation.working.contains(session),
+              let directory = sessions[session]?.cwd, let snapshot = SessionEvaluationGit.baseline(directory: directory)
+        else { return }
+        let overlapping = evaluationGitStarts.filter { $0.value.snapshot.rootIdentity == snapshot.rootIdentity }
+        for id in overlapping.keys { evaluationGitStarts[id]?.overlapsAnotherTurn = true }
+        evaluationGitStarts[turn] = .init(session: session, directory: directory,
+                                         origin: evaluationOrigin(session), snapshot: snapshot,
+                                         overlapsAnotherTurn: !overlapping.isEmpty)
+    }
+
+    private func finishEvaluationGit(session: String, turn: String) {
+        guard let start = evaluationGitStarts.removeValue(forKey: turn), start.session == session,
+              evaluationOrigin(session) == start.origin, sessions[session]?.cwd == start.directory else { return }
+        if start.overlapsAnotherTurn {
+            turns[turn]?.evaluationGitLimitation = "Concurrent observed turns used the same Git worktree."
+            return
+        }
+        let changes = activities(in: session, turn: turn).filter {
+            $0.kind == "fileChange" && $0.finished != nil && $0.finishedWithTurn != true && $0.result == "completed"
+        }
+        var sources: [String: String] = [:]
+        for activity in changes {
+            for path in activity.changes.compactMap({ $0.string("path") }) { sources[path] = activity.id }
+        }
+        let paths = Set(sources.keys)
+        let activitiesByGitID = Dictionary(uniqueKeysWithValues: sources.map {
+            (SessionEvaluationGit.evidenceID(turn: turn, path: $0.key), $0.value)
+        })
+        let captured = SessionEvaluationGit.evidence(directory: start.directory, baseline: start.snapshot,
+                                                      turn: turn, paths: paths).map { evidence in
+            var evidence = evidence
+            evidence.sourceActivity = activitiesByGitID[evidence.id]
+            return evidence
+        }
+        turns[turn]?.evaluationGitEvidence = captured
+        if captured.count < paths.count {
+            turns[turn]?.evaluationGitLimitation = "Some paths reported by this turn have no attributable Git delta."
+        }
     }
 
     func canSendEvaluation(_ session: String, origin: SessionOrigin) -> Bool {
@@ -1142,7 +1221,7 @@ final class Workspace: ObservableObject {
         }
         guard willSend(), canSendEvaluation(session, origin: origin),
               origin.platform != .codex || subscribed.contains(session)
-        else { return (.rejected, nil, "The original session is busy or unavailable.") }
+        else { return (.reserved, nil, "The original session is busy or unavailable.") }
         let messageID = SessionEvaluation.feedbackPrefix + dispatch.id.uuidString.lowercased()
         let text = messageID + "\n\n" + dispatch.prompt
         do {
@@ -1172,11 +1251,15 @@ final class Workspace: ObservableObject {
             guard connected else { return nil }
             return try? await refreshOperationTurn(thread: task.session, turn: nil, clientMessageID: clientID)?.id
         case .claudeCode:
-            if let turn = dispatch.turn, claudeEvaluationReceipts[turn] == dispatch.id { return turn }
+            await restoreCachedHistory(task.session)
+            if let match = turns.values.first(where: {
+                $0.thread == task.session && $0.claudeForegroundResult == true && $0.evaluationDeliveryID == dispatch.id
+            }) { return match.id }
             guard let history = try? await sessionManager.claude.history(task.origin.nativeID, cwd: sessions[task.session]?.cwd)
             else { return nil }
-            if history.contains(where: { $0.string("uuid")?.lowercased() == dispatch.id.uuidString.lowercased() }) {
-                return dispatch.turn ?? "claude-history:" + dispatch.id.uuidString.lowercased()
+            if let turn = dispatch.turn,
+               history.contains(where: { $0.string("uuid")?.lowercased() == dispatch.id.uuidString.lowercased() }) {
+                return turn
             }
             return nil
         }
@@ -1193,12 +1276,9 @@ final class Workspace: ObservableObject {
         return nil
     }
 
-    private func observeEvaluationTerminal(session: String, turn: String, tokens: Int? = nil, cost: Decimal? = nil) {
+    private func observeEvaluationTerminal(session: String, turn: String) {
         guard evaluationStarted, sessionEvaluation.active(session) != nil || sessionEvaluation.working.contains(session),
-              var terminal = evaluationTerminal(session: session, turn: turn) else { return }
-        terminal.executionTokens = tokens
-        terminal.executionCost = cost
-        claudeEvaluationReceipts.removeValue(forKey: turn)
+              let terminal = evaluationTerminal(session: session, turn: turn) else { return }
         sessionEvaluation.observed(terminal, session: session)
     }
     private let rpc: RPC
@@ -2907,7 +2987,9 @@ final class Workspace: ObservableObject {
         _ = try await rpc.request("thread/goal/set", ["threadId": thread, "objective": objective,
                                                      "status": "active", "origin": "user"])
         if liveTurns[thread] == nil, sessions[thread]?.status != "active" {
-            try await send("Continue working toward the active goal.", thread: thread, effort: effort, requiresIdle: true)
+            try await send("Continue working toward the active goal.", thread: thread,
+                           clientMessageID: SessionEvaluation.syntheticPrefix + UUID().uuidString,
+                           effort: effort, requiresIdle: true)
         }
     }
 
@@ -3731,6 +3813,7 @@ final class Workspace: ObservableObject {
         if evaluationID != nil, claudeMessageQueues[thread]?.isEmpty == false {
             throw RPCError.rejected("This session has a queued message.")
         }
+        startEvaluationGit(session: thread, turn: turn, newSession: !resume)
         liveTurns[thread] = turn
         sessions[thread]?.status = "active"
         recordTurn(["id": turn, "status": "inProgress"], thread: thread, began: .now)
@@ -3825,13 +3908,12 @@ final class Workspace: ObservableObject {
         case .result(let status, let diagnostic, let reportedUsage, let messageIDs, let cost):
             let count = claudeTokens(reportedUsage)
             if let count { usage[thread] = ["total": ["totalTokens": count]] }
-            if evaluationStarted, let task = sessionEvaluation.active(thread),
-               let dispatch = task.dispatches.last(where: { messageIDs.contains($0.id) }) {
-                claudeEvaluationReceipts[turn] = dispatch.id
-            }
+            let repair = evaluationStarted ? sessionEvaluation.active(thread)?.dispatches.last {
+                messageIDs.contains($0.id)
+            } : nil
             finishClaudeTurn(thread: thread, turn: turn, status: status, message: diagnostic,
                             evaluationTokens: count.flatMap(Int.init(exactly:)), evaluationCost: cost,
-                            foregroundResult: true)
+                            foregroundResult: true, evaluationDeliveryID: repair?.id)
         }
     }
 
@@ -3902,14 +3984,19 @@ final class Workspace: ObservableObject {
 
     private func finishClaudeTurn(thread: String, turn: String, status: String, message: String?,
                                   evaluationTokens: Int? = nil, evaluationCost: Decimal? = nil,
-                                  foregroundResult: Bool = false) {
+                                  foregroundResult: Bool = false, evaluationDeliveryID: UUID? = nil) {
         guard liveTurns[thread] == turn else { return }
         liveTurns.removeValue(forKey: thread)
         sessions[thread]?.status = status == "failed" ? "systemError" : "idle"
         sessions[thread]?.updated = .now
         recordTurn(["id": turn, "status": status, "error": ["message": message ?? "Claude Code ended before returning a result."]],
                    thread: thread, ended: .now)
-        if foregroundResult { turns[turn]?.claudeForegroundResult = true }
+        if foregroundResult {
+            turns[turn]?.claudeForegroundResult = true
+            turns[turn]?.evaluationDeliveryID = evaluationDeliveryID
+            turns[turn]?.evaluationExecutionTokens = evaluationTokens
+            turns[turn]?.evaluationExecutionCost = evaluationCost
+        }
         markSessionUnread(thread)
         settleClaudeRequest(thread: thread, turn: turn, toolID: nil, resolved: false, endedWithTurn: true)
         for value in activities(in: thread) where value.turn == turn && value.finished == nil && value.delegation == nil {
@@ -3917,12 +4004,15 @@ final class Workspace: ObservableObject {
             updateActivity(value.ending(at: .now))
         }
         loadedClaudeHistory.remove(thread)
-        if status == "completed" { sendNextQueuedClaudeMessage(for: thread) }
         if foregroundResult {
-            observeEvaluationTerminal(session: thread, turn: turn, tokens: evaluationTokens, cost: evaluationCost)
+            finishEvaluationGit(session: thread, turn: turn)
+            observeEvaluationTerminal(session: thread, turn: turn)
+            if evaluationDeliveryID != nil { Task { await self.flushCache() } }
         } else if evaluationStarted && sessionEvaluation.active(thread) != nil {
             Task { await self.sessionEvaluation.reconcile(thread) }
         }
+        evaluationGitStarts.removeValue(forKey: turn)
+        if status == "completed" { sendNextQueuedClaudeMessage(for: thread) }
     }
 
     private func settleClaudeRequest(thread: String, turn: String, toolID: String?, resolved: Bool, endedWithTurn: Bool = false) {
@@ -4170,7 +4260,12 @@ final class Workspace: ObservableObject {
                              finished: end ?? ended ?? previous?.finished, status: status,
                              errorMessage: status == "failed" ?
                                  turn.object("error")?.string("message") ?? previous?.errorMessage : nil,
-                             retryMessage: previous?.retryMessage, claudeForegroundResult: previous?.claudeForegroundResult)
+                             retryMessage: previous?.retryMessage, claudeForegroundResult: previous?.claudeForegroundResult,
+                             evaluationDeliveryID: previous?.evaluationDeliveryID,
+                             evaluationExecutionTokens: previous?.evaluationExecutionTokens,
+                             evaluationExecutionCost: previous?.evaluationExecutionCost,
+                             evaluationGitEvidence: previous?.evaluationGitEvidence,
+                             evaluationGitLimitation: previous?.evaluationGitLimitation)
         scheduleCacheWrite(history: thread, checkpoint: false)
     }
 
@@ -4258,9 +4353,11 @@ final class Workspace: ObservableObject {
             guard let thread = params.string("threadId"), let turn = params.object("turn"), let id = turn.string("id") else { return }
             ensure(thread)
             let alreadyFinished = turns[id]?.finished != nil
+            let alreadyStarted = turns[id]?.started != nil
             recordTurn(turn, thread: thread, began: method == "turn/started" ? received : nil,
                        ended: method == "turn/completed" ? received : nil)
             if method == "turn/started" {
+                if !alreadyStarted && !alreadyFinished { startEvaluationGit(session: thread, turn: id) }
                 if sessionIssues[thread]?.title == "Session error" { recordSessionIssue(nil, thread: thread) }
                 sessions[thread]?.status = "active"
                 liveTurns[thread] = id
@@ -4289,7 +4386,9 @@ final class Workspace: ObservableObject {
                     serverVersions[thread] = Date(timeIntervalSince1970: completed)
                 }
                 loadedHistory.remove(thread)
-                observeEvaluationTerminal(session: thread, turn: id, tokens: evaluationCodexTokens.removeValue(forKey: id))
+                if !alreadyFinished { finishEvaluationGit(session: thread, turn: id) }
+                if let tokens = evaluationCodexTokens.removeValue(forKey: id) { turns[id]?.evaluationExecutionTokens = tokens }
+                observeEvaluationTerminal(session: thread, turn: id)
             }
             sessions[thread]?.updated = received
             if cacheReady { lastRefreshed = received }
@@ -4317,6 +4416,7 @@ final class Workspace: ObservableObject {
                 end: dateFromMilliseconds(params.number("completedAtMs")) ?? (isStart ? nil : received))
             if !isStart {
                 operationsObserver?.observeExecutionTool(thread: thread, turn: turn, item: item, at: received)
+                if turns[turn]?.finished != nil { observeEvaluationTerminal(session: thread, turn: turn) }
             }
         case "hook/started", "hook/completed":
             guard let thread = params.string("threadId"), let run = params.object("run") else { return }
@@ -4515,6 +4615,7 @@ final class Workspace: ObservableObject {
                 let replies = item.objects("content").flatMap { HumanRequest.asyncAnswers(in: $0.string("text") ?? "") }
                 if !replies.isEmpty {
                     acceptAsyncAnswers(replies, thread: thread, at: received)
+                    value["evaluationSynthetic"] = true
                     value["content"] = replies.compactMap { $0["answer"].map { ["type": "text", "text": $0] } }
                 }
             }
@@ -4700,6 +4801,8 @@ extension Activity {
         kind = cached.kind
         messagePhase = cached.messagePhase
         clientMessageID = cached.clientMessageID
+        evaluationSynthetic = cached.evaluationSynthetic
+        evaluationSourceParts = cached.evaluationSourceParts
         title = cached.title
         detail = cached.detail
         command = cached.command

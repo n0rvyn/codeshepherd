@@ -50,6 +50,9 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                     "id": "green", "assertion": "Use the shell tool to print SESSION_EVAL_RESULT_GREEN.",
                     "required": True, "method": "semantic", "command": None,
                     "evidence": "Shell tool output", "judgment": "GREEN passes and RED fails.",
+                    "evidenceRequirements": ["Recorded shell output"],
+                    "passCondition": "Recorded output contains GREEN.",
+                    "failCondition": "Recorded output contains RED.",
                     "sources": [source["id"]],
                 }],
             }
@@ -58,10 +61,12 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                          if row["kind"] in {"commandExecution", "dynamicToolCall"} and
                          "SESSION_EVAL_RESULT_" in (row.get("detail") or "")), None)
             green = tool and "SESSION_EVAL_RESULT_GREEN" in (tool["detail"] or "")
-            output = {"results": [{
-                "criterion": "green", "verdict": "pass" if green else "fail" if tool else "unknown",
+            output = {"specificationIssues": [], "results": [{
+                "criterion": data["criteria"][0]["id"], "verdict": "pass" if green else "fail" if tool else "unknown",
                 "evidence": [tool["id"]] if tool else [],
                 "rationale": "The shell output contains GREEN." if green else "The shell output did not contain GREEN.",
+                "correctiveFeedback": "Use the shell tool to print SESSION_EVAL_RESULT_GREEN." if tool and not green else None,
+                "missingEvidence": [] if tool else ["Shell tool output"],
             }]}
         response = {
             "id": "resp_" + uuid.uuid4().hex, "model": body["model"], "status": "completed",
