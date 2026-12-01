@@ -1,0 +1,83 @@
+name: CodeShepherd
+options:
+  deploymentTarget:
+    macOS: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: Apple Development
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: 2JXYA862GQ
+    PROVISIONING_PROFILE_SPECIFIER: ""
+packages:
+  SwiftProtobuf:
+    url: https://github.com/apple/swift-protobuf.git
+    exactVersion: 1.39.0
+  GRPC:
+    url: https://github.com/grpc/grpc-swift-2.git
+    exactVersion: 2.3.0
+  GRPCTransport:
+    url: https://github.com/grpc/grpc-swift-nio-transport.git
+    exactVersion: 2.7.0
+targetTemplates:
+  CodeShepherdProbe:
+    type: tool
+    platform: macOS
+    sources:
+      - path: CodeShepherd
+        excludes: [CodeShepherdApp.swift, Assets.xcassets]
+    dependencies:
+      - package: SwiftProtobuf
+      - package: GRPC
+        product: GRPCCore
+      - package: GRPCTransport
+        product: GRPCNIOTransportHTTP2TransportServices
+targets:
+  CodeShepherd:
+    type: application
+    platform: macOS
+    sources: [CodeShepherd]
+    dependencies:
+      - package: SwiftProtobuf
+      - package: GRPC
+        product: GRPCCore
+      - package: GRPCTransport
+        product: GRPCNIOTransportHTTP2TransportServices
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.norvyn.CodeShepherd
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+  CodeShepherdTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies:
+      - target: CodeShepherd
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+  CodeShepherdPerformance:
+    templates: [CodeShepherdProbe]
+    sources: [Tools/Performance.swift, Tools/WorkflowPerformance.swift]
+  CodeShepherdVerify:
+    templates: [CodeShepherdProbe]
+    sources: [Tools/Verify.swift, Tools/SessionEvaluationVerify.swift]
+schemes:
+  CodeShepherd:
+    build:
+      targets:
+        CodeShepherd: all
+    test:
+      targets: [CodeShepherdTests]
+  CodeShepherdPerformance:
+    build:
+      targets:
+        CodeShepherdPerformance: all
+  CodeShepherdVerify:
+    build:
+      targets:
+        CodeShepherdVerify: all

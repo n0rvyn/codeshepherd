@@ -1,0 +1,183 @@
+"""Verify real runtime adapters using a loopback model fixture and isolated projects."""
+
+import http.server
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import uuid
+
+
+class Gateway(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self):
+        if self.path.startswith("/v1/messages"):
+            status, content_type, output = self.claude(self.body())
+        elif self.path == "/v1/responses":
+            status, content_type, output = self.evaluator(self.body())
+        else:
+            self.send_error(404)
+            return
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(output)))
+        self.end_headers()
+        self.wfile.write(output)
+
+    def body(self):
+        return json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+
+    def evaluator(self, body):
+        assert body["tools"] == [] and body["tool_choice"] == "none"
+        data = json.loads(body["input"][-1]["content"])
+        if "evidence" not in data:
+            source = data["messages"][0]
+            output = {
+                "goal": "Print the GREEN marker through a shell tool.",
+                "requirements": ["Use the shell tool"],
+                "assumptions": [],
+                "question": None,
+                "relationship": None,
+                "criteria": [{
+                    "id": "green", "assertion": "Use the shell tool to print SESSION_EVAL_RESULT_GREEN.",
+                    "required": True,
+                    "evidence": "Shell tool output", "judgment": "GREEN passes and RED fails.",
+                    "evidenceRequirements": ["Recorded shell output"],
+                    "passCondition": "Recorded output contains GREEN.",
+                    "failCondition": "Recorded output contains RED.",
+                    "sources": [source["id"]],
+                }],
+            }
+        else:
+            tool = next((row for row in reversed(data["evidence"])
+                         if row["kind"] in {"commandExecution", "dynamicToolCall"} and
+                         "SESSION_EVAL_RESULT_" in (row.get("detail") or "")), None)
+            green = tool and "SESSION_EVAL_RESULT_GREEN" in (tool["detail"] or "")
+            output = {"specificationIssues": [], "results": [{
+                "criterion": data["criteria"][0]["id"], "verdict": "pass" if green else "fail" if tool else "unknown",
+                "evidence": [tool["id"]] if tool else [],
+                "rationale": "The shell output contains GREEN." if green else "The shell output did not contain GREEN.",
+                "correctiveFeedback": "Use the shell tool to print SESSION_EVAL_RESULT_GREEN." if tool and not green else None,
+                "missingEvidence": [] if tool else ["Shell tool output"],
+            }]}
+        response = {
+            "id": "resp_" + uuid.uuid4().hex, "model": body["model"], "status": "completed",
+            "usage": {"input_tokens": 17, "output_tokens": 8, "cost_usd": 0.0002},
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": json.dumps(output)}]}],
+        }
+        return 200, "application/json", json.dumps(response).encode()
+
+    def claude(self, body):
+        blocks = []
+        texts = []
+        for message in reversed(body["messages"]):
+            if message.get("role") != "user":
+                continue
+            latest = message.get("content", [])
+            blocks = latest if isinstance(latest, list) else [{"type": "text", "text": latest}]
+            texts = [block.get("text", "") for block in blocks]
+            if any(block.get("type") == "tool_result" for block in blocks) or any(
+                    "SESSION_EVAL_RESULT_RED" in text or "codeshepherd-evaluation:" in text for text in texts):
+                break
+        if any(block.get("type") == "tool_result" for block in blocks):
+            block = {"type": "text", "text": "The requested tool command finished."}
+            stop = "end_turn"
+        elif any("SESSION_EVAL_RESULT_RED" in text or "codeshepherd-evaluation:" in text for text in texts):
+            green = any("codeshepherd-evaluation:" in text for text in texts)
+            color = "GREEN" if green else "RED"
+            block = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex, "name": "Bash",
+                     "input": {"command": f"/usr/bin/printf SESSION_EVAL_RESULT_{color}"}}
+            stop = "tool_use"
+        else:
+            block = {"type": "text", "text": "Fixture ready."}
+            stop = "end_turn"
+
+        usage = {"input_tokens": 9, "output_tokens": 1}
+        message = {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "content": [],
+                   "model": body["model"], "stop_reason": None, "stop_sequence": None, "usage": usage}
+        start = {**block, **({"input": {}} if stop == "tool_use" else {"text": ""})}
+        delta = ({"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+                 if stop == "tool_use" else {"type": "text_delta", "text": block["text"]})
+        events = [
+            ("message_start", {"message": message}),
+            ("content_block_start", {"index": 0, "content_block": start}),
+            ("content_block_delta", {"index": 0, "delta": delta}),
+            ("content_block_stop", {"index": 0}),
+            ("message_delta", {"delta": {"stop_reason": stop, "stop_sequence": None}, "usage": usage}),
+            ("message_stop", {}),
+        ]
+        data = "".join(f"event: {name}\ndata: {json.dumps({'type': name, **payload})}\n\n" for name, payload in events)
+        return 200, "text/event-stream", data.encode()
+
+
+def main():
+    verify, runtime, output = sys.argv[1:]
+    assert runtime in {"codex", "claude"}
+    env = os.environ.copy()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    env["CODESHEPHERD_EVALUATION_FIXTURE_ENDPOINT"] = base + "/v1"
+    if runtime == "claude":
+        config = Path(output).parent / (Path(output).name + "-claude-config")
+        config.mkdir(parents=True, exist_ok=True)
+        env.update({
+            "CLAUDE_CONFIG_DIR": str(config.resolve()),
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "ANTHROPIC_BASE_URL": base,
+            "ANTHROPIC_AUTH_TOKEN": "loopback-fixture",
+            "ANTHROPIC_API_KEY": "",
+            "CLAUDE_CODE_OAUTH_TOKEN": "",
+        })
+        bridge = env.get("AGENTTRACTER_CLAUDE_BRIDGE")
+        if not bridge:
+            raise RuntimeError("Set AGENTTRACTER_CLAUDE_BRIDGE to the prepared SDK bridge.")
+        wrapper = config / "loopback-bridge.mjs"
+        wrapper.write_text(r"""
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+const bridge = process.env.CODESHEPHERD_FIXTURE_SDK_BRIDGE;
+const endpoint = process.env.CODESHEPHERD_FIXTURE_CLAUDE_BASE;
+const url = new URL(endpoint);
+if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port) throw new Error('Expected a loopback endpoint.');
+const child = spawn(process.execPath, [bridge, process.argv[2]], { stdio: ['pipe', 'inherit', 'inherit'] });
+const input = createInterface({ input: process.stdin });
+input.on('line', line => {
+    const call = JSON.parse(line);
+    if (call.method === 'turn/start' || call.method === 'models/list') {
+        call.params.connectionEnvironment = { ANTHROPIC_BASE_URL: endpoint, ANTHROPIC_AUTH_TOKEN: 'loopback-fixture' };
+        if (call.method === 'turn/start') call.params.model = 'fixture-opus';
+    }
+    child.stdin.write(JSON.stringify(call) + '\n');
+});
+input.on('close', () => child.stdin.end());
+child.on('exit', code => process.exit(code ?? 1));
+""")
+        env.update({
+            "AGENTTRACTER_CLAUDE_BRIDGE": str(wrapper.resolve()),
+            "CODESHEPHERD_FIXTURE_SDK_BRIDGE": str(Path(bridge).resolve()),
+            "CODESHEPHERD_FIXTURE_CLAUDE_BASE": base,
+        })
+        (config / "settings.json").write_text(json.dumps({"permissions": {
+            "allow": ["Bash(/usr/bin/printf SESSION_EVAL_RESULT_RED)", "Bash(/usr/bin/printf SESSION_EVAL_RESULT_GREEN)"]
+        }}))
+    try:
+        return subprocess.run([verify, "session-evaluation-live", runtime, output], env=env, check=False).returncode
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

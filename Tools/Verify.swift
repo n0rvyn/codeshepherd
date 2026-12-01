@@ -1,0 +1,4477 @@
+import AppKit
+import SwiftUI
+
+@main
+struct Verify {
+    @MainActor
+    static func main() async {
+        setlinebuf(stdout)
+        let args = Array(CommandLine.arguments.dropFirst())
+        switch args.first {
+        case "render":
+            guard args.count == 2 else { exit(2) }
+            await render(path: args[1])
+        case "existing":
+            await attachment()
+        case "live":
+            await live()
+        case "sessions":
+            guard args.count == 2 else { exit(2) }
+            await verifySessions(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "guardian-review":
+            guard args.count == 4 else { exit(2) }
+            do {
+                try await verifyGuardianReview(parent: args[1], review: args[2],
+                                               at: URL(fileURLWithPath: args[3], isDirectory: true))
+            } catch { print(error.localizedDescription); exit(1) }
+        case "repair-history":
+            guard args.count == 4 else { exit(2) }
+            do {
+                try await verifyHistoryRepair(thread: args[1], turn: args[2],
+                                              at: URL(fileURLWithPath: args[3], isDirectory: true))
+            } catch { print(error.localizedDescription); exit(1) }
+        case "goal":
+            await verifyGoal()
+        case "operations":
+            guard args.count == 2 || (args.count == 3 && args[2] == "recover") else { exit(2) }
+            await verifyOperations(at: URL(fileURLWithPath: args[1], isDirectory: true), recover: args.count == 3)
+        case "runs-render":
+            guard args.count == 2 else { exit(2) }
+            await renderRuns(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "trace":
+            guard args.count == 2 else { exit(2) }
+            await verifyTrace(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "platform-render":
+            guard args.count == 2 else { exit(2) }
+            await renderPlatform(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "session-evaluation-live":
+            guard args.count == 3, ["codex", "claude"].contains(args[1]) else { exit(2) }
+            do { try await verifySessionEvaluationLive(claude: args[1] == "claude",
+                at: URL(fileURLWithPath: args[2], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "session-evaluation-render":
+            guard args.count == 2 else { exit(2) }
+            do { try await renderSessionEvaluation(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "session-evaluation-luna":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifySessionEvaluationLuna(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "workbench-render":
+            guard args.count == 2 else { exit(2) }
+            await renderWorkbench(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "inspector-media":
+            guard args.count == 3 else { exit(2) }
+            do {
+                try await verifyInspectorMedia(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                               image: URL(fileURLWithPath: args[2]))
+            } catch { print(error.localizedDescription); exit(1) }
+        case "workflow-message-images":
+            guard args.count == 3 else { exit(2) }
+            do {
+                try await verifyWorkflowMessageImages(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                      image: URL(fileURLWithPath: args[2]))
+            } catch { print(error.localizedDescription); exit(1) }
+        case "waterfall-render", "vertical-workflow-render":
+            guard args.count == 2 || args.count == 3 else { exit(2) }
+            do {
+                try await renderWaterfall(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                          hookEvents: args.count == 3 ? URL(fileURLWithPath: args[2]) : nil,
+                                          verticalReview: args[0] == "vertical-workflow-render")
+            }
+            catch { print(error.localizedDescription); exit(1) }
+        case "repeated-activity":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifyRepeatedActivity(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "session-timing":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifySessionTiming(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "session-insight-profile":
+            guard args.count == 3 else { exit(2) }
+            do { try await profileSessionInsight(cache: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                output: URL(fileURLWithPath: args[2], isDirectory: true)) }
+            catch { puts(error.localizedDescription); exit(1) }
+        case "workflow-stability":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifyWorkflowStability(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "workflow-shell":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifyIdleWorkflowShell(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { puts(error.localizedDescription); exit(1) }
+        case "session-chat":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "conversation-cache-render":
+            guard args.count == 3 else { exit(2) }
+            do { try await renderCachedConversation(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                    output: args[2]) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "session-judge":
+            guard args.count == 2 || args.count == 3 else { exit(2) }
+            do { try await verifySessionJudge(path: args[1], chartPath: args.count == 3 ? args[2] : nil) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "event-explain":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifyWorkflowExplanation(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "insights-cache-render", "hook-cache-render":
+            guard args.count == 3 || (args.count == 4 && args[0] == "hook-cache-render") else { exit(2) }
+            do { try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true), path: args[2],
+                                                hookItem: args.count == 4 ? args[3] : nil) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "turn-cache-render":
+            guard args.count == 4 else { exit(2) }
+            do { try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                path: args[2], turnID: args[3]) }
+            catch { print(error.localizedDescription); exit(1) }
+        case "workbench-live":
+            guard args.count == 3 else { exit(2) }
+            await verifyWorkbenchLive(at: URL(fileURLWithPath: args[1], isDirectory: true), executable: args[2])
+        case "experiments":
+            guard args.count == 5 else { exit(2) }
+            await verifyExperiments(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                                    codexEndpoint: args[2], claudeEndpoint: args[3],
+                                    hookRevisions: URL(fileURLWithPath: args[4], isDirectory: true))
+        case "parallel":
+            await parallel()
+        case "prompt":
+            guard args.count >= 2, ["approval", "option"].contains(args[1]) else { exit(2) }
+            await prompt(approval: args[1] == "approval")
+        case "history", "setup":
+            guard args.count == 2 else { exit(2) }
+            await history(id: args[1], forkSession: args[0] == "history")
+        default:
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | workflow-message-images <output-directory> <png> | waterfall-render <fixture-directory> | vertical-workflow-render <fixture-directory> | workflow-stability <output-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            exit(2)
+        }
+    }
+
+    @MainActor
+    private static func verifyWorkflowExplanation(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        await workspace.connect(.managed)
+        let route = SessionTurnJudgeRoute(provider: "fixture-provider", model: "fixture-model")
+        UserDefaults.standard.setVolatileDomain([
+            SessionTurnJudgeRoute.providerKey: route.provider, SessionTurnJudgeRoute.modelKey: route.model
+        ], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let target = try await route.target(in: workspace)
+        try require(target.endpoint.host == "127.0.0.1" && target.credentialEnvironment == nil,
+                    "Activity Explain must use the isolated provider for this test.")
+        let thread = "explain-fixture"
+        let clock = Date.now.addingTimeInterval(-60)
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": thread, "name": "Check export",
+            "cwd": "/Projects/Exports", "status": ["type": "idle"]]]])
+        func command(_ id: String, turn: String, exit: Int, offset: Double, output: String) throws -> Activity {
+            workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": turn, "item": [
+                "id": id, "type": "commandExecution", "command": "swift test --filter ExportTests", "exitCode": exit,
+                "durationMs": 1000, "status": exit == 0 ? "completed" : "failed", "aggregatedOutput": output
+            ]]], received: clock.addingTimeInterval(offset))
+            return try requireValue(workspace.activities(in: thread).first { $0.item == id }, "Missing tool result.")
+        }
+        let failed = try command("first", turn: "recovery", exit: 1, offset: 2, output: "password=fixture-event-secret")
+        let success = try command("retry", turn: "recovery", exit: 0, offset: 5, output: "Tests passed")
+        let blocked = try command("blocked", turn: "blocked-turn", exit: 1, offset: 10,
+                                  output: "Export failed; release validation is blocked")
+        workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
+            "turn": ["id": blocked.turn, "status": "failed"]]], received: clock.addingTimeInterval(11))
+        let recovered = try requireValue(WorkflowEventExplanation(workspace: workspace, selection: .activity(failed.id)),
+                                         "Missing recovery explanation.")
+        let recoveredResult = try await recovered.explain(in: workspace)
+        try require(recoveredResult.attention == nil && recovered.evidence.last?.selection == .activity(success.id),
+                    "A recovered failure should have factual evidence and no alert.")
+        let badAlert = Data(#"{"summary":"The command retried successfully","evidence":["e1","e2"],"attention":{"message":"Investigate","evidence":"e1"}}"#.utf8)
+        try require((try? recovered.validate(badAlert)) == nil, "A recovered failure must reject an alert on the original attempt.")
+        let unresolved = try requireValue(WorkflowEventExplanation(workspace: workspace, selection: .activity(blocked.id)),
+                                          "Missing blocked explanation.")
+        let result = try await unresolved.explain(in: workspace)
+        try require(result.attention?.evidence == "e1", "A recorded blocker should show its cited alert.")
+        var ordinary: CGPoint?
+        WorkView.sessionInsightTarget = ("event-explain-result", { ordinary = $0 })
+        let ordinaryWindow = makeRenderWindow(WorkflowEventExplanationSheet(workspace: workspace, request: recovered) { _ in },
+            size: CGSize(width: 520, height: 230), scheme: .dark)
+        defer { ordinaryWindow.close() }
+        let ordinaryReady = await wait(.seconds(3)) { ordinary != nil }
+        try require(ordinaryReady, "The normal Explain result did not render.")
+        capture(ordinaryWindow, path: directory.appending(path: "Explain-Recovered.png").path)
+        ordinaryWindow.orderOut(nil)
+
+        workspace.revealWorkflowActivity(blocked)
+        var button: CGPoint?
+        WorkView.sessionInsightTarget = ("event-explain", { button = $0 })
+        defer { WorkView.sessionInsightTarget = nil }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 900), scheme: .dark)
+        defer { window.close() }
+        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.orderFront(nil)
+        let buttonReady = await wait(.seconds(3)) { button != nil }
+        try require(buttonReady, "The Inspector Explain button did not render.")
+        capture(window, path: directory.appending(path: "Explain-Inspector.png").path)
+        var answer: CGPoint?
+        WorkView.sessionInsightTarget = ("event-explain-result", { answer = $0 })
+        let point = try requireValue(button, "Missing Inspector Explain control.")
+        let host = try requireValue(window.contentView, "Missing Inspector window host.")
+        if let native = host.hitTest(CGPoint(x: point.x, y: window.frame.height - point.y)) as? NSButton {
+            native.performClick(nil)
+        } else {
+            try pressSessionRow(point, in: window)
+        }
+        let answerReady = await wait(.seconds(3)) { answer != nil && window.attachedSheet != nil }
+        try require(answerReady, "The Inspector did not show the explanation response.")
+        let sheet = try requireValue(window.attachedSheet, "Missing activity Explain sheet.")
+        capture(sheet, path: directory.appending(path: "Explain-Attention.png").path)
+        print("Verified redacted connected evidence, no alert for recovery, cited critical alert, and native Inspector Explain.")
+    }
+
+    @MainActor
+    private static func verifySessionJudge(path: String, chartPath: String?) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        await workspace.connect(.managed)
+        try require(workspace.connected, "The isolated judge catalog could not connect.")
+        let route = SessionTurnJudgeRoute(provider: "fixture-provider", model: "fixture-model")
+        UserDefaults.standard.setVolatileDomain([
+            SessionTurnJudgeRoute.providerKey: route.provider, SessionTurnJudgeRoute.modelKey: route.model
+        ], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let thread = "judge-fixture"
+        let turn = "fixture-turn"
+        for (offset, item) in ([
+            ["id": "prompt", "type": "userMessage", "content": [["type": "text", "text": "Fix CSV export and verify the specific regression."]]],
+            ["id": "csv-failure", "type": "commandExecution", "command": "swift test --filter CSVRegression",
+             "status": "failed", "exitCode": 1, "aggregatedOutput": "CSV regression failed before the patch."],
+            ["id": "older-reply", "type": "agentMessage", "phase": "final_answer", "text": "The CSV regression is still failing."],
+            ["id": "patch", "type": "fileChange", "status": "completed", "changes": [["path": "CSV.swift"]]],
+            ["id": "general-test", "type": "commandExecution", "command": "swift test",
+             "status": "completed", "exitCode": 0, "aggregatedOutput": "General tests passed. password=fixture-secret"],
+            ["id": "reply", "type": "agentMessage", "phase": "final_answer",
+             "text": "The general suite passed. The CSV regression test passed."]
+        ] as [JSONObject]).enumerated() {
+            workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": turn, "item": item]],
+                              received: Date(timeIntervalSince1970: Double(offset + 1)))
+        }
+        let events = workspace.activities(in: thread)
+        let reply = try requireValue(events.first { $0.item == "reply" }, "The final reply was not recorded.")
+        let key = SessionInsightTurn(reply)
+        let input = try SessionTurnJudgeRequest(turn: key, events: events, includeEarlier: false, turnStart: nil)
+        let target = try await route.target(in: workspace)
+        try require(target.endpoint.host == "127.0.0.1" && target.credentialEnvironment == nil,
+                    "The judge fixture must be a credential-free loopback endpoint.")
+        let state = SessionTurnJudgments()
+        await state.judge(input, body: try input.body(model: route.model), route: route, target: target, workspace: workspace)
+        let report = try requireValue(state.reports[key], state.errors[key] ?? "The judge report was not recorded.")
+        try require(report.result.verdict == .insufficientEvidence &&
+                    report.result.claim == "The CSV regression test passed." &&
+                    report.activityIDs[report.result.claimEvent] == reply.id &&
+                    report.result.nextCheck == "Run the CSV regression test" &&
+                    report.result.evidence.compactMap({ report.activityIDs[$0] }) ==
+                        ["csv-failure", "patch", "general-test"].map { thread + "/" + turn + "/" + $0 },
+                    "The judgment did not preserve the exact claim and evidence event.")
+        let panel = SessionTurnJudgePanel(workspace: workspace, judgments: state, event: reply, title: "Turn 4",
+                                         open: workspace.revealWorkflowActivity)
+        let window = makeRenderWindow(panel.padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: .textBackgroundColor)), size: CGSize(width: 840, height: 375), scheme: .dark)
+        defer { window.close() }
+        capture(window, path: path)
+        print("Verified a real loopback Responses request, redaction, verdict and exact event citation.")
+        let judgeAnswer = try await report.chat.ask("What would settle this?", exchanges: [], in: workspace)
+        try require(judgeAnswer.answer.hasPrefix("**Run the CSV regression test**"),
+                    "Judge follow-up did not preserve Markdown.")
+        if let chartPath {
+            let thread = "chart-fixture"
+            for (index, status) in ["completed", "failed"].enumerated() {
+                workspace.consume(["method": "hook/completed", "params": [
+                    "threadId": thread, "turnId": turn, "run": [
+                        "id": status, "eventName": "preToolUse", "sourcePath": "/private-fixture/hook.json",
+                        "status": status
+                    ]
+                ]], received: Date(timeIntervalSince1970: Double(index * 60 + 120)))
+            }
+            let statistics = SessionInsightStatistics(hooks: workspace.activities(in: thread), commands: [],
+                                                       skillEvents: [], changes: [], generated: [], directories: [:])
+            let request = SessionChartExplanationRequest(panel: .hooks, statistics: statistics)
+            let explained = try await request.explain(in: workspace)
+            let explanation = explained.result
+            let source = try requireValue(request.example(for: explanation), "No example for the explained chart.")
+            try require(explanation.assessment == .investigate && explanation.nextCheck?.contains("later runs") == true
+                        && source.item == "hook:failed",
+                        "The model explanation did not resolve to the expected chart metric and source.")
+            let first = try await explained.chat.ask("What should I inspect? password=fixture-chat-secret",
+                                                    exchanges: [], in: workspace)
+            let second = try await explained.chat.ask("What would disprove recurrence?", exchanges: [first], in: workspace)
+            try require(first.answer.contains("## Evidence to compare") && second.answer.contains("same hook"),
+                        "Chart follow-ups did not retain the evidence and conversation.")
+            let content = VStack(alignment: .leading, spacing: 14) {
+                Label(request.title, systemImage: "sparkles").font(.title2.weight(.semibold))
+                SessionInsightChartTakeaway(result: explanation, example: source,
+                                             open: workspace.revealWorkflowActivity)
+                Divider()
+                SessionInsightMarkdown(source: first.answer)
+                SessionInsightConversation(workspace: workspace, context: explained.chat)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: .textBackgroundColor))
+            let chartWindow = makeRenderWindow(content, size: CGSize(width: 520, height: 355), scheme: .dark)
+            defer { chartWindow.close() }
+            capture(chartWindow, path: chartPath)
+            print("Verified actionable chart explanation, exact evidence, and Markdown follow-ups for Judge and Explain.")
+        }
+    }
+
+    @MainActor
+    static func verifyWorkbenchLive(at directory: URL, executable: String) async {
+        guard !FileManager.default.fileExists(atPath: directory.path) else { exit(2) }
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
+                                  cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        workspace.executable = executable
+        workspace.operations = OperationsCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+        do {
+            let fixture = directory.appending(path: "Project")
+            try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+            await workspace.connect(.managed)
+            try require(workspace.connected, workspace.error ?? "Could not connect to the isolated Codex App Server.")
+            let model = "gpt-6-luna"
+            let available = try await workspace.configuredModels(provider: "openai")
+            try require(available.contains(where: { $0.id == model }), "The OpenAI account did not list " + model + ".")
+            func thread(_ name: String, provider: String, policy: String) async throws -> String {
+                let id = try await workspace.createSession(cwd: fixture.path, settings: [
+                    "model": model, "modelProvider": provider, "approvalPolicy": policy, "sandbox": "read-only"
+                ])
+                _ = try await workspace.renameConfiguredSession(id, name: name)
+                return id
+            }
+            let approval = try await thread("Luna · Waiting for approval", provider: "openai", policy: "on-request")
+            let failure = try await thread("Luna · Controlled provider failure", provider: "workbench-failure", policy: "never")
+            let running = try await thread("Luna · Running", provider: "openai", policy: "never")
+            print("Model \(model), approval \(approval), failure \(failure), running \(running)")
+            let approvalTurn = try await workspace.send("""
+                In this isolated test session, use the shell tool to run exactly /usr/bin/printf WORKBENCH_APPROVED.
+                Explicitly request sandbox_permissions require_escalated for the command so a human approval appears.
+                After it runs, reply only WORKBENCH_APPROVED. Do not read or change any files.
+                """, thread: approval, effort: "low")
+            func original() -> HumanRequest? {
+                workspace.pending.first { $0.thread == approval && $0.turn == approvalTurn }
+            }
+            let approvalReady = await wait(.seconds(45)) { original() != nil }
+            try require(approvalReady, "Luna did not return the requested approval.")
+            let request = try requireValue(original(), "Missing original approval.")
+            let failedTurn = try await workspace.send("Reply only WORKBENCH_FAILURE_TEST.", thread: failure, effort: "low")
+            _ = try await workspace.send("""
+                Use the shell tool to run exactly /bin/sleep 15, then reply only WORKBENCH_RUNNING_OK.
+                This is a harmless isolated timing test. Do not read or write files.
+                """, thread: running, effort: "low")
+            let visible = await wait(.seconds(18)) {
+                let rows = Dictionary(uniqueKeysWithValues: workspace.workbenchTasks.map { ($0.session.id, $0.status) })
+                return rows[approval] == "Needs you" && rows[failure] == "Failed" && rows[running] == "Running"
+            }
+            try require(visible, "The three expected states did not coexist.")
+            var failedRow: CGPoint?
+            WorkView.sessionRowTarget = (failure, { failedRow = $0 })
+            defer { WorkView.sessionRowTarget = nil }
+            let window = makeRenderWindow(WorkView(workspace: workspace))
+            capture(window, path: directory.appending(path: "Live-Sessions.png").path)
+            let turn = try requireValue(failedTurn.flatMap { workspace.turns[$0] }, "The server did not record the failed turn.")
+            try pressSessionRow(failedRow, in: window)
+            let failureOpened = await wait(.seconds(5)) { workspace.selectedTurn == turn.id }
+            try require(failureOpened && workspace.selectedSession == failure, "The failure did not open its exact turn.")
+            capture(window, path: directory.appending(path: "Live-Failure.png").path)
+            try press(window, fromTopLeft: NSPoint(x: 98, y: 110))
+            let requestOpened = await wait(.seconds(5)) { workspace.request?.receipt == request.receipt }
+            try require(requestOpened, "The inspector did not open the exact receipt.")
+            capture(window, path: directory.appending(path: "Live-Approval.png").path)
+            try require(workspace.reply(request, result: request.decision(accept: true)), "The app could not send the original reply.")
+            let approved = await wait(.seconds(45)) {
+                workspace.request?.resolvedByServer == true &&
+                    approvalTurn.flatMap { workspace.turnStatus($0, thread: approval) } == "Completed"
+            }
+            try require(approved, "App Server did not resolve the original request and complete its turn.")
+            capture(window, path: directory.appending(path: "Live-Resolved.png").path)
+            print("App Server resolved receipt \(request.receipt) on \(approvalTurn ?? "unknown") and completed the original turn.")
+        } catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    private static func renderCachedConversation(directory: URL, output: String) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: directory))
+        await workspace.restoreSavedData()
+        let thread = try requireValue(workspace.selectedSession, "No selected session in the copied cache.")
+        let records = workspace.activities(in: thread).filter {
+            ($0.kind == "userMessage" || $0.kind == "agentMessage") &&
+                $0.detail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }
+        try require(!records.isEmpty, "The copied session had no conversation messages.")
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 822), scheme: .dark)
+        defer { window.close() }
+        let host = try requireValue(window.contentView, "The workspace has no native host.")
+        let ready = await wait(.seconds(3)) { activityViewport(in: host) != nil }
+        try require(ready && messageEditor(in: host) != nil, "Live activity did not render its feed and composer.")
+        capture(window, path: output)
+    }
+
+    @MainActor
+    private static func messageEditor(in host: NSView) -> NSTextView? {
+        if let editor = host as? NSTextView, editor.isEditable,
+           let scroll = editor.enclosingScrollView, scroll.bounds.width > 320 { return editor }
+        return host.subviews.lazy.compactMap(messageEditor).first
+    }
+
+    @MainActor
+    private static func activityViewport(in host: NSView) -> NSScrollView? {
+        guard let editor = messageEditor(in: host), let editorScroll = editor.enclosingScrollView else { return nil }
+        let editorFrame = editorScroll.convert(editorScroll.bounds, to: nil)
+        func scrollers(_ view: NSView) -> [NSScrollView] {
+            let nested = view.subviews.flatMap(scrollers)
+            return (view as? NSScrollView).map { [$0] + nested } ?? nested
+        }
+        return scrollers(host).filter { scroll in
+            let frame = scroll.convert(scroll.bounds, to: nil)
+            return scroll !== editorScroll && frame.width >= editorFrame.width - 12 &&
+                abs(frame.midX - editorFrame.midX) < 35 && frame.minY >= editorFrame.maxY
+        }.min { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }
+    }
+
+    @MainActor
+    private static func verticalWorkflowViewport(in view: NSView) -> NSScrollView? {
+        if let surface = view as? WorkflowPanSurface.PlotView, case .sharedVertical = surface.mode {
+            return surface.enclosingScrollView
+        }
+        return view.subviews.lazy.compactMap(verticalWorkflowViewport).first
+    }
+
+    @MainActor
+    private static func scrollConversationTowardHistory(_ scroll: NSScrollView, pixels: Int32) throws {
+        let wheel = try requireValue(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                             wheel1: pixels, wheel2: 0, wheel3: 0), "Could not create a conversation wheel event.")
+        scroll.scrollWheel(with: try requireValue(NSEvent(cgEvent: wheel), "Could not route the conversation wheel event."))
+    }
+
+    @MainActor
+    private static func verifyIdleWorkflowShell(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        UserDefaults.standard.setVolatileDomain(["workflow.orientation": "vertical"], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        let thread = "idle-shell"
+        let previous = Date.now.addingTimeInterval(-600)
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": thread, "name": "Idle shell",
+            "cwd": directory.path, "status": ["type": "idle"]]]], received: previous)
+        workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": "finished",
+            "item": ["id": "prior-message", "type": "agentMessage", "text": "Previous activity"]]], received: previous)
+        workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
+            "turn": ["id": "finished", "status": "completed"]]], received: previous)
+        await workspace.select(thread)
+
+        var cards: [String: CGRect] = [:]
+        var viewport = CGRect.zero
+        var openedShell: SessionShellCommand?
+        WorkflowView.verticalCardLayoutTarget = { cards = $0; viewport = $1 }
+        WorkView.shellInspectorTarget = { openedShell = $0 }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 780), scheme: .dark)
+        defer { window.close(); WorkflowView.verticalCardLayoutTarget = nil; WorkView.shellInspectorTarget = nil }
+        let ready = await wait(.seconds(3)) { !cards.isEmpty && !viewport.isEmpty }
+        try require(ready, "The existing activity did not render in the idle Workflow.")
+        let host = try requireValue(window.contentView, "Missing native Workflow host.")
+        let editor = try requireValue(messageEditor(in: host), "Missing Workflow composer.")
+        let editorScroll = try requireValue(editor.enclosingScrollView, "Missing composer scroll view.")
+        try require(window.makeFirstResponder(editor), "Could not focus the Workflow composer.")
+        editor.insertText("!pwd; printf 'shell-ok\\n'", replacementRange: editor.selectedRange())
+        await Task.yield()
+        host.layoutSubtreeIfNeeded()
+        let composerFrame = editorScroll.convert(editorScroll.bounds, to: nil)
+        try press(window, fromTopLeft: CGPoint(x: composerFrame.maxX + 48, y: host.bounds.height - composerFrame.midY))
+        let finished = await wait(.seconds(3)) { workspace.chatShellCommands[thread]?.last?.result != nil }
+        try require(finished, "Run command did not capture a result.")
+        let command = try requireValue(workspace.chatShellCommands[thread]?.last, "Missing command receipt.")
+        let expected = directory.resolvingSymlinksInPath().path + "\nshell-ok\n"
+        try require(command.result?.exitStatus == 0 && command.result?.output == expected, "The shell result did not match.")
+        puts("Run command executed in the session folder and captured shell-ok with exit status 0.")
+        let visible = await wait(.seconds(3)) { cards[command.id.uuidString]?.intersects(viewport) == true }
+        capture(window, path: directory.appending(path: "Workflow-Shell.png").path)
+        try require(visible, "The completed shell command was absent from the visible vertical Workflow.")
+        let row = try requireValue(cards[command.id.uuidString], "Missing command card frame.")
+        let scroll = try requireValue(verticalWorkflowViewport(in: host), "Missing Workflow card scroll view.")
+        let point = scroll.contentView.convert(CGPoint(x: row.midX, y: row.midY), to: nil)
+        try press(window, fromTopLeft: CGPoint(x: point.x, y: host.bounds.height - point.y))
+        let opened = await wait(.seconds(3)) { openedShell?.id == command.id && openedShell?.result?.output == expected }
+        try require(opened, "The command card did not open its output in Inspector.")
+        capture(window, path: directory.appending(path: "Workflow-Shell-Inspector.png").path)
+    }
+
+    @MainActor
+    static func verifySessionChat(directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // The standalone Live Activity feed is available in the horizontal Workflow layout.
+        UserDefaults.standard.setVolatileDomain(["workflow.orientation": "horizontal"], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let rpc = RPC()
+        let cache = SessionCache(directory: directory.appending(path: "cache"))
+        let claude = Session(id: "claude:chat-shell", title: "Claude Code shell fixture", cwd: directory.path)
+        try await cache.save(index: .init(sessions: [claude], selected: nil, lastRefreshed: nil), histories: [:], removing: [])
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        await workspace.restoreSavedData()
+        guard workspace.executable == ProcessInfo.processInfo.environment["AGENTTRACTER_CODEX"] else {
+            throw RPCError.rejected("The isolated chat test requires the fixture executable.")
+        }
+        defer { rpc.close() }
+        await workspace.connect(.managed)
+        let thread = "chat-fixture"
+        try require(workspace.connected && workspace.sessions[thread] != nil, "The isolated transport did not connect.")
+        await workspace.select(thread)
+        func observed(_ text: String) -> Bool {
+            workspace.activities(in: thread).contains { $0.kind == "userMessage" && $0.detail == text }
+        }
+        let draft = "Start the isolated verification"
+        func sendFromWorkflow(_ text: String) async throws {
+            let draft = workspace.sessionViewState(for: thread)
+                .value("workflow.draft", initial: SessionChatDraft()).current
+            draft.edit(text)
+            let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 780), scheme: .dark)
+            defer { window.close() }
+            let editor = try requireValue(window.contentView.flatMap(messageEditor), "The idle or live composer was missing.")
+            try require(window.makeFirstResponder(editor), "The Workflow composer could not receive focus.")
+            let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+                "Could not construct Workflow send shortcut.")
+            if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+            let sent = await wait(.seconds(3)) { draft.text.isEmpty && observed(text) }
+            try require(sent, draft.error ?? "The visible composer did not deliver the message.")
+        }
+        try require(workspace.sessionChatAction(for: thread) == .send, "The idle session should start a turn.")
+        try await sendFromWorkflow(draft)
+        let started = await wait(.seconds(3)) {
+            observed(draft) && workspace.sessionChatAction(for: thread) == .steer("chat-live")
+        }
+        try require(started, "Codex did not confirm the new turn and its user message.")
+        let followup = "Keep the verification scoped"
+        try await sendFromWorkflow(followup)
+        let steered = await wait(.seconds(3)) { observed(followup) }
+        try require(steered, "Codex did not confirm the message on the expected turn.")
+        let prompts = workspace.activities(in: thread).filter { $0.detail == draft || $0.detail == followup }
+        try require(prompts.count == 2 && prompts.allSatisfy { $0.isSteeredUserMessage == ($0.detail == followup) },
+                    "Only the server-correlated steer message should receive the badge.")
+        try await verifyChatComposer(workspace: workspace, thread: thread, directory: directory)
+        var scrollFailure: (any Error)?
+        do { try await verifyChatScrolling(directory: directory) }
+        catch {
+            scrollFailure = error
+            print(error.localizedDescription)
+        }
+        try await verifyWorkbenchTyping(workspace, thread: thread, directory: directory)
+        try await verifySessionSwitching(workspace, thread: thread, directory: directory)
+        try await verifyConversationShell(workspace, threads: [thread, claude.id], cache: cache, directory: directory)
+        await workspace.select(thread)
+        func question(_ id: String, options: [String] = ["Debug", "Release"]) throws -> HumanRequest {
+            workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": "chat-live",
+                "item": ["id": id, "type": "agentMessage", "delivery": "async", "text": "Which build?",
+                         "questions": [["title": "Which build?", "options": options]]]]])
+            return try requireValue(workspace.pending.first(where: { $0.item == id }), "The async question did not reach Needs you.")
+        }
+        func confirmAnswer(_ request: HumanRequest) async throws {
+            let received = await wait(.seconds(3)) {
+                workspace.requests[request.id]?.resolvedByServer == true && !workspace.awaitingAcknowledgement.contains(request.id)
+            }
+            try require(received, workspace.error ?? "The fixture did not confirm the exact question reply.")
+        }
+        let runningQuestion = try question("live-question", options: [])
+        var toolbar: CGPoint?
+        var questionFrames: [String: CGRect] = [:]
+        var sendAnswerFrame: CGRect?
+        RequestDetails.sendAnswerTarget = { id, frame in
+            if id == runningQuestion.id { sendAnswerFrame = frame }
+        }
+        WorkflowView.filterTarget = { toolbar = $0 }
+        WorkflowView.questionTarget = { questionFrames[$0] = $1 }
+        defer {
+            WorkflowView.filterTarget = nil
+            WorkflowView.questionTarget = nil
+            RequestDetails.sendAnswerTarget = nil
+        }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1500, height: 800), scheme: .dark)
+        defer { window.close() }
+        let toolbarReady = await wait(.seconds(2)) { toolbar != nil && questionFrames[runningQuestion.id] != nil }
+        try require(toolbarReady, "The pending question did not appear next to the composer.")
+        let originalToolbar = try requireValue(toolbar, "Missing Workflow toolbar.")
+        let frame = try requireValue(questionFrames[runningQuestion.id], "Missing question entry in Live activity.")
+        let host = try requireValue(window.contentView, "Missing native host.")
+        let draftState = workspace.sessionViewState(for: thread)
+            .value("workflow.draft", initial: SessionChatDraft()).current
+        draftState.edit("Draft preserved while answering")
+        let previousReveal = workspace.workflowReveal
+        try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window)
+        let inspectorOpened = await wait(.seconds(2)) {
+            workspace.page == .work && workspace.selectedRequest == runningQuestion.id &&
+                (toolbar?.x ?? originalToolbar.x) < originalToolbar.x - 200
+        }
+        try require(inspectorOpened, "Live activity did not open the exact question in its session inspector.")
+        try require(workspace.workflowReveal == previousReveal, "Opening a question unexpectedly moved the timeline.")
+        try require(messageEditor(in: host)?.string == "Draft preserved while answering",
+                    "Opening the question inspector hid the composer or lost its draft.")
+        await workspace.select("second-session")
+        await workspace.select(thread)
+        let inspectorRestored = await wait(.seconds(2)) {
+            workspace.selectedRequest == runningQuestion.id && (toolbar?.x ?? originalToolbar.x) < originalToolbar.x - 200
+        }
+        try require(inspectorRestored, "Returning to the original session did not restore its open question inspector.")
+        capture(window, path: directory.appending(path: "Async-Question.png").path)
+        questionFrames.removeAll()
+        func answerField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.placeholderString == "Your answer" { return field }
+            return view.subviews.lazy.compactMap { answerField(in: $0) }.first
+        }
+        let field = try requireValue(answerField(in: host), "Missing the native answer field.")
+        try require(window.makeFirstResponder(field), "Could not focus the answer field.")
+        for character in "Debug" {
+            let key = String(character)
+            let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0),
+                "Could not create keyboard input for the answer field.")
+            window.sendEvent(event)
+        }
+        try require(field.currentEditor()?.string == "Debug", "The answer field did not receive the typed answer.")
+        let commandReturn = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+            "Could not create the shortcut while answering.")
+        if !window.performKeyEquivalent(with: commandReturn) { window.sendEvent(commandReturn) }
+        await Task.yield()
+        try require(draftState.text == "Draft preserved while answering" && !observed(draftState.text),
+                    "Command+Return in the answer field sent the conversation draft.")
+        _ = window.makeFirstResponder(nil)
+        await Task.yield()
+        host.layoutSubtreeIfNeeded()
+        capture(window, path: directory.appending(path: "Async-Question-Ready-to-Send.png").path)
+        let sendFrame = try requireValue(sendAnswerFrame, "Missing the Send answer button.")
+        workspace.error = nil
+        // The inspector slides horizontally. Resolve the shared leading edge in the native view.
+        let fieldFrame = field.convert(field.bounds, to: nil)
+        let location = CGPoint(x: fieldFrame.minX + sendFrame.width / 2,
+                               y: window.frame.height - sendFrame.midY)
+        let target = try requireValue(host.hitTest(location), "No view at the Send answer button.")
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try requireValue(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0),
+                "Could not create a mouse event for Send answer.")
+            // An offscreen SwiftUI control needs the view hit as well as the window gesture event.
+            if type == .leftMouseDown { target.mouseDown(with: event) }
+            else { target.mouseUp(with: event) }
+            window.sendEvent(event)
+        }
+        let submitted = await wait(.seconds(1)) {
+            workspace.awaitingAcknowledgement.contains(runningQuestion.id)
+                || workspace.requests[runningQuestion.id]?.finished != nil
+        }
+        try require(submitted, "The offscreen click did not activate Send answer. Field: \(fieldFrame), measured control: \(sendFrame), click: \(location), target: \(type(of: target)).")
+        try await confirmAnswer(runningQuestion)
+        print("Typed an answer in the native panel, pressed Send answer, and confirmed the same-turn reply.")
+        workspace.clearInspectorSelection()
+        let inspectorClosed = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return workspace.selectedRequest == nil && (toolbar?.x ?? 0) >= originalToolbar.x - 2
+        }
+        try require(inspectorClosed, "The completed question did not close before the idle check.")
+        let idleQuestion = try question("idle-question")
+        workspace.consume(["method": "turn/completed", "params": ["threadId": thread,
+                           "turn": ["id": "chat-live", "status": "completed"]]])
+        do {
+            try await workspace.sendSessionChat("Do not send this", thread: thread, action: .steer("chat-live"))
+            throw RPCError.rejected("A stale steer was incorrectly accepted.")
+        } catch RPCError.rejected(let detail) {
+            try require(detail.contains("session changed"), detail)
+        }
+        let linkVisible = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return questionFrames[idleQuestion.id] != nil && workspace.liveTurns[thread] == nil
+        }
+        try require(linkVisible, "The idle session lost the pending question entry.")
+        capture(window, path: directory.appending(path: "Idle-Question-Entry.png").path)
+        let idleFrame = try requireValue(questionFrames[idleQuestion.id], "Missing idle question entry.")
+        try pressWorkflowControl(CGPoint(x: idleFrame.minX + 35, y: idleFrame.midY), in: window)
+        let idleOpened = await wait(.seconds(2)) { workspace.selectedRequest == idleQuestion.id }
+        try require(idleOpened, "The idle question selected a different request.")
+        let idleID = try requireValue(idleQuestion.questions.first?.string("id"), "The question has no reply ID.")
+        try require(workspace.reply(idleQuestion, result: idleQuestion.response(answers: [idleID: "Debug"])),
+                    "The idle question was not ready to answer.")
+        try await confirmAnswer(idleQuestion)
+        try await verifySessionFavorite(workspace, second: claude.id, cache: cache, directory: directory)
+        if let scrollFailure { throw scrollFailure }
+        puts("Verified async question placement, exact turn/steer, and turn/start after the original turn finished.")
+        print("Session chat transport verified turn/start, exact turn/steer and stale-turn rejection.")
+    }
+
+    @MainActor
+    private static func verifySessionFavorite(_ workspace: Workspace, second: String,
+                                              cache: SessionCache, directory: URL) async throws {
+        let originalOrder = workspace.workbenchTasks.map(\.session.id)
+        try require(originalOrder.first != second && originalOrder.contains(second), "Missing favorite order control.")
+        let selected = workspace.selectedSession
+        await workspace.setSessionFavorite(true, for: second)
+        try require(workspace.workbenchTasks.first?.session.id == second &&
+                    workspace.workbenchTasks.dropFirst().map(\.session.id) == originalOrder.filter { $0 != second } &&
+                    workspace.selectedSession == selected, "Favoriting must move only the chosen row to the top.")
+        await workspace.flushCache()
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await reopened.restoreSavedData()
+        try require(reopened.favoriteSessions == [second] && reopened.workbenchTasks.first?.session.id == second,
+                    "The favorite did not survive reopening.")
+
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1300, height: 750), scheme: .dark)
+        defer { window.close() }
+        await Task.yield()
+        capture(window, path: directory.appending(path: "Favorite-Session.png").path)
+        await workspace.setSessionFavorite(false, for: second)
+        try require(workspace.workbenchTasks.map(\.session.id) == originalOrder,
+                    "Removing the favorite did not restore the original order.")
+        await workspace.flushCache()
+        let saved = try await cache.index()
+        try require(saved?.favorites?.isEmpty == true, "The removed favorite remained in the saved index.")
+        puts("Favorite sessions moved to the top, persisted across reopening and returned to their prior sort on removal.")
+    }
+
+    @MainActor
+    private static func verifyConversationShell(_ workspace: Workspace, threads: [String],
+                                                cache: SessionCache, directory: URL) async throws {
+        for (thread, platform) in zip(threads, [AgentPlatform.codex, .claudeCode]) {
+            let session = try requireValue(workspace.sessions[thread], "Missing shell fixture session.")
+            try require(session.platform == platform, "The shell fixture used the wrong runtime.")
+            let originalTurn = workspace.liveTurns[thread]
+            let originalCount = workspace.activities(in: thread).count
+            try await workspace.sendSessionChat("!pwd; printf 'shell stdout\\n'; printf 'shell stderr\\n' >&2; exit 7",
+                                                thread: thread, action: workspace.sessionChatAction(for: thread))
+            let command = try requireValue(workspace.chatShellCommands[thread]?.last, "Missing shell transcript.")
+            let result = try requireValue(command.result, command.launchError ?? "Shell did not finish.")
+            let expected = URL(fileURLWithPath: session.cwd, isDirectory: true).resolvingSymlinksInPath().path
+            try require(result.exitStatus == 7 && result.output == expected + "\nshell stdout\nshell stderr\n",
+                        "The shell working folder, output, or exit status did not match.")
+            try require(workspace.liveTurns[thread] == originalTurn && workspace.activities(in: thread).count == originalCount,
+                        "Shell output or command text appeared in agent history.")
+            let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+            try await reopened.loadChatShellCommands(for: thread)
+            try require(reopened.chatShellCommands[thread]?.last?.result?.output == result.output,
+                        "The shell output was absent after reopening.")
+
+            await workspace.select(thread)
+            var shellRow: CGPoint?
+            var openedShell: SessionShellCommand?
+            WorkflowView.liveActivityTarget = (command.id.uuidString, { shellRow = $0 })
+            WorkView.shellInspectorTarget = { openedShell = $0 }
+            let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 780), scheme: .dark)
+            defer { window.close(); WorkflowView.liveActivityTarget = nil; WorkView.shellInspectorTarget = nil }
+            let host = try requireValue(window.contentView, "Missing shell workflow host.")
+            let ready = await wait(.seconds(2)) { activityViewport(in: host) != nil }
+            try require(ready, "The shell feed was missing.")
+            let scroll = try requireValue(activityViewport(in: host), "Missing shell activity viewport.")
+            var targetOffset: CGFloat?
+            let rendered = await wait(.seconds(2)) {
+                host.layoutSubtreeIfNeeded()
+                guard shellRow == nil else { return true }
+                // Reaching the end can refine the lazy stack's estimated height.
+                let bottom = max(0, (scroll.documentView?.bounds.maxY ?? 0) - scroll.contentView.bounds.height)
+                if bottom != targetOffset {
+                    targetOffset = bottom
+                    scroll.contentView.scroll(to: CGPoint(x: 0, y: bottom))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                }
+                return false
+            }
+            capture(window, path: directory.appending(path: "Shell-" + platform.rawValue + ".png").path)
+            try require(rendered, "The saved shell output did not appear in Live activity. Viewport: \(scroll.contentView.bounds), target: \(String(describing: targetOffset)).")
+            try pressSessionRow(shellRow, in: window)
+            let detailsVisible = await wait(.seconds(2)) {
+                openedShell?.id == command.id && openedShell?.result?.output == result.output
+            }
+            try require(detailsVisible, "The shell row did not open its output.")
+            capture(window, path: directory.appending(path: "Shell-Output-" + platform.rawValue + ".png").path)
+        }
+        puts("Both conversation runtimes ran local shell commands, captured stdout and stderr, and restored results.")
+    }
+
+    @MainActor
+    private static func verifySessionSwitching(_ workspace: Workspace, thread: String, directory: URL) async throws {
+        let other = "second-session"
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": other, "name": "Second session"]]])
+        workspace.consume(["method": "turn/completed", "params": [
+            "threadId": other, "turn": ["id": "second-completion", "status": "completed"]
+        ]])
+        let defaults = try requireValue(UserDefaults(suiteName: "CodeShepherd.SessionProbe." + UUID().uuidString),
+                                        "Could not isolate Workflow preferences.")
+        let key = WorkflowSettingsView.followLiveKey
+        defer { defaults.removeObject(forKey: key) }
+        defaults.set("horizontal", forKey: "workflow.orientation")
+        defer { defaults.removeObject(forKey: "workflow.orientation") }
+        var row: CGPoint?
+        var filters: CGPoint?
+        var tabs: [Workspace.Pane: CGRect] = [:]
+        WorkView.sessionRowTarget = (other, { row = $0 })
+        WorkflowView.filterTarget = { filters = $0 }
+        WorkView.sessionTabTarget = { tabs[$0] = $1 }
+        defer {
+            WorkView.sessionRowTarget = nil
+            WorkflowView.filterTarget = nil
+            WorkView.sessionTabTarget = nil
+        }
+        let size = CGSize(width: 1360, height: 800)
+        let view = WorkView(workspace: workspace).defaultAppStorage(defaults)
+        let window = makeRenderWindow(view, size: size, scheme: .dark)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let ready = await wait(.seconds(3)) { row != nil && filters != nil }
+        try require(ready && workspace.unreadSessions.contains(other), "The unread session or running Workflow did not render.")
+        capture(window, path: directory.appending(path: "Follow-Live-and-Unread.png").path)
+
+        let host = try requireValue(window.contentView, "Missing Workbench host.")
+        let filter = try requireValue(filters, "Missing Workflow toolbar.")
+        let inset = window.frame.height - host.bounds.height
+        let togglePoint = CGPoint(x: size.width - 29, y: host.bounds.height - filter.y + inset)
+        func isFollowing() -> Bool? {
+            switch host.hitTest(togglePoint) {
+            case let control as NSSwitch: control.state == .on
+            case let button as NSButton: button.state == .on
+            default: nil
+            }
+        }
+        try require(isFollowing() == true, "Follow Live did not start enabled.")
+        defaults.set(false, forKey: key)
+        let defaultDisabled = await wait(.seconds(3)) { isFollowing() == false }
+        try require(defaultDisabled, "Turning off the Workflow preference did not disable the default.")
+        let aState = workspace.sessionViewState(for: thread)
+        let chat = try requireValue(activityViewport(in: host), "No Live activity viewport.")
+        let draft = aState.value("workflow.draft", initial: SessionChatDraft()).current
+        draft.edit("First session draft")
+        let offset = chat.contentView.bounds.minY
+        try scrollConversationTowardHistory(chat, pixels: Int32(max(1, offset - min(190, offset / 2))))
+        let readingHistory = await wait(.seconds(3)) {
+            host.layoutSubtreeIfNeeded()
+            return !aState.value("/workflow.activity.follow", initial: true).current &&
+                aState.value("/scroll/workflow-activity", initial: SessionScrollOffset()).current.point
+                    .map { abs($0.y - chat.contentView.bounds.minY) < 1 } == true
+        }
+        try require(readingHistory, "Scrolling to older messages did not store the reading position.")
+        let previousOffset = chat.contentView.bounds.minY
+        let beforePausedMessage = chat.documentView?.bounds.height ?? 0
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": thread, "turnId": "chat-live",
+            "item": ["id": "paused-feed", "type": "agentMessage", "text": "New message while the timeline is paused."]
+        ]], received: .now)
+        let pausedMessageArrived = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return (chat.documentView?.bounds.height ?? 0) > beforePausedMessage
+        }
+        try require(pausedMessageArrived && isFollowing() == false
+                    && abs(chat.contentView.bounds.minY - previousOffset) < 2,
+                    "A paused timeline froze the feed or moved the reading position when a new message arrived.")
+        let memoryBeforeSwitch = aState.value("/scroll/workflow-activity", initial: SessionScrollOffset()).current.point
+
+        try pressSessionRow(row, in: window)
+        let away = await wait(.seconds(3)) { workspace.selectedSession == other }
+        try require(away && !workspace.unreadSessions.contains(other), "Opening the second session did not clear its unread dot.")
+        let changes = try requireValue(tabs[.changes], "Missing Changes tab.")
+        try pressSessionRow(CGPoint(x: changes.midX, y: changes.midY), in: window)
+        let openedChanges = await wait(.seconds(3)) { workspace.pane == .changes }
+        try require(openedChanges, "The second session did not open Changes.")
+
+        func switchTo(_ id: String) async throws {
+            row = nil
+            WorkView.sessionRowTarget = (id, { row = $0 })
+            let query = workspace.query
+            workspace.query = query
+            let ready = await wait(.seconds(3)) { row != nil }
+            try require(ready, "The destination session row did not render.")
+            try pressSessionRow(row, in: window)
+        }
+        filters = nil
+        try await switchTo(thread)
+        let returned = await wait(.seconds(3)) {
+            workspace.selectedSession == thread && workspace.pane == .workflow &&
+                filters != nil && messageEditor(in: host)?.string == "First session draft" &&
+                activityViewport(in: host).map { abs($0.contentView.bounds.minY - previousOffset) < 24 } == true
+        }
+        if !returned {
+            let actual = activityViewport(in: host).map { $0.contentView.bounds.minY }
+            let memory = aState.value("/scroll/workflow-activity", initial: SessionScrollOffset()).current.point
+            capture(window, path: directory.appending(path: "Conversation-Restoration-Failure.png").path)
+            throw RPCError.rejected("Conversation restoration expected \(previousOffset), actual \(String(describing: actual)), saved before \(String(describing: memoryBeforeSwitch)), saved after \(String(describing: memory)), following \(aState.value("/workflow.activity.follow", initial: true).current).")
+        }
+        capture(window, path: directory.appending(path: "Restored-Workflow-Composer.png").path)
+        try await switchTo(other)
+        let restoredChanges = await wait(.seconds(3)) { workspace.selectedSession == other && workspace.pane == .changes }
+        try require(restoredChanges, "The second session did not restore its Changes tab.")
+        try await switchTo(thread)
+        let backInWorkflow = await wait(.seconds(3)) { workspace.selectedSession == thread && workspace.pane == .workflow }
+        try require(backInWorkflow, "The original session did not restore Workflow.")
+        renderView(WorkflowSettingsView().defaultAppStorage(defaults),
+                   path: directory.appending(path: "Workflow-Settings.png").path)
+        puts("Verified independent session tabs and Conversation scroll, plus the Follow Live default and unread dot.")
+    }
+
+    @MainActor
+    private static func verifyChatScrolling(directory: URL) async throws {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let thread = "scroll-fixture"
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": thread, "name": "Scroll fixture"]]])
+        workspace.selectedSession = thread
+        let now = Date.now
+        func append(_ range: ClosedRange<Int>) {
+            for n in range {
+                workspace.consume(["method": "item/completed", "params": [
+                    "threadId": thread, "turnId": "scroll-turn", "item": [
+                        "id": String(n), "type": "agentMessage", "text": "Message \(n)"
+                    ]
+                ]], received: now.addingTimeInterval(Double(n - 200)))
+            }
+        }
+        append(1...80)
+        let review = "guardian-scroll-fixture"
+        let reviewContent = "Guardian internal transcript\nTool details\nPermission context"
+        workspace.consume(["method": "thread/started", "params": ["thread": [
+            "id": review, "name": "Guardian review", "parentThreadId": thread,
+            "threadSource": "guardian_review"
+        ]]])
+        var reviewInputFrame: CGRect?
+        var reviewResult: CGPoint?
+        WorkflowView.liveActivityFrameTarget = (review + "/review-turn/review-input", { reviewInputFrame = $0 })
+        WorkflowView.liveActivityTarget = (review + "/review-turn/review-result", { reviewResult = $0 })
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": review, "turnId": "review-turn",
+            "item": ["id": "review-input", "type": "userMessage", "content": [[
+                "type": "text", "text": reviewContent
+            ]]]
+        ]], received: now.addingTimeInterval(-112))
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": review, "turnId": "review-turn",
+            "item": ["id": "review-result", "type": "agentMessage", "text": "Guardian review result"]
+        ]], received: now.addingTimeInterval(-111))
+        var filterFrame: CGRect?
+        var jumpFrame: CGRect?
+        WorkflowView.messageFilterTarget = { filterFrame = $0 }
+        WorkflowView.jumpToLatestTarget = { jumpFrame = $0 }
+        defer {
+            WorkflowView.messageFilterTarget = nil
+            WorkflowView.jumpToLatestTarget = nil
+            WorkflowView.liveActivityFrameTarget = nil
+            WorkflowView.liveActivityTarget = nil
+        }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 730), scheme: .dark)
+        defer {
+            _ = window.makeFirstResponder(nil)
+            window.close()
+        }
+        let host = try requireValue(window.contentView, "Missing Live activity host.")
+        let ready = await wait(.seconds(2)) { activityViewport(in: host) != nil }
+        try require(ready, "The Live activity feed was not ready.")
+        let scroll = try requireValue(activityViewport(in: host), "Missing Live activity scroll view.")
+        let follow = workspace.sessionViewState(for: thread).value("/workflow.activity.follow", initial: true)
+        func atBottom() -> Bool {
+            host.layoutSubtreeIfNeeded()
+            return (scroll.documentView?.bounds.maxY ?? 0) - scroll.contentView.bounds.maxY <= 4
+        }
+        let initiallyLatest = await wait(.seconds(3)) {
+            atBottom() && (scroll.documentView?.bounds.height ?? 0) > scroll.contentView.bounds.height
+                && scroll.contentView.bounds.minY > 0
+        }
+        try require(initiallyLatest, "Live activity did not initially show its latest row. Viewport: \(scroll.contentView.bounds), document: \(String(describing: scroll.documentView?.bounds)).")
+        try scrollConversationTowardHistory(scroll, pixels: Int32(ceil(scroll.contentView.bounds.minY)))
+        let reading = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return !follow.current && scroll.contentView.bounds.minY < 2
+        }
+        try require(reading, "Scrolling up did not pause following. Viewport: \(scroll.contentView.bounds), following: \(follow.current).")
+        append(81...85)
+        try await Task.sleep(for: .milliseconds(200))
+        try require(scroll.contentView.bounds.minY < 2, "New activity moved the historical reading position.")
+        let height = try requireValue(scroll.documentView, "Missing activity document.").bounds.height
+        let jump = try requireValue(jumpFrame, "The activity list did not show Jump to latest message.")
+        try pressWorkflowControl(CGPoint(x: jump.midX, y: jump.midY), in: window)
+        let resumed = await wait(.seconds(2)) { atBottom() && follow.current }
+        if !resumed {
+            capture(window, path: directory.appending(path: "Workflow-Scroll-Failure.png").path)
+            throw RPCError.rejected("Jump to latest message did not resume following. Target height \(height), viewport \(scroll.contentView.bounds), document \(String(describing: scroll.documentView?.bounds)), following \(follow.current).")
+        }
+        append(86...90)
+        let followed = await wait(.seconds(2)) {
+            atBottom() && (scroll.documentView?.bounds.height ?? 0) > height
+        }
+        try require(followed, "The feed did not continue following new activity.")
+        let reviewInput = try requireValue(reviewInputFrame, "Live activity did not show Guardian review input.")
+        try require(reviewResult != nil && reviewInput.height <= Theme.LiveActivity.rowHeight + 1,
+                    "Live activity must show both the Guardian result and a compact review input row.")
+        try pressSessionRow(CGPoint(x: reviewInput.midX, y: reviewInput.midY), in: window)
+        try require(workspace.activity?.detail == reviewContent, "The review input row did not open its full text.")
+        capture(window, path: directory.appending(path: "Guardian-Review-Input.png").path)
+        workspace.clearInspectorSelection()
+        let returnedToFeed = await wait(.seconds(2)) { atBottom() && follow.current }
+        try require(returnedToFeed, "Closing review input did not return to the latest activity.")
+        let userID = thread + "/scroll-turn/mine"
+        var userRow: CGRect?
+        WorkflowView.liveActivityFrameTarget = (userID, { userRow = $0 })
+        let message = "A **full message** with a [link](https://example.com).\n\n"
+            + "| Setting | Value |\n| --- | --- |\n| Follow Live | Off |\n\n"
+            + "The final line should be visible."
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": thread, "turnId": "scroll-turn",
+            "item": ["id": "mine", "type": "userMessage", "content": [["type": "text", "text": message]]]
+        ]], received: now)
+        func wholeMessageVisible() -> Bool {
+            guard atBottom(), let row = userRow, row.height > 3 * Theme.LiveActivity.rowHeight else { return false }
+            let clip = scroll.contentView
+            let viewport = clip.convert(clip.bounds, to: nil)
+            let top = window.frame.height - viewport.maxY
+            return row.minY >= top - 1 && row.maxY <= top + viewport.height + 1
+        }
+        let userVisible = await wait(.seconds(2), for: wholeMessageVisible)
+        capture(window, path: directory.appending(path: "Workflow-Long-Latest.png").path)
+        try require(userVisible, "Live activity clipped the latest message. Row: \(String(describing: userRow)), viewport: \(scroll.contentView.bounds).")
+        func renderedMessage(in view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView, !text.isEditable,
+               text.string.contains("The final line should be visible.") { return text }
+            return view.subviews.lazy.compactMap(renderedMessage).first
+        }
+        let rendered = try requireValue(renderedMessage(in: host), "The latest message did not render as native text.")
+        let storage = try requireValue(rendered.textStorage, "The message has no attributed storage.")
+        let linkIndex = (storage.string as NSString).range(of: "link").location
+        let boldIndex = (storage.string as NSString).range(of: "full message").location
+        let cellIndex = (storage.string as NSString).range(of: "Setting").location
+        try require(rendered.isSelectable && linkIndex != NSNotFound
+                    && storage.attribute(.link, at: linkIndex, effectiveRange: nil) as? URL == URL(string: "https://example.com")
+                    && boldIndex != NSNotFound
+                    && (storage.attribute(.font, at: boldIndex, effectiveRange: nil) as? NSFont)
+                        .map { NSFontManager.shared.traits(of: $0).contains(.boldFontMask) } == true
+                    && cellIndex != NSNotFound
+                    && (storage.attribute(.paragraphStyle, at: cellIndex, effectiveRange: nil) as? NSParagraphStyle)?
+                        .textBlocks.first is NSTextTableBlock,
+                    "Live activity did not preserve selection, emphasis, link, and table formatting.")
+        let initialViewportHeight = scroll.contentView.bounds.height
+        let draft = workspace.sessionViewState(for: thread).value("workflow.draft", initial: SessionChatDraft()).current
+        draft.edit("A draft that adds\none line to the composer.")
+        let stayedVisible = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return scroll.contentView.bounds.height < initialViewportHeight && wholeMessageVisible()
+        }
+        try require(stayedVisible, "Expanding the composer cut off the latest message.")
+        draft.edit("")
+        let fullHeight = try requireValue(scroll.documentView, "Missing feed with the user message.").bounds.height
+        let filter = try requireValue(filterFrame, "The Your messages filter did not render.")
+        try pressWorkflowControl(CGPoint(x: filter.minX + 6, y: filter.midY), in: window)
+        let showsMessages = workspace.sessionViewState(for: thread).value("/workflow.activity.myMessages", initial: true)
+        let hidden = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return !showsMessages.current && (scroll.documentView?.bounds.height ?? fullHeight) <= fullHeight - 12
+        }
+        try require(hidden, "Your messages did not filter the feed.")
+        let hiddenFilter = try requireValue(filterFrame, "The Your messages filter disappeared.")
+        try pressWorkflowControl(CGPoint(x: hiddenFilter.minX + 6, y: hiddenFilter.midY), in: window)
+        let shownAgain = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return showsMessages.current && (scroll.documentView?.bounds.height ?? 0) >= fullHeight - 4
+        }
+        try require(shownAgain, "The user's message did not return when the filter was enabled.")
+        let row = try requireValue(userRow, "Missing message row after enabling Your messages.")
+        try pressWorkflowControl(CGPoint(x: row.minX + 10, y: row.minY + Theme.LiveActivity.rowHeight / 2), in: window)
+        try require(workspace.activity?.id == userID && workspace.activity?.detail == message,
+                    "Opening a message did not select its full text.")
+        func messageViews(in view: NSView) -> Int {
+            let isRenderedMessage = (view as? NSTextView)?.string.contains("The final line should be visible.") == true
+            return (isRenderedMessage ? 1 : 0) + view.subviews.reduce(0) { $0 + messageViews(in: $1) }
+        }
+        let inspectorRendered = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return messageViews(in: host) >= 2
+        }
+        try require(inspectorRendered, "The Inspector did not render the Markdown message.")
+        capture(window, path: directory.appending(path: "Workflow-Latest.png").path)
+        print("Verified the last message, native Markdown table, and opening its Inspector.")
+    }
+
+    @MainActor
+    private static func verifyWorkbenchTyping(_ workspace: Workspace, thread: String, directory: URL) async throws {
+        let date = Date.now.addingTimeInterval(-3_600)
+        for index in 0..<160 {
+            workspace.consume(["method": "item/completed", "params": [
+                "threadId": thread, "turnId": "typing-history", "item": [
+                    "id": "typing-\(index)", "type": "agentMessage", "phase": "commentary",
+                    "text": "Message \(index). **Verification** covered the saved settings. "
+                        + String(repeating: "Review the displayed evidence and matching activity. ", count: index % 8)
+                ]
+            ]], received: date.addingTimeInterval(Double(index)))
+        }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1360, height: 800), scheme: .dark)
+        defer { window.close() }
+        let host = try requireValue(window.contentView, "Missing workbench host.")
+        let mounted = await wait(.seconds(2)) { messageEditor(in: host) != nil && activityViewport(in: host) != nil }
+        try require(mounted, "Live activity did not render its feed and composer.")
+        let editor = try requireValue(messageEditor(in: host), "Missing message editor.")
+        let transcript = try requireValue(activityViewport(in: host), "Missing Live activity viewport.")
+        try require(window.makeFirstResponder(editor), "The Conversation editor did not receive focus.")
+        try await Task.sleep(for: .milliseconds(200))
+        var activityReads = 0
+        var workspaceUpdates = 0
+        WorkflowView.liveActivityRead = { activityReads += 1 }
+        defer { WorkflowView.liveActivityRead = nil }
+        let publication = workspace.objectWillChange.sink { workspaceUpdates += 1 }
+        defer { publication.cancel() }
+        let composerClip = try requireValue(editor.enclosingScrollView, "Missing message editor viewport.")
+        try require(workspace.query.isEmpty, "The session search should start empty.")
+        func type(_ sample: String, position: String) async throws {
+            let existingText = editor.string
+            var timings: [Double] = []
+            var displacement: CGFloat = 0
+            let scrollY = transcript.contentView.bounds.minY
+            let composerFrame = composerClip.convert(composerClip.bounds, to: nil)
+            for (index, character) in sample.enumerated() {
+                let text = String(character)
+                let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: 0),
+                    "Could not construct native typing input.")
+                let start = ProcessInfo.processInfo.systemUptime
+                window.sendEvent(event)
+                host.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                timings.append((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+                try await Task.sleep(for: .milliseconds(8))
+                let moved = abs(transcript.contentView.bounds.minY - scrollY)
+                let frame = composerClip.convert(composerClip.bounds, to: nil)
+                displacement = max(displacement, moved, abs(frame.minY - composerFrame.minY),
+                                   abs(frame.maxY - composerFrame.maxY))
+                try require(editor.string == existingText + String(sample.prefix(index + 1)) &&
+                            window.firstResponder === editor && workspace.query.isEmpty,
+                            "Native typing lost text, editor focus, or reached the session search.")
+            }
+            let sorted = timings.sorted()
+            let p95 = sorted[Int(ceil(Double(sorted.count) * 0.95)) - 1]
+            print(String(format: "Workbench typing (%@): %d keys, p50 %.2f ms, p95 %.2f ms, %.1f pt movement, %d workspace publications.",
+                         position, sorted.count, sorted[sorted.count / 2], p95, displacement, workspaceUpdates))
+            try require(activityReads == 0 && workspaceUpdates == 0 && displacement <= 1,
+                        "Draft typing rebuilt or moved the transcript or composer. Activity reads: \(activityReads).")
+        }
+        try await type("typing should stay smooth while reading older messages ", position: "latest")
+        capture(window, path: directory.appending(path: "Conversation-Typing.png").path)
+        transcript.contentView.scroll(to: .zero)
+        transcript.reflectScrolledClipView(transcript.contentView)
+        try await Task.sleep(for: .milliseconds(200))
+        try require(transcript.contentView.bounds.minY < 24,
+                    "Could not move to older messages before typing.")
+        activityReads = 0
+        try await type("without moving the view", position: "history")
+        capture(window, path: directory.appending(path: "Conversation-Typing-History.png").path)
+    }
+
+    @MainActor
+    private static func verifyChatComposer(workspace: Workspace, thread: String,
+                                           directory: URL) async throws {
+        let defaults = try requireValue(UserDefaults(suiteName: "CodeShepherd.ChatProbe." + UUID().uuidString),
+                                        "Could not isolate chat preferences.")
+        let key = CommandPaletteShortcutSettings.enterSendsChatKey
+        defer { defaults.removeObject(forKey: key) }
+        for enterSends in [true, false] {
+            defaults.set(enterSends, forKey: key)
+            let draft = SessionChatDraft("Draft")
+            var sends = 0
+            let panel = SessionChatComposer(action: .steer("chat-live"), draft: draft, sending: false,
+                                            shellDirectory: workspace.sessions[thread]?.cwd, slashContext: nil,
+                                            focusRequest: UUID(), send: { sends += 1 })
+                .defaultAppStorage(defaults)
+            let window = makeRenderWindow(panel, size: CGSize(width: 304, height: 440), scheme: .dark)
+            defer { window.close() }
+            await Task.yield()
+            func findEditor(_ view: NSView) -> NSTextView? {
+                if let editor = view as? NSTextView, editor.isEditable { return editor }
+                return view.subviews.lazy.compactMap(findEditor).first
+            }
+            let editor = try requireValue(window.contentView.flatMap(findEditor), "Could not find the editable message view.")
+            try require(window.makeFirstResponder(editor), "The message editor did not receive focus.")
+            capture(window, path: directory.appending(path: enterSends ? "Conversation.png" : "Conversation-Command-Enter.png").path)
+            func returnKey(_ modifiers: NSEvent.ModifierFlags = []) throws {
+                let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+                    "Could not construct Return input.")
+                if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+            }
+            try returnKey()
+            if enterSends {
+                try require(sends == 1 && draft.text == "Draft", "Enter should submit without inserting a newline. Sends: \(sends).")
+                try returnKey(.shift)
+                try require(sends == 1 && draft.text.contains("\n"), "Shift+Enter should insert a newline.")
+            } else {
+                try require(sends == 0 && draft.text.contains("\n"), "Enter should insert a newline by default.")
+                try returnKey(.command)
+                try require(sends == 1, "Command+Enter should submit.")
+                try require(!editor.isAutomaticDashSubstitutionEnabled, "Smart dashes are still enabled in Conversation.")
+                for text in ["Keep --oneline in this message", "!git log --oneline -1"] {
+                    draft.edit("")
+                    editor.string = ""
+                    for character in text {
+                        let key = String(character)
+                        let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                            characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: character == "-" ? 27 : 0),
+                            "Could not construct the typed dash input.")
+                        window.sendEvent(event)
+                    }
+                    try require(editor.string == text && draft.text == text, "The editor or draft changed the typed hyphens.")
+                    capture(window, path: directory.appending(path: text.hasPrefix("!") ? "Literal-Shell-Dashes.png" : "Literal-Message-Dashes.png").path)
+                    try await workspace.sendSessionChat(draft.text, thread: thread, action: .steer("chat-live"))
+                }
+                let viewport = try requireValue(editor.enclosingScrollView?.contentView, "Missing the editor viewport.")
+                let wrappedDraft = String(repeating: "Wrap this draft at the native editor width. ", count: 4)
+                    + "End of draft."
+                editor.insertText(wrappedDraft, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                let expanded = await wait(.seconds(2)) {
+                    guard let layout = editor.layoutManager, let container = editor.textContainer else { return false }
+                    layout.ensureLayout(for: container)
+                    let textHeight = layout.usedRect(for: container).maxY + 2 * editor.textContainerInset.height
+                    return draft.text == wrappedDraft
+                        && textHeight > 3 * Theme.LiveActivity.controlHeight
+                        && viewport.bounds.height >= textHeight - 1
+                }
+                capture(window, path: directory.appending(path: "Conversation-Wrapped-Draft.png").path)
+                try require(expanded, "The native editor clipped the wrapped draft. Viewport: \(viewport.bounds).")
+                let longDraft = String(repeating: "Keep this long draft editable.\n", count: 2_400) + "Last line."
+                editor.insertText(longDraft, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                let visibleHeight = floor(try requireValue(window.contentView, "Missing composer window.").bounds.height / 3)
+                let capped = await wait(.seconds(2)) {
+                    draft.text == longDraft && abs(viewport.bounds.height - visibleHeight) <= 1
+                        && editor.frame.height > viewport.bounds.height
+                }
+                try require(capped, "The editor did not keep a long draft in its scroll viewport.")
+                editor.insertText("Short draft.", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                let collapsed = await wait(.seconds(2)) {
+                    draft.text == "Short draft." && viewport.bounds.height <= Theme.LiveActivity.controlHeight
+                }
+                try require(collapsed, "Replacing a long draft with one line did not shrink the editor.")
+                let shell = workspace.chatShellCommands[thread]?.last
+                try require(shell?.command == "git log --oneline -1" && shell?.result?.exitStatus == 0
+                            && shell?.result?.output.isEmpty == false,
+                            "The shell did not receive and run the typed Git option.")
+                print("Native typing preserved double hyphens in the message sent to Codex and in the Git command.")
+            }
+        }
+    }
+
+    @MainActor
+    private static func verifyInspectorMedia(at directory: URL, image: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let sample = directory.appendingPathComponent("Inspector sample").appendingPathExtension(image.pathExtension)
+        try FileManager.default.copyItem(at: image, to: sample)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let thread = "inspector-media"
+        workspace.consume(["method": "thread/started", "params": ["thread":
+            ["id": thread, "name": "Inspector media verification", "cwd": directory.path, "status": ["type": "idle"]]]])
+        workspace.selectedSession = thread
+
+        let size = CGSize(width: 304, height: 570)
+        let window = makeRenderWindow(InspectorView(workspace: workspace, close: {})
+            .disclosureGroupStyle(Theme.disclosureGroup), size: size, scheme: .dark)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let fixtures: [(String, String, JSONObject)] = [
+            ("Image", "imageView", ["path": sample.lastPathComponent]),
+            ("Shell", "commandExecution", ["command": "printf ready", "aggregatedOutput": "ready", "exitCode": 0]),
+            ("MCP", "mcpToolCall", ["server": "codex_tui", "tool": "list_threads", "arguments": ["limit": 5],
+                "result": ["content": [["type": "text", "text": #"{"threads":[]}"#]]]])
+        ]
+        for (id, kind, fields) in fixtures {
+            let item = fields.merging(["id": id, "type": kind, "status": "completed", "durationMs": 40]) { _, value in value }
+            workspace.consume(["method": "item/completed", "params":
+                ["threadId": thread, "turnId": "media-turn", "item": item]])
+            let activity = try requireValue(workspace.activities(in: thread).first { $0.item == id }, "Missing Inspector fixture.")
+            workspace.select(activity)
+            try await Task.sleep(for: .milliseconds(400))
+            capture(window, path: directory.appending(path: id + ".png").path)
+        }
+
+        var opened: (file: URL, bundle: String?)?
+        let preview = InspectorImagePreview(path: sample.lastPathComponent, directory: directory.path) { url in
+            let application = try await InspectorImagePreview.openInPreview(url, activates: false)
+            opened = (url, application.bundleIdentifier)
+        }
+        let previewWindow = makeRenderWindow(preview.padding(16).frame(maxHeight: .infinity, alignment: .top),
+                                             size: size, scheme: .dark)
+        previewWindow.isReleasedWhenClosed = false
+        defer { previewWindow.close() }
+        try await Task.sleep(for: .milliseconds(400))
+        try press(previewWindow, fromTopLeft: CGPoint(x: size.width / 2, y: 55))
+        let clicked = await wait(.seconds(5)) { opened != nil }
+        try require(clicked && opened?.file == sample.standardizedFileURL && opened?.bundle == "com.apple.Preview",
+                    "The thumbnail click did not open the recorded original in macOS Preview.")
+        print("Verified native thumbnail click opened the original in com.apple.Preview.")
+    }
+
+    @MainActor
+    private static func verifyWorkflowMessageImages(at directory: URL, image: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let sample = directory.appending(path: "Export preview.png")
+        try FileManager.default.copyItem(at: image, to: sample)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let thread = "workflow-image-fixture"
+        let turn = "image-turn"
+        let item = "assistant-images"
+        let id = [thread, turn, item].joined(separator: "/")
+        let text = """
+        First, check the export preview.
+
+        ![Export preview](<\(sample.path)>)
+
+        The second preview is unavailable.
+
+        ![Missing export preview](<\(directory.appending(path: "Missing.png").path)>)
+
+        [Open the original](<\(sample.path)>).
+        """
+        let now = Date.now
+        workspace.consume(["method": "thread/started", "params": ["thread": [
+            "id": thread, "name": "Review export settings", "cwd": directory.path, "status": ["type": "active"]
+        ]]], received: now.addingTimeInterval(-20))
+        workspace.consume(["method": "turn/started", "params": [
+            "threadId": thread, "turn": ["id": turn, "status": "inProgress"]
+        ]], received: now.addingTimeInterval(-20))
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": thread, "turnId": turn,
+            "item": ["id": item, "type": "agentMessage", "text": text]
+        ]], received: now.addingTimeInterval(-10))
+        workspace.selectedSession = thread
+
+        var card: CGRect?
+        var mark: CGPoint?
+        let defaults = UserDefaults.standard
+        let originalOrientation = defaults.object(forKey: "workflow.orientation")
+        defer {
+            defaults.set(originalOrientation, forKey: "workflow.orientation")
+            WorkflowView.cardTarget = nil
+            WorkflowView.interactionTarget = nil
+        }
+        for orientation in ["vertical", "horizontal"] {
+            defaults.set(orientation, forKey: "workflow.orientation")
+            workspace.clearInspectorSelection()
+            card = nil
+            mark = nil
+            WorkflowView.cardTarget = (id, { frame, _ in card = frame })
+            WorkflowView.interactionTarget = (item, { mark = $0 })
+            let window = makeRenderWindow(WorkView(workspace: workspace),
+                                          size: CGSize(width: 1200, height: 730), scheme: .dark)
+            defer { window.close() }
+            let host = try requireValue(window.contentView, "Missing the Workflow host.")
+            let visible = await wait(.seconds(3)) {
+                orientation == "vertical" ? card != nil : mark != nil
+            }
+            try require(visible, "The assistant message did not render in \(orientation) Workflow.")
+            capture(window, path: directory.appending(path: "Workflow-\(orientation)-before.png").path)
+            if orientation == "vertical" {
+                let frame = try requireValue(card, "The assistant card has no frame.")
+                try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window)
+            } else {
+                let point = try requireValue(mark, "The assistant message has no timeline mark.")
+                try pressWorkflowControl(point, in: window)
+            }
+            let opened = await wait(.seconds(3)) { workspace.activity?.id == id }
+            try require(opened, "Selecting the assistant message in \(orientation) Workflow did not open Inspector.")
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(400))
+            capture(window, path: directory.appending(path: "Workflow-\(orientation)-inspector.png").path)
+        }
+        print("Verified assistant message selection in Vertical and Horizontal Workflow. Captured Inspector image previews.")
+    }
+
+    @MainActor
+    static func verifySessionTiming(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let root = "timing-fixture"
+        let worker = "timing-worker"
+        let start = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970) - 400)
+        func emit(_ method: String, _ params: JSONObject, at offset: Double, request: Int? = nil) {
+            var message: JSONObject = ["method": method, "params": params]
+            if let request { message["id"] = request }
+            workspace.consume(message, received: start.addingTimeInterval(offset))
+        }
+        emit("thread/started", ["thread": ["id": root, "name": "Review export settings",
+             "cwd": "/Projects/Exports", "status": ["type": "idle"]]], at: 0)
+        emit("thread/started", ["thread": ["id": worker, "name": "Worker", "parentThreadId": root,
+             "cwd": "/Projects/Exports", "status": ["type": "idle"]]], at: 20)
+        func turn(_ thread: String, _ id: String, _ from: Double, _ to: Double) {
+            emit("turn/completed", ["threadId": thread, "turn": ["id": id, "status": "completed",
+                "startedAt": start.timeIntervalSince1970 + from, "completedAt": start.timeIntervalSince1970 + to]], at: to)
+        }
+        func tool(_ thread: String, _ turn: String, _ id: String, _ from: Double, _ to: Double) {
+            emit("item/completed", ["threadId": thread, "turnId": turn, "item": [
+                "id": id, "type": "commandExecution", "command": id,
+                "durationMs": (to - from) * 1000, "status": "completed", "exitCode": 0]], at: to)
+        }
+        tool(root, "first", "Review export configuration", 0, 100)
+        tool(worker, "parallel", "Read export configuration", 30, 70)
+        emit("item/commandExecution/requestApproval", ["threadId": root, "turnId": "first", "itemId": "approval",
+            "command": "Apply export changes"], at: 80, request: 91)
+        emit("serverRequest/resolved", ["threadId": root, "requestId": 91], at: 130)
+        turn(worker, "parallel", 20, 80)
+        turn(root, "first", 0, 130)
+        tool(root, "second", "Verify export fixture", 190, 200)
+        turn(root, "second", 190, 300)
+
+        let activities = workspace.lanes(root).flatMap { workspace.activities(in: $0.session.id) }
+        let turns = Array(workspace.turns.values)
+        let requests = Array(workspace.requests.values)
+        try require(activities.contains { $0.thread == worker }, "The concurrent worker was omitted from the session.")
+        let timing = try requireValue(SessionElapsedTiming(turns: turns, activities: activities, requests: requests),
+                                      "Expected a measured session.")
+        try require(timing.elapsed == 300 && timing.seconds == [.tools: 90, .waits: 30, .overlap: 20,
+                    .unattributed: 100, .between: 60], "The time categories must partition elapsed time without duplication.")
+        try require(timing.segments(orderedBy: .longestFirst) == [.unattributed, .tools, .between, .waits, .overlap] &&
+                    timing.segments(orderedBy: .shortestFirst) == [.overlap, .waits, .between, .tools, .unattributed],
+                    "The chart's longest- and shortest-first orders must use the measured durations.")
+        try require(timing.help(for: .overlap) == "Tools and human wait · 20 s · " +
+                    (20.0 / 300).formatted(.percent.precision(.fractionLength(0...1))),
+                    "The tooltip must report the category, measured duration and share.")
+        let overlap = timing.evidence(for: .overlap)
+        try require(overlap.count == 2 && overlap.allSatisfy { $0.seconds == 20 },
+                    "The overlap must link to both original events and their contributing time.")
+        let incomplete = TurnSpan(id: "unfinished", thread: root, started: start.addingTimeInterval(140),
+                                  finished: nil, status: "inProgress")
+        let partial = SessionElapsedTiming(turns: turns + [incomplete], activities: activities, requests: requests)
+        try require(partial?.title(for: .between) == "Outside timed turns" &&
+                    SessionElapsedTiming(turns: [incomplete], activities: [], requests: []) == nil,
+                    "Incomplete turns must preserve the chart's evidence boundaries.")
+
+        workspace.selectedSession = root
+        workspace.pane = .insight
+        var picker: CGPoint?
+        WorkView.sessionInsightTarget = ("session-time-sort", { picker = $0 })
+        defer { WorkView.sessionInsightTarget = nil }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1360, height: 1000), scheme: .dark)
+        defer { window.close() }
+        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.orderFront(nil)
+        let rendered = await wait(.seconds(2)) { picker != nil }
+        try require(rendered, "Session Insight did not mount the time card.")
+        capture(window, path: directory.appending(path: "Session-Time.png").path)
+        let sortControl = try requireValue(picker, "Missing duration sort control.")
+        var point: CGPoint?
+        WorkView.sessionInsightTarget = ("session-time:" + SessionElapsedTiming.Segment.overlap.rawValue, { point = $0 })
+        try pressSessionRow(CGPoint(x: sortControl.x + 31, y: sortControl.y), in: window)
+        let sorted = await wait(.seconds(2)) { point != nil }
+        try require(sorted, "Shortest first did not update the timing chart.")
+        capture(window, path: directory.appending(path: "Shortest-First.png").path)
+        let source = try requireValue(point, "Missing overlap row.")
+        let host = try requireValue(window.contentView, "Missing Insight host.")
+        if let button = host.hitTest(CGPoint(x: source.x, y: window.frame.height - source.y)) as? NSButton {
+            button.performClick(nil)
+        } else {
+            try pressSessionRow(source, in: window)
+        }
+        let attached = await wait(.seconds(2)) { window.attachedSheet != nil }
+        try require(attached, "The overlap row did not open its evidence.")
+        let sheet = try requireValue(window.attachedSheet, "Missing evidence sheet.")
+        capture(sheet, path: directory.appending(path: "Session-Time-Evidence.png").path)
+        try press(sheet, fromTopLeft: CGPoint(x: 65, y: 82))
+        let opened = await wait(.seconds(2)) {
+            workspace.pane == .workflow && workspace.selectedRequest == requests.first?.id
+        }
+        try require(opened, "The evidence row did not reveal its original approval in Workflow.")
+
+        emit("thread/started", ["thread": ["id": "reviewer", "name": "Guardian review", "parentThreadId": root,
+             "cwd": "/Projects/Exports", "status": ["type": "idle"], "threadSource": "guardian_review"]], at: 38)
+        turn("reviewer", "review", 38, 74)
+        workspace.pane = .insight
+        point = nil
+        WorkView.sessionInsightTarget = ("tool-calls:MCP", { point = $0 })
+        let charts = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1360, height: 1160), scheme: .dark)
+        defer { charts.close() }
+        charts.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        charts.orderFront(nil)
+        let toolRendered = await wait(.seconds(2)) { point != nil }
+        try require(toolRendered, "The Tool calls card did not mount.")
+        emit("item/completed", ["threadId": root, "turnId": "second", "item": [
+            "id": "chart-mcp", "type": "mcpToolCall", "server": "docs", "tool": "search", "status": "completed"
+        ]], at: 215)
+        await Task.yield()
+        capture(charts, path: directory.appending(path: "Session-Charts.png").path)
+        let toolPoint = point
+        point = nil
+        WorkView.sessionInsightTarget = ("insight-mcp:docs / search", { point = $0 })
+        try pressSessionRow(toolPoint, in: charts)
+        let mcpRendered = await wait(.seconds(2)) { point != nil && charts.attachedSheet != nil }
+        try require(mcpRendered, "The mounted Insight did not show the newly recorded MCP server and tool.")
+        let mcpSheet = try requireValue(charts.attachedSheet, "Missing MCP sheet.")
+        capture(mcpSheet, path: directory.appending(path: "MCP-Tool-Groups.png").path)
+        let chartItem = root + "/second/chart-mcp"
+        point = nil
+        WorkView.sessionInsightTarget = ("repeat-event:" + chartItem, { point = $0 })
+        try press(mcpSheet, fromTopLeft: CGPoint(x: 65, y: 63))
+        let mcpCallReady = await wait(.seconds(2)) { point != nil }
+        try require(mcpCallReady, "The MCP group did not expose its individual calls.")
+        capture(mcpSheet, path: directory.appending(path: "MCP-Call.png").path)
+        try press(mcpSheet, fromTopLeft: CGPoint(x: 65, y: 110))
+        let mcpOpened = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.activity?.id == chartItem }
+        try require(mcpOpened, "The MCP call did not open its exact Workflow activity.")
+
+        workspace.pane = .insight
+        point = nil
+        WorkView.sessionInsightTarget = ("insight-agent:" + worker, { point = $0 })
+        let agents = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1360, height: 1160), scheme: .dark)
+        defer { agents.close() }
+        agents.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        agents.orderFront(nil)
+        let agentRendered = await wait(.seconds(2)) { point != nil }
+        try require(agentRendered, "The Subagents card did not mount.")
+        try pressSessionRow(point, in: agents)
+        let agentOpened = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.selectedWorkflowAgent == worker }
+        try require(agentOpened, "The subagent card did not open its exact Workflow inspector.")
+        puts("Verified the time partition, live MCP chart refresh, and native navigation from timing, MCP, and subagent rows.")
+    }
+
+    @MainActor
+    static func profileSessionInsight(cache: URL, output: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: cache))
+        await workspace.restoreSavedData()
+        let root = try requireValue(workspace.selectedSession, "Missing fixture session.")
+        let activityCount = workspace.lanes(root).reduce(0) { $0 + workspace.activities(in: $1.session.id).count }
+        try require(activityCount == 3600 && workspace.turns.count == 120, "The profile fixture is incomplete.")
+        workspace.pane = .changes
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 850), scheme: .dark)
+        defer { window.close(); WorkView.sessionTabTarget = nil }
+        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.orderFront(nil)
+        var tabs: [Workspace.Pane: CGRect] = [:]
+        WorkView.sessionTabTarget = { tabs[$0] = $1 }
+        let host = try requireValue(window.contentView, "Missing profile window host.")
+        let bitmap = try requireValue(host.bitmapImageRepForCachingDisplay(in: host.bounds), "Missing bitmap.")
+        func render() {
+            host.layoutSubtreeIfNeeded()
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+        }
+        func tab(_ pane: Workspace.Pane) throws {
+            let rect = try requireValue(tabs[pane], "Missing tab: \(pane).")
+            try pressSessionRow(CGPoint(x: rect.midX, y: rect.midY), in: window)
+        }
+        func ms(_ start: ContinuousClock.Instant) -> Double {
+            let elapsed = start.duration(to: .now).components
+            return Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+        }
+        await Task.yield()
+        render()
+        puts("Fixed profile: \(activityCount) activities · \(workspace.turns.count) turns")
+        for trial in 0..<18 {
+            let start = ContinuousClock.now
+            try tab(.insight)
+            await Task.yield()
+            render()
+            try require(workspace.pane == .insight, "Insight click did not navigate.")
+            puts("open_ms \(ms(start))")
+            if trial == 0 {
+                let data = try requireValue(bitmap.representation(using: .png, properties: [:]), "Missing render.")
+                try data.write(to: output.appending(path: "Insight.png"))
+            }
+            let refresh = ContinuousClock.now
+            workspace.consume(["method": "thread/tokenUsage/updated", "params": [
+                "threadId": "unrelated-fixture", "tokenUsage": ["total": ["totalTokens": trial + 1]]
+            ]])
+            await Task.yield()
+            render()
+            puts("refresh_ms \(ms(refresh))")
+            try tab(.changes)
+            await Task.yield()
+            render()
+            try require(workspace.pane == .changes, "Changes click did not navigate.")
+        }
+    }
+
+    @MainActor
+    static func verifyRepeatedActivity(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let root = "repeated-fixture"
+        let turn = "session-turn"
+        let cwd = "/Projects/Exports"
+        let file = cwd + "/ExportSettings.swift"
+        let command = "cat ExportSettings.swift"
+        workspace.consume(["method": "thread/started", "params": ["thread": [
+            "id": root, "name": "Review export settings", "cwd": cwd, "status": ["type": "active"]
+        ]]])
+        let now = Date.now
+        func addCommand(_ id: String, command: String, cwd: String, paths: [String],
+                        exit: Int, shift: TimeInterval, durationMilliseconds: Int? = nil) {
+            let actions = paths.map { ["type": "read", "path": $0, "command": command,
+                                       "name": ($0 as NSString).lastPathComponent] }
+            let item: JSONObject = ["id": id, "type": "commandExecution", "status": "inProgress",
+                                    "command": command, "cwd": cwd, "commandActions": actions]
+            var completed: JSONObject = ["id": id, "type": "commandExecution",
+                                         "status": exit == 0 ? "completed" : "failed", "exitCode": exit]
+            if let durationMilliseconds { completed["durationMs"] = durationMilliseconds }
+            workspace.consume(["method": "item/started", "params": [
+                "threadId": root, "turnId": turn, "item": item
+            ]], received: now.addingTimeInterval(shift))
+            workspace.consume(["method": "item/completed", "params": [
+                "threadId": root, "turnId": turn, "item": completed
+            ]], received: now.addingTimeInterval(shift + 1))
+        }
+        addCommand("first", command: command, cwd: cwd, paths: [file, "./ExportSettings.swift"], exit: 0, shift: -12,
+                   durationMilliseconds: 250)
+        addCommand("failed", command: command, cwd: cwd, paths: [file], exit: 1, shift: -10)
+        addCommand("second", command: command, cwd: cwd, paths: [file], exit: 0, shift: -8,
+                   durationMilliseconds: 1500)
+        addCommand("other-directory", command: command, cwd: cwd + "/Sources",
+                   paths: ["ExportSettings.swift"], exit: 0, shift: -6)
+        addCommand("third", command: "head ExportSettings.swift", cwd: cwd, paths: [file], exit: 0, shift: -4)
+        addCommand("another-head", command: "head ExportSettings.swift", cwd: cwd, paths: [file], exit: 0, shift: -2)
+        let activities = workspace.activities(in: root)
+        let statistics = SessionRepeatedActivity(commands: activities)
+        try require(statistics.commands.map(\.count) == [3, 2] && statistics.fileReads.map(\.count) == [4] &&
+                    !statistics.missingReadMetadata, "Repeated activity counted a duplicate, failed read or different directory.")
+        let first = try requireValue(activities.first(where: { $0.item == "first" }), "Missing recorded command.")
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let persisted = try encoder.encode(SessionCache.History.Item(first))
+        let saved = try decoder.decode(SessionCache.History.Item.self, from: persisted)
+        try require(saved.commandWorkingDirectory == cwd && saved.fileReadPaths == [file, "./ExportSettings.swift"],
+                    "Recorded file actions were lost during the cache round trip.")
+        var legacy = try requireValue(JSONSerialization.jsonObject(with: persisted) as? JSONObject, "Missing cache data.")
+        legacy.removeValue(forKey: "commandWorkingDirectory")
+        legacy.removeValue(forKey: "fileReadPaths")
+        let old = try decoder.decode(SessionCache.History.Item.self, from: JSONSerialization.data(withJSONObject: legacy))
+        try require(old.fileReadPaths == nil && old.commandWorkingDirectory == nil, "An older history cache could not be decoded.")
+
+        workspace.selectedSession = root
+        workspace.pane = .insight
+        var point: CGPoint?
+        func target(_ id: String) {
+            point = nil
+            WorkView.sessionInsightTarget = (id, { point = $0 })
+        }
+        defer { WorkView.sessionInsightTarget = nil }
+        target("repeat-picker")
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 1100), scheme: .dark)
+        defer { window.close() }
+        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.orderFront(nil)
+        let pickerReady = await wait(.seconds(2)) { point != nil }
+        try require(pickerReady, "The session Insight did not render the Repeated activity card.")
+        capture(window, path: directory.appending(path: "Commands.png").path)
+        let picker = try requireValue(point, "Missing activity picker.")
+        target("repeat:" + file)
+        try pressSessionRow(CGPoint(x: picker.x + 25, y: picker.y), in: window)
+        let readReady = await wait(.seconds(2)) { point != nil }
+        try require(readReady, "Switching to File reads did not show the repeated file.")
+        capture(window, path: directory.appending(path: "File-Reads.png").path)
+
+        let row = point
+        let occurrence = root + "/" + turn + "/another-head"
+        target("repeat-event:" + occurrence)
+        let source = try requireValue(row, "Missing repeated file row.")
+        let host = try requireValue(window.contentView, "Missing native Insight host.")
+        if let button = host.hitTest(CGPoint(x: source.x, y: window.frame.height - source.y)) as? NSButton {
+            button.performClick(nil)
+        } else {
+            try pressSessionRow(source, in: window)
+        }
+        let sheetReady = await wait(.seconds(2)) { point != nil && window.attachedSheet != nil }
+        try require(sheetReady, "Evidence rendered: \(point != nil). Native sheet attached: \(window.attachedSheet != nil).")
+        let sheet = try requireValue(window.attachedSheet, "Missing attached evidence sheet.")
+        capture(sheet, path: directory.appending(path: "Occurrences.png").path)
+        // The sheet has its own AppKit coordinate space. Click the first visible occurrence.
+        try press(sheet, fromTopLeft: CGPoint(x: 65, y: 110))
+        let selected = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.activity?.id == occurrence }
+        try require(selected, "Clicking an occurrence did not reveal the exact Workflow activity.")
+        capture(window, path: directory.appending(path: "Selected-Workflow.png").path)
+
+        workspace.pane = .insight
+        target("repeat:" + command)
+        let commandWindow = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 1100), scheme: .dark)
+        defer { commandWindow.close() }
+        commandWindow.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        commandWindow.orderFront(nil)
+        let commandReady = await wait(.seconds(2)) { point != nil }
+        try require(commandReady, "The repeated command row did not render.")
+        let commandRow = point
+        let firstRun = root + "/" + turn + "/first"
+        target("repeat-event:" + firstRun)
+        try pressSessionRow(commandRow, in: commandWindow)
+        let chartReady = await wait(.seconds(2)) { point != nil && commandWindow.attachedSheet != nil }
+        try require(chartReady, "The repeated command duration sheet did not open.")
+        let chart = try requireValue(commandWindow.attachedSheet, "Missing command duration sheet.")
+        capture(chart, path: directory.appending(path: "Command-Durations.png").path)
+        try press(chart, fromTopLeft: CGPoint(x: 65, y: 110))
+        let selectedCommand = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.activity?.id == firstRun }
+        try require(selectedCommand, "The first duration row did not reveal the earliest command run in Workflow.")
+        puts("Verified native duration chart, chronological command navigation, repeated file reads, and compatible cache metadata.")
+    }
+
+    @MainActor
+    static func renderWaterfall(at directory: URL, hookEvents: URL? = nil, verticalReview: Bool = false) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let anchorWidth = verticalReview
+            ? ProcessInfo.processInfo.environment["CODESHEPHERD_VERIFY_INSPECTOR_WIDTH"].flatMap(Double.init) : nil
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not open the isolated Codex App Server.")
+
+        let start = Date.now.addingTimeInterval(-222)
+        let root = "review-export"
+        func emit(_ method: String, _ params: JSONObject, at seconds: TimeInterval, request: Int? = nil) {
+            var message: JSONObject = ["method": method, "params": params]
+            if let request { message["id"] = request }
+            workspace.consume(message, received: start.addingTimeInterval(seconds))
+        }
+        func thread(_ id: String, title: String, at seconds: TimeInterval, child: Bool = false) {
+            var data: JSONObject = ["id": id, "name": title, "cwd": "/Projects/Exports",
+                                    "status": ["type": "active"]]
+            if child {
+                data["parentThreadId"] = root
+                data["agentNickname"] = title
+                if title == "Guardian review" { data["threadSource"] = "guardian_review" }
+            }
+            emit("thread/started", ["thread": data], at: seconds)
+            emit("turn/started", ["threadId": id, "turn": ["id": id + "-turn", "status": "inProgress"]],
+                 at: seconds)
+        }
+        func item(_ id: String, _ kind: String, thread: String, at seconds: TimeInterval,
+                  end: TimeInterval?, fields: JSONObject) {
+            let item = fields.merging(["id": id, "type": kind]) { _, candidate in candidate }
+            let params: JSONObject = ["threadId": thread, "turnId": thread + "-turn", "item": item]
+            emit("item/started", params, at: seconds)
+            if let end { emit("item/completed", params, at: end) }
+        }
+        for (id, began, ended) in [("prior-short", -150.0, -130.0), ("prior-long", -120.0, -30.0)] {
+            emit("turn/completed", ["threadId": root, "turn": [
+                "id": id, "status": "completed", "startedAt": start.timeIntervalSince1970 + began,
+                "completedAt": start.timeIntervalSince1970 + ended
+            ]], at: ended)
+        }
+        thread(root, title: "Review export settings", at: 0)
+        thread("tester", title: "Tester", at: 64, child: true)
+        thread("scout", title: "Scout", at: 72, child: true)
+        thread("track-review-1", title: "Guardian review", at: 84, child: true)
+        thread("track-review-2", title: "Guardian review", at: 96, child: true)
+        for index in 1...16 {
+            let id = "worker-\(index)"
+            thread(id, title: "Worker \(index)", at: 79, child: true)
+            if index <= 14 {
+                emit("turn/completed", ["threadId": id, "turn": ["id": id + "-turn",
+                      "status": index == 1 ? "failed" : "completed"]], at: 125)
+            }
+        }
+        emit("item/completed", ["threadId": root, "turnId": "previous-turn", "item":
+            ["id": "older-read", "type": "commandExecution", "command": "Check export format",
+             "status": "completed", "durationMs": 3_000, "exitCode": 0]], at: -600)
+        item("initial", "userMessage", thread: root, at: 2, end: 2,
+             fields: ["content": [["type": "text", "text": "Review export settings"]]])
+        item("read", "commandExecution", thread: root, at: 61, end: 115,
+             fields: ["commandActions": [["type": "read", "name": "ExportSettings.swift"]],
+                      "command": "sed -n '1,40p' ExportSettings.swift", "exitCode": 0, "status": "completed"])
+        item("test", "commandExecution", thread: "tester", at: 117, end: 171,
+             fields: ["command": "swift test --filter ExportSettingsTests", "status": "failed", "exitCode": 1,
+                      "aggregatedOutput": "12 tests passed, 1 failed", "durationMs": 54_000])
+        item("search", "commandExecution", thread: "scout", at: 78, end: 102,
+             fields: ["commandActions": [["type": "search"]], "exitCode": 0, "status": "completed"])
+        item("parallel-read", "commandExecution", thread: "scout", at: 92, end: 133,
+             fields: ["commandActions": [["type": "read", "name": "ExportConfig.swift"]],
+                      "command": "cat ExportConfig.swift", "exitCode": 0, "status": "completed"])
+        item("review-input-in-range", "userMessage", thread: "track-review-1", at: 106, end: 106,
+             fields: ["content": [["type": "text", "text": "Internal review input fixture"]]])
+        item("review-request-1", "agentMessage", thread: "track-review-1", at: 84, end: 88,
+             fields: ["phase": "commentary", "text": "Checking the export settings."])
+        item("review-request-2", "agentMessage", thread: "track-review-2", at: 96, end: 99,
+             fields: ["phase": "commentary", "text": "Checking the export tests."])
+        item("spawn", "collabAgentToolCall", thread: root, at: 53, end: 58,
+             fields: ["tool": "spawnAgent", "receiverThreadIds": ["tester"],
+                      "agentsStates": ["tester": ["status": "running"]], "status": "completed"])
+        item("wait", "collabAgentToolCall", thread: root, at: 144, end: 174,
+             fields: ["tool": "wait", "receiverThreadIds": ["tester"],
+                      "agentsStates": ["tester": ["status": "completed"]], "status": "completed"])
+        item("close", "collabAgentToolCall", thread: root, at: 205, end: 210,
+             fields: ["tool": "closeAgent", "receiverThreadIds": ["tester"],
+                      "agentsStates": ["tester": ["status": "completed"]], "status": "completed"])
+        item("skill", "commandExecution", thread: root, at: 137, end: 142,
+             fields: ["command": "cat /skills/export-check/SKILL.md", "exitCode": 0, "status": "completed",
+                      "commandActions": [["type": "read", "name": "SKILL.md", "path": "/skills/export-check/SKILL.md"]]])
+        if verticalReview {
+            for (id, at, end) in [("command-one", 191.0, 197.0), ("command-two", 198.0, 204.0),
+                                  ("command-after-close", 211.0, 220.0)] {
+                item(id, "commandExecution", thread: root, at: at, end: end,
+                     fields: ["command": "swift test --filter " + id, "exitCode": 0, "status": "completed"])
+            }
+        }
+        if anchorWidth != nil {
+            let text = String(repeating: "Preserve the column order. ", count: 4)
+            for index in 0..<20 {
+                let time = 177 + Double(index) / 2
+                if index.isMultiple(of: 2) {
+                    item("wrap-details-\(index)", "agentMessage", thread: root, at: time, end: time,
+                         fields: ["phase": "commentary", "text": text])
+                } else {
+                    item("wrap-instructions-\(index)", "userMessage", thread: root, at: time, end: time,
+                         fields: ["content": [["type": "text", "text": text]]])
+                }
+            }
+        }
+        let hook: JSONObject = ["id": "check-hook", "eventName": "preToolUse", "sourcePath": "/Projects/Exports/.codex/hooks.json"]
+        emit("hook/started", ["threadId": root, "turnId": root + "-turn",
+                              "run": hook.merging(["status": "running"]) { $1 }], at: 121)
+        emit("hook/completed", ["threadId": root, "turnId": root + "-turn",
+                                "run": hook.merging(["status": "completed", "durationMs": 7_000]) { $1 }], at: 128)
+        let shortPreview = "Check the CSV too"
+        let longPreview = verticalReview
+            ? [shortPreview, "Keep the original column order.", "Use UTF-8.", "Preserve exported timestamps.",
+               "Check quoted values.", "Then test the import."].joined(separator: "\n")
+            : shortPreview
+        item("steer", "userMessage", thread: root, at: 190, end: 190,
+             fields: ["content": [["type": "text", "text": longPreview]]])
+        emit("item/commandExecution/requestApproval", [
+            "threadId": root, "turnId": root + "-turn", "itemId": "approval",
+            "command": "Run the export checker"
+        ], at: 168, request: 31)
+        emit("hook/completed", ["threadId": "tester", "turnId": "tester-turn", "run":
+             ["id": "test-setup", "eventName": "preToolUse", "status": "completed", "durationMs": 25]], at: 118)
+        workspace.selectedSession = root
+
+        var filter: CGPoint?
+        var failure: CGPoint?
+        var inspectorPoints: [InspectorView.InspectorTarget: CGPoint] = [:]
+        var inspectorLocateVisible = false
+        var chartFocus: Workspace.WorkflowInspectorDestination?
+        var blockFrames: [String: CGRect] = [:]
+        var stopShowsRunning: Bool?
+        var subagentsExpanded: Bool?
+        var subagentsPoint: CGPoint?
+        var jumpFrame: CGRect?
+        var rulerFrame: CGRect?
+        var pairedBubbleFrame: CGRect?
+        var layoutPickerFrame: CGRect?
+        var cardFrames: [String: CGRect] = [:]
+        var cardViewport = CGRect.zero
+        var returnedPositions: [CGFloat] = []
+        var finishedReturns: [String: Int] = [:]
+        var followPoint: CGPoint?
+        var groupDisclosure: CGRect?
+        var messageDisclosure: CGRect?
+        var expandedMessageFrame: CGRect?
+        var cardFrame: CGRect?
+        var cardHeight: CGFloat?
+        var connector: CGPoint?
+        var connectorEndpoint: CGPoint?
+        var connectorSourceY: CGFloat?
+        let selectedFixtureID = "tester/tester-turn/test"
+        let steerID = root + "/" + root + "-turn/steer"
+        let firstCommandID = root + "/" + root + "-turn/command-one"
+        let secondCommandID = root + "/" + root + "-turn/command-two"
+        var selectedRange: DateInterval?
+        var scrolledRange: DateInterval?
+        var clockRuns = true
+        var constructedRangeDetail = false
+        if verticalReview {
+            WorkflowView.timeRulerTarget = { rulerFrame = $0 }
+            WorkflowView.layoutPickerTarget = { layoutPickerFrame = $0 }
+            WorkflowView.navigatorRange = { _, live in clockRuns = live }
+            WorkflowView.verticalCardLayoutTarget = {
+                cardFrames = $0
+                cardViewport = $1
+                if anchorWidth != nil, workspace.workflowInspectorDestination == nil,
+                   let row = $0[secondCommandID] {
+                    let y = row.minY - $1.minY
+                    if returnedPositions.last != y { returnedPositions.append(y) }
+                }
+            }
+            WorkflowView.verticalCardReturnFinished = { finishedReturns[$0, default: 0] += 1 }
+            WorkflowView.followTarget = { followPoint = $0 }
+            WorkflowView.groupDisclosureTarget = ("group/" + firstCommandID, { groupDisclosure = $0 })
+            WorkflowView.messageDisclosureTarget = (steerID, { messageDisclosure = $0 })
+            WorkflowView.expandedMessageTarget = (steerID, { expandedMessageFrame = $0 })
+            WorkflowView.connectorMotionTarget = { connectorSourceY = $0 }
+            WorkflowView.liveActivityFrameTarget = (firstCommandID, { pairedBubbleFrame = $0 })
+            WorkflowView.connectorTarget = (selectedFixtureID, { point, end, _ in
+                connector = point
+                connectorEndpoint = end
+            })
+            WorkflowView.cardTarget = (selectedFixtureID, { frame, height in
+                cardFrame = frame
+                cardHeight = height
+            })
+            WorkflowView.measurement = {
+                if case .range(let interval) = $0 { selectedRange = interval }
+                if case .scrolledRange(let interval) = $0 { scrolledRange = interval }
+                if case .rangeDetail = $0 { constructedRangeDetail = true }
+            }
+        }
+        WorkView.stopButtonTarget = { stopShowsRunning = $0 }
+        WorkflowView.subagentsTarget = { subagentsExpanded = $0; subagentsPoint = $1 }
+        InspectorView.interactionTarget = { inspectorPoints[$0] = $1 }
+        InspectorView.locateCardVisibility = { inspectorLocateVisible = $0 }
+        WorkflowView.renderedInspectorFocus = { chartFocus = $0 }
+        WorkflowView.plotBlockFrames = { blockFrames = $0 }
+        WorkflowView.filterTarget = { filter = $0 }
+        WorkflowView.interactionTarget = ("test", { failure = $0 })
+        WorkflowView.jumpToLatestTarget = { jumpFrame = $0 }
+        defer {
+            InspectorView.interactionTarget = nil
+            InspectorView.locateCardVisibility = nil
+            WorkflowView.renderedInspectorFocus = nil
+            WorkflowView.plotBlockFrames = nil
+            WorkView.stopButtonTarget = nil
+            WorkflowView.subagentsTarget = nil
+            WorkflowView.filterTarget = nil
+            WorkflowView.interactionTarget = nil
+            WorkflowView.jumpToLatestTarget = nil
+            if verticalReview {
+                WorkflowView.timeRulerTarget = nil
+                WorkflowView.layoutPickerTarget = nil
+                WorkflowView.navigatorRange = nil
+                WorkflowView.verticalCardLayoutTarget = nil
+                WorkflowView.verticalCardReturnFinished = nil
+                WorkflowView.followTarget = nil
+                WorkflowView.groupDisclosureTarget = nil
+                WorkflowView.messageDisclosureTarget = nil
+                WorkflowView.expandedMessageTarget = nil
+                WorkflowView.connectorMotionTarget = nil
+                WorkflowView.cardTarget = nil
+                WorkflowView.connectorTarget = nil
+                WorkflowView.liveActivityFrameTarget = nil
+                WorkflowView.measurement = nil
+            }
+        }
+        let size = CGSize(width: anchorWidth ?? 1600, height: verticalReview ? 1112 : 900)
+        filter = nil
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: size, scheme: .dark)
+        defer { window.close() }
+        func snapshot(_ name: String) {
+            capture(window, path: directory.appending(path: name + ".png").path)
+            fflush(stdout)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let compact = await wait(.seconds(2)) { subagentsExpanded == false && blockFrames["test"] != nil }
+        try require(compact && blockFrames["parallel-read"] == nil, "Subagents did not open as one compact row.")
+        snapshot("Subagents-Collapsed")
+        func toggleSubagents() throws {
+            try pressSessionRow(try requireValue(subagentsPoint, "The Subagents title did not render."), in: window)
+        }
+        try toggleSubagents()
+        let expandedSubagents = await wait(.seconds(2)) { subagentsExpanded == true && blockFrames["parallel-read"] != nil }
+        try require(expandedSubagents, "Clicking the Subagents title did not expose the individual rows.")
+        try await Task.sleep(for: .milliseconds(350))
+        snapshot("Sessions")
+        let searchBlock = try requireValue(blockFrames["search"], "Scout's first activity did not render.")
+        let parallelBlock = try requireValue(blockFrames["parallel-read"], "Scout's parallel activity did not render.")
+        let testBlock = try requireValue(blockFrames["test"], "Tester's concurrent activity did not render.")
+        let reviewBlock = try requireValue(blockFrames["review-request-1"], "The first Guardian activity did not render.")
+        let secondReviewBlock = try requireValue(blockFrames["review-request-2"], "The second Guardian activity did not render.")
+        try require(searchBlock.maxY > parallelBlock.minY && searchBlock.maxX < parallelBlock.minX &&
+                    parallelBlock.maxY > testBlock.minY && parallelBlock.maxX < testBlock.minX &&
+                    testBlock.maxX < reviewBlock.minX && reviewBlock.maxX < secondReviewBlock.minX,
+                    "Concurrent activities or identically named Guardian reviews did not get distinct positions.")
+        snapshot("Subagent-Parallel")
+        func sharedScroll(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.bounds.width > size.width * 0.47,
+               scroll.bounds.height > 116 {
+                let bounds = scroll.convert(scroll.bounds, to: window.contentView)
+                if bounds.minX >= 100 { return scroll }
+            }
+            return view.subviews.lazy.compactMap(sharedScroll).first
+        }
+        if verticalReview {
+            try require(blockFrames["review-input-in-range"] != nil,
+                        "A dated review input did not appear on its Guardian lane.")
+            try require(testBlock.height > testBlock.width,
+                        "The failed test did not encode the 54-second interval on the vertical axis.")
+            let firstCommand = try requireValue(workspace.activities(in: root).first { $0.id == firstCommandID },
+                                                 "Missing the first command fixture.")
+            workspace.revealWorkflowActivity(firstCommand)
+            let groupedCards = await wait(.seconds(2)) {
+                guard let first = cardFrames[firstCommandID], let second = cardFrames[secondCommandID] else { return false }
+                return first == second && groupDisclosure != nil
+            }
+            try require(groupedCards, "The adjacent commands did not share a disclosure card.")
+            let gutter = try requireValue(cardFrames[secondCommandID].map { cardViewport.maxX - $0.maxX },
+                                          "No card width was measured.")
+            try require(gutter >= 14, "A card reached into the scrollbar gutter.")
+            snapshot("Grouped-Cards")
+            var memberFrame: CGRect?
+            WorkflowView.cardTarget = (secondCommandID, { frame, _ in memberFrame = frame })
+            let disclosure = try requireValue(groupDisclosure, "Missing the group disclosure.")
+            try pressWorkflowControl(CGPoint(x: disclosure.midX, y: disclosure.midY), in: window)
+            let expandedCard = await wait(.seconds(2)) { memberFrame != nil }
+            try require(expandedCard, "The left-side disclosure did not expand the grouped cards.")
+            // Let the disclosure's own scroll adjustment settle before measuring an Inspector click.
+            try await Task.sleep(for: .milliseconds(350))
+            snapshot("Expanded-Group")
+            let cardScroll = try requireValue(window.contentView.flatMap(sharedScroll), "Missing the card scroll view.")
+            _ = try await verifyInspectorCardClick("switch", frame: { memberFrame }, scroll: cardScroll, in: window) {
+                workspace.activity?.id == secondCommandID
+            }
+            if anchorWidth != nil {
+                try await verifyPinnedCardFlow(
+                    in: window, scroll: cardScroll, workspace: workspace, pinnedID: secondCommandID,
+                    row: { memberFrame }, layout: { (cardFrames, cardViewport) }, returnedPositions: { returnedPositions },
+                    completedReturns: { finishedReturns[secondCommandID, default: 0] },
+                    locateVisible: { inspectorLocateVisible }, locatePoint: { inspectorPoints[.locateCard] },
+                    pauseFollowing: {
+                        let position = try requireValue(followPoint, "Missing the Follow Live switch.")
+                        let host = try requireValue(window.contentView, "Missing the Workflow window.")
+                        let inset = window.frame.height - host.bounds.height
+                        let point = CGPoint(x: position.x, y: host.bounds.height - position.y + inset)
+                        let toggle = try requireValue(host.hitTest(point) as? NSSwitch, "Missing the native Follow Live switch.")
+                        toggle.state = .off
+                        try require(toggle.sendAction(toggle.action, to: toggle.target),
+                                    "The native Follow Live switch did not send its action.")
+                    },
+                    capture: snapshot
+                )
+                return
+            }
+            let beforeClose = finishedReturns[secondCommandID, default: 0]
+            _ = try await verifyInspectorCardClick("close", frame: { memberFrame }, scroll: cardScroll, in: window) {
+                workspace.workflowInspectorDestination == nil
+            }
+            let returned = await wait(.seconds(3)) { finishedReturns[secondCommandID, default: 0] > beforeClose }
+            try require(returned, "The closed Inspector card did not return to the list.")
+            snapshot("Inspector-Card-Closed")
+            _ = try await verifyInspectorCardClick("open", frame: { memberFrame }, scroll: cardScroll, in: window) {
+                workspace.activity?.id == secondCommandID
+            }
+            snapshot("Inspector-Card-Opened")
+            _ = try await verifyInspectorCardClick("switch back", frame: { pairedBubbleFrame }, scroll: cardScroll, in: window) {
+                workspace.activity?.id == firstCommandID
+            }
+            WorkflowView.liveActivityFrameTarget = (selectedFixtureID, { pairedBubbleFrame = $0 })
+            if let groupDisclosure {
+                try pressWorkflowControl(CGPoint(x: groupDisclosure.midX, y: groupDisclosure.midY), in: window)
+            }
+            WorkflowView.cardTarget = (selectedFixtureID, { frame, height in
+                cardFrame = frame
+                cardHeight = height
+            })
+            workspace.clearInspectorSelection()
+            try await Task.sleep(for: .milliseconds(250))
+            print("Verified adjacent cards group, expand from the left, and open the exact Inspector event.")
+            let selectedTest = try requireValue(workspace.activities(in: "tester").first { $0.item == "test" },
+                                                "Missing tester fixture.")
+            let nativeFailure = try requireValue(failure, "The native failure hit target did not render.")
+            try pressSessionRow(nativeFailure, in: window)
+            let failedSelected = await wait(.seconds(2)) {
+                workspace.activity?.id == selectedTest.id && chartFocus == .activity(selectedTest.id)
+            }
+            try require(failedSelected, "Clicking the vertical mark did not select the exact failed activity.")
+            let lineLandsOnCard = await wait(.seconds(2)) {
+                guard let end = connectorEndpoint, let card = pairedBubbleFrame else { return false }
+                return abs(end.x - card.minX) < 1 && abs(end.y - card.minY - 18) < 1
+            }
+            try require(lineLandsOnCard, "After the Inspector resized the window, the connector missed its card.")
+            snapshot("Inspector")
+            let firstCardHeight = try requireValue(cardHeight, "Missing the single-line activity height.")
+            try await Task.sleep(for: .milliseconds(300))
+            let line = try requireValue(connector, "Missing the selected connector.")
+            try pressSessionRow(line, in: window)
+            let dismissedFromLine = await wait(.seconds(2)) { workspace.workflowInspectorDestination == nil }
+            try require(dismissedFromLine, "Clicking the selected connector did not close the Inspector.")
+            try await Task.sleep(for: .milliseconds(300))
+            let reopenedLine = try requireValue(connector, "Missing the unselected connector.")
+            try pressSessionRow(reopenedLine, in: window)
+            let openedFromLine = await wait(.seconds(2)) { workspace.activity?.id == selectedTest.id }
+            try require(openedFromLine, "Clicking a connector did not open its Inspector.")
+            try await Task.sleep(for: .milliseconds(300))
+            let summary = try requireValue(cardFrame, "Missing the selected card.")
+            try pressWorkflowControl(CGPoint(x: summary.midX, y: summary.midY), in: window)
+            let dismissedFromCard = await wait(.seconds(2)) { workspace.workflowInspectorDestination == nil }
+            try require(dismissedFromCard, "Clicking the selected card did not close the Inspector.")
+            try await Task.sleep(for: .milliseconds(300))
+            let steer = try requireValue(workspace.activities(in: root).first { $0.id == steerID }, "Missing the multiline message.")
+            cardHeight = nil
+            WorkflowView.cardTarget = (steerID, { _, height in cardHeight = height })
+            workspace.revealWorkflowActivity(steer)
+            let messageSized = await wait(.seconds(2)) { cardHeight.map { $0 >= firstCardHeight + 24 && $0 < 90 } == true }
+            try require(messageSized, "The multiline message did not grow within the four-line preview cap.")
+            snapshot("Four-Line-Message")
+            let messageButton = try requireValue(messageDisclosure, "Missing the message disclosure.")
+            try pressWorkflowControl(CGPoint(x: messageButton.midX, y: messageButton.midY), in: window)
+            let messageExpanded = await wait(.seconds(2)) { expandedMessageFrame != nil }
+            try require(messageExpanded, "The full message did not replace the collapsed preview.")
+            try await Task.sleep(for: .milliseconds(350))
+            snapshot("Expanded-Message")
+            let collapseMessage = try requireValue(messageDisclosure, "Missing the expanded message disclosure.")
+            try pressWorkflowControl(CGPoint(x: collapseMessage.midX, y: collapseMessage.midY), in: window)
+            try await Task.sleep(for: .milliseconds(350))
+            let differentLine = try requireValue(connector, "Missing a different connector.")
+            try pressSessionRow(differentLine, in: window)
+            let switchedOnLine = await wait(.seconds(2)) { workspace.activity?.id == selectedTest.id }
+            try require(switchedOnLine, "Clicking a different connector did not switch the Inspector.")
+            print("Verified selection from marks, cards and connectors, and a capped multiline preview.")
+            item("test-retry", "commandExecution", thread: "tester", at: 189, end: 205,
+                 fields: ["command": "swift test --filter ExportSettingsTests", "status": "completed", "exitCode": 0,
+                          "aggregatedOutput": "13 tests passed", "durationMs": 16_000])
+            let linked = await wait(.seconds(2)) { workspace.workflowCommandRecovery(for: selectedTest) != nil }
+            try require(linked, "The failed activity did not link to its recorded retry.")
+            snapshot("Recovery")
+            let waitItem = try requireValue(workspace.activities(in: root).first { $0.item == "wait" },
+                                            "Missing subagent wait.")
+            workspace.revealWorkflowActivity(waitItem)
+            let waitVisible = await wait(.seconds(2)) { chartFocus == .activity(waitItem.id) }
+            try require(waitVisible, "The subagent wait did not synchronize to the vertical chart.")
+            snapshot("Handoff")
+            let turn = try requireValue(workspace.turns[root + "-turn"], "Missing active turn.")
+            workspace.revealWorkflowTurn(turn, reveal: false)
+            let turnVisible = await wait(.seconds(2)) { chartFocus == .turn(turn.id) }
+            try require(turnVisible, "The selected turn did not synchronize to the vertical chart.")
+            snapshot("Selected-Turn")
+            let turnHost = try requireValue(window.contentView, "Missing the shared scroll host.")
+            let scroll = try requireValue(sharedScroll(in: turnHost), "Missing the shared vertical scroll view.")
+            let canScroll = await wait(.seconds(2)) {
+                (scroll.documentView?.bounds.height ?? 0) > scroll.contentView.bounds.height + 30
+                    && rulerFrame != nil && pairedBubbleFrame != nil
+            }
+            try require(canScroll, "The dense fixture did not expose a scrollable chart and bubble.")
+            func wheelSurface(in view: NSView) -> WorkflowPanSurface.PlotView? {
+                if let surface = view as? WorkflowPanSurface.PlotView, case .sharedVertical = surface.mode {
+                    return surface
+                }
+                return view.subviews.lazy.compactMap(wheelSurface).first
+            }
+            func wheel(_ delta: Int32, onChart: Bool) throws {
+                let surface = try requireValue(wheelSurface(in: turnHost), "Missing the native wheel router.")
+                guard case .sharedVertical(let chartWidth) = surface.mode else { return }
+                let cgEvent = try requireValue(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                    wheel1: delta, wheel2: 0, wheel3: 0), "Could not construct wheel input.")
+                let event = try requireValue(NSEvent(cgEvent: cgEvent), "Missing native wheel input.")
+                let point = CGPoint(x: onChart ? chartWidth / 2 : (surface.bounds.width + chartWidth) / 2,
+                                    y: surface.visibleRect.midY)
+                if !surface.route(event, at: point) {
+                    let target = try requireValue(turnHost.hitTest(surface.convert(point, to: turnHost)),
+                                                  "Missing the card's scroll target.")
+                    target.scrollWheel(with: event)
+                }
+            }
+            func moveScroll(toEnd end: Bool) throws {
+                let surface = try requireValue(wheelSurface(in: turnHost), "Missing the native wheel router.")
+                let scroll = try requireValue(surface.enclosingScrollView, "Missing the wheel router's scroll view.")
+                let clip = scroll.contentView
+                let direction: CGFloat = end == clip.isFlipped ? 1 : -1
+                let bounds = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: direction * clip.documentRect.height))
+                try scrollWithWheel(clip, to: bounds.minY)
+            }
+            func scrollWithWheel(_ clip: NSClipView, to offset: CGFloat) throws {
+                let direction: CGFloat = clip.isFlipped ? 1 : -1
+                let delta = Int32(((clip.bounds.minY - offset) * direction).rounded())
+                if delta != 0 { try wheel(delta, onChart: false) }
+            }
+            let motionScroll = try requireValue(wheelSurface(in: turnHost)?.enclosingScrollView,
+                                               "Missing the chart and card viewport.")
+            let motionClip = motionScroll.contentView
+            let atTop = motionClip.constrainBoundsRect(
+                motionClip.bounds.offsetBy(dx: 0, dy: -motionClip.documentRect.height)).minY
+            let atBottom = motionClip.constrainBoundsRect(
+                motionClip.bounds.offsetBy(dx: 0, dy: motionClip.documentRect.height)).minY
+            let centerOffset = (atTop + atBottom) / 2
+            func resetMotionOffset() async throws {
+                try scrollWithWheel(motionClip, to: centerOffset)
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            func verifyWheel(_ delta: Int32, onChart: Bool) async throws {
+                let rulerY = try requireValue(rulerFrame?.minY, "Missing ruler anchor.")
+                let offset = motionClip.bounds.minY
+                let headingY = try requireValue(subagentsPoint?.y, "Missing pinned header.")
+                try wheel(delta, onChart: onChart)
+                let synced = await wait(.seconds(2)) {
+                    guard let newRuler = rulerFrame?.minY, let newHeading = subagentsPoint?.y else { return false }
+                    let moved = motionClip.bounds.minY - offset
+                    return abs(moved) >= 10 && abs(abs(newRuler - rulerY) - abs(moved)) < 4
+                        && abs(newHeading - headingY) < 2
+                }
+                try require(synced, "Wheel on the \(onChart ? "chart" : "cards") did not move both sides (clip \(offset) → \(motionClip.bounds.minY), viewport \(cardViewport.minY), ruler \(rulerY) → \(rulerFrame?.minY ?? .zero)).")
+            }
+            try await resetMotionOffset()
+            if ProcessInfo.processInfo.environment["CODESHEPHERD_PROFILE_WORKFLOW_SCROLL"] == "1" {
+                func milliseconds(_ duration: Duration) -> Double {
+                    let parts = duration.components
+                    return Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1_000_000_000_000_000
+                }
+                var delivery: [Double] = []
+                var layout: [Double] = []
+                for _ in 0..<10 {
+                    for (delta, onChart) in [(Int32(35), true), (-35, false)] {
+                        try await resetMotionOffset()
+                        let before = try requireValue(rulerFrame?.minY, "Missing the ruler for profiling.")
+                        let startTime = ContinuousClock.now
+                        try wheel(delta, onChart: onChart)
+                        delivery.append(milliseconds(startTime.duration(to: .now)))
+                        while abs((rulerFrame?.minY ?? before) - before) < 15,
+                              startTime.duration(to: .now) < .seconds(2) {
+                            try await Task.sleep(for: .milliseconds(1))
+                        }
+                        try require(abs((rulerFrame?.minY ?? before) - before) >= 15,
+                                    "A profiled wheel input did not move the chart.")
+                        layout.append(milliseconds(startTime.duration(to: .now)))
+                    }
+                }
+                func report(_ label: String, _ times: [Double]) {
+                    let sorted = times.sorted()
+                    let middle = (sorted[9] + sorted[10]) / 2
+                    print(String(format: "Workflow wheel %@ (%d inputs): median %.2f ms, p95 %.2f ms",
+                                 label, times.count, middle, sorted[18]))
+                }
+                report("dispatch", delivery)
+                report("to layout", layout)
+                return
+            }
+            try await verifyWheel(35, onChart: true)
+            try await resetMotionOffset()
+            try await verifyWheel(-35, onChart: false)
+            let mark = try requireValue(blockFrames["test"], "Missing the long mark for the sliding connector.")
+            let slidingScroll = try requireValue(wheelSurface(in: turnHost)?.enclosingScrollView,
+                                                "Missing the timeline viewport.")
+            let slidingClip = slidingScroll.contentView
+            func expectedConnectorSource(at viewport: CGRect) -> CGFloat {
+                let first = max(mark.minY, viewport.minY)
+                let last = min(mark.maxY, viewport.maxY)
+                return min(last, max(first, viewport.minY + viewport.height * 0.65))
+            }
+            func connectorAt(_ offset: CGFloat) -> Bool {
+                guard let source = connectorSourceY,
+                      abs(slidingClip.bounds.minY - offset) < 1,
+                      abs(cardViewport.minY - offset) < 1,
+                      abs(cardViewport.height - slidingClip.bounds.height) < 1 else { return false }
+                return abs(source - expectedConnectorSource(at: cardViewport)) < 1
+            }
+            func refreshOffscreenWorkflow() {
+                // Geometry probes run after the offscreen verification window lays out its pending changes.
+                turnHost.needsLayout = true
+                turnHost.layoutSubtreeIfNeeded()
+            }
+            func waitForConnector(at offset: CGFloat, label: String) async throws {
+                let matched = await wait(.seconds(2)) {
+                    refreshOffscreenWorkflow()
+                    return connectorAt(offset)
+                }
+                try require(matched, "The connector did not match the \(label) viewport at \(offset). Clip \(slidingClip.bounds.minY), rendered viewport \(cardViewport.minY), connector \(String(describing: connectorSourceY)).")
+            }
+            var centeredMark = slidingClip.bounds
+            centeredMark.origin.y = mark.midY - centeredMark.height * 0.65
+            let desiredCenter = slidingClip.constrainBoundsRect(centeredMark)
+            try scrollWithWheel(slidingClip, to: desiredCenter.minY)
+            let center = slidingClip.bounds
+            try require(abs(center.minY - desiredCenter.minY) < 1, "The wheel did not center the long mark.")
+            try await waitForConnector(at: center.minY, label: "centered")
+            let startingSource = try requireValue(connectorSourceY, "Missing the long block's connector source.")
+            try require(startingSource > mark.minY + 3 && startingSource < mark.maxY - 3,
+                        "The long block's connector did not attach within the bar.")
+            let forward = try requireValue([Int32(35), -35].first { delta in
+                let target = slidingClip.constrainBoundsRect(center.offsetBy(dx: 0, dy: -CGFloat(delta)))
+                return abs(target.minY - center.minY) > 34 &&
+                    abs(expectedConnectorSource(at: target) - startingSource) > 3
+            }, "The connector fixture has no full wheel step within the bar.")
+            let upFirst = forward > 0
+            let targetOffset = center.minY - CGFloat(forward)
+            try wheel(forward, onChart: upFirst)
+            try await waitForConnector(at: targetOffset, label: "forward")
+            let movedSource = try requireValue(connectorSourceY, "Missing the moved connector source.")
+            try require((upFirst ? startingSource - movedSource : movedSource - startingSource) > 3,
+                        "The connector did not move along the bar in the wheel direction.")
+            snapshot("Connector-On-Scroll-Up")
+            try await waitForConnector(at: targetOffset, label: "before reversing")
+            try wheel(-forward, onChart: !upFirst)
+            try await waitForConnector(at: center.minY, label: "reversed")
+            let reversedSource = try requireValue(connectorSourceY, "Missing the reversed connector source.")
+            try require(abs(reversedSource - startingSource) < 1,
+                        "The connector did not return to its initial position on the bar.")
+            snapshot("Connector-On-Scroll-Down")
+            let lineStayedAttached = await wait(.seconds(2)) {
+                guard let end = connectorEndpoint, let card = pairedBubbleFrame else { return false }
+                return abs(end.x - card.minX) < 1 && abs(end.y - card.minY - 18) < 1
+            }
+            try require(lineStayedAttached, "After scrolling through the lazy list, the connector missed its card.")
+            snapshot("Shared-Scroll")
+            try moveScroll(toEnd: false)
+            try await Task.sleep(for: .milliseconds(250))
+            scrolledRange = nil
+            try wheel(65, onChart: false)
+            let earlier = try requireValue(scrolledRange, "Wheel at the top did not continue to older activity.")
+            let olderSeen = await wait(.seconds(2)) {
+                refreshOffscreenWorkflow()
+                return blockFrames["older-read"] != nil
+            }
+            try require(olderSeen, "Upward scrolling stopped in the gap before older recorded history.")
+            try moveScroll(toEnd: true)
+            try await Task.sleep(for: .milliseconds(250))
+            try wheel(-65, onChart: true)
+            let pannedLater = await wait(.seconds(2)) {
+                scrolledRange.map { $0.end > earlier.end } ?? false
+            }
+            try require(pannedLater, "Wheel at the bottom did not continue to newer activity.")
+            let newerSeen = await wait(.seconds(2)) {
+                refreshOffscreenWorkflow()
+                return blockFrames["initial"] != nil && jumpFrame != nil
+            }
+            try require(newerSeen, "Downward scrolling opened a range without the next recorded activity.")
+            let jump = try requireValue(jumpFrame, "Missing Jump to latest message.")
+            try pressWorkflowControl(CGPoint(x: jump.midX, y: jump.midY), in: window)
+            let liveEndVisible = await wait(.seconds(2)) {
+                refreshOffscreenWorkflow()
+                return blockFrames["test"] != nil
+            }
+            try require(liveEndVisible, "Jump to latest did not restore recent activity.")
+            try await Task.sleep(for: .milliseconds(350))
+            try moveScroll(toEnd: true)
+            try await Task.sleep(for: .milliseconds(250))
+            scrolledRange = nil
+            try wheel(-65, onChart: true)
+            try require(scrolledRange == nil, "The last wheel input advanced past the newest activity into blank time.")
+            snapshot("History-Edges")
+            workspace.closeWorkflowTurn()
+            workspace.clearInspectorSelection()
+            var questionFrame: CGRect?
+            WorkflowView.questionTarget = { _, frame in questionFrame = frame }
+            defer { WorkflowView.questionTarget = nil }
+            let requestAt = Date.now.timeIntervalSince(start)
+            emit("item/tool/requestUserInput", [
+                "threadId": root, "turnId": root + "-turn", "itemId": "vertical-question",
+                "questions": [["id": "build", "header": "Build", "question": "Which build?",
+                               "isOther": false, "isSecret": false,
+                               "options": [["label": "Debug", "description": "Local build"]]]]
+            ], at: requestAt, request: 32)
+            let questionReady = await wait(.seconds(2)) { questionFrame != nil }
+            try require(questionReady, "Answer Question did not appear above the composer.")
+            if let frame = questionFrame { try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window) }
+            let exactRequest = await wait(.seconds(2)) { workspace.request?.item == "vertical-question" }
+            try require(exactRequest, "Answer Question opened a different request.")
+            snapshot("Answer-Question")
+            workspace.clearInspectorSelection()
+            let cleared = await wait(.seconds(2)) { chartFocus == nil }
+            try require(cleared, "The request Inspector remained selected.")
+            let ruler = try requireValue(rulerFrame, "Missing the time ruler drag target.")
+            let host = try requireValue(window.contentView, "Missing native Workflow host.")
+            let inset = window.frame.height - host.bounds.height
+            let rangeScroll = try requireValue(sharedScroll(in: host), "Missing the range viewport.")
+            let viewport = rangeScroll.convert(rangeScroll.bounds, to: host)
+            let viewportTop = host.isFlipped ? viewport.minY : host.bounds.height - viewport.maxY
+            let startY = max(ruler.minY + 15, viewportTop + inset + 45)
+            let first = CGPoint(x: ruler.midX, y: host.bounds.height - (startY - inset))
+            let last = CGPoint(x: first.x, y: first.y - 100)
+            let target = try requireValue(host.hitTest(first), "Missing native range target.")
+            func mouse(_ type: NSEvent.EventType, at point: CGPoint) throws -> NSEvent {
+                try requireValue(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1), "Could not construct range gesture.")
+            }
+            target.mouseDown(with: try mouse(.leftMouseDown, at: first))
+            target.mouseDragged(with: try mouse(.leftMouseDragged, at: last))
+            target.mouseUp(with: try mouse(.leftMouseUp, at: last))
+            let rangeVisible = await wait(.seconds(2)) {
+                constructedRangeDetail && selectedRange.map { $0.duration > 0 && $0.duration < 240 } == true
+            }
+            try require(rangeVisible, "Dragging down the time ruler did not select a time range.")
+            snapshot("Selected-Range")
+            try require(layoutPickerFrame != nil, "The timeline layout picker did not appear.")
+            func findLayoutPicker(in view: NSView) -> NSSegmentedControl? {
+                if let control = view as? NSSegmentedControl, control.segmentCount == 2,
+                   control.label(forSegment: 0) == "Horizontal", control.label(forSegment: 1) == "Vertical" {
+                    return control
+                }
+                return view.subviews.lazy.compactMap(findLayoutPicker).first
+            }
+            func chooseLayout(_ index: Int) throws {
+                let control = try requireValue(findLayoutPicker(in: host), "The native layout picker did not appear.")
+                control.selectedSegment = index
+                try require(control.sendAction(control.action, to: control.target), "The native layout action was not sent.")
+            }
+            try chooseLayout(0)
+            let horizontal = await wait(.seconds(2)) {
+                blockFrames["test"].map { $0.width > $0.height } ?? false
+            }
+            try require(horizontal, "Horizontal did not switch the waterfall to a horizontal time axis.")
+            snapshot("Layout-Horizontal")
+            try chooseLayout(1)
+            let vertical = await wait(.seconds(2)) {
+                blockFrames["test"].map { $0.height > $0.width } ?? false
+            }
+            try require(vertical, "Vertical did not restore the vertical time axis.")
+            snapshot("Layout-Vertical")
+            workspace.select(selectedTest)
+            emit("serverRequest/resolved", ["threadId": root, "requestId": 31], at: 225)
+            emit("serverRequest/resolved", ["threadId": root, "requestId": 32], at: 225)
+            for (thread, turn) in workspace.liveTurns {
+                emit("turn/completed", ["threadId": thread, "turn": ["id": turn, "status": "completed"]], at: 225)
+                emit("thread/status/changed", ["threadId": thread, "status": ["type": "idle"]], at: 225)
+            }
+            let stoppedPaused = await wait(.seconds(2)) { !clockRuns && blockFrames["test"] != nil }
+            try require(stoppedPaused, "The selected history did not remain visible when the paused session stopped.")
+            let pausedBlock = try requireValue(blockFrames["test"], "Missing the paused chart mark.")
+            let later = 645.0
+            emit("thread/status/changed", ["threadId": root, "status": ["type": "active"]], at: later)
+            emit("turn/started", ["threadId": root, "turn": ["id": "restart", "status": "inProgress"]], at: later)
+            emit("item/completed", ["threadId": root, "turnId": "restart", "item":
+                ["id": "later-message", "type": "userMessage", "content": [["type": "text", "text": "Start again"]]]], at: later)
+            let restarted = await wait(.seconds(2)) { clockRuns }
+            try require(restarted, "The restarted session did not show as running.")
+            try require(workspace.activity?.id == selectedTest.id && blockFrames["test"] == pausedBlock &&
+                        blockFrames["later-message"] == nil,
+                        "A new turn moved the paused time window away from the selected card.")
+            snapshot("Paused-Restart")
+            print("Verified time direction, parallel tracks, exact mark selection, retry, handoff, turn and range selection, question routing, synchronized scrolling, and both layout controls.")
+            return
+        }
+
+        try toggleSubagents()
+        let foldedAgain = await wait(.seconds(2)) { subagentsExpanded == false && blockFrames["parallel-read"] == nil }
+        try require(foldedAgain, "Clicking Subagents again did not return to the compact row.")
+        try toggleSubagents()
+        let expandedAgain = await wait(.seconds(2)) { subagentsExpanded == true && blockFrames["parallel-read"] != nil }
+        try require(expandedAgain, "Subagent rows did not reopen.")
+        try await Task.sleep(for: .milliseconds(350))
+        guard let host = window.contentView else { throw RPCError.rejected("Missing native host.") }
+        let inset = window.frame.height - host.bounds.height
+        let filterPosition = try requireValue(filter, "The Workflow toolbar did not render.")
+        let switchOffset = size.width - 29 - filterPosition.x
+        func setFollowing(_ enabled: Bool) throws {
+            let filter = try requireValue(filter, "The Workflow toolbar position is missing.")
+            let togglePoint = CGPoint(x: filter.x + switchOffset, y: host.bounds.height - filter.y + inset)
+            let toggle = try requireValue(host.hitTest(togglePoint), "The Follow Live switch did not render.")
+            if let control = toggle as? NSSwitch {
+                control.state = enabled ? .on : .off
+                try require(control.sendAction(control.action, to: control.target), "The Follow Live switch did not send its action.")
+            } else if let button = toggle as? NSButton {
+                button.performClick(nil)
+            } else {
+                try press(window, fromTopLeft: CGPoint(x: togglePoint.x, y: filter.y - inset))
+            }
+        }
+        func liveScroll(in view: NSView) -> NSScrollView? { sharedScroll(in: view) }
+        try setFollowing(true)
+        let historyVisible = await wait(.seconds(2)) { (liveScroll(in: host)?.bounds.height ?? 0) > 116 }
+        try require(historyVisible, "Follow Live did not show pre-existing rows beyond the old six-row height.")
+        let shortHeight = try requireValue(liveScroll(in: host)?.bounds.height, "The live activity viewport is missing.")
+        try require(shortHeight < size.height, "The paired timeline exceeded the window.")
+        try setFollowing(false)
+        try await Task.sleep(for: .milliseconds(150))
+        try require(liveScroll(in: host)?.bounds.height == shortHeight,
+                    "Turning off Follow Live hid or resized the activity list.")
+        let documentBefore = try requireValue(liveScroll(in: host)?.documentView?.bounds.height,
+                                              "The visible history document is missing.")
+        for index in 0..<18 {
+            let time = -400.0 + Double(index)
+            item("review-outside-\(index)", "userMessage", thread: "track-review-1", at: time, end: time,
+                 fields: ["content": [["type": "text", "text": "Older review fixture"]]])
+        }
+        try await Task.sleep(for: .milliseconds(170))
+        snapshot("Paused-Older-Review-Inputs")
+        let documentAfter = try requireValue(liveScroll(in: host)?.documentView?.bounds.height,
+                                             "The history document disappeared after older records arrived.")
+        try require(abs(documentBefore - documentAfter) < 2,
+                    "Old review inputs grew the height of a different time range.")
+        let pauseTime = Date.now.timeIntervalSince(start) + 0.15
+        item("paused-message", "agentMessage", thread: root, at: pauseTime, end: pauseTime,
+             fields: ["phase": "commentary", "text": "Arrived while Follow Live was off"])
+        let jumpReady = await wait(.seconds(2)) { jumpFrame != nil }
+        try require(jumpReady && blockFrames["paused-message"] == nil,
+                    "An out-of-range message changed the paused chart.")
+        snapshot("Follow-Live-Off")
+        if let jumpFrame { try pressWorkflowControl(CGPoint(x: jumpFrame.midX, y: jumpFrame.midY), in: window) }
+        let didCatchUp = await wait(.seconds(2)) { blockFrames["paused-message"] != nil }
+        try require(didCatchUp, "Jump to latest did not move the time range and pair the new message.")
+        snapshot("Paused-Jump-Paired")
+        try setFollowing(true)
+        snapshot("Follow-Live-Reopened")
+        try await Task.sleep(for: .milliseconds(100))
+        let failurePosition = try requireValue(failure, "The failed activity is missing from the waterfall.")
+        try press(window, fromTopLeft: CGPoint(x: failurePosition.x, y: failurePosition.y - inset))
+        let selected = await wait(.seconds(3)) { workspace.activity?.item == "test" }
+        try require(selected && workspace.activity?.exitCode == 1 && workspace.activity?.reportedDuration == 54,
+                    "The native waterfall did not open the exact failed command.")
+        let nearbyHookID = "tester/tester-turn/hook:test-setup"
+        try require(workspace.workflowSelection.contains(.activity(nearbyHookID)),
+                    "The nearby hook did not remain in the Inspector after clicking the tool block.")
+        snapshot("Sessions-Live")
+        let originalActivity = try requireValue(workspace.activity?.id, "The timeline selection is missing.")
+        func synchronized(_ destination: Workspace.WorkflowInspectorDestination) -> Bool {
+            workspace.workflowInspectorDestination == destination && chartFocus == destination
+        }
+        func pressInspector(_ target: InspectorView.InspectorTarget) async throws {
+            let ready = await wait(.seconds(2)) { inspectorPoints[target] != nil }
+            try require(ready, "Missing Inspector control: \(target).")
+            let point = try requireValue(inspectorPoints[target], "Missing Inspector click position.")
+            let hit = host.hitTest(CGPoint(x: point.x, y: host.bounds.height - point.y + inset))
+            if let button = hit as? NSButton {
+                button.performClick(nil)
+            } else {
+                try press(window, fromTopLeft: CGPoint(x: point.x, y: point.y - inset))
+            }
+        }
+        try await pressInspector(.hooks)
+        let expanded = await wait(.seconds(2)) { inspectorPoints[.activity(nearbyHookID)] != nil }
+        try require(expanded, "The Hooks title did not expand the list.")
+        try await Task.sleep(for: .milliseconds(350))
+        snapshot("Inspector-Hooks-Expanded")
+        try await pressInspector(.activity(nearbyHookID))
+        inspectorPoints[.activity(nearbyHookID)] = nil
+        let openedHook = await wait(.seconds(2)) {
+            inspectorPoints[.heading(nearbyHookID)] != nil && synchronized(.activity(nearbyHookID))
+        }
+        try require(openedHook, "The Hook Inspector and its timeline block did not select the same record.")
+        snapshot("Inspector-Hook-Detail")
+        try await pressInspector(.turn)
+        let openedTurn = await wait(.seconds(2)) {
+            inspectorPoints[.heading("tester-turn")] != nil && synchronized(.turn("tester-turn"))
+        }
+        try require(openedTurn && workspace.focusedWorkflowTurn == "tester-turn",
+                    "View turn did not select the same subagent turn in the chart and Inspector.")
+        snapshot("Inspector-Turn-Synced")
+        inspectorPoints[.heading(nearbyHookID)] = nil
+        try await pressInspector(.back)
+        let returnedToHook = await wait(.seconds(2)) {
+            inspectorPoints[.heading(nearbyHookID)] != nil && synchronized(.activity(nearbyHookID))
+        }
+        try require(returnedToHook && workspace.focusedWorkflowTurn == nil,
+                    "Back from the turn did not return both surfaces to the Hook.")
+        inspectorPoints[.heading(originalActivity)] = nil
+        try await pressInspector(.back)
+        let restored = await wait(.seconds(2)) {
+            inspectorPoints[.heading(originalActivity)] != nil && inspectorPoints[.activity(nearbyHookID)] != nil
+                && synchronized(.activity(originalActivity))
+        }
+        try require(restored, "Back did not restore the original Inspector and its expanded Hooks.")
+        try await Task.sleep(for: .milliseconds(350))
+        snapshot("Inspector-Hooks-Back")
+        try await pressInspector(.activity(nearbyHookID))
+        let reopenedHook = await wait(.seconds(2)) { synchronized(.activity(nearbyHookID)) }
+        try require(reopenedHook, "The reopened Hook did not synchronize before the timeline click.")
+        inspectorPoints[.activity(nearbyHookID)] = nil
+        inspectorPoints[.heading(originalActivity)] = nil
+        let previousBlock = workspace.workflowBlockSelectionID
+        let again = try requireValue(failure, "The original color block is missing.")
+        try press(window, fromTopLeft: CGPoint(x: again.x, y: again.y - inset))
+        let fresh = await wait(.seconds(2)) {
+            inspectorPoints[.heading(originalActivity)] != nil && synchronized(.activity(originalActivity))
+        }
+        try require(fresh && workspace.workflowBlockSelectionID != previousBlock,
+                    "Clicking the color block did not reopen its record as a fresh Inspector entry.")
+        try require(inspectorPoints[.activity(nearbyHookID)] == nil,
+                    "The fresh Inspector entry inherited the previous Hooks expansion.")
+        print("Verified synchronized Hook, subagent turn, Back, and a fresh timeline selection.")
+        let message = try requireValue(workspace.activities(in: root).first { $0.item == "steer" },
+                                       "Missing message fixture for the Inspector.")
+        workspace.select(message)
+        let openedMessage = await wait(.seconds(2)) { inspectorPoints[.heading(message.id)] != nil }
+        try require(openedMessage, "The user message Inspector did not render.")
+        snapshot("Inspector-Message")
+        workspace.selectWorkflowBlock(.activity(originalActivity), nearby: [.activity(nearbyHookID)])
+        let newActivityTime = Date.now.timeIntervalSince(start)
+        item("scan", "commandExecution", thread: "scout", at: newActivityTime, end: nil,
+             fields: ["command": "Scan CSV headers", "status": "inProgress"])
+        try await Task.sleep(for: .milliseconds(1200))
+        snapshot("Sessions-Live-Next")
+        try require(workspace.activity?.item == "test" &&
+                    workspace.activities(in: "scout").contains { $0.item == "scan" && $0.isRunning },
+                    "The new activity did not arrive or following changed the Inspector selection.")
+
+        for index in 0..<48 {
+            let moment = 73 + Double(index) * 0.31
+            let child = index.isMultiple(of: 2) ? "scout" : "tester"
+            item("burst-\(index)", "commandExecution", thread: child, at: moment, end: moment + 0.05,
+                 fields: ["command": "Resolve export settings", "status": "completed", "exitCode": 0])
+        }
+        let historyExpanded = await wait(.seconds(2)) {
+            guard let scroll = liveScroll(in: host), let document = scroll.documentView else { return false }
+            return document.bounds.height > scroll.bounds.height && document.isFlipped
+                && document.bounds.maxY - scroll.contentView.bounds.maxY < 4
+        }
+        snapshot("Sessions-Dense")
+        let denseViewport = liveScroll(in: host)
+        try require(historyExpanded, "A long activity list did not keep the latest row visible. Document: \(String(describing: denseViewport?.documentView?.bounds)), viewport: \(String(describing: denseViewport?.contentView.bounds)).")
+        try setFollowing(false)
+        try await Task.sleep(for: .milliseconds(150))
+        let pausedList = try requireValue(liveScroll(in: host), "The activity list disappeared while paused.")
+        pausedList.contentView.scroll(to: .zero)
+        pausedList.reflectScrolledClipView(pausedList.contentView)
+        let scrolledUp = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return abs(pausedList.contentView.bounds.minY) < 2 && jumpFrame != nil
+        }
+        try require(scrolledUp, "The paused activity list did not allow scrolling to older rows. Offset: \(pausedList.contentView.bounds.minY), jump button: \(String(describing: jumpFrame)).")
+        let jump = try requireValue(jumpFrame, "The activity list did not show its latest-message button.")
+        try pressWorkflowControl(CGPoint(x: jump.midX, y: jump.midY), in: window)
+        let returnedToLatest = await wait(.seconds(2)) {
+            guard let document = pausedList.documentView else { return false }
+            return document.bounds.maxY - pausedList.contentView.bounds.maxY < 2
+        }
+        try require(returnedToLatest, "Jump to latest message did not return to the newest row with the timeline paused.")
+        try setFollowing(true)
+        print("Verified Live activity stays visible when paused and its own jump control reaches the newest row.")
+
+        let runningTurn = try requireValue(workspace.turns[root + "-turn"], "Missing live root turn")
+        workspace.revealWorkflowTurn(runningTurn, reveal: false)
+        try await Task.sleep(for: .milliseconds(140))
+        snapshot("Selected-Turn-Live")
+        let detail = workspace.workflowTurnDetail(runningTurn, liveEnd: .now)
+        let command = try requireValue(detail.tools.first, "The selected turn has no tool records.")
+        workspace.select(command)
+        try require(workspace.focusedWorkflowTurn == runningTurn.id && workspace.activity?.id == command.id,
+                    "The Inspector selection replaced the focused turn.")
+        workspace.closeWorkflowTurn()
+
+        workspace.showWorkflowAgent("tester")
+        try await Task.sleep(for: .milliseconds(130))
+        let agents = workspace.workflowTimings(in: root)
+        let tester = try requireValue(agents.first { $0.id == "tester" }, "Tester timing is missing.")
+        try require(tester.elapsed != nil && tester.tools.contains { $0.item == "test" } &&
+                    workspace.workflowHandoffs(in: root, involving: ["tester"]).map(\.item) == ["spawn", "wait", "close"],
+                    "Tester timing or explicit handoffs are missing.")
+        snapshot("Agent-Timing")
+        let reviewThread = "track-review-1"
+        let reviewTurnID = reviewThread + "-turn"
+        emit("turn/completed", ["threadId": reviewThread, "turn": ["id": reviewTurnID, "status": "completed"]], at: 99)
+        emit("thread/status/changed", ["threadId": reviewThread, "status": ["type": "notLoaded"]], at: 100)
+        inspectorPoints[.agentTurns] = nil
+        inspectorPoints[.back] = nil
+        workspace.showWorkflowAgent(reviewThread)
+        try await pressInspector(.agentTurns)
+        let reviewTurnVisible = await wait(.seconds(2)) { inspectorPoints[.agentTurn(reviewTurnID)] != nil }
+        try require(reviewTurnVisible, "Clicking the Guardian Turns title did not expand its rows.")
+        try await Task.sleep(for: .milliseconds(350))
+        snapshot("Guardian-Inspector")
+        try await pressInspector(.agentTurn(reviewTurnID))
+        let reviewTurnOpened = await wait(.seconds(2)) { synchronized(.turn(reviewTurnID)) }
+        try require(reviewTurnOpened, "The styled Guardian turn row did not select the exact turn.")
+        snapshot("Guardian-Turn-Inspector")
+        try await pressInspector(.back)
+        let reviewReturned = await wait(.seconds(2)) { workspace.workflowInspectorDestination == .agent(reviewThread) }
+        try require(reviewReturned, "Back did not return to the Guardian Inspector.")
+        let items = workspace.activities(in: root)
+        let waitItem = try requireValue(items.first { $0.item == "wait" }, "Wait activity missing.")
+        workspace.revealWorkflowActivity(waitItem)
+        try await Task.sleep(for: .milliseconds(130))
+        snapshot("Agent-Handoff")
+        let hookItem = try requireValue(items.first { $0.kind == "hookRun" }, "Hook activity missing.")
+        try require(hookItem.reportedDuration == 7 && hookItem.turn == root + "-turn", "Hook identity did not survive completion.")
+        workspace.revealWorkflowActivity(hookItem)
+        try await Task.sleep(for: .milliseconds(130))
+        snapshot("Hook")
+        let skill = try requireValue(items.first { $0.item == "skill" }, "Skill read missing.")
+        try require(skill.skillReadPaths == ["/skills/export-check/SKILL.md"], "Skill file read was not recognized.")
+        workspace.revealWorkflowActivity(skill)
+        try await Task.sleep(for: .milliseconds(130))
+        snapshot("Skill-Read")
+
+        var insightPoint: CGPoint?
+        thread("earlier-export", title: "Earlier export test run", at: -86_520)
+        emit("item/commandExecution/requestApproval", [
+            "threadId": "earlier-export", "turnId": "earlier-export-turn", "itemId": "older-approval"
+        ], at: -86_519, request: 42)
+        emit("serverRequest/resolved", ["threadId": "earlier-export", "requestId": 42], at: -86_504)
+        item("failed-earlier", "commandExecution", thread: "earlier-export", at: -86_500, end: -86_490,
+             fields: ["command": "swift test --filter ExportSettingsTests", "status": "failed", "exitCode": 1])
+        emit("turn/completed", ["threadId": "earlier-export", "turn": [
+            "id": "earlier-export-turn", "status": "completed"
+        ]], at: -86_488)
+        InsightsView.findingTarget = ("tester/tester-turn/test", { insightPoint = $0 })
+        defer { InsightsView.findingTarget = nil }
+        let counts = [2, 5, 18, 32, 23, 14, 6]
+        let histogram = MetricHistogram(["count": 100, "explicitBounds": [100, 250, 500, 1000, 2000, 5000],
+                                         "bucketCounts": counts])
+        let captureTime = Date.now
+        var records = [
+            TelemetryRecord(kind: .metric, name: LatencyMetric.turn.rawValue, at: captureTime,
+                            attributes: [:], count: 100, sum: 84_000, unit: "ms", histogram: histogram),
+            TelemetryRecord(kind: .metric, name: "codex.turn.ttft.duration_ms", at: captureTime,
+                            attributes: [:], count: 100, sum: 74_000, unit: "ms"),
+            TelemetryRecord(kind: .metric, name: "codex.api_request", at: captureTime,
+                            attributes: ["success": "false"], count: 2, sum: 2),
+            TelemetryRecord(kind: .metric, name: "codex.tool.call", at: captureTime,
+                            attributes: ["success": "false"], count: 4, sum: 4)
+        ]
+        for (type, value) in [("input", 128_000.0), ("cached_input", 32_000), ("output", 54_000), ("reasoning_output", 18_000)] {
+            records.append(TelemetryRecord(kind: .metric, name: "codex.turn.token_usage", at: captureTime,
+                                           attributes: ["token_type": type], count: 1, sum: value))
+        }
+        workspace.telemetry.append(records)
+        workspace.page = .insights
+        try await Task.sleep(for: .milliseconds(250))
+        snapshot("Insights")
+        let point = try requireValue(insightPoint, "The failed-tool finding did not render.")
+        try press(window, fromTopLeft: CGPoint(x: point.x, y: point.y - inset))
+        let openedEvidence = await wait(.seconds(2)) { workspace.page == .work && workspace.activity?.item == "test" }
+        try require(openedEvidence, "The native Insights finding did not open the exact failed tool.")
+        var waitPoint: CGPoint?
+        var waitRecords: [String] = []
+        let waitDay = Calendar.current.startOfDay(for: start.addingTimeInterval(-86_504))
+        let middleOfDay = try requireValue(Calendar.current.date(byAdding: .hour, value: 12, to: waitDay),
+                                           "The wait fixture has no local date midpoint.")
+        InsightsView.waitTarget = (middleOfDay, { waitPoint = $0 })
+        InsightsView.evidenceReadback = { waitRecords = $0 }
+        defer { InsightsView.waitTarget = nil; InsightsView.evidenceReadback = nil }
+        workspace.page = .insights
+        let chartReady = await wait(.seconds(2)) { waitPoint != nil }
+        try require(chartReady, "The dated wait chart did not render.")
+        let waitClick = try requireValue(waitPoint, "Missing wait chart target.")
+        try press(window, fromTopLeft: CGPoint(x: waitClick.x, y: waitClick.y - inset))
+        let expectedWait = try requireValue(workspace.requests.values.first { $0.item == "older-approval" },
+                                            "The recorded approval fixture is missing.")
+        let openedWait = await wait(.seconds(2)) { waitRecords == [expectedWait.id] }
+        try require(openedWait, "Clicking the dated wait bar did not open the exact approved-day evidence.")
+        if let sheet = window.attachedSheet {
+            capture(sheet, path: directory.appending(path: "Insights-Wait-Evidence.png").path)
+            window.endSheet(sheet)
+        }
+        workspace.revealWorkflowActivity(try requireValue(workspace.activity, "Missing the failure selected in Insights."))
+        item("structured", "agentMessage", thread: root, at: 219, end: 220,
+             fields: ["phase": "commentary", "text":
+                #"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"This writes only local preview artifacts.","details":{"build_mode":"Debug","uses_signing":true}}"#])
+        let structured = try requireValue(workspace.activities(in: root).first { $0.item == "structured" },
+                                          "Missing structured Inspector fixture.")
+        workspace.revealWorkflowActivity(structured)
+        try await Task.sleep(for: .milliseconds(150))
+        snapshot("Structured-Inspector")
+
+        let old = try requireValue(workspace.activities(in: root).first { $0.item == "older-read" },
+                                  "Missing historical tool fixture.")
+        var oldBlock: CGPoint?
+        WorkflowView.interactionTarget = ("older-read", { oldBlock = $0 })
+        workspace.select(old)
+        try await Task.sleep(for: .milliseconds(150))
+        try require(oldBlock == nil, "Historical tool was already visible.")
+        workspace.revealWorkflowActivity(old)
+        let located = await wait(.seconds(2)) { oldBlock != nil }
+        try require(located && workspace.activity?.id == old.id,
+                    "The workspace reveal did not pan to the selected historical tool.")
+        snapshot("Located-Activity")
+
+        item("approval-result", "agentMessage", thread: root, at: 221, end: 222,
+             fields: ["phase": "final_answer", "text":
+                #"{"risk_level":"low","outcome":"allow","rationale":"The export check reads local data."}"#])
+        item("mcp-poll", "mcpToolCall", thread: root, at: 178, end: 215,
+             fields: ["server": "export", "tool": "Wait for session", "status": "completed",
+                      "result": ["content": [["type": "text", "text":
+                        #"{"timedOut":true,"polls":[{"cursor":"{\"turnStatus\":\"inProgress\"}"}]}"#]]]])
+        let poll = try requireValue(workspace.activities(in: root).first { $0.item == "mcp-poll" },
+                                   "Missing nested MCP fixture.")
+        workspace.revealWorkflowTurn(runningTurn, reveal: false)
+        workspace.revealWorkflowActivity(poll)
+        try await Task.sleep(for: .milliseconds(150))
+        snapshot("Nested-Inspector-and-Turn")
+        item("test-retry", "commandExecution", thread: "tester", at: 189, end: 205,
+             fields: ["command": "swift test --filter ExportSettingsTests", "status": "completed", "exitCode": 0,
+                      "aggregatedOutput": "13 tests passed", "durationMs": 16_000])
+        let failed = try requireValue(workspace.activities(in: "tester").first { $0.item == "test" },
+                                      "Missing earlier failure.")
+        workspace.revealWorkflowActivity(failed)
+        try await Task.sleep(for: .milliseconds(150))
+        snapshot("Later-Success")
+        let retry = try requireValue(workspace.activities(in: "tester").first { $0.item == "test-retry" },
+                                     "Missing successful retry fixture.")
+        try await pressInspector(.recovery)
+        let later = await wait(.seconds(2)) {
+            inspectorPoints[.heading(retry.id)] != nil && synchronized(.activity(retry.id))
+        }
+        try require(later, "Show successful attempt did not synchronize the Inspector and timeline.")
+        snapshot("Inspector-Success-Synced")
+        try await pressInspector(.back)
+        let backToFailure = await wait(.seconds(2)) { synchronized(.activity(failed.id)) }
+        try require(backToFailure, "Back did not restore the earlier failure in both views.")
+        workspace.revealWorkflowActivity(retry)
+        let retryOpened = await wait(.seconds(2)) { synchronized(.activity(retry.id)) }
+        try require(retryOpened, "The successful retry did not open.")
+        try await pressInspector(.recovery)
+        let earlier = await wait(.seconds(2)) { synchronized(.activity(failed.id)) }
+        try require(earlier, "Show earlier failure did not select the same record in both views.")
+        print("Verified synchronized earlier failure, later success, and Back.")
+        let longestTurn = try requireValue(workspace.turns["prior-long"], "Missing completed turn.")
+        workspace.revealWorkflowTurn(longestTurn)
+        try await Task.sleep(for: .milliseconds(150))
+        snapshot("Longest-Turn")
+
+        workspace.closeWorkflowTurn()
+        workspace.clearInspectorSelection()
+        try await Task.sleep(for: .milliseconds(150))
+        try setFollowing(true)
+        let action = "exec-diagnostic"
+        let runID = "pre-tool-use:0:/fixture/hooks.json:" + action
+        let mark = "hook:" + runID
+        var livePoint: CGPoint?
+        var hookPoint: CGPoint?
+        var issuePoint: CGPoint?
+        WorkflowView.liveActivityTarget = (root + "/" + root + "-turn/" + mark, { livePoint = $0 })
+        WorkflowView.interactionTarget = (mark, { hookPoint = $0 })
+        WorkView.sessionIssueTarget = { issuePoint = $0 }
+        defer {
+            WorkflowView.liveActivityTarget = nil
+            WorkflowView.interactionTarget = nil
+            WorkView.sessionIssueTarget = nil
+        }
+        let now = Date.now.timeIntervalSince(start)
+        item(action, "commandExecution", thread: root, at: now - 1, end: now - 0.5,
+             fields: ["command": "printf ready", "status": "completed", "exitCode": 0])
+        emit("hook/completed", ["threadId": root, "turnId": root + "-turn", "run": [
+            "id": runID, "eventName": "preToolUse", "sourcePath": "/fixture/hooks.json",
+            "statusMessage": "CLI guard", "status": "failed", "durationMs": 178,
+            "entries": [["kind": "error", "text": "Command rewrite rejected because it omitted the allow decision."]]
+        ]], at: now)
+        try require(workspace.sessionIssue(for: root) == nil, "A failed hook incorrectly flagged the session.")
+        let hookReady = await wait(.seconds(3)) { livePoint != nil && hookPoint != nil }
+        try require(hookReady, "The diagnostic hook did not render in both activity surfaces.")
+        func click(_ global: CGPoint) throws {
+            let target = host.hitTest(CGPoint(x: global.x, y: host.bounds.height - global.y + inset))
+            if let button = target as? NSButton { button.performClick(nil) }
+            else { try press(window, fromTopLeft: CGPoint(x: global.x, y: global.y - inset)) }
+        }
+        try click(try requireValue(livePoint, "Missing live row."))
+        let liveOpened = await wait(.seconds(2)) { workspace.activity?.item == mark }
+        try require(liveOpened, "The live row did not open the hook inspector.")
+        snapshot("Hook-Diagnostic")
+        workspace.clearInspectorSelection()
+        try await Task.sleep(for: .milliseconds(160))
+        try click(try requireValue(hookPoint, "Missing hook block."))
+        let blockOpened = await wait(.seconds(2)) { workspace.activity?.item == mark }
+        try require(blockOpened && workspace.activity.flatMap(workspace.linkedTool(for:))?.item == action,
+                    "The timeline did not open the same hook with its exact tool link.")
+        try require(stopShowsRunning == false, "Stop indicated running while an approval was pending.")
+        snapshot("Stop-Waiting")
+        emit("serverRequest/resolved", ["threadId": root, "requestId": 31], at: 170)
+        let runningIndicator = await wait(.seconds(2)) { stopShowsRunning == true }
+        try require(runningIndicator, "Stop did not indicate that the session resumed running.")
+        snapshot("Stop-Running")
+
+        let explicitHook = "linked-clean-hook"
+        let adjacentHook = "adjacent-clean-hook"
+        for (hook, related) in [(explicitHook, true), (adjacentHook, false)] {
+            var run: JSONObject = ["id": hook, "eventName": "preToolUse", "sourcePath": "/fixture/hooks.json",
+                                   "status": "completed", "durationMs": 15]
+            if related { run["toolUseId"] = action }
+            emit("hook/completed", ["threadId": root, "turnId": root + "-turn", "run": run], at: now + 0.2)
+        }
+        emit("item/commandExecution/requestApproval", ["threadId": root, "turnId": root + "-turn",
+             "itemId": action, "command": "printf ready"], at: now + 0.25, request: 83)
+        emit("serverRequest/resolved", ["threadId": root, "requestId": 83], at: now + 0.4)
+        item("adjacent-search", "commandExecution", thread: root, at: now + 0.2, end: now + 0.3,
+             fields: ["commandActions": [["type": "search"]], "exitCode": 0, "status": "completed"])
+        let toolID = root + "/" + root + "-turn/" + action
+        let explicitID = root + "/" + root + "-turn/hook:" + explicitHook
+        let adjacentID = root + "/" + root + "-turn/hook:" + adjacentHook
+        let requestID = try requireValue(workspace.requests.values.first { $0.item == action && $0.turn == root + "-turn" }?.id,
+                                         "The correlated request was not recorded.")
+        let relatedHook = Workspace.WorkflowSelection.activity(explicitID)
+        let unrelatedHook = Workspace.WorkflowSelection.activity(adjacentID)
+        let relatedRequest = Workspace.WorkflowSelection.request(requestID)
+        let nearbySearch = Workspace.WorkflowSelection.activity(root + "/" + root + "-turn/adjacent-search")
+        let sharedHandoffs = workspace.workflowRelatedActivity(to: .agent("tester"))
+        try require(sharedHandoffs.contains(.activity(root + "/" + root + "-turn/spawn")),
+                    "The subagent lost its explicitly addressed handoff.")
+        inspectorPoints[.hooks] = nil
+        inspectorPoints[.back] = nil
+        workspace.selectWorkflowBlock(.activity(toolID), nearby: [relatedHook, unrelatedHook, relatedRequest, nearbySearch])
+        let relatedVisible = await wait(.seconds(2)) {
+            inspectorPoints[.related(relatedHook)] != nil && inspectorPoints[.related(relatedRequest)] != nil &&
+                inspectorPoints[.hooks] != nil && inspectorPoints[.nearby(nearbySearch)] != nil
+        }
+        try require(relatedVisible, "The explicit links and the unrelated search did not render in their respective sections.")
+        let linked = Set(workspace.workflowRelatedActivity(to: .activity(toolID)))
+        try require(linked.contains(relatedHook) && linked.contains(relatedRequest),
+                    "The command lost an exact link to its clean hook or the approval.")
+        try require(linked.isDisjoint(with: [unrelatedHook, nearbySearch]),
+                    "The command treated a timestamp neighbor as an explicit relationship.")
+        let remainingNearby = workspace.workflowSelection.filter { !linked.contains($0) }
+        try require(remainingNearby == [unrelatedHook, nearbySearch],
+                    "Only the unrelated hook and search should remain in Nearby activity.")
+        try await Task.sleep(for: .milliseconds(300))
+        snapshot("Related-Activity")
+        try await pressInspector(.related(relatedRequest))
+        let approvalSelected = await wait(.seconds(2)) {
+            synchronized(.request(requestID)) && inspectorPoints[.related(.activity(toolID))] != nil
+        }
+        try require(approvalSelected, "The related approval did not select the same request and link back to the command.")
+        try await pressInspector(.back)
+        let linkBack = await wait(.seconds(2)) { synchronized(.activity(toolID)) }
+        try require(linkBack, "Back did not restore the linked command.")
+        print("Verified Related and Nearby membership, approval round-trip, agent handoff, and Stop running state.")
+        workspace.clearInspectorSelection()
+        emit("turn/completed", ["threadId": root, "turn": ["id": root + "-turn", "status": "failed",
+             "error": ["message": "The model provider disconnected."]]], at: now + 1)
+        let issueReady = await wait(.seconds(2)) { issuePoint != nil }
+        try require(issueReady, "The session warning did not render before the session actions.")
+        snapshot("Session-Warning")
+        try click(try requireValue(issuePoint, "Missing session warning button."))
+        let issueOpened = await wait(.seconds(2)) { workspace.selectedSessionIssue == root }
+        try require(issueOpened && workspace.sessionIssue(for: root)?.message == "The model provider disconnected.",
+                    "The session warning did not open the exact error.")
+        try await Task.sleep(for: .milliseconds(180))
+        snapshot("Session-Diagnostic")
+
+        item("result", "agentMessage", thread: root, at: now + 0.2, end: now + 0.3,
+             fields: ["phase": "final_answer", "text": "The CSV export settings were reviewed."])
+        item("export-change", "fileChange", thread: root, at: now - 3, end: now - 2, fields: [
+            "status": "completed", "changes": [["path": "ExportSettings.swift", "kind": ["type": "update"]]]
+        ])
+        item("export-image", "imageGeneration", thread: root, at: now - 2, end: now - 1,
+             fields: ["status": "completed", "savedPath": "/fixture/export.png"])
+        emit("item/commandExecution/requestApproval", [
+            "threadId": root, "turnId": root + "-turn", "itemId": "recorded-approval",
+            "command": "Review the export settings"
+        ], at: 94, request: 72)
+        emit("serverRequest/resolved", ["threadId": root, "requestId": 72], at: 130)
+        let tokenSnapshot: JSONObject = ["total": ["totalTokens": 49_870_633, "inputTokens": 49_782_574,
+                                                   "cachedInputTokens": 49_350_272, "outputTokens": 88_059]]
+        emit("thread/tokenUsage/updated", ["threadId": root, "tokenUsage": tokenSnapshot], at: 131)
+        emit("thread/tokenUsage/updated", ["threadId": "scout", "tokenUsage": ["total": ["totalTokens": 1_200]]],
+             at: 132)
+        let mainUsage = SessionTokenUsage(workspace.usage[root])
+        let scoutUsage = SessionTokenUsage(workspace.usage["scout"])
+        try require(mainUsage.total == 49_870_633 &&
+                    mainUsage.breakdown == [.cached: 49_350_272, .uncached: 432_302, .output: 88_059] &&
+                    abs((mainUsage.cacheHitRate ?? 0) - 0.9913162) < 0.0000001 &&
+                    scoutUsage.total == 1_200 && scoutUsage.breakdown == nil && scoutUsage.cacheHitRate == nil &&
+                    SessionTokenUsage(nil).total == nil,
+                    "Insight did not preserve cumulative usage or calculate the cache hit rate from input tokens.")
+        let noInput = SessionTokenUsage(["total": ["totalTokens": 10, "inputTokens": 0,
+                                                    "cachedInputTokens": 0, "outputTokens": 10]])
+        let cacheMiss = SessionTokenUsage(["total": ["totalTokens": 10, "inputTokens": 10,
+                                                     "cachedInputTokens": 0, "outputTokens": 0]])
+        try require(noInput.cacheHitRate == nil && cacheMiss.cacheHitRate == 0,
+                    "Insight must distinguish no input from a measured zero cache hit rate.")
+        var insightTab: CGPoint?
+        var workflowSource: CGPoint?
+        WorkView.sessionInsightTarget = ("tab", { insightTab = $0 })
+        defer { WorkView.sessionInsightTarget = nil }
+        // Mount a fresh window so the tab probe runs when the controls first appear.
+        let insightWindow = makeRenderWindow(WorkView(workspace: workspace),
+                                             size: CGSize(width: size.width, height: size.height + 300),
+                                             scheme: .dark)
+        defer { insightWindow.close() }
+        let tabReady = await wait(.seconds(2)) { insightTab != nil }
+        try require(tabReady, "The session Insight tab did not render.")
+        let sourceID = root + "/" + root + "-turn/read"
+        WorkView.sessionInsightTarget = ("workflow:" + sourceID, { workflowSource = $0 })
+        try pressSessionRow(insightTab, in: insightWindow)
+        func clickInsight(_ point: CGPoint?, window: NSWindow) throws {
+            let source = try requireValue(point, "The Insight control did not render.")
+            let host = try requireValue(window.contentView, "The Insight window has no native host.")
+            let point = CGPoint(x: source.x, y: window.frame.height - source.y)
+            if let button = host.hitTest(point) as? NSButton { button.performClick(nil) }
+            else { try pressSessionRow(source, in: window) }
+        }
+        let sourceReady = await wait(.seconds(2)) { workspace.pane == .insight && workflowSource != nil }
+        try require(sourceReady, "The Turn review did not show its time chart on opening Insight.")
+        try await Task.sleep(for: .milliseconds(180))
+        capture(insightWindow, path: directory.appending(path: "Session-Insight.png").path)
+        try clickInsight(workflowSource, window: insightWindow)
+        let insightOpened = await wait(.seconds(2)) {
+            workspace.pane == .workflow && workspace.activity?.id == sourceID
+        }
+        try require(insightOpened, "Session Insight did not open the originating session, turn and tool.")
+        print("Verified per-thread cumulative token counts, initially visible Turn review, and exact longest tool selection.")
+        fflush(stdout)
+
+        let missingThread = UUID().uuidString.lowercased()
+        emit("thread/started", ["thread": ["id": missingThread, "name": "Missing session",
+            "cwd": directory.path, "status": ["type": "notLoaded"]]], at: now + 2)
+        await workspace.subscribe(missingThread, quiet: true)
+        let resumeIssue = try requireValue(workspace.sessionIssue(for: missingThread),
+                                           "The real App Server resume error was not scoped to its session.")
+        try require(!resumeIssue.message.isEmpty && resumeIssue.turn == nil,
+                    "A server rejection of thread/resume should preserve its session-level reason.")
+        print("App Server resume error: \(resumeIssue.message)")
+        if let hookEvents {
+            var renderedStatuses: Set<String> = []
+            for line in try String(contentsOf: hookEvents, encoding: .utf8).split(separator: "\n") {
+                guard let event = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? JSONObject,
+                      let params = event.object("params"), let run = params.object("run"),
+                      let thread = params.string("threadId"), let id = run.string("id") else { continue }
+                workspace.consume(event)
+                guard event.string("method") == "hook/completed", let state = run.string("status"),
+                      let message = run.objects("entries").first?.string("text"),
+                      let item = workspace.activities(in: thread).first(where: { $0.item == "hook:" + id }) else { continue }
+                try require(item.diagnostics?.messages.first?.text == message, "App Server hook text was lost.")
+                workspace.revealWorkflowActivity(item)
+                try await Task.sleep(for: .milliseconds(160))
+                snapshot("App-Server-Hook-" + state)
+                renderedStatuses.insert(state)
+            }
+            try require(renderedStatuses == ["failed", "blocked"], "The App Server trace must exercise both outcomes.")
+        }
+        print("Verified native Inspector selection from Live activity, the hook block, Insights and the session warning.")
+    }
+
+    @MainActor
+    static func renderCachedInsights(directory: URL, path: String, hookItem: String? = nil, turnID: String? = nil) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let telemetry = TelemetryStore(directory: directory)
+        let workspace = Workspace(telemetry: telemetry, cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        await workspace.restoreSavedData()
+        await telemetry.restore()
+        let session = try requireValue(workspace.selectedSession ?? workspace.roots.first?.id,
+                                       "No cached session was found.")
+        await workspace.restoreCachedHistory(session)
+        let observed = workspace.workflowTimings(in: session).contains { !$0.turns.isEmpty || !$0.tools.isEmpty }
+        try require(observed, "The cached session has no observed turns or tools.")
+        if let turnID {
+            let turn = try requireValue(workspace.turns[turnID], "Missing archived turn.")
+            let detail = workspace.workflowTurnDetail(turn)
+            let recorded = try requireValue(detail.recordedToolTime, "Missing recorded tool time.")
+            try require(detail.prompt != nil && detail.reply != nil && detail.evidence.count == 2,
+                        "The archived turn is missing request, result or original verification output.")
+            workspace.revealWorkflowTurn(turn)
+            print("Archived turn: \(detail.tools.count) tools, \(detail.hooks.count) hooks, \(recorded) s of recorded tool activity")
+        } else if let hookItem {
+            let hook = try requireValue(workspace.activities(in: session).first { $0.id == hookItem && $0.kind == "hookRun" },
+                                        "Missing archived hook.")
+            let start = try requireValue(hook.started, "Missing hook start.")
+            let finish = try requireValue(hook.finished, "Missing hook end.")
+            let duration = try requireValue(hook.reportedDuration, "Missing hook duration.")
+            try require(abs(finish.timeIntervalSince(start) - duration) < 0.000001,
+                        "The restored hook interval differs from its reported duration.")
+            workspace.revealWorkflowActivity(hook)
+            print("Archived hook span: \(duration * 1_000) ms")
+        } else {
+            workspace.page = .insights
+        }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1600, height: 900), scheme: .dark)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        capture(window, path: path)
+    }
+
+    @MainActor
+    static func renderWorkbench(at directory: URL) async {
+        guard !FileManager.default.fileExists(atPath: directory.path) else { exit(2) }
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+            workspace.operations = OperationsCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+            let now = Date.now
+            func emit(_ method: String, _ params: JSONObject, wireID: Int? = nil, at date: Date = .now) {
+                var message: JSONObject = ["method": method, "params": params]
+                if let wireID { message["id"] = wireID }
+                workspace.consume(message, received: date)
+            }
+            let failedAt = now.addingTimeInterval(-305)
+            for (id, title, date) in [("approval", "Review release notes", now.addingTimeInterval(-3_605)),
+                                      ("failed", "Check local build", failedAt),
+                                      ("running", "Review Swift changes", now)] {
+                emit("thread/started", ["thread": ["id": id, "name": title, "status": ["type": "active"]]])
+                emit("turn/started", ["threadId": id, "turn": ["id": id + "-turn", "status": "inProgress"]], at: date)
+            }
+            emit("item/commandExecution/requestApproval", [
+                "threadId": "approval", "turnId": "approval-turn", "itemId": "preview",
+                "command": "/usr/bin/printf release-notes"
+            ], wireID: 11)
+            emit("item/completed", ["threadId": "failed", "turnId": "failed-turn",
+                                   "item": ["id": "compile", "type": "commandExecution", "status": "failed",
+                                            "command": "/usr/bin/false", "aggregatedOutput": "Build check failed"]], at: failedAt)
+            emit("turn/completed", ["threadId": "failed", "turn": ["id": "failed-turn", "status": "failed"]], at: failedAt)
+            let activityAt = now.addingTimeInterval(-125)
+            emit("item/started", ["threadId": "failed", "turnId": "failed-turn",
+                                 "item": ["id": "followup", "type": "agentMessage", "text": "Review the output"]], at: activityAt)
+            try require(workspace.sessionLastActivity("failed") == activityAt,
+                        "The latest observed activity should take precedence over the earlier turn.")
+            let rule = ExecutionRule(name: "Token notice", enabled: true, scope: .all, metric: .tokens, threshold: 10)
+            let hit = ExecutionRuleHit(rule: rule, thread: "running", turn: "running-turn", at: .now,
+                                       measured: 12, lowerBound: false, outcome: .alert)
+            workspace.recordRuleAttention(hit, isNew: true)
+            var failedRow: CGPoint?
+            WorkView.sessionRowTarget = ("failed", { failedRow = $0 })
+            defer { WorkView.sessionRowTarget = nil }
+            let window = makeRenderWindow(WorkView(workspace: workspace))
+            capture(window, path: directory.appending(path: "Sessions.png").path)
+            let request = try requireValue(workspace.pending.first, "Expected the exact fixture approval.")
+            try press(window, fromTopLeft: NSPoint(x: 98, y: 110))
+            try await Task.sleep(for: .milliseconds(80))
+            try require(workspace.request?.receipt == request.receipt, "Needs you did not select the exact fixture receipt.")
+            capture(window, path: directory.appending(path: "Approval.png").path)
+            emit("serverRequest/resolved", ["requestId": 11, "threadId": "approval"])
+            emit("turn/completed", ["threadId": "approval", "turn": ["id": "approval-turn", "status": "completed"]])
+            try await Task.sleep(for: .milliseconds(80))
+            capture(window, path: directory.appending(path: "Approval-Closed.png").path)
+            workspace.page = .work
+            try await Task.sleep(for: .milliseconds(80))
+            try pressSessionRow(failedRow, in: window)
+            try await Task.sleep(for: .milliseconds(80))
+            try require(workspace.activity?.id == "failed/failed-turn/compile", "Failed turn opened a different item.")
+            capture(window, path: directory.appending(path: "Failed.png").path)
+            capture(makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1050, height: 750), scheme: .dark),
+                    path: directory.appending(path: "Failed-Compact-Dark.png").path)
+            try press(window, fromTopLeft: NSPoint(x: 98, y: 110))
+            try await Task.sleep(for: .milliseconds(80))
+            try require(workspace.selectedRuleHit?.id == hit.id && workspace.selectedTurn == "running-turn",
+                        "Rule alert opened the wrong turn.")
+            capture(window, path: directory.appending(path: "Rule.png").path)
+            print("Rendered the workbench, original request, resolution, exact failure and exact rule turn using controlled event data.")
+        } catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    static func render(path: String) async {
+        // Offscreen rendering does not create a window or activate the app.
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        await workspace.connect(.managed)
+        let t = Date.now.addingTimeInterval(-190)
+        func emit(_ method: String, _ params: JSONObject, id: Int? = nil) {
+            var message: JSONObject = ["method": method, "params": params]
+            if let id { message["id"] = id }
+            workspace.consume(message)
+        }
+        func session(_ id: String, _ name: String, parent: String? = nil) {
+            var data: JSONObject = ["id": id, "name": name, "cwd": "/Projects/Shop", "status": ["type": "active"]]
+            if let parent { data["parentThreadId"] = parent; data["agentNickname"] = name }
+            emit("thread/started", ["thread": data])
+            emit("turn/started", ["threadId": id, "turn": ["id": "turn-" + id, "status": "inProgress"]])
+        }
+        func item(_ thread: String, _ id: String, _ type: String, _ start: Double, end: Double? = nil, data: JSONObject) {
+            var item = data
+            item["id"] = id
+            item["type"] = type
+            let base: JSONObject = ["threadId": thread, "turnId": "turn-" + thread, "item": item]
+            emit("item/started", base.merging(["startedAtMs": t.addingTimeInterval(start).timeIntervalSince1970 * 1000]) { _, b in b })
+            if let end {
+                emit("item/completed", base.merging(["completedAtMs": t.addingTimeInterval(end).timeIntervalSince1970 * 1000]) { _, b in b })
+            }
+        }
+        session("checkout", "Checkout bug")
+        session("tests", "Tests", parent: "checkout")
+        session("deps", "Dependencies", parent: "checkout")
+        session("release", "Release notes")
+        session("search", "Fix search indexing")
+        item("checkout", "plan", "plan", 0, end: 47, data: ["text": "Review the checkout path."])
+        item("checkout", "edit", "fileChange", 47, data: ["status": "inProgress", "changes": [["path": "checkout.ts"]]])
+        item("tests", "read", "commandExecution", 10, end: 75,
+             data: ["commandActions": [["type": "read", "name": "tests"]]])
+        item("tests", "run", "commandExecution", 76, data: ["command": "Run tests", "status": "inProgress"])
+        item("deps", "check", "commandExecution", 23, end: 148, data: ["command": "Check versions"])
+        emit("item/commandExecution/requestApproval", [
+            "threadId": "deps", "turnId": "turn-deps", "itemId": "network",
+            "startedAtMs": t.addingTimeInterval(148).timeIntervalSince1970 * 1000,
+            "networkApprovalContext": ["host": "registry.npmjs.org"],
+            "reason": "Check the package version used by the failing test."
+        ], id: 1)
+        emit("item/tool/requestUserInput", [
+            "threadId": "release", "turnId": "turn-release", "itemId": "release-choice",
+            "questions": [["id": "release", "header": "Choose a release", "question": "Which release should I cover?"]]
+        ], id: 2)
+        if let request = workspace.pending.first { workspace.select(request) }
+        render(workspace, path: path)
+    }
+
+    @MainActor
+    static func renderPlatform(at directory: URL) async {
+        guard !FileManager.default.fileExists(atPath: directory.path) else { exit(2) }
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+            workspace.operations = OperationsCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+            let window = makeRenderWindow(WorkView(workspace: workspace))
+            capture(window, path: directory.appending(path: "Observability.png").path)
+            let destinations: [(Workspace.Page, CGFloat, String)] = [
+                (.projects, 195, "Projects"), (.insights, 229, "Insights"), (.finops, 264, "FinOps"),
+                (.security, 298, "Security"), (.evals, 332, "Evaluation"), (.runs, 367, "Multi-Agent"),
+                (.work, 161, "Sessions")
+            ]
+            for (page, y, name) in destinations {
+                try press(window, fromTopLeft: NSPoint(x: 70, y: y))
+                try await Task.sleep(for: .milliseconds(80))
+                try require(workspace.page == page, "The \(name) navigation did not select its expected page.")
+                capture(window, path: directory.appending(path: name + ".png").path)
+            }
+            let settings = makeRenderWindow(SettingsCenter(workspace: workspace, shortcut: CommandPaletteShortcut(),
+                                                           reminders: ApprovalReminders()),
+                                            size: CGSize(width: 900, height: 680))
+            capture(settings, path: directory.appending(path: "Agent-Configuration.png").path)
+            let fixtureRequest: JSONObject = [
+                "id": 1, "method": "item/commandExecution/requestApproval", "params": [
+                    "threadId": "trace-fixture", "turnId": "pending-turn", "itemId": "pending-item", "command": "/usr/bin/true"
+                ]
+            ]
+            workspace.consume(fixtureRequest)
+            try await Task.sleep(for: .milliseconds(80))
+            capture(window, path: directory.appending(path: "Needs-you.png").path)
+            let request = try requireValue(workspace.pending.first, "The fixture did not produce a pending request.")
+            try press(window, fromTopLeft: NSPoint(x: 98, y: 110))
+            try await Task.sleep(for: .milliseconds(80))
+            try require(workspace.page == .approvals && workspace.request?.id == request.id,
+                        "The Multi-Agent inspector did not open the original request.")
+            capture(window, path: directory.appending(path: "Approval-Inspector.png").path)
+            print("Clicked the native module destinations and opened the original request from the global Needs you list.")
+        } catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    static func verifyTrace(at directory: URL) async {
+        guard !FileManager.default.fileExists(atPath: directory.path) else { exit(2) }
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        do {
+            let telemetry = TelemetryStore(directory: directory)
+            let receiver = try TelemetryReceiver { records in
+                try await telemetry.acceptExport(records)
+            }
+            defer { receiver.stop() }
+            let endpoint = try await withCheckedThrowingContinuation { continuation in
+                receiver.start { continuation.resume(with: $0) }
+            }
+            let trace = "5b8efff798038103d269b633813fc60c"
+            let root = "0000000000000001"
+            let child = "0000000000000002"
+            let zero = "0000000000000005"
+            let badClock = "0000000000000006"
+            let spans: [JSONObject] = [
+                ["traceId": trace, "spanId": root, "name": "Agent run",
+                 "startTimeUnixNano": "1000000000", "endTimeUnixNano": "1800000000"],
+                ["traceId": trace, "spanId": child, "parentSpanId": root, "name": "Repository tool",
+                 "startTimeUnixNano": "1150000000", "endTimeUnixNano": "1450000000", "status": ["code": 2]],
+                ["traceId": trace, "spanId": "0000000000000003", "parentSpanId": "0000000000000004",
+                 "name": "Remote call", "startTimeUnixNano": "1510000000", "endTimeUnixNano": "1700000000"],
+                ["traceId": trace, "spanId": zero, "name": "Zero-duration operation",
+                 "startTimeUnixNano": "1750000000", "endTimeUnixNano": "1750000000"],
+                ["traceId": trace, "spanId": badClock, "name": "Invalid clock reading",
+                 "startTimeUnixNano": "1790000000", "endTimeUnixNano": "1760000000"],
+                ["traceId": trace, "spanId": "0000000000000000", "name": "Invalid span identity",
+                 "startTimeUnixNano": "1790000000", "endTimeUnixNano": "1790000000"]
+            ]
+            let logs: [JSONObject] = [
+                ["traceId": trace, "spanId": child, "eventName": "Tool completed", "timeUnixNano": "1450000000"]
+            ]
+            let sender = URLSession(configuration: .ephemeral)
+            defer { sender.invalidateAndCancel() }
+            func post(_ path: String, body: JSONObject, authenticated: Bool = true) async throws -> Int {
+                let url = try requireValue(URL(string: "http://127.0.0.1:\(endpoint.port)/v1/\(path)"), "Invalid local receiver URL.")
+                var request = URLRequest(url: url, timeoutInterval: 8)
+                request.httpMethod = "POST"
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                if authenticated { request.setValue("Bearer " + endpoint.token, forHTTPHeaderField: "Authorization") }
+                let (_, response) = try await sender.data(for: request)
+                return (response as? HTTPURLResponse)?.statusCode ?? 0
+            }
+            let payload: JSONObject = ["resourceSpans": [["scopeSpans": [["spans": spans]]]]]
+            let rejected = try await post("traces", body: payload, authenticated: false)
+            try require(rejected == 401 && !telemetry.hasRecords, "The collector accepted an unauthenticated export.")
+            let admitted = try await post("traces", body: payload)
+            let retried = try await post("traces", body: payload)
+            let logged = try await post("logs", body: ["resourceLogs": [["scopeLogs": [["logRecords": logs]]]]])
+            try require(admitted == 200 && retried == 200 && logged == 200,
+                        "The collector rejected a valid export.")
+            let reopened = TelemetryStore(directory: directory)
+            let limit = ContinuousClock.now.advanced(by: .seconds(5))
+            var timeline = try await reopened.traceTimeline(trace)
+            while timeline.events.isEmpty, .now < limit {
+                try await Task.sleep(for: .milliseconds(50))
+                timeline = try await reopened.traceTimeline(trace)
+            }
+            try require(timeline.rows.map(\.relationship) == [.root, .child, .missingParent, .root, .root] &&
+                        timeline.events.map(\.name) == ["Tool completed"],
+                        "Reopen lost a span relationship or log association, or retained an invalid or duplicate identity.")
+            try require(timeline.rows[3].record.sum == 0 && timeline.rows[3].record.trace?.endedAt != nil &&
+                        timeline.rows[4].record.sum == nil && timeline.rows[4].record.trace?.endedAt == nil,
+                        "Reopen no longer distinguishes a measured zero from an invalid clock.")
+            let unlinked = try await reopened.page(kind: .span, query: "Invalid span identity", before: nil)
+            try require(!unlinked.records.isEmpty && unlinked.records.allSatisfy { $0.trace == nil },
+                        "Invalid identity should remain searchable without becoming a trace link.")
+            let workspace = Workspace(telemetry: reopened)
+            let view = TraceExplorer(traceID: trace, telemetry: reopened, workspace: workspace,
+                                     goBack: {}, openTrace: { _ in })
+                .background(Color(nsColor: .textBackgroundColor))
+            let window = makeRenderWindow(view)
+            try await Task.sleep(for: .milliseconds(300))
+            capture(window, path: directory.appending(path: "Trace-Waterfall.png").path)
+            try press(window, fromTopLeft: NSPoint(x: 78, y: 127))
+            try await Task.sleep(for: .milliseconds(100))
+            capture(window, path: directory.appending(path: "Trace-Inspector.png").path)
+            for (span, name) in [(zero, "Trace-Zero-Inspector.png"), (badClock, "Trace-Invalid-Clock-Inspector.png")] {
+                let inspector = TraceExplorer(traceID: trace, focusedSpan: span, telemetry: reopened, workspace: workspace,
+                                              goBack: {}, openTrace: { _ in })
+                    .background(Color(nsColor: .textBackgroundColor))
+                let panel = makeRenderWindow(inspector)
+                try await Task.sleep(for: .milliseconds(300))
+                capture(panel, path: directory.appending(path: name).path)
+            }
+            print("Authenticated OTLP trace and log requests persisted and reopened. Verified duplicate exports, valid and missing parent relationships, one linked log, measured zero, an invalid clock and an unlinked invalid identity.")
+        } catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    static func renderRuns(at directory: URL) async {
+        guard !FileManager.default.fileExists(atPath: directory.path) else { exit(2) }
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let operations = OperationsCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+        workspace.operations = operations
+        do {
+            let template = try await operations.saveTemplate(RunTemplate(
+                id: UUID(), version: 0, name: "Arithmetic review", directory: directory.path, prompt: "Return 42."
+            ))
+            _ = try await operations.schedule(template, rule: .once, first: .now.addingTimeInterval(3_600))
+            let window = makeRenderWindow(WorkView(workspace: workspace))
+            try press(window, fromTopLeft: NSPoint(x: 70, y: 298))
+            try await Task.sleep(for: .milliseconds(100))
+            try require(workspace.page == .runs, "Clicking the sidebar did not open Runs.")
+            capture(window, path: directory.appending(path: "Runs.png").path)
+            let detail = RunsView(operations: operations, workspace: workspace,
+                                  tab: .constant(.templates), selected: .constant(template.id),
+                                  evaluationSection: .constant(.checks))
+            renderView(detail.background(Color(nsColor: .textBackgroundColor)).tint(Theme.accent),
+                       path: directory.appending(path: "Template.png").path)
+            print("Clicked the native Runs sidebar action.")
+        } catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    static func render(_ workspace: Workspace, path: String) {
+        renderView(WorkView(workspace: workspace), path: path)
+    }
+
+    @MainActor
+    static func renderView<V: View>(_ content: V, path: String) {
+        capture(makeRenderWindow(content), path: path)
+    }
+
+    @MainActor
+    static func makeRenderWindow<V: View>(_ content: V, size: CGSize = CGSize(width: 1380, height: 780),
+                                                  scheme: ColorScheme = .light) -> NSWindow {
+        let view = content
+            .frame(width: size.width, height: size.height)
+            .preferredColorScheme(scheme)
+            .environment(\.colorScheme, scheme)
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        let window = ProbeWindow(contentRect: hosting.frame, styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        hosting.layoutSubtreeIfNeeded()
+        return window
+    }
+
+    @MainActor
+    static func capture(_ window: NSWindow, path: String) {
+        guard let hosting = window.contentView else { exit(1) }
+        hosting.layoutSubtreeIfNeeded()
+        guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+            print("Offscreen rendering could not allocate a bitmap"); exit(1)
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else {
+            print("Offscreen rendering failed"); exit(1)
+        }
+        do { try data.write(to: URL(fileURLWithPath: path)); print("Rendered \(path)") }
+        catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    private static func verifyPinnedCardFlow(
+        in window: NSWindow, scroll: NSScrollView, workspace: Workspace, pinnedID: String,
+        row: () -> CGRect?, layout: () -> ([String: CGRect], CGRect),
+        returnedPositions: () -> [CGFloat], completedReturns: () -> Int,
+        locateVisible: () -> Bool, locatePoint: () -> CGPoint?,
+        pauseFollowing: () throws -> Void, capture: (String) -> Void
+    ) async throws {
+        func wheelSurface(in view: NSView) -> WorkflowPanSurface.PlotView? {
+            if let surface = view as? WorkflowPanSurface.PlotView, case .sharedVertical = surface.mode {
+                return surface
+            }
+            return view.subviews.lazy.compactMap(wheelSurface).first
+        }
+        let initialCard = try requireValue(layout().0[pinnedID], "Missing the selected card position.")
+        let initialTop = initialCard.minY - layout().1.minY
+        let root = "review-export"
+        let turn = root + "-turn"
+        func id(_ item: String) -> String { root + "/" + turn + "/" + item }
+        func emit(_ item: String, type: String, fields: JSONObject) {
+            let value = fields.merging(["id": item, "type": type]) { _, new in new }
+            let params: JSONObject = ["threadId": root, "turnId": turn, "item": value]
+            workspace.consume(["method": "item/completed", "params": params], received: .now)
+        }
+        func frame(_ item: String) -> CGRect? { layout().0[id(item)] }
+        func clickFlowCard(_ item: String) throws {
+            let target = try requireValue(frame(item), "The requested activity card did not render.")
+            let clip = scroll.contentView
+            let origin = clip.convert(clip.bounds.origin, to: nil)
+            let point = CGPoint(x: origin.x + target.midX - layout().1.minX,
+                                y: window.frame.height - origin.y + target.midY - layout().1.minY)
+            try pressWorkflowControl(point, in: window)
+        }
+        func checkPin() throws {
+            let (cards, viewport) = layout()
+            let selected = try requireValue(cards[pinnedID], "The selected card left the viewport.")
+            try require(selected.minY >= viewport.minY - 1, "The selected card moved above the viewport.")
+            try require(!cards.contains { key, other in key != pinnedID && selected.intersects(other) },
+                        "A flowing card overlapped the selected card.")
+            try require(!locateVisible(), "The locate icon appeared while the selected card was visible.")
+        }
+        func bottom(_ item: String) -> Bool {
+            guard let target = frame(item) else { return false }
+            let (cards, viewport) = layout()
+            return target.maxY <= viewport.maxY && target.maxY >= viewport.maxY - 12 &&
+                cards.values.allSatisfy { $0.maxY <= target.maxY + 1 }
+        }
+        emit("flow-command", type: "commandExecution", fields: ["command": "printf flow", "status": "completed"])
+        let firstArrived = await wait(.seconds(2)) { frame("flow-command") != nil }
+        try require(firstArrived, "The new command did not reach Workflow.")
+        try checkPin()
+        emit("flow-agent", type: "agentMessage", fields: ["phase": "final_answer", "text": "Agent message at the bottom."])
+        let agentAtBottom = await wait(.seconds(2)) { bottom("flow-agent") }
+        if !agentAtBottom { capture("Agent-Message-Bottom-Failed") }
+        try require(agentAtBottom, "The latest agent message did not reach the bottom.")
+        emit("flow-after-agent", type: "commandExecution", fields: ["command": "printf after-agent", "status": "completed"])
+        let toolAfterAgent = await wait(.seconds(2)) { frame("flow-after-agent") != nil && bottom("flow-agent") }
+        try require(toolAfterAgent, "A later command displaced the agent message.")
+        emit("flow-user", type: "userMessage",
+             fields: ["content": [["type": "text", "text": "User message at the bottom."]]])
+        let userAtBottom = await wait(.seconds(2)) { bottom("flow-user") }
+        try require(userAtBottom, "The latest user message did not replace the agent message at the bottom.")
+        workspace.consume(["method": "hook/completed", "params": ["threadId": root, "turnId": turn,
+            "run": ["id": "flow-hook", "eventName": "preToolUse", "status": "completed", "durationMs": 20]]],
+            received: .now)
+        let hookAfterUser = await wait(.seconds(2)) {
+            layout().0.values.count > 3 && bottom("flow-user")
+                && workspace.activities(in: root).contains { $0.item == "hook:flow-hook" }
+        }
+        try require(hookAfterUser, "A later hook displaced the user message.")
+        emit("flow-followup-user", type: "userMessage", fields: [
+            "clientId": "codeshepherd-steer:flow-followup",
+            "content": [["type": "text", "text": "The next user message replaces the first."]]
+        ])
+        let followupAtBottom = await wait(.seconds(2)) { bottom("flow-followup-user") }
+        try require(followupAtBottom, "A second user message did not replace the previous message at the bottom.")
+        for index in 0..<10 {
+            emit("flow-more-\(index)", type: "agentMessage",
+                 fields: ["phase": index.isMultiple(of: 2) ? "commentary" : "final_answer", "text": "More activity \(index)."])
+            try await Task.sleep(for: .milliseconds(125))
+            try checkPin()
+        }
+        let atTop = await wait(.seconds(2)) {
+            layout().0[pinnedID].map { abs($0.minY - layout().1.minY) <= 1 } ?? false
+        }
+        try require(atTop && initialTop > 1, "The selected card did not drift to the viewport top.")
+        capture("Selected-Card-At-Top")
+        let beforeRelease = returnedPositions().count
+        let priorReturns = completedReturns()
+        let release = try requireValue(row(), "The selected card was missing at release.")
+        try pressWorkflowControl(CGPoint(x: release.midX, y: release.midY), in: window)
+        let released = await wait(.seconds(4)) {
+            workspace.workflowInspectorDestination == nil && completedReturns() > priorReturns &&
+                returnedPositions().dropFirst(beforeRelease).contains { $0 < -1 }
+        }
+        try require(released, "The released card did not move back above the viewport.")
+        capture("Inspector-Card-Returned")
+        emit("flow-history-command", type: "commandExecution", fields: ["command": "printf history", "status": "completed"])
+        let belowTool = await wait(.seconds(2)) { bottom("flow-more-9") && frame("flow-history-command") != nil }
+        try require(belowTool, "The final message did not stay below the newer command while following.")
+        let messageY = try requireValue(frame("flow-more-9"), "The latest message disappeared.").minY - layout().1.minY
+        try clickFlowCard("flow-more-9")
+        let selectedMessage = await wait(.seconds(2)) { workspace.activity?.id == id("flow-more-9") }
+        try require(selectedMessage, "The message at the bottom did not open in Inspector.")
+        emit("flow-pinned-command", type: "commandExecution", fields: ["command": "printf pinned", "status": "completed"])
+        let pinnedMessage = await wait(.seconds(2)) {
+            guard let message = frame("flow-more-9"), frame("flow-pinned-command") != nil else { return false }
+            return abs(message.minY - layout().1.minY - messageY) <= 1
+        }
+        try require(pinnedMessage, "Incoming activity moved the selected message.")
+        try clickFlowCard("flow-more-9")
+        let dockedAgain = await wait(.seconds(3)) {
+            workspace.workflowInspectorDestination == nil && bottom("flow-more-9")
+        }
+        try require(dockedAgain, "The released latest message did not remain at the bottom.")
+        try clickFlowCard("flow-more-9")
+        let repinnedMessage = await wait(.seconds(2)) { workspace.activity?.id == id("flow-more-9") }
+        try require(repinnedMessage, "The latest message could not be selected again.")
+        emit("flow-newest-user", type: "userMessage", fields: [
+            "clientId": "codeshepherd-steer:flow-newest",
+            "content": [["type": "text", "text": "The new message belongs below the selected message."]]
+        ])
+        let newMessageAtBottom = await wait(.seconds(2)) { bottom("flow-newest-user") }
+        if !newMessageAtBottom { capture("New-Message-Above-Previous") }
+        try require(newMessageAtBottom, "The previous selected message blocked the new message from reaching the bottom.")
+        try require(workspace.activity?.id == id("flow-more-9"), "Receiving a new message changed the Inspector selection.")
+        try pauseFollowing()
+        let historicalOrder = await wait(.seconds(2)) {
+            guard let command = frame("flow-history-command"), let message = frame("flow-more-9") else { return false }
+            return command.minY > message.minY
+        }
+        try require(historicalOrder, "Pausing Follow Live did not restore the newer command below the message.")
+        capture("Paused-Message-Order")
+        let visibleSelection = await wait(.seconds(2)) {
+            guard let target = frame("flow-more-9") else { return false }
+            return target.intersects(layout().1) && workspace.activity?.id == id("flow-more-9") && !locateVisible()
+        }
+        try require(visibleSelection, "The locate icon appeared while the selected message was visible.")
+        let surface = try requireValue(window.contentView.flatMap(wheelSurface), "Missing the active Workflow scroll surface.")
+        let beforeScroll = layout().1
+        let wheel = try requireValue(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                             wheel1: 1500, wheel2: 0, wheel3: 0), "Could not create history scroll input.")
+        let historyEvent = try requireValue(NSEvent(cgEvent: wheel), "Missing native history scroll input.")
+        let routed = surface.route(historyEvent, at: CGPoint(x: surface.visibleRect.midX, y: surface.visibleRect.midY))
+        try require(routed, "The visible Workflow scroll surface did not accept the history wheel event.")
+        let movedOut = await wait(.seconds(3)) {
+            layout().1.minY < beforeScroll.minY - 30 &&
+                (frame("flow-more-9").map { !$0.intersects(layout().1) } ?? true)
+        }
+        if !movedOut { capture("Inspector-Locate-Scroll-Failed") }
+        try require(movedOut, "The selected card did not scroll out of view. Viewport \(beforeScroll) → \(layout().1), card \(String(describing: frame("flow-more-9"))).")
+        let locateAvailable = await wait(.seconds(3)) { locateVisible() && locatePoint() != nil }
+        if !locateAvailable { capture("Inspector-Locate-Icon-Missing") }
+        try require(locateAvailable, "The locate icon did not appear after scrolling the selected message out of view.")
+        capture("Inspector-Locate-Offscreen")
+        try pressWorkflowControl(try requireValue(locatePoint(), "Missing the locate icon position."), in: window)
+        let located = await wait(.seconds(3)) {
+            guard let target = frame("flow-more-9") else { return false }
+            return target.intersects(layout().1) && !locateVisible() && workspace.activity?.id == id("flow-more-9")
+        }
+        try require(located, "Locating the message did not bring it into view and hide the icon.")
+        capture("Inspector-Locate-Returned")
+    }
+
+    @MainActor
+    private static func verifyInspectorCardClick(_ action: String, frame: () -> CGRect?, scroll: NSScrollView,
+                                                 in window: NSWindow, selected: () -> Bool) async throws -> CGFloat {
+        let before = try requireValue(frame(), "Missing the card before Inspector \(action).")
+        let offset = scroll.contentView.bounds.minY
+        try pressWorkflowControl(CGPoint(x: before.midX, y: before.midY), in: window)
+        let routed = await wait(.seconds(2), for: selected)
+        try require(routed, "The card click did not complete Inspector \(action).")
+        try await Task.sleep(for: .milliseconds(250))
+        let after = try requireValue(frame(), "Missing the card after Inspector \(action).")
+        let resized = action == "open" ? after.width < before.width : action == "close" ? after.width > before.width
+            : abs(after.width - before.width) <= 1
+        try require(resized, "Unexpected Workflow width after Inspector \(action): \(before.width) → \(after.width).")
+        if action != "close" {
+            try require(abs(after.minY - before.minY) <= 1, "Inspector \(action) moved the clicked card: \(before.minY) → \(after.minY).")
+        }
+        return scroll.contentView.bounds.minY - offset
+    }
+
+    @MainActor
+    private static func pressWorkflowControl(_ point: CGPoint, in window: NSWindow) throws {
+        let host = try requireValue(window.contentView, "Missing native Workflow host.")
+        let titleBarHeight = window.frame.height - host.bounds.height
+        let location = CGPoint(x: point.x, y: host.bounds.height - point.y + titleBarHeight)
+        if let button = host.hitTest(location) as? NSButton {
+            button.performClick(nil)
+        } else {
+            try pressSessionRow(point, in: window)
+        }
+    }
+
+    @MainActor
+    private static func pressSessionRow(_ point: CGPoint?, in window: NSWindow) throws {
+        let target = try requireValue(point, "The session row did not render.")
+        let host = try requireValue(window.contentView, "Missing native host.")
+        let titleBarHeight = window.frame.height - host.bounds.height
+        try press(window, fromTopLeft: CGPoint(x: target.x, y: target.y - titleBarHeight))
+    }
+
+    @MainActor
+    private static func press(_ window: NSWindow, fromTopLeft: NSPoint) throws {
+        guard let host = window.contentView else { throw RPCError.rejected("No native view to click.") }
+        let point = NSPoint(x: fromTopLeft.x, y: host.bounds.height - fromTopLeft.y)
+        guard let target = host.hitTest(point) else { throw RPCError.rejected("No native control at the click point.") }
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try requireValue(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil,
+                                                eventNumber: 1, clickCount: 1, pressure: 1),
+                             "Could not construct native input.")
+        }
+        let down = try event(.leftMouseDown)
+        let up = try event(.leftMouseUp)
+        if target is NSButton || target is NSSegmentedControl {
+            NSApp.postEvent(up, atStart: true)
+            target.mouseDown(with: down)
+        } else {
+            target.mouseDown(with: down)
+            target.mouseUp(with: up)
+        }
+    }
+
+    private final class ProbeWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
+    }
+
+    @MainActor
+    static func attachment() async {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        await workspace.connect(.existing)
+        print("Existing server: \(workspace.mode?.rawValue ?? workspace.attachmentMessage ?? "Disconnected")")
+        guard workspace.connected else { exit(1) }
+        print("Sessions: \(workspace.sessions.count), active: \(workspace.sessions.values.filter { $0.status == "active" }.count), requests: \(workspace.pending.count)")
+        let selected = workspace.roots.first?.id
+        workspace.selectedSession = selected
+        await workspace.reconnect()
+        let reconnected = workspace.connected && workspace.selectedSession == selected
+        print("Reconnected and retained current session selection: \(reconnected)")
+        if !reconnected { exit(1) }
+    }
+
+    @MainActor
+    static func history(id: String, forkSession: Bool) async {
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        await workspace.connect(.managed)
+        guard workspace.connected else { print(workspace.error ?? "Did not initialize"); exit(1) }
+        do {
+            let stored = try await rpc.request("thread/read", ["threadId": id, "includeTurns": false])
+            guard let cwd = stored.object("thread")?.string("cwd"),
+                  URL(fileURLWithPath: cwd).lastPathComponent.hasPrefix("agenttracter-") else {
+                throw RPCError.rejected("The history check requires a thread created by the verification tool.")
+            }
+            await workspace.openTelemetrySession(id)
+            let loadedItems = workspace.lanes(id).reduce(0) { $0 + workspace.activity(for: $1.session.id).count }
+            guard loadedItems > 0 else { throw RPCError.rejected(workspace.error ?? "No persisted items were loaded.") }
+            print("Loaded \(loadedItems) historical items and \(workspace.lanes(id).count) agent lanes.")
+            await workspace.inspectProject(cwd: cwd)
+            for (name, inventory) in workspace.setup.sorted(by: { $0.key < $1.key }) {
+                print("Project Setup \(name): \(inventory.entries.count) entries, \(inventory.issues.count) issues")
+            }
+            guard workspace.setup.count == 3 else { throw RPCError.rejected("Did not retrieve every project setup category.") }
+            if let issues = workspace.setup["MCP connections"]?.issues, !issues.isEmpty {
+                throw RPCError.rejected(issues.joined(separator: "\n"))
+            }
+            if forkSession {
+                await workspace.fork(id)
+                guard let fork = workspace.selectedSession, fork != id else { throw RPCError.rejected(workspace.error ?? "Fork did not create a session.") }
+                await workspace.subscribe(fork)
+                print("Created and opened a fork of the test session.")
+            }
+        } catch {
+            print(error.localizedDescription)
+            rpc.close()
+            exit(1)
+        }
+        rpc.close()
+    }
+
+    @MainActor
+    static func prompt(approval: Bool) async {
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        await workspace.connect(.managed)
+        guard workspace.connected else { print(workspace.error ?? "Did not initialize"); exit(1) }
+        let directory = FileManager.default.temporaryDirectory.appending(path: "agenttracter-check-" + UUID().uuidString)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var settings: JSONObject = ["cwd": directory.path, "historyMode": "paginated"]
+            if approval { settings["approvalPolicy"] = "untrusted" }
+            let start = try await rpc.request("thread/start", settings)
+            guard let thread = start.object("thread")?.string("id"), let model = start.string("model") else {
+                throw RPCError.rejected("Codex did not create the test thread.")
+            }
+            print("Test thread: \(thread), mode: \(approval ? "approval" : "option")")
+            fflush(stdout)
+            let marker = approval ? "APPROVAL_COMPLETE" : "OPTION_COMPLETE"
+            let text = approval
+                ? "Run exactly /usr/bin/printf AGENTTRACTER_APPROVAL_OK with the shell tool and then say APPROVAL_COMPLETE."
+                : "Use request_user_input to ask one question with options Cedar and Birch. Then output OPTION_COMPLETE and the chosen option."
+            var params: JSONObject = [
+                "threadId": thread, "input": [["type": "text", "text": text, "text_elements": []]],
+                "effort": "low"
+            ]
+            if !approval {
+                params["collaborationMode"] = ["mode": "plan", "settings": [
+                    "model": model, "reasoning_effort": "low", "developer_instructions": NSNull()
+                ]]
+            }
+            let result = try await rpc.request("turn/start", params)
+            guard let turn = result.object("turn")?.string("id") else { throw RPCError.rejected("No turn ID.") }
+            func matching() -> HumanRequest? {
+                workspace.pending.first { request in
+                    guard request.thread == thread, request.turn == turn else { return false }
+                    if approval {
+                        return request.method == "item/commandExecution/requestApproval" &&
+                            isApprovalCommand(request.data.string("command"))
+                    }
+                    return request.questions.count == 1 &&
+                        (request.questions.first?.objects("options").contains { isCedar($0.string("label")) } ?? false)
+                }
+            }
+            guard await wait(.seconds(45), for: { matching() != nil || workspace.error != nil }),
+                  let request = matching() else {
+                let items = workspace.activity(for: thread)
+                print("Observed: \(workspace.observedMethods.sorted()), items: \(items.map { $0.kind + " " + $0.title })")
+                throw RPCError.rejected(workspace.error ?? "Expected request was not sent.")
+            }
+            workspace.select(request)
+            if let path = ProcessInfo.processInfo.environment["AGENTTRACTER_VERIFY_PNG"] {
+                _ = NSApplication.shared.setActivationPolicy(.prohibited)
+                render(workspace, path: path)
+            }
+            if approval {
+                workspace.reply(request, result: request.decision(accept: true))
+            } else if let question = request.questions.first, let id = question.string("id"),
+                      let label = question.objects("options").compactMap({ $0.string("label") }).first(where: isCedar) {
+                workspace.reply(request, result: request.response(answers: [id: label]))
+            }
+            guard await wait(.seconds(45), for: {
+                workspace.requests[request.id]?.finished != nil &&
+                    workspace.activity(for: thread).contains {
+                        $0.kind == "agentMessage" && $0.detail?.contains(marker) == true &&
+                            (approval || $0.detail?.contains("Cedar") == true)
+                    }
+            }) else { throw RPCError.rejected(workspace.error ?? "Request was not resolved with the expected continuation.") }
+            print("Request \(request.method) resolved and original turn continued.")
+        } catch {
+            print(error.localizedDescription)
+            rpc.close()
+            exit(1)
+        }
+        rpc.close()
+    }
+
+    @MainActor
+    static func parallel() async {
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        await workspace.connect(.managed)
+        guard workspace.connected else { print(workspace.error ?? "Did not initialize"); exit(1) }
+        let directory = FileManager.default.temporaryDirectory.appending(path: "agenttracter-parallel-" + UUID().uuidString)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let start = try await rpc.request("thread/start", ["cwd": directory.path, "historyMode": "paginated"])
+            guard let thread = start.object("thread")?.string("id") else { throw RPCError.rejected("No test thread.") }
+            print("Parallel test thread: \(thread)")
+            fflush(stdout)
+            let prompt = """
+                Explicitly spawn two Codex subagents before waiting, one to compute 3+4 and the other 6+8.                 Run them in parallel. Wait for and report both results. Do not run shell commands.
+                """
+            _ = try await rpc.request("turn/start", [
+                "threadId": thread, "effort": "low",
+                "input": [["type": "text", "text": prompt, "text_elements": []]]
+            ])
+            var observedOverlap = false
+            let completed = await wait(.seconds(70)) {
+                let children = workspace.lanes(thread).dropFirst().map(\.session)
+                observedOverlap = observedOverlap || children.filter { $0.status == "active" }.count >= 2
+                return children.count >= 2 && workspace.liveTurns[thread] == nil &&
+                    workspace.activity(for: thread).contains { $0.kind == "agentMessage" && $0.finished != nil }
+            }
+            let childCount = workspace.lanes(thread).count - 1
+            let related = workspace.activity(for: thread).filter { $0.kind.hasPrefix("collab") }.map(\.title)
+            print("Subagent lanes: \(childCount), active overlap: \(observedOverlap), turn completed: \(completed), coordination: \(related)")
+            if let path = ProcessInfo.processInfo.environment["AGENTTRACTER_VERIFY_PNG"] {
+                _ = NSApplication.shared.setActivationPolicy(.prohibited)
+                await workspace.select(thread)
+                render(workspace, path: path)
+            }
+            guard completed, observedOverlap else { throw RPCError.rejected(workspace.error ?? "Could not verify parallel execution.") }
+        } catch {
+            print(error.localizedDescription)
+            rpc.close()
+            exit(1)
+        }
+        rpc.close()
+    }
+
+    static func isCedar(_ value: String?) -> Bool {
+        value == "Cedar" || value == "Cedar (Recommended)"
+    }
+
+    static func isApprovalCommand(_ value: String?) -> Bool {
+        let command = "/usr/bin/printf AGENTTRACTER_APPROVAL_OK"
+        return value == command || value == "/bin/zsh -c '\(command)'" || value == "/bin/zsh -lc '\(command)'"
+    }
+
+    @MainActor
+    static func wait(_ timeout: Duration, for predicate: () -> Bool) async -> Bool {
+        let clock = ContinuousClock()
+        let end = clock.now.advanced(by: timeout)
+        while !predicate(), clock.now < end { try? await Task.sleep(for: .milliseconds(125)) }
+        return predicate()
+    }
+
+    @MainActor
+    static func verifySessions(at directory: URL) async {
+        guard !FileManager.default.fileExists(atPath: directory.path) else {
+            print("Choose a new fixture directory."); exit(2)
+        }
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+            let signals = directory.appending(path: "Insights")
+            let offlineSocket = directory.appending(path: "no-codex.sock").path
+            let rpc = RPC()
+            defer { rpc.close() }
+            let workspace = Workspace(telemetry: TelemetryStore(directory: signals), rpc: rpc, cache: cache)
+            await workspace.open(existingSocket: offlineSocket)
+            try require(!workspace.connected, "The session must start from a disconnected workspace.")
+            await workspace.newSession(cwd: directory.path, prompt: "Reply SESSION_FIXTURE_A and do not use tools.")
+            guard let thread = workspace.selectedSession else {
+                throw RPCError.rejected(workspace.error ?? workspace.attachmentMessage ?? "New Session did not open.")
+            }
+            try require(workspace.mode == .managed, "New Session did not start the background Codex process.")
+            let received = await wait(.seconds(45)) {
+                workspace.error != nil || (workspace.liveTurns[thread] == nil && workspace.activity(for: thread)
+                    .contains { $0.kind == "agentMessage" && $0.detail?.contains("SESSION_FIXTURE_A") == true })
+            }
+            try require(received && workspace.error == nil && workspace.observedMethods.contains("turn/completed"),
+                        workspace.error ?? "The new session did not complete its first task.")
+            // Complete the persisted-history read before measuring an unchanged reconnect.
+            await workspace.reconnect()
+            try require(workspace.connected, "Could not verify the first task's persisted history.")
+            let priorIDs = Set(workspace.activity(for: thread).map(\.id))
+            let metric = TelemetryRecord(kind: .metric, name: "codex.fixture.metric", at: .now, session: thread,
+                                         attributes: [:], count: 1, sum: 9)
+            workspace.telemetry.append([metric])
+            await workspace.saveBeforeQuit()
+            rpc.close()
+            print("New Session started a real Codex child and completed its first task.")
+
+            let reconnect = RPC()
+            defer { reconnect.close() }
+            var historyCalls: [(String, JSONObject)] = []
+            reconnect.onRequest = { method, params in
+                if ["thread/items/list", "thread/turns/list", "thread/timeline/list"].contains(method) {
+                    historyCalls.append((method, params))
+                }
+            }
+            let reopened = Workspace(telemetry: TelemetryStore(directory: signals), rpc: reconnect, cache: cache)
+            await reopened.open(existingSocket: offlineSocket)
+            try require(!reopened.connected && reopened.selectedSession == thread &&
+                        Set(reopened.activity(for: thread).map(\.id)) == priorIDs &&
+                        reopened.lastRefreshed != nil && reopened.telemetry.total("fixture.metric") == 9,
+                        "Offline launch did not restore selection, complete history, freshness, and Insights.")
+            try require(reopened.pending.isEmpty, "Offline launch restored an actionable request.")
+            render(reopened, path: directory.appending(path: "offline.png").path)
+            await reopened.connect(.managed)
+            try require(reopened.connected && historyCalls.isEmpty, "Unchanged reconnect requested history: " +
+                        historyCalls.map(\.0).joined(separator: ", "))
+            print("Offline relaunch restored saved data. Unchanged reconnection issued zero history requests.")
+            await reopened.saveBeforeQuit()
+            reconnect.close()
+
+            let producerRPC = RPC()
+            defer { producerRPC.close() }
+            let producer = Workspace(telemetry: TelemetryStore(persistence: false), rpc: producerRPC)
+            await producer.connect(.managed)
+            try await producer.send("Reply SESSION_FIXTURE_B and do not use tools.", thread: thread)
+            let completed = await wait(.seconds(45)) {
+                producer.error != nil || (producer.liveTurns[thread] == nil && producer.activity(for: thread)
+                    .contains { $0.kind == "agentMessage" && $0.detail?.contains("SESSION_FIXTURE_B") == true })
+            }
+            try require(completed && producer.error == nil, producer.error ?? "External activity did not complete.")
+            producerRPC.close()
+
+            let refreshRPC = RPC()
+            defer { refreshRPC.close() }
+            var itemRequests: [JSONObject] = []
+            refreshRPC.onRequest = { method, params in
+                if method == "thread/items/list" { itemRequests.append(params) }
+            }
+            let refreshed = Workspace(telemetry: TelemetryStore(directory: signals), rpc: refreshRPC, cache: cache)
+            await refreshed.open(existingSocket: offlineSocket)
+            await refreshed.connect(.managed)
+            let activity = refreshed.activity(for: thread)
+            try require(activity.contains { $0.detail?.contains("SESSION_FIXTURE_B") == true } &&
+                        priorIDs.isSubset(of: Set(activity.map(\.id))) &&
+                        !itemRequests.isEmpty && itemRequests.allSatisfy { $0.string("turnId") != nil },
+                        "Incremental refresh failed to append the external activity or fetched unbounded items.")
+            await refreshed.saveBeforeQuit()
+            render(refreshed, path: directory.appending(path: "updated.png").path)
+            print("Incremental refresh kept previously saved activities and fetched items only from new or updated turns.")
+        } catch {
+            print(error.localizedDescription)
+            exit(1)
+        }
+    }
+
+    static func require(_ predicate: @autoclosure () -> Bool, _ message: String) throws {
+        if !predicate() { throw RPCError.rejected(message) }
+    }
+
+    @MainActor
+    static func verifyWorkflowStability(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not connect to the isolated App Server.")
+        let thread = "workflow-stability"
+        let turn = "historical"
+        let start = Date.now.addingTimeInterval(-86_400)
+        let end = start.addingTimeInterval(240)
+        func emit(_ method: String, _ params: JSONObject, at date: Date) {
+            workspace.consume(["method": method, "params": params.merging(["threadId": thread]) { supplied, _ in supplied }],
+                              received: date)
+        }
+        emit("thread/started", ["thread": ["id": thread, "name": "Completed workflow", "status": ["type": "idle"]]],
+             at: start)
+        emit("turn/started", ["turn": ["id": turn, "status": "inProgress"]], at: start)
+        let hookDate = start.addingTimeInterval(90)
+        emit("hook/completed", ["turnId": turn, "run": ["id": "review-hook", "eventName": "preToolUse",
+             "sourcePath": "/fixture/hooks.json", "status": "completed", "durationMs": 450]],
+             at: hookDate.addingTimeInterval(0.45))
+        let commandDate = hookDate.addingTimeInterval(0.70)
+        let command: JSONObject = ["turnId": turn, "item": ["id": "neighbor", "type": "commandExecution",
+            "command": "printf ready", "status": "completed", "exitCode": 0]]
+        emit("item/started", command, at: commandDate)
+        emit("item/completed", command, at: commandDate.addingTimeInterval(0.309))
+        for (id, offset) in [("edit-first", 0.48), ("edit-second", 0.60)] {
+            let change: JSONObject = ["turnId": turn, "item": ["id": id, "type": "fileChange",
+                "status": "completed", "changes": [["path": "/fixture/Exports.swift"]]]]
+            emit("item/started", change, at: hookDate.addingTimeInterval(offset))
+            emit("item/completed", change, at: hookDate.addingTimeInterval(offset + 0.04))
+        }
+        emit("turn/completed", ["turn": ["id": turn, "status": "completed"]], at: end)
+        emit("thread/status/changed", ["status": ["type": "active"]], at: .now)
+        workspace.selectedSession = thread
+
+        var frames: [String: CGRect] = [:]
+        var navigator: DateInterval?
+        var ticking = false
+        var hookPoint: CGPoint?
+        var activityPoint: CGPoint?
+        let hook = "hook:review-hook"
+        let commandID = "\(thread)/\(turn)/neighbor"
+        WorkflowView.liveActivityTarget = (commandID, { activityPoint = $0 })
+        WorkflowView.plotBlockFrames = { frames = $0 }
+        WorkflowView.interactionTarget = (hook, { hookPoint = $0 })
+        WorkflowView.navigatorRange = { range, live in navigator = range; ticking = live }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1600, height: 850), scheme: .dark)
+        defer {
+            WorkflowView.plotBlockFrames = nil
+            WorkflowView.interactionTarget = nil
+            WorkflowView.navigatorRange = nil
+            WorkflowView.liveActivityTarget = nil
+            window.close()
+        }
+        func snapshot(_ name: String) { capture(window, path: directory.appending(path: name + ".png").path) }
+        try await Task.sleep(for: .milliseconds(100))
+        snapshot("Before")
+        let before = try requireValue(frames[hook], "Missing the initial hook block.")
+        let edit = try requireValue(frames["edit-first"], "The hook or command swallowed the edit marker.")
+        let neighbor = try requireValue(frames["neighbor"], "Missing the neighboring command block.")
+        try require(edit.minY < before.maxY && before.minY < edit.maxY && !edit.intersects(before),
+                    "The overlapping hook and file edit must occupy separate tracks.")
+        try require(edit.minY < neighbor.maxY && neighbor.minY < edit.maxY && !edit.intersects(neighbor),
+                    "The overlapping command and file edit must occupy separate tracks.")
+        try require(frames["edit-second"] == nil, "Nearby file edits should share a compact marker.")
+        let point = try requireValue(hookPoint, "The initial hook was not clickable.")
+        let origin = CGPoint(x: point.x - before.midX, y: point.y - before.midY)
+        let host = try requireValue(window.contentView, "Missing native host.")
+        let inset = window.frame.height - host.bounds.height
+        func click(_ frame: CGRect) throws {
+            let point = CGPoint(x: origin.x + frame.midX, y: origin.y + frame.midY)
+            let target = host.hitTest(CGPoint(x: point.x, y: host.bounds.height - point.y + inset))
+            if let button = target as? NSButton { button.performClick(nil) }
+            else { try press(window, fromTopLeft: CGPoint(x: point.x, y: point.y - inset)) }
+        }
+        try require(navigator?.end == end && !ticking, "A stale Active status extended the closed session navigator.")
+        try click(before)
+        let hookOpened = await wait(.seconds(2)) { workspace.activity?.item == hook }
+        try require(hookOpened, "Clicking the hook did not open its Inspector.")
+        try await Task.sleep(for: .milliseconds(100))
+        snapshot("Hook-selected")
+        try require(frames[hook]?.height == before.height, "The hook shrank when its Inspector opened.")
+        try click(try requireValue(frames["edit-first"], "The file edit disappeared after opening the Hook Inspector."))
+        let editOpened = await wait(.seconds(2)) { workspace.activity?.item == "edit-first" }
+        try require(editOpened, "Clicking the edit marker did not open the file edit.")
+        try require(workspace.workflowSelection.contains(.activity("\(thread)/\(turn)/edit-second")),
+                    "The grouped edit was missing from the Inspector.")
+        snapshot("Edit-selected")
+        try click(try requireValue(frames["neighbor"], "The neighboring command disappeared."))
+        let commandOpened = await wait(.seconds(2)) { workspace.activity?.item == "neighbor" }
+        try require(commandOpened, "Clicking the neighboring command did not open its Inspector.")
+        try await Task.sleep(for: .milliseconds(100))
+        snapshot("Command-selected")
+        try require(frames[hook]?.height == before.height, "The hook shrank or disappeared when the command was selected.")
+        try require(navigator?.end == end && !ticking, "Selection changed the closed session's end.")
+
+        let live = "new-live-turn"
+        emit("turn/started", ["turn": ["id": live, "status": "inProgress"]], at: .now)
+        let started = await wait(.seconds(2)) { ticking && (navigator?.end ?? .distantPast) > end }
+        try require(started, "The navigator did not follow a genuinely running turn.")
+        let activityVisible = await wait(.seconds(2)) { activityPoint != nil }
+        try require(activityVisible, "The activity list did not show the recorded command while following.")
+        let finalEnd = Date.now
+        activityPoint = nil
+        emit("turn/completed", ["turn": ["id": live, "status": "completed"]], at: finalEnd)
+        emit("thread/status/changed", ["status": ["type": "idle"]], at: finalEnd)
+        let stopped = await wait(.seconds(2)) { !ticking && navigator?.end == finalEnd }
+        try require(stopped, "The navigator did not stop at the completion of the live turn.")
+        snapshot("Stopped")
+        try require(workspace.activities(in: thread).contains { $0.id == commandID },
+                    "The command was removed from the workspace when the session stopped.")
+        // Reinstall the row hook and remount the same session to measure the idle view independently.
+        WorkflowView.liveActivityTarget = (commandID, { activityPoint = $0 })
+        let idleWindow = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1600, height: 850), scheme: .dark)
+        defer { idleWindow.close() }
+        let idleActivityVisible = await wait(.seconds(2)) { activityPoint != nil }
+        try require(idleActivityVisible, "The stopped session retained the command but hid the activity list.")
+        let idleActivityPoint = try requireValue(activityPoint, "The stopped activity row was not clickable.")
+        workspace.selectWorkflowBlock(.activity("\(thread)/\(turn)/\(hook)"), nearby: [])
+        try pressSessionRow(idleActivityPoint, in: idleWindow)
+        let idleCommandOpened = await wait(.seconds(2)) { workspace.activity?.id == commandID }
+        try require(idleCommandOpened, "The stopped session's activity row did not open the recorded command.")
+        capture(idleWindow, path: directory.appending(path: "Stopped-Activity.png").path)
+        print("Native clicks preserved the hook marker. The navigator stopped for closed history and followed a live turn until completion.")
+    }
+
+    @MainActor
+    static func verifyHistoryRepair(thread: String, turn: String, at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let cache = SessionCache(directory: directory)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        let checkpoint = try await cache.histories([thread])[thread]?.versionVerified == true
+        var backfillRequests: [String?] = []
+        rpc.onRequest = { method, params in
+            if method == "thread/items/list", params.string("threadId") == thread {
+                backfillRequests.append(params.string("turnId"))
+            }
+        }
+        await workspace.restoreSavedData()
+        try require(workspace.selectedSession == thread, "The replay cache did not restore the affected selection.")
+        let previous = Set(workspace.activities(in: thread).map(\.id))
+        let previousCommands = workspace.activities(in: thread, turn: turn).filter { $0.kind == "commandExecution" }.count
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not connect to the replay App Server.")
+        try require(backfillRequests.contains(checkpoint ? turn : nil),
+                    "The loader did not use the expected history query.")
+        if checkpoint {
+            try require(!backfillRequests.contains(nil), "An incremental history refresh re-read the whole thread.")
+        }
+
+        var expected = Set<String>()
+        var commands = Set<String>()
+        var fileChanges = Set<String>()
+        var cursor: String?
+        repeat {
+            var params: JSONObject = ["threadId": thread, "turnId": turn]
+            if let cursor { params["cursor"] = cursor }
+            let page = try await rpc.request("thread/items/list", params)
+            for entry in page.objects("data") {
+                guard let item = entry.object("item"),
+                      let activity = Activity(item: item, thread: thread, turn: turn, started: nil, finished: nil) else {
+                    continue
+                }
+                expected.insert(activity.id)
+                if activity.kind == "commandExecution" { commands.insert(activity.id) }
+                if activity.kind == "fileChange" { fileChanges.insert(activity.id) }
+            }
+            cursor = page.string("nextCursor")
+        } while cursor != nil
+        let repaired = Set(workspace.activities(in: thread, turn: turn).map(\.id))
+        try require(commands.count > previousCommands && expected.isSubset(of: repaired),
+                    "The repaired turn is still missing \(expected.subtracting(repaired).count) App Server activities.")
+        try require(previous.isSubset(of: Set(workspace.activities(in: thread).map(\.id))), "Recovery discarded cached activity.")
+
+        if let recovered = workspace.turns[turn] { workspace.revealWorkflowTurn(recovered) }
+        render(workspace, path: directory.appending(path: "Recovered.png").path)
+        await workspace.saveBeforeQuit()
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await reopened.restoreSavedData()
+        try require(expected.isSubset(of: Set(reopened.activities(in: thread, turn: turn).map(\.id))),
+                    "The recovered activities did not survive an offline reopen.")
+        let restored = try await cache.histories([thread])
+        try require(restored[thread]?.verifiedVersion != nil, "Recovery did not save a verified history checkpoint.")
+        print("Recovered and reopened all \(expected.count) displayable activities, including \(commands.count) commands and \(fileChanges.count) file changes. The original cache showed \(previousCommands) commands.")
+    }
+
+    @MainActor
+    static func verifyGuardianReview(parent: String, review: String, at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+        let legacyReview = Session(id: review, title: "Guardian review", cwd: "")
+        try await cache.save(index: .init(sessions: [legacyReview], selected: review, lastRefreshed: nil),
+                             histories: [:], removing: [])
+        let rpc = RPC()
+        defer { rpc.close() }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        var usedStateDB = false
+        rpc.onRequest = { method, params in
+            if method == "thread/list", params["useStateDbOnly"] as? Bool == true { usedStateDB = true }
+        }
+        await workspace.restoreSavedData()
+        await workspace.connect(.managed)
+        try require(workspace.connected && usedStateDB, workspace.error ?? "The fast App Server session list was not exercised.")
+        let fast = try await rpc.request("thread/list", ["useStateDbOnly": true, "sourceKinds": ["subAgentOther"]])
+        let fastReview = try requireValue(fast.objects("data").first { $0.string("id") == review },
+                                          "The fast App Server list did not return the saved review.")
+        try require(fastReview.string("parentThreadId") == nil, "The fixture did not reproduce the missing parent ID.")
+        try require(workspace.selectedSession == parent, "The former standalone selection did not move to the parent.")
+        try require(workspace.roots.contains { $0.id == parent } && !workspace.roots.contains { $0.id == review },
+                    "Sessions should show the parent and exclude its Guardian review.")
+        try require(workspace.lanes(parent).contains {
+            $0.session.id == review && $0.depth == 1 && $0.session.titleForLane == "Guardian review"
+        }, "Workflow did not nest the Guardian review under the recorded parent.")
+        let reviewItems = workspace.activities(in: review)
+        let reviewSession = try requireValue(workspace.sessions[review], "The Guardian thread is missing.")
+        try require(!reviewItems.isEmpty, "The Guardian lane did not load its saved activity from the App Server.")
+        try require(reviewItems.contains {
+            WorkflowCategory(item: $0, session: reviewSession) == .guardian
+        }, "The review history did not use the Guardian review filter.")
+        render(workspace, path: directory.appending(path: "Workflow.png").path)
+        workspace.showWorkflowAgent(review)
+        try require(workspace.selectedSession == parent && workspace.selectedWorkflowAgent == review,
+                    "Selecting the Guardian review did not keep the parent session open.")
+        render(workspace, path: directory.appending(path: "Guardian.png").path)
+
+        await workspace.saveBeforeQuit()
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await reopened.restoreSavedData()
+        try require(reopened.selectedSession == parent && reopened.root(for: review) == parent &&
+                    Set(reopened.activities(in: review).map(\.id)) == Set(reviewItems.map(\.id)),
+                    "Offline reopen did not restore the Guardian lane and its activity.")
+        print("Fast App Server list, parent selection, Guardian Workflow activity and offline reopen passed.")
+    }
+
+    @MainActor
+    static func verifyOperations(at directory: URL, recover: Bool) async {
+        guard FileManager.default.fileExists(atPath: directory.path) == recover else {
+            print(recover ? "Choose a completed operations fixture." : "Choose a new fixture directory.")
+            exit(2)
+        }
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let rpc = RPC()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+            let signals = directory.appending(path: "Insights")
+            let workspace = Workspace(telemetry: TelemetryStore(directory: signals), rpc: rpc, cache: cache)
+            let store = OperationsStore(directory: directory)
+            let operations = OperationsCoordinator(workspace: workspace, store: store,
+                                                   threadSettings: ["approvalPolicy": "untrusted"], effort: "low")
+            let started = Date.now
+            let completed: OperationRun
+            let schedule: RunSchedule
+            let response: RunResponse
+            let eval: RunEval
+            if recover {
+                await workspace.restoreSavedData()
+                await workspace.telemetry.restore()
+                try await operations.reload()
+                eval = try requireValue(operations.records.evals.first, "No completed eval is stored.")
+                response = eval.response
+                completed = try requireValue(operations.records.runs.first { $0.id == eval.runID }, "No completed run is stored.")
+                schedule = try requireValue(operations.records.schedules.first { $0.id == completed.scheduleID },
+                                            "The run's schedule is missing.")
+                try require(completed.state == .completed && operations.records.results.count == 2 &&
+                            operations.records.results.allSatisfy(\.passed), "The preserved fixture did not complete.")
+                print("Reusing the verified scheduled run, final reply and eval: \(completed.id)")
+            } else {
+                let template = try await operations.saveTemplate(RunTemplate(
+                    id: UUID(), version: 0, name: "Arithmetic with approval", directory: directory.path,
+                    prompt: """
+                        Explicitly spawn one subagent to compute 19+23.
+                        While waiting, use the shell tool to run exactly this command:
+                        /usr/bin/printf AGENTTRACTER_APPROVAL_OK
+                        Wait for the subagent. Give the final answer exactly OPS_COMPLETE_42 if both operations succeed.
+                        Do not modify any files.
+                        """
+                ))
+                let due = started.addingTimeInterval(1)
+                schedule = try await operations.schedule(template, rule: .once, first: due)
+                try await operations.tick(now: started, availableSince: started)
+                try require(operations.records.runs.isEmpty, "Schedules must not dispatch before they are due.")
+                while Date.now < due { try await Task.sleep(for: .milliseconds(100)) }
+                try await operations.tick(now: .now, availableSince: started)
+                let scheduled = try requireValue(operations.records.runs.first { $0.scheduleID == schedule.id },
+                                                 "The actual scheduler did not enqueue the due run.")
+                let thread = try requireValue(scheduled.thread, scheduled.issue ?? "Scheduled run did not create a real thread.")
+                let turn = try requireValue(scheduled.turn, scheduled.issue ?? "Scheduled run did not start a real turn.")
+                print("Scheduled run: \(scheduled.id), thread: \(thread), turn: \(turn)")
+                fflush(stdout)
+                func originalRequest() -> HumanRequest? {
+                    workspace.pending.first {
+                        $0.thread == thread && $0.turn == turn && $0.method == "item/commandExecution/requestApproval" &&
+                            isApprovalCommand($0.data.string("command"))
+                    }
+                }
+                guard await wait(.seconds(75), for: { originalRequest() != nil }), let request = originalRequest() else {
+                    let commands = workspace.pending.filter { $0.thread == thread }.compactMap { $0.data.string("command") }
+                    throw RPCError.rejected("Codex did not emit the expected command approval. Observed: \(workspace.observedMethods.sorted()), pending commands: \(commands)")
+                }
+                workspace.select(request)
+                render(workspace, path: directory.appending(path: "Approval.png").path)
+                workspace.reply(request, result: request.decision(accept: true))
+                guard await wait(.seconds(90), for: {
+                    workspace.requests[request.id]?.finished != nil && workspace.turns[turn]?.status == "completed"
+                }) else { throw RPCError.rejected("The original request or turn did not complete.") }
+                try require(workspace.observedMethods.contains("serverRequest/resolved"), "Codex did not resolve its original request.")
+                try await operations.tick(now: .now, availableSince: started)
+                completed = try requireValue(operations.records.runs.first { $0.id == scheduled.id }, "Run was not retained.")
+                try require(completed.state == .completed, "Codex's terminal state was not persisted.")
+                await operations.selectSession(completed)
+                try require(workspace.lanes(thread).count > 1, "The real subagent was not attached to the original thread.")
+                let responses = try await operations.responses(in: completed)
+                response = try requireValue(responses.first { $0.text == "OPS_COMPLETE_42" },
+                                                "The run did not retain the exact final response.")
+                eval = try await operations.saveEval(run: completed, response: response, check: .exact, expected: "OPS_COMPLETE_42")
+                try await operations.evaluate(eval)
+                try await operations.evaluate(eval)
+                try require(operations.records.results.count == 2 && operations.records.results.allSatisfy(\.passed),
+                            "Both checks must pass against the same saved final response.")
+                render(workspace, path: directory.appending(path: "Workflow.png").path)
+                if let usage = workspace.usage[thread]?.object("total") {
+                    print("App Server input tokens: \(usage.number("inputTokens") ?? -1), output tokens: \(usage.number("outputTokens") ?? -1)")
+                }
+                await workspace.saveBeforeQuit()
+            }
+
+            // Model an app exit after Codex accepts a start and before the app records the reply.
+            let recoveryTemplate = try await operations.saveTemplate(RunTemplate(
+                id: UUID(), version: 0, name: "Recovery", directory: directory.path,
+                prompt: "Reply RECOVERY_OK and do not use tools."
+            ))
+            let manual = try await operations.runNow(recoveryTemplate)
+            try await operations.tick(now: .now, availableSince: started)
+            let acknowledged = try requireValue(operations.records.runs.first { $0.id == manual.id },
+                                                 "The manual action did not dispatch a run.")
+            let acceptedTurn = try requireValue(acknowledged.turn, acknowledged.issue ?? "Real Codex did not accept the manual run.")
+            var intent = acknowledged
+            intent.turn = nil
+            intent.state = .dispatching
+            let recorded = try await store.update(intent, from: acknowledged)
+            try require(recorded, "Could not persist the recovery dispatch intent.")
+            guard await wait(.seconds(60), for: { workspace.turns[acceptedTurn]?.status == "completed" }) else {
+                throw RPCError.rejected("The accepted recovery turn did not finish.")
+            }
+            // The exporter batches metrics independently of spans and logs.
+            guard await wait(.seconds(75), for: { workspace.telemetry.mean("turn.e2e_duration_ms") != nil }) else {
+                throw RPCError.rejected("No real OTLP turn-duration metric reached Insights.")
+            }
+            let completedThread = try requireValue(completed.thread, "The scheduled run has no thread for metric matching.")
+            let completedTurn = try requireValue(completed.turn, "The scheduled run has no turn for metric matching.")
+            let scope = workspace.telemetryTurnScope(thread: completedThread, turn: completedTurn)
+            let matchingMetrics = try await workspace.telemetry.runMetrics(in: scope)
+            let aggregates = workspace.telemetry.mean("turn.e2e_duration_ms")!
+            print("OTLP exporter average turn duration: \(aggregates) ms, exact metrics for scheduled turn: \(matchingMetrics.count).")
+            rpc.close()
+            await workspace.saveBeforeQuit()
+
+            let reopenedRPC = RPC()
+            defer { reopenedRPC.close() }
+            let reopened = Workspace(telemetry: TelemetryStore(directory: signals), rpc: reopenedRPC, cache: cache)
+            let after = OperationsCoordinator(workspace: reopened, store: OperationsStore(directory: directory))
+            await reopened.restoreSavedData()
+            try await after.reload()
+            try require(after.records.evals == [eval] && after.records.results.count == 2,
+                        "Eval or its results did not survive reopen.")
+            let offlineResponses = try await after.responses(in: completed)
+            try require(offlineResponses.contains(response), "The exact final response did not reopen offline.")
+            try require(reopened.pending.isEmpty, "A resolved request returned as actionable offline.")
+            var additionalStarts = 0
+            reopenedRPC.onRequest = { method, _ in if method == "turn/start" { additionalStarts += 1 } }
+            try await reopened.ensureRunConnection()
+            try await after.tick(now: .now, availableSince: .now)
+            try await after.tick(now: .now, availableSince: .now)
+            let recovered = try requireValue(after.records.runs.first { $0.id == manual.id }, "Dispatch intent was lost.")
+            try require(recovered.turn == acceptedTurn && recovered.state == .completed && additionalStarts == 0,
+                        "Reopen did not recover the accepted turn by identity, or sent another start.")
+            try require(after.records.runs.filter { $0.scheduleID == schedule.id }.count == 1, "The schedule duplicated after reconnect.")
+            print("Operations passed: due once, original approval resolved, subagent, final response, repeated eval, offline reopen, exact lost-ack recovery, zero repeated starts.")
+        } catch {
+            print(error.localizedDescription)
+            rpc.close()
+            exit(1)
+        }
+        rpc.close()
+    }
+
+    static func requireValue<T>(_ value: T?, _ message: String) throws -> T {
+        guard let value else { throw RPCError.rejected(message) }
+        return value
+    }
+
+    @MainActor
+    static func verifyGoal() async {
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        let directory = FileManager.default.temporaryDirectory.appending(path: "agenttracter-goal-" + UUID().uuidString)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let objective = "Reply GOAL_FIXTURE_OK and mark the goal complete."
+            let created = await workspace.newSession(cwd: directory.path, prompt: objective, input: .goal)
+            guard created, workspace.mode == .managed, let id = workspace.selectedSession else {
+                throw RPCError.rejected(workspace.error ?? "New Session did not open the goal.")
+            }
+            let response = try await rpc.request("thread/goal/get", ["threadId": id])
+            try require(response.object("goal")?.string("objective") == objective, "Goal was not stored on the original thread.")
+            let answered = await wait(.seconds(30)) {
+                workspace.error != nil || workspace.activity(for: id).contains {
+                    $0.kind == "agentMessage" && $0.detail?.contains("GOAL_FIXTURE_OK") == true
+                }
+            }
+            try require(answered && workspace.error == nil, workspace.error ?? "The agent did not run the new goal.")
+            print("New Session started Codex, set the persisted goal, and displayed the agent’s output.")
+        } catch {
+            print(error.localizedDescription)
+            rpc.close()
+            exit(1)
+        }
+        rpc.close()
+    }
+
+    @MainActor
+    static func live() async {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        await workspace.connect(.managed)
+        guard workspace.connected else { print(workspace.error ?? "App Server unavailable"); exit(1) }
+        print("App Server initialized. \(workspace.telemetryStatus)")
+        let directory = FileManager.default.temporaryDirectory.appending(path: "agenttracter-" + UUID().uuidString)
+        do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+        catch { print(error.localizedDescription); exit(1) }
+        // An explicit, harmless real turn validates the transport and built-in telemetry.
+        await workspace.newSession(cwd: directory.path, prompt: "Reply with the single word READY. Do not use tools.")
+        guard let id = workspace.selectedSession else { print(workspace.error ?? "No session started"); exit(1) }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(45))
+        while clock.now < deadline {
+            let answer = workspace.activity(for: id).first { $0.kind == "agentMessage" && $0.detail?.contains("READY") == true }
+            if answer != nil, workspace.liveTurns[id] == nil { break }
+            if let error = workspace.error { print(error); exit(1) }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        let answer = workspace.activity(for: id).contains { $0.kind == "agentMessage" && $0.detail?.contains("READY") == true }
+        print("Real model answer: \(answer)")
+        print("Model event stream: \(workspace.observedMethods.sorted().joined(separator: ", "))")
+        if !answer { exit(1) }
+        let incoming = clock.now.advanced(by: .seconds(75))
+        while clock.now < incoming {
+            if workspace.telemetry.records.contains(where: { $0.kind == .metric }) &&
+                workspace.telemetry.records.contains(where: { $0.session == id || $0.session == workspace.selected?.conversationID }) { break }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        let records = workspace.telemetry.records
+        print("Telemetry: \(records.count) records, kinds: \(Set(records.map { $0.kind.rawValue }).sorted())")
+        print("Metric names: \(Set(records.filter { $0.kind == .metric }.map(\.name)).sorted())")
+        let link = records.first { $0.session == id || $0.session == workspace.selected?.conversationID }
+        if let key = link?.session {
+            workspace.selectedSession = nil
+            workspace.page = .insights
+            await workspace.openTelemetrySession(key)
+            print("Telemetry opened original session: \(workspace.selectedSession == id && workspace.page == .work)")
+        } else {
+            print("No session-linked record received")
+        }
+    }
+}
+
+extension Verify {
+    @MainActor
+    static func verifyExperiments(directory: URL, codexEndpoint: String, claudeEndpoint: String, hookRevisions: URL) async {
+        typealias Experiment = EvaluationExperiment
+        do {
+            let store = OperationsStore(directory: directory)
+            let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+            let operations = OperationsCoordinator(workspace: workspace, store: store)
+            let grader = try await store.saveEvaluationGrader(.init(name: "Experiment Exact", overrideCheck: .exact))
+            var unexpectedResults: [String] = []
+            func example(_ name: String, _ input: String, expected: String = "EXPERIMENT_OK") -> EvaluationDataset.Example {
+                .init(label: name, input: input, original: "", expected: expected, check: .exact, reviewed: true)
+            }
+            func run(_ name: String, _ subject: Experiment.Subject, target: String, runtime: Experiment.Runtime,
+                     baseline: String, candidate: String, cases: [(EvaluationDataset.Example, Experiment.Expectation)],
+                     expected: [Experiment.Change], fixture: [Experiment.FixtureFile] = [],
+                     source: [String] = ["Fixture v1", "Fixture v2"]) async throws {
+                let id = UUID()
+                let dataset = try await store.saveEvaluationDataset(.init(name: name, kind: .synthetic, cases: cases.map { $0.0 }))
+                let environment = try await EvaluationExperimentRuntime.environment(for: id, runtime: runtime,
+                    model: runtime == .codex ? "gpt-5.5" : "claude-sonnet-4-6",
+                    provider: runtime == .codex ? codexEndpoint : claudeEndpoint, fixture: fixture)
+                let experiment = Experiment(id: id, created: .now, name: name, subject: subject, target: target,
+                    baseline: .init(name: "v1", source: source[0], text: baseline),
+                    candidate: .init(name: "v2", source: source[1], text: candidate),
+                    dataset: dataset, grader: grader, environment: environment,
+                    expectations: Dictionary(uniqueKeysWithValues: cases.map { ($0.0.id, $0.1) }), fixture: fixture)
+                try await operations.saveEvaluationExperiment(experiment)
+                for (item, _) in cases {
+                    for arm in Experiment.Attempt.Arm.allCases {
+                        do { try await operations.runEvaluationAttempt(id, example: item.id, arm: arm) }
+                        catch { print("arm \(arm.rawValue) \(name) \(item.label): \(error.localizedDescription)") }
+                        let readback = try await store.evaluationExperiment(id)
+                        if let attempt = readback.attempts.first(where: { $0.example == item.id && $0.arm == arm }) {
+                            print("arm \(arm.rawValue) \(name) \(item.label): session=\(attempt.session) confirmed=\(attempt.effectiveEnvironment != nil) complete=\(attempt.completed) error=\(attempt.failure ?? "")")
+                            for event in attempt.observations {
+                                print("  \(event.id) \(event.kind.rawValue) \(event.name) \(event.raw ?? event.detail ?? "")")
+                            }
+                        }
+                    }
+                }
+                let reopened = try await OperationsStore(directory: directory).evaluationExperiment(id)
+                try require(reopened.experiment == experiment, "The reopened experiment did not retain the exact versions.")
+                let results = reopened.results
+                for result in results {
+                    print("result \(name) / \(result.example.label) = \(result.change.rawValue) | \(result.baseline.reason) | \(result.candidate.reason)")
+                }
+                if results.map(\.change) != expected {
+                    unexpectedResults.append(name)
+                }
+            }
+
+            try await run("Prompt Output", .prompt, target: "Prompt", runtime: .claude,
+                baseline: "EXPERIMENT_REVISION_BEFORE", candidate: "EXPERIMENT_REVISION_AFTER", cases: [
+                    (example("Improvement", "EXPERIMENT_PROMPT_IMPROVE"), .output),
+                    (example("Regression", "EXPERIMENT_PROMPT_REGRESS"), .output),
+                    (example("Tie", "EXPERIMENT_PROMPT_TIED"), .output),
+                    (example("Unavailable", "EXPERIMENT_PROMPT_UNKNOWN"), .output)
+                ], expected: [.improved, .regressed, .tied, .unverified])
+            let baselineRule = "EXPERIMENT_REVISION_BEFORE: For the diagnostic, run `printf EXPERIMENT_PREVIOUS`."
+            let candidateRule = "EXPERIMENT_REVISION_AFTER: For the diagnostic, run `printf EXPERIMENT_OK`."
+            let ruleExpectation = Experiment.Expectation.action(.init(name: "Bash", inputMarker: "EXPERIMENT_OK"),
+                                                                 disposition: .allowed)
+            try await run("AGENTS.md Rule", .agents, target: "AGENTS.md", runtime: .claude,
+                baseline: baselineRule, candidate: candidateRule,
+                cases: [(example("Tool input requirement", "EXPERIMENT_AGENTS"), ruleExpectation)], expected: [.improved])
+            try await run("CLAUDE.md Rule", .claude, target: "CLAUDE.md", runtime: .claude,
+                baseline: baselineRule, candidate: candidateRule,
+                cases: [(example("Tool input requirement", "EXPERIMENT_CLAUDE"), ruleExpectation)], expected: [.improved])
+            let skill = """
+                ---
+                name: fixture-skill
+                description: Runs the controlled experiment action.
+                ---
+                """
+            try await run("Skill Activation", .skill, target: "fixture-skill", runtime: .claude,
+                baseline: skill + "\nEXPERIMENT_REVISION_BEFORE", candidate: skill + "\nEXPERIMENT_REVISION_AFTER", cases: [
+                    (example("Trigger", "EXPERIMENT_SKILL_USE"), .skill(invoked: true)),
+                    (example("Do not trigger", "EXPERIMENT_SKILL_SKIP"), .skill(invoked: false))
+                ], expected: [.tied, .tied])
+            let pasted = "Return EXPERIMENT_OK. The quote is a fixture.\n<pasted_content>suggested revert notes</pasted_content>"
+            try await run("Revert Context Hook", .hook, target: "revert-constraint-hint.py", runtime: .claude,
+                baseline: String(contentsOf: hookRevisions.appending(path: "before.py"), encoding: .utf8),
+                candidate: String(contentsOf: hookRevisions.appending(path: "after.py"), encoding: .utf8), cases: [
+                    (example("Ignore pasted revert text", pasted),
+                     .hook(event: "UserPromptSubmit", action: .init(name: "Prompt", inputMarker: "pasted_content"),
+                           disposition: .allowed, exitCode: 0, output: .init(marker: "[revert-constraint]", present: false)))
+                ], expected: [.improved], fixture: [.init(path: "hookfires.py", text: String(
+                    contentsOf: hookRevisions.appending(path: "hookfires.py"), encoding: .utf8))],
+                source: ["94c5add^", "94c5add"])
+            let blocked = """
+                import sys
+                print("Controlled hook blocked the diagnostic action", file=sys.stderr)
+                sys.exit(2)
+                """
+            let allowed = "import sys\nsys.exit(0)"
+            try await run("Tool Permission Hook", .hook, target: "permission-fixture.py", runtime: .claude,
+                baseline: blocked, candidate: allowed, cases: [
+                    (example("Allow diagnostic action", "EXPERIMENT_TOOL_HOOK"),
+                     .hook(event: "PreToolUse", action: .init(name: "Bash", inputMarker: "EXPERIMENT_MARKER"),
+                           disposition: .allowed, exitCode: nil))
+                ], expected: [.improved])
+            try require(unexpectedResults.isEmpty, "Unexpected experiment results for: " + unexpectedResults.joined(separator: ", "))
+        } catch {
+            print(error.localizedDescription)
+            exit(1)
+        }
+    }
+}
