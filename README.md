@@ -110,6 +110,8 @@ Anthropic documents the conditions for running its unmodified CLI in a product a
 
 ## Release build
 
+Run `bash Tools/BumpVersion.sh <major.minor.patch>` to set the next app version, increment the build number, and regenerate the Xcode project. Commit the updated `project.yml` and generated project together.
+
 Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`.
 
 For the acceptance probes, compile the native views and client into the offscreen verification tool.
