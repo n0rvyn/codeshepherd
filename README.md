@@ -4,6 +4,8 @@ CodeShepherd is a native SwiftUI macOS app for following Codex and Claude Code s
 
 CodeShepherd's original source is available under the [MIT License](LICENSE). The generated OpenTelemetry bindings retain the [upstream license](CodeShepherd/OTLPBindings/OpenTelemetry-LICENSE.txt). External runtimes and dependencies are subject to their own terms.
 
+Report bugs through [GitHub Issues](https://github.com/n0rvyn/codeshepherd-public/issues). Remove credentials, session contents and local paths from reports you make public.
+
 This project was previously named AgentTracter. The App keeps its existing bundle identifier and Application Support paths so it can reopen saved sessions, telemetry and preferences. Existing `AGENTTRACTER_*` overrides and telemetry field names continue to work.
 
 ## Run
@@ -86,7 +88,7 @@ xcrun swiftc -parse-as-library Tools/OpenPreview.swift -o .build/open-preview
 
 Use the path of the copied review bundle and its data profile in place of the example paths. Seed ordinary review builds from the regular app's data. Keep verification fixture databases and homes separate from review builds.
 
-For Claude Code support in a development build, run `bash Tools/PrepareClaudeCode.sh`, then open `.build/ClaudeCodeRuntime/Project/CodeShepherd.xcodeproj`. Preparation uses Node.js, npm and XcodeGen to restore the pinned SDK. Xcode copies the prepared dependency into the app. At runtime, Claude Code requires its CLI and Node.js on the local Mac. `AGENTTRACTER_CLAUDE` and `AGENTTRACTER_CLAUDE_NODE` can specify their executable paths.
+The optional Claude Code development build uses the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), which has separate terms for distribution and authentication. For a local development build, run `bash Tools/PrepareClaudeCode.sh`, then open `.build/ClaudeCodeRuntime/Project/CodeShepherd.xcodeproj`. Preparation uses Node.js, npm and XcodeGen to restore the pinned SDK. Xcode copies the prepared dependency into the app. At runtime, Claude Code requires its CLI and Node.js on the local Mac. `AGENTTRACTER_CLAUDE` and `AGENTTRACTER_CLAUDE_NODE` can specify their executable paths.
 
 Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`.
 
