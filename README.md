@@ -8,6 +8,16 @@ Report bugs through [GitHub Issues](https://github.com/n0rvyn/codeshepherd-publi
 
 This project was previously named AgentTracter. The App keeps its existing bundle identifier and Application Support paths so it can reopen saved sessions, telemetry and preferences. Existing `AGENTTRACTER_*` overrides and telemetry field names continue to work.
 
+## Install with Homebrew
+
+CodeShepherd supports macOS 15 or later on Apple silicon and Intel.
+
+```sh
+brew install --cask n0rvyn/codeshepherd/codeshepherd
+```
+
+Install the agent runtimes you plan to use. The signed and notarized app is also available on [GitHub Releases](https://github.com/n0rvyn/codeshepherd-public/releases).
+
 ## Run
 
 Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app requires macOS 15 or later. Codex uses the local Codex executable. If the executable is in a nonstandard location, set its path in Settings → Runtime → Codex.
