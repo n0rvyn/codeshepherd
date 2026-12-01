@@ -1181,7 +1181,8 @@ struct WorkflowView: View {
             return (position, .shell(command))
         }
         entries.sort { ($0.position, $0.entry.id) < ($1.position, $1.entry.id) }
-        let items = entries.map { measuredBubble($0.entry, anchor: $0.position, width: width) }
+        let expanded = expandedBubble
+        let items = entries.map { measuredBubble($0.entry, anchor: $0.position, width: width, expanded: expanded) }
         var rows: [Bubble] = []
         var first = 0
         while first < items.count {
@@ -1210,13 +1211,24 @@ struct WorkflowView: View {
     }
 
     private func measuredBubble(_ entry: Bubble.Entry, anchor: CGFloat, width: CGFloat) -> Bubble {
-        let block: PlotBlock? = if case .block(let block) = entry { block } else { nil }
-        let message = expandedBubble == entry.id ? block.flatMap(messageText) : nil
-        let header = message != nil ? 24 : (block.map { bubbleHeaderHeight(bubbleTitle($0), width: width) } ?? 36)
-        let height = header + (message.map {
-            WorkflowMarkdownMessage.contentHeight($0, width: max(1, width - 20)) + 8
-        } ?? 0)
-        return Bubble(entry: entry, anchor: anchor, top: 0, height: height, headerHeight: header)
+        measuredBubble(entry, anchor: anchor, width: width, expanded: expandedBubble)
+    }
+
+    private func measuredBubble(_ entry: Bubble.Entry, anchor: CGFloat, width: CGFloat, expanded: String?) -> Bubble {
+        guard case .block(let block) = entry else {
+            return Bubble(entry: entry, anchor: anchor, top: 0, height: 36, headerHeight: 36)
+        }
+        if expanded == entry.id, let message = messageText(block) {
+            let height = layoutCache.expandedBubbleHeight(message: message, width: width) {
+                WorkflowMarkdownMessage.contentHeight(message, width: max(1, width - 20))
+            }
+            return Bubble(entry: entry, anchor: anchor, top: 0, height: 24 + height + 8, headerHeight: 24)
+        }
+        let title = bubbleTitle(block)
+        let header = layoutCache.bubbleHeaderHeight(title: title, width: width) {
+            bubbleHeaderHeight(title, width: width)
+        }
+        return Bubble(entry: entry, anchor: anchor, top: 0, height: header, headerHeight: header)
     }
 
     private func packBubbles(_ items: [(anchor: CGFloat, bubble: Bubble)], length: CGFloat) -> [Bubble] {
@@ -3152,6 +3164,30 @@ struct WorkflowView: View {
         private var activityRevisions: [String: UInt64] = [:]
         private var cached: Layout?
         private var spansByLane: [String: (version: SpanVersion, spans: [Span])] = [:]
+        private var headerWidth: CGFloat?
+        private let headerHeights = NSCache<NSString, NSNumber>()
+        private var expandedHeight: (message: String, width: CGFloat, height: CGFloat)?
+
+        fileprivate func bubbleHeaderHeight(title: String, width: CGFloat, measure: () -> CGFloat) -> CGFloat {
+            if headerWidth != width {
+                headerWidth = width
+                headerHeights.removeAllObjects()
+            }
+            let key = title as NSString
+            if let height = headerHeights.object(forKey: key) { return CGFloat(height.doubleValue) }
+            let height = measure()
+            headerHeights.setObject(NSNumber(value: Double(height)), forKey: key)
+            return height
+        }
+
+        fileprivate func expandedBubbleHeight(message: String, width: CGFloat, measure: () -> CGFloat) -> CGFloat {
+            if let expandedHeight, expandedHeight.message == message, expandedHeight.width == width {
+                return expandedHeight.height
+            }
+            let height = measure()
+            expandedHeight = (message, width, height)
+            return height
+        }
 
         fileprivate func content(for view: WorkflowView) -> some View {
             view.content(layout(for: view))
