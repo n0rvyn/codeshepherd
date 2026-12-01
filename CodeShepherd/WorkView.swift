@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class SessionViewState {
@@ -256,6 +257,8 @@ struct WorkView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .textBackgroundColor))
         }
+        .contentShape(Rectangle())
+        .onDrop(of: [.fileURL], delegate: SessionFileDrop(workspace: workspace))
         .overlayPreferenceValue(SessionTitleEditBounds.self) { edit in
             if let edit {
                 GeometryReader { proxy in
@@ -893,8 +896,7 @@ struct WorkView: View {
 
     private func composer(for session: Session) -> SessionChatComposer {
         let thread = session.id
-        let draft = workspace.sessionViewState(for: thread)
-            .value("workflow.draft", initial: SessionChatDraft()).current
+        let draft = SessionChatDraft.saved(in: workspace, thread: thread)
         let action = workspace.sessionChatAction(for: thread)
         func submit(_ action: Workspace.SessionChatAction) {
             guard chatSending.insert(thread).inserted else { return }
@@ -1645,10 +1647,53 @@ final class SessionChatDraft: ObservableObject {
         self.text = text
     }
 
+    static func saved(in workspace: Workspace, thread: String) -> SessionChatDraft {
+        workspace.sessionViewState(for: thread).value("workflow.draft", initial: SessionChatDraft()).current
+    }
+
     func edit(_ value: String) {
         slashSelections.removeAll { $0.ranges(in: value).isEmpty }
         text = value
         if error != nil { error = nil }
+    }
+}
+
+private struct SessionFileDrop: DropDelegate {
+    let workspace: Workspace
+
+    func validateDrop(info: DropInfo) -> Bool {
+        workspace.page == .work && workspace.selected != nil
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: validateDrop(info: info) ? .copy : .forbidden)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard workspace.page == .work, let session = workspace.selected else { return false }
+        let providers = info.itemProviders(for: [.fileURL])
+        guard !providers.isEmpty else { return false }
+        let draft = SessionChatDraft.saved(in: workspace, thread: session.id)
+        let files = providers.map { provider in
+            AsyncStream<String> { continuation in
+                _ = provider.loadDataRepresentation(for: .fileURL) { data, _ in
+                    if let data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
+                        continuation.yield(url.path)
+                    }
+                    continuation.finish()
+                }
+            }
+        }
+        Task { @MainActor in
+            var paths: [String] = []
+            for file in files {
+                for await path in file { paths.append(path) }
+            }
+            guard !paths.isEmpty else { return }
+            let separator = draft.text.isEmpty || draft.text.hasSuffix("\n") ? "" : "\n"
+            draft.edit(draft.text + separator + paths.joined(separator: "\n"))
+        }
+        return true
     }
 }
 
