@@ -202,11 +202,7 @@ final class OperationsCoordinator: ObservableObject {
     func prepareJudgeExecution(_ input: EvaluationJudgeInput) async throws -> EvaluationJudgeTarget {
         guard let workspace else { throw EvaluationJudgeExecutionError.unsupportedProvider }
         try await store.verifyJudgeInput(input)
-        let providers = try await workspace.configuredProviders()
-        guard let provider = providers.first(where: { $0.id == input.definition.provider }),
-              try await workspace.configuredModels(provider: provider.id).contains(where: { $0.id == input.definition.model })
-        else { throw EvaluationJudgeExecutionError.unsupportedProvider }
-        return try EvaluationJudgeTarget(provider: provider)
+        return try await workspace.evaluationAPITarget(provider: input.definition.provider, model: input.definition.model)
     }
 
     func runJudge(_ input: EvaluationJudgeInput, confirmedTarget: EvaluationJudgeTarget) async throws -> EvaluationJudgeReport {

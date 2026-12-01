@@ -2,6 +2,80 @@ import XCTest
 @testable import CodeShepherd
 
 final class SessionEvaluationTests: XCTestCase {
+    @MainActor
+    func testSavedAPIPresetsResolveWithoutCodexAndKeepCustomEndpoint() async throws {
+        let suiteName = "CodeShepherdTests." + UUID().uuidString
+        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { suite.removePersistentDomain(forName: suiteName) }
+        suite.set(true, forKey: ConfiguredLLMAPI.openAIMigrationKey)
+        let saving = Workspace(telemetry: TelemetryStore(persistence: false), apiPreferences: suite)
+        defer {
+            for api in saving.configuredLLMAPIs { try? saving.removeLLMAPI(api) }
+        }
+        let apis = try [
+            ConfiguredLLMAPI(id: saving.newLLMAPIID(for: .openAI), name: "OpenAI fixture", endpoint: "", models: "", vendor: .openAI),
+            ConfiguredLLMAPI(id: saving.newLLMAPIID(for: .xAI), name: "xAI fixture", endpoint: "", models: "", vendor: .xAI),
+            ConfiguredLLMAPI(id: saving.newLLMAPIID(for: .custom), name: "Custom fixture", endpoint: "http://localhost:9900/gateway/v1",
+                             models: "fixture-model")
+        ]
+        let fixtureKey = "fixture-" + UUID().uuidString
+        for api in apis { try saving.saveLLMAPI(api, key: fixtureKey) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), apiPreferences: suite)
+        XCTAssertFalse(workspace.connected)
+        XCTAssertEqual(workspace.managedEvaluationAPIs.map(\.name).sorted(), apis.map(\.name).sorted())
+        let endpoints = ["https://api.openai.com/v1/responses", "https://api.x.ai/v1/responses", "http://localhost:9900/gateway/v1/responses"]
+        let models = ["gpt-5-mini", "grok-4.7", "fixture-model"]
+        for (index, api) in apis.enumerated() {
+            let choices = try await workspace.evaluationAPIModels(api.id)
+            XCTAssertEqual(choices.first(where: \.isDefault)?.id, models[index])
+            let profile = SessionEvaluationProfile(role: .evaluator, version: 1, provider: api.id, model: models[index])
+            let target = try await workspace.sessionEvaluationTarget(profile)
+            XCTAssertEqual(target.endpoint.absoluteString, endpoints[index])
+            XCTAssertEqual(target.provider, api.id)
+            XCTAssertEqual(target.managedAPI, true)
+            XCTAssertEqual(try SessionTurnJudgeKeychain.key(for: target), fixtureKey)
+        }
+        let openAI = apis[0]
+        let renamed = try ConfiguredLLMAPI(id: openAI.id, name: "Renamed", endpoint: "", models: "", vendor: .openAI)
+        try saving.saveLLMAPI(renamed, key: "")
+        XCTAssertEqual(try SessionTurnJudgeKeychain.key(for: renamed.target), fixtureKey)
+        try saving.removeLLMAPI(renamed)
+        XCTAssertFalse(try SessionTurnJudgeKeychain.contains(renamed.target))
+    }
+
+    @MainActor
+    func testLegacyOpenAIMigrationKeepsProfileAndCredentialIdentity() async throws {
+        let suiteName = "CodeShepherdTests." + UUID().uuidString
+        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { suite.removePersistentDomain(forName: suiteName) }
+        let previous = Data(#"[{"id":"codeshepherd-api:old","name":"Gateway","endpoint":"https://example.test/v1/responses","models":["old-gateway-model"]}]"#.utf8)
+        suite.set(previous, forKey: ConfiguredLLMAPI.preferenceKey)
+        let records = ConfiguredLLMAPI.load(from: suite, hasOpenAIKey: { target in
+            XCTAssertEqual(target.provider, "openai")
+            XCTAssertEqual(target.endpoint.absoluteString, "https://api.openai.com/v1/responses")
+            return true
+        }, hasOpenAIEnvironment: false)
+        let gateway = try XCTUnwrap(records.first { $0.id == "codeshepherd-api:old" })
+        XCTAssertEqual(gateway.name, "Gateway")
+        XCTAssertEqual(gateway.endpoint.absoluteString, "https://example.test/v1/responses")
+        XCTAssertEqual(gateway.models, ["old-gateway-model"])
+        XCTAssertEqual(gateway.vendor, .custom)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), apiPreferences: suite)
+        let profile = SessionEvaluationProfile(role: .evaluator, version: 1, provider: "openai", model: "gpt-4o")
+        let target = try await workspace.sessionEvaluationTarget(profile)
+        XCTAssertEqual(target.provider, profile.provider)
+        XCTAssertEqual(target.endpoint.absoluteString, "https://api.openai.com/v1/responses")
+        XCTAssertEqual(target.managedAPI, true)
+        let legacyProvider = try XCTUnwrap(AgentProviderChoice(["id": "openai", "settings": ["type": "openai"]]))
+        XCTAssertTrue(target.matchesApprovedDestination(try EvaluationJudgeTarget(provider: legacyProvider)))
+        XCTAssertFalse(target.matchesApprovedDestination(.init(runtime: .api, provider: "openai", endpoint: gateway.endpoint)))
+        XCTAssertNotEqual(workspace.newLLMAPIID(for: .openAI), "openai")
+
+        // Simulate removal while the old environment variable is still set.
+        suite.set(try JSONEncoder().encode([gateway]), forKey: ConfiguredLLMAPI.preferenceKey)
+        XCTAssertEqual(ConfiguredLLMAPI.load(from: suite, hasOpenAIKey: { _ in true }, hasOpenAIEnvironment: true), [gateway])
+    }
+
     func testEvidenceExportUsesSelectedAttemptAndKeepsUnavailableJudgmentsSeparate() throws {
         var task = try makeTask()
         var secondCriterion = criterion

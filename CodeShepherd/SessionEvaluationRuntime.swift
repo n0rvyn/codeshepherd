@@ -39,9 +39,17 @@ extension Workspace {
 
     func legacyEvaluationAPIs() async throws -> [(name: String, target: EvaluationJudgeTarget)] {
         try await configuredProviders(allowOffline: true).compactMap { provider in
-            guard let target = try? EvaluationJudgeTarget(provider: provider) else { return nil }
+            guard let target = inheritedEvaluationAPI(provider) else { return nil }
             return (provider.name, target)
         }
+    }
+
+    private func inheritedEvaluationAPI(_ provider: AgentProviderChoice) -> EvaluationJudgeTarget? {
+        guard !configuredLLMAPIs.contains(where: { $0.id == provider.id }),
+              let target = try? EvaluationJudgeTarget(provider: provider),
+              !(target.provider == ConfiguredLLMAPI.legacyOpenAIID && target.endpoint == ConfiguredLLMAPI.openAIEndpoint)
+        else { return nil }
+        return target
     }
 
     func sessionEvaluationCandidates() async throws -> [SessionEvaluationCandidate] {
@@ -50,7 +58,7 @@ extension Workspace {
         do {
             for provider in try await configuredProviders(allowOffline: true) {
                 candidates.append(.init(route: .codex, provider: provider.id, name: "Codex · " + provider.name))
-                if (try? EvaluationJudgeTarget(provider: provider)) != nil {
+                if inheritedEvaluationAPI(provider) != nil {
                     candidates.append(.init(route: .api, provider: provider.id, name: provider.name))
                 }
             }
@@ -66,19 +74,19 @@ extension Workspace {
     }
 
     func evaluationAPIModels(_ provider: String) async throws -> [AgentModelChoice] {
-        if provider.hasPrefix(ConfiguredLLMAPI.idPrefix) {
-            return configuredLLMAPIs.first(where: { $0.id == provider })?.modelChoices ?? []
-        }
+        if let api = configuredLLMAPIs.first(where: { $0.id == provider }) { return api.modelChoices }
+        if provider.hasPrefix(ConfiguredLLMAPI.idPrefix) { return [] }
         return try await configuredModels(provider: provider, allowOffline: true)
     }
 
     func evaluationAPITarget(provider: String, model: String) async throws -> EvaluationJudgeTarget {
-        if provider.hasPrefix(ConfiguredLLMAPI.idPrefix) {
-            guard let api = configuredLLMAPIs.first(where: { $0.id == provider }), api.models.contains(model) else {
+        if let api = configuredLLMAPIs.first(where: { $0.id == provider }) {
+            guard api.supportsModel(model) else {
                 throw EvaluationJudgeExecutionError.unsupportedProvider
             }
             return api.target
         }
+        if provider.hasPrefix(ConfiguredLLMAPI.idPrefix) { throw EvaluationJudgeExecutionError.unsupportedProvider }
         let providers = try await legacyEvaluationAPIs()
         guard let choice = providers.first(where: { $0.target.provider == provider }),
               try await evaluationAPIModels(provider).contains(where: { $0.id == model }) else {

@@ -89,46 +89,120 @@ struct AgentModelChoice: Identifiable {
     }
 }
 
+enum LLMAPIVendor: String, Codable, CaseIterable, Identifiable {
+    case openAI, xAI, custom
+
+    var id: Self { self }
+    var name: String {
+        switch self {
+        case .openAI: "OpenAI"
+        case .xAI: "xAI"
+        case .custom: "Custom"
+        }
+    }
+
+    var baseURL: String {
+        switch self {
+        case .openAI: "https://api.openai.com/v1"
+        case .xAI: "https://api.x.ai/v1"
+        case .custom: ""
+        }
+    }
+
+    var defaultModel: String? {
+        switch self {
+        case .openAI: "gpt-5-mini"
+        case .xAI: "grok-4.7"
+        case .custom: nil
+        }
+    }
+}
+
 struct ConfiguredLLMAPI: Codable, Identifiable, Equatable {
     static let idPrefix = "codeshepherd-api:"
     static let preferenceKey = "llm-api.connections"
+    static let legacyOpenAIID = "openai"
+    static let legacyOpenAIEnvironment = "OPENAI_API_KEY"
+    static let openAIEndpoint = URL(string: LLMAPIVendor.openAI.baseURL)!.appending(path: "responses")
+    static let openAIMigrationKey = "llm-api.openai-migrated"
 
     let id: String
     let name: String
     let endpoint: URL
     let models: [String]
+    private let preset: LLMAPIVendor?
+    private let usesLegacyEnvironment: Bool?
 
-    init(id: String, name: String, endpoint: String, models: String) throws {
+    var vendor: LLMAPIVendor { preset ?? .custom }
+
+    init(id: String, name: String, endpoint: String, models: String, vendor: LLMAPIVendor = .custom,
+         usesLegacyEnvironment: Bool = false) throws {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let models = models.split(whereSeparator: { $0 == "," || $0.isNewline })
+        var models = models.split(whereSeparator: { $0 == "," || $0.isNewline })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        guard !name.isEmpty, !models.isEmpty, Set(models).count == models.count,
-              ([name, endpoint] + models).allSatisfy({ EvaluationPrivacy.redact($0) == $0 }),
-              let base = TracePropagationProbe.endpoint(endpoint),
+        if models.isEmpty, let model = vendor.defaultModel { models = [model] }
+        let endpoint = vendor == .custom ? endpoint : vendor.baseURL
+        guard !name.isEmpty, EvaluationPrivacy.redact(name) == name else { throw ConfiguredLLMAPIError.invalidName }
+        guard !models.isEmpty, Set(models).count == models.count,
+              models.allSatisfy({ EvaluationPrivacy.redact($0) == $0 }) else { throw ConfiguredLLMAPIError.invalidModels }
+        guard EvaluationPrivacy.redact(endpoint) == endpoint, let base = TracePropagationProbe.endpoint(endpoint),
               URLComponents(url: base, resolvingAgainstBaseURL: false)?.query == nil else {
-            throw ConfiguredLLMAPIError.invalid
+            throw ConfiguredLLMAPIError.invalidEndpoint
         }
         self.id = id
         self.name = name
         self.endpoint = base.lastPathComponent == "responses" ? base : base.appending(path: "responses")
         self.models = models
+        preset = vendor
+        self.usesLegacyEnvironment = usesLegacyEnvironment ? true : nil
     }
 
     var target: EvaluationJudgeTarget {
-        .init(runtime: .api, provider: id, endpoint: endpoint, managedAPI: true)
+        .init(runtime: .api, provider: id, endpoint: endpoint, managedAPI: true,
+              credentialEnvironment: usesLegacyEnvironment == true && endpoint == Self.openAIEndpoint
+                ? Self.legacyOpenAIEnvironment : nil)
+    }
+
+    func supportsModel(_ model: String) -> Bool {
+        if models.contains(model) { return true }
+        // Existing OpenAI profiles can reference models previously listed by Codex.
+        return id == Self.legacyOpenAIID && endpoint == Self.openAIEndpoint
+            && AgentModelRoute(provider: id, model: model, endpoint: .url(endpoint.absoluteString)).canStore
     }
 
     var modelChoices: [AgentModelChoice] {
         models.map { .init(id: $0, name: $0, efforts: [], isDefault: $0 == models.first) }
     }
+
+    static func load(from defaults: UserDefaults, hasOpenAIKey: (EvaluationJudgeTarget) -> Bool,
+                     hasOpenAIEnvironment: Bool) -> [Self] {
+        var records: [Self] = []
+        if let stored = defaults.data(forKey: preferenceKey) {
+            guard let decoded = try? JSONDecoder().decode([Self].self, from: stored) else { return [] }
+            records = decoded
+        }
+        guard !defaults.bool(forKey: openAIMigrationKey), !records.contains(where: { $0.id == legacyOpenAIID }),
+              let openAI = try? Self(id: legacyOpenAIID, name: LLMAPIVendor.openAI.name, endpoint: "", models: "",
+                                     vendor: .openAI, usesLegacyEnvironment: hasOpenAIEnvironment),
+              hasOpenAIEnvironment || hasOpenAIKey(openAI.target) else { return records }
+        records.append(openAI)
+        records.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if let encoded = try? JSONEncoder().encode(records) {
+            defaults.set(encoded, forKey: preferenceKey)
+            defaults.set(true, forKey: openAIMigrationKey)
+        }
+        return records
+    }
 }
 
 enum ConfiguredLLMAPIError: LocalizedError {
-    case invalid, keyRequired
+    case invalidName, invalidModels, invalidEndpoint, keyRequired
 
     var errorDescription: String? {
         switch self {
-        case .invalid: "Enter a name, a valid Responses URL, and unique model IDs."
+        case .invalidName: "Enter a connection name without credentials."
+        case .invalidModels: "Enter valid, unique model IDs."
+        case .invalidEndpoint: "Enter a valid Responses URL."
         case .keyRequired: "Enter an API key for this endpoint."
         }
     }

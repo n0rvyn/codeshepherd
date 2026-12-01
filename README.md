@@ -50,6 +50,8 @@ Open **Evaluation → Experiments** and select a reviewed dataset and grader. Ch
 
 For an advisory Python `PreToolUse` hook, choose **Hook → Responses API** to compare the registered script against an empty hook manifest. This runs in CodeShepherd’s isolated fixture runner and uses the connection and model selected in **Settings → Insight**. Manage its credentials in **Settings → API Configuration**. A reviewed case takes JSON such as `{"prompt":"Read {{workspace}}/source.txt first.","command":"ls"}` and expects the relative path `source.txt`. Add at least two shared fixture files. The command is synthetic hook input. The model selects a fixture path, and the evidence shows separately whether the hook ran and whether a reminder was sent.
 
+In **Settings → API Configuration → Add API**, choose **OpenAI** or **xAI** and enter a connection name and API key. Each preset supplies its Responses API address and a default model. Choose **Custom** to enter your own Responses URL and model IDs. Saved APIs are available in evaluation profiles and Insight without a Codex connection.
+
 **Local Hook Replay** runs without a provider. A first-edit case uses `{"kind":"firstEdit","prompt":"/fix-bug; fix the label","initial":"Broken","edited":"Ready"}` and expects the disposable file’s contents after the attempt. A Stop case uses `{"kind":"stop","reply":"Original reply","rewrite":"Revised reply"}` and expects the reply displayed after the scripted continuation. These cases compare hook and fixture behavior. The Skill case can also check the final reply after recording a skill read or invocation. For Codex AGENTS.md, **Isolated user** stages the imported rule in the experiment’s temporary Codex home.
 
 The run confirmation shows the selected provider and the test content. A local endpoint can be a fixture or a separately configured provider gateway. A gateway that forwards the inference can incur provider costs. Experiments use an isolated project and only the selected configuration. Existing Evaluation checks, datasets, graders, scores and Trace Extractor remain available.
@@ -119,7 +121,9 @@ Anthropic documents the conditions for running its unmodified CLI in a product a
 
 ## Release build
 
-Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`. Homebrew packages are pending. Use the source build above to run CodeShepherd today.
+Run `bash Tools/BumpVersion.sh <major.minor.patch>` to set the next app version, increment the build number, and regenerate the Xcode project. Commit the updated `project.yml` and generated project together.
+
+Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`.
 
 For the acceptance probes, compile the native views and client into the offscreen verification tool.
 

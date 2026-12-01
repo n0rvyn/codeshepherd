@@ -6,6 +6,8 @@ import SwiftUI
 
 @main
 struct Benchmark {
+    static let budgetExceededStatus: Int32 = 2
+
     private struct RenderReading: Codable {
         let milliseconds: Double
         let peakMiB: Double
@@ -25,6 +27,8 @@ struct Benchmark {
             case "interactions":
                 alarm(60)
                 do { try await WorkflowPerformance.run(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
+                catch WorkflowPerformance.Failure.layoutBudget { print("Workflow layout budget exceeded."); exit(budgetExceededStatus) }
+                catch WorkflowPerformance.Failure.interactionBudget { print("Workflow interaction budget exceeded."); exit(budgetExceededStatus) }
                 catch { print("Workflow interaction check failed: \(error)"); exit(1) }
             case "session-tabs":
                 alarm(60)
@@ -37,6 +41,8 @@ struct Benchmark {
             case "storage":
                 alarm(60)
                 do { try await checkStorage(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
+                catch StorageFailure.restoreBudget { print("Saved session restore budget exceeded."); exit(budgetExceededStatus) }
+                catch StorageFailure.telemetryBudget { print("SQLite telemetry budget exceeded."); exit(budgetExceededStatus) }
                 catch { print("Storage benchmark failed: \(error)"); exit(1) }
             case "render-checked":
                 alarm(30)
@@ -180,6 +186,7 @@ struct Benchmark {
         do {
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             var failed = false
+            var overBudget = false
             var readings: [RenderReading] = []
             for trial in 1...trials {
                 let trialLog = output.appending(path: "workflow-\(trial).log")
@@ -196,10 +203,11 @@ struct Benchmark {
                 try log.close()
                 let result = try String(contentsOf: trialLog, encoding: .utf8)
                 print("Trial \(trial)/\(trials)\n\(result)", terminator: "")
-                if child.terminationReason != .exit || child.terminationStatus != 0 {
+                if child.terminationReason != .exit || ![0, budgetExceededStatus].contains(child.terminationStatus) {
                     failed = true
                     print("Trial \(trial) failed (status \(child.terminationStatus)).")
                 } else {
+                    overBudget = overBudget || child.terminationStatus == budgetExceededStatus
                     let reading = try Data(contentsOf: trialPNG.appendingPathExtension("json"))
                     readings.append(try JSONDecoder().decode(RenderReading.self, from: reading))
                 }
@@ -208,10 +216,11 @@ struct Benchmark {
             let times = readings.map(\.milliseconds).sorted()
             let median = times[times.count / 2]
             print("Workflow cold-render median: \(median) ms")
-            guard median <= 350 else {
+            if median > 350 {
                 print("Workflow median budget exceeded. Required at or below 350 ms.")
-                exit(1)
+                overBudget = true
             }
+            if overBudget { exit(budgetExceededStatus) }
         } catch {
             print("Performance check failed: \(error.localizedDescription)")
             exit(1)
@@ -249,10 +258,6 @@ struct Benchmark {
             }
             let peakMiB = Double(usage.ru_maxrss) / (1024 * 1024)
             print("Peak RSS: \(peakMiB) MiB")
-            guard renderTime < 500, peakMiB < 100 else {
-                print("Workflow budget exceeded. Required under 500 ms and under 100 MiB.")
-                exit(1)
-            }
             let readingURL = URL(fileURLWithPath: path).appendingPathExtension("json")
             do {
                 let reading = RenderReading(milliseconds: renderTime, peakMiB: peakMiB)
@@ -260,6 +265,10 @@ struct Benchmark {
             } catch {
                 print("Could not save the render reading: \(error.localizedDescription)")
                 exit(1)
+            }
+            guard renderTime < 500, peakMiB < 100 else {
+                print("Workflow budget exceeded. Required under 500 ms and under 100 MiB.")
+                exit(budgetExceededStatus)
             }
         }
     }

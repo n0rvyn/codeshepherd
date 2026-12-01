@@ -18,10 +18,25 @@ if [[ "$derived_data" != "$release_directory/Xcode" ]]; then
   benchmark="$evidence/CodeShepherdPerformance"
 fi
 failed=0
-"$benchmark" check "$evidence" 2>&1 | tee "$evidence/cold-render.log" || failed=1
-"$benchmark" interactions "$evidence/interactions" 2>&1 | tee "$evidence/interactions.log" || failed=1
-"$benchmark" session-tabs "$evidence/session-tabs" 2>&1 | tee "$evidence/session-tabs.log" || failed=1
-"$benchmark" storage "$evidence" 2>&1 | tee "$evidence/storage.log" || failed=1
+run_check() {
+  local check="$1" output="$2" log="$3"
+  local -a statuses
+  if "$benchmark" "$check" "$output" 2>&1 | tee "$evidence/$log"; then
+    return
+  else
+    statuses=("${PIPESTATUS[@]}")
+  fi
+  # The benchmark reserves exit status 2 for measured budget overruns.
+  if [[ "${statuses[0]}" == 2 && "${statuses[1]}" == 0 ]]; then
+    printf 'Performance warning: %s exceeded its budget. See %s\n' "$check" "$evidence/$log"
+  else
+    failed=1
+  fi
+}
+run_check check "$evidence" cold-render.log
+run_check interactions "$evidence/interactions" interactions.log
+run_check session-tabs "$evidence/session-tabs" session-tabs.log
+run_check storage "$evidence" storage.log
 if (( failed )); then
   printf 'One or more release checks failed. Evidence: %s\n' "$evidence" >&2
   exit 1

@@ -102,14 +102,16 @@ final class SessionEvaluationCoordinator: ObservableObject {
         if active(session)?.id == review.id { await reconcile(session) }
     }
 
-    private func verifyDestination(_ value: SessionEvaluation, role: SessionEvaluationRole) async throws {
+    @discardableResult
+    private func verifyDestination(_ value: SessionEvaluation, role: SessionEvaluationRole) async throws -> EvaluationJudgeTarget {
         guard let workspace else { throw SessionEvaluationError.unavailable }
         let profile = role == .generator ? value.generator : value.evaluator
         let target = role == .generator ? value.generatorTarget : value.evaluatorTarget
-        guard value.destinationReviewRequired != true,
-              (try? await resolveTarget(profile, workspace)) == target else {
+        guard value.destinationReviewRequired != true, let current = try? await resolveTarget(profile, workspace),
+              current.matchesApprovedDestination(target) else {
             throw SessionEvaluationError.destinationChanged
         }
+        return current
     }
 
     private func markDestinationChanged(_ value: inout SessionEvaluation) {
@@ -796,8 +798,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
         }
         guard !automatic || (!value.paused && !pausing.contains(value.session)) else { throw SessionEvaluationError.busy }
         let profile = role == .generator ? value.generator : value.evaluator
-        let target = role == .generator ? value.generatorTarget : value.evaluatorTarget
-        try await verifyDestination(value, role: role)
+        let target = try await verifyDestination(value, role: role)
         let body = try SessionEvaluationDecision.makeRequest(profile: profile, input: input, target: target)
         var entry = SessionEvaluation.Invocation(role: role, profileVersion: profile.version, promptVersion: profile.version,
             provider: target.provider, route: EvaluationPrivacy.redact(target.destination), model: profile.model,
@@ -830,7 +831,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 entry.costEstimated = receipt.costEstimated
             } else if let input = receipt.inputTokens, let output = receipt.outputTokens,
                       let cached = receipt.cachedInputTokens, cached <= input,
-                      target.provider == "openai", target.runtime == nil || target.runtime == .api,
+                      target.endpoint == ConfiguredLLMAPI.openAIEndpoint, target.runtime == nil || target.runtime == .api,
                       let rates = try? await store.priceVersions(),
                       let rate = rates.filter({ $0.isValid && $0.model == receipt.model && $0.authentication == "api_key" &&
                           $0.currency == "USD" && $0.modalityScope == nil && $0.effectiveAt <= entry.started })
