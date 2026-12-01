@@ -102,7 +102,9 @@ Build the **CodeShepherd** scheme in that generated project. The preparation scr
 2. Enter the credential in the secure field, set any provider-specific model IDs, and select **Save**. CodeShepherd stores the gateway configuration in macOS Keychain.
 3. Choose **Check Setup** and select the saved connection to check its model catalog. In **New Session**, choose the same connection under **Runtime**. API and gateway usage is billed by the selected provider.
 
-The **Subscription** runtime uses the local Claude Code CLI's account. Anthropic's [Agent SDK terms](https://code.claude.com/docs/en/agent-sdk/overview) require prior approval for third-party products offering Claude account login or subscription rate limits. The SDK has [its own license](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/LICENSE.md). Confirm redistribution rights before distributing a build that bundles it. The MIT license covers CodeShepherd's original source.
+**Subscription** selects the locally installed Claude Code CLI as the session runtime. The Agent SDK starts that executable on the user's Mac. Claude Code handles sign-in and authenticates against Anthropic using its own local account configuration. Any subscription usage is attributed to that account. CodeShepherd provides the session interface and handles tool approval prompts.
+
+Anthropic documents the conditions for running its unmodified CLI in a product and for users signing in through Claude Code. The TypeScript Agent SDK bundled by the optional build has its own license. See [Claude Code terms](https://code.claude.com/docs/en/legal-and-compliance#can-customers-offer-claude-code-in-their-products) and the [SDK license](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/LICENSE.md).
 
 ## Release build
 
