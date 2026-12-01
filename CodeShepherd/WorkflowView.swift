@@ -1863,7 +1863,7 @@ struct WorkflowView: View {
         let focus = selected(block)
         let recovered = span.id == recovery?.success.id
         let status = span.item?.result == "queued" ? nil : span.failed ? "Failed" : recovered ? "Recovered"
-            : span.request.map { $0.finished == nil ? nil : $0.resolvedByServer ? "Resolved" : "Closed" } ?? span.item?.statusLabel
+            : span.request.map { $0.finished == nil ? nil : $0.closedLabel } ?? span.item?.statusLabel
         let message = messageText(block)
         let expanded = expandedBubble == id && message != nil
         let title = bubbleTitle(block)
@@ -2259,7 +2259,7 @@ struct WorkflowView: View {
             return .init(id: block.id, title: title, details: [range, "\(failures) failed"], point: point)
         }
         let status = span.item?.statusLabel ?? span.request.map { request in
-            request.finished == nil ? request.waitLabel : request.resolvedByServer ? "Resolved" : "Ended"
+            request.finished == nil ? request.waitLabel : request.expired || request.resolvedByServer ? request.closedLabel : "Ended"
         }
         let agent = span.source ?? span.thread.flatMap { workspace.sessions[$0]?.titleForLane }
         let details = [agent, status, span.start.formatted(time), block.primary.elapsed.map(duration)].compactMap { $0 }
@@ -2604,7 +2604,7 @@ struct WorkflowView: View {
             return [title, range, "\(failures) failed"].joined(separator: " · ")
         }
         let status = span.item?.statusLabel ?? span.request.map { request in
-            request.finished == nil ? request.waitLabel : request.resolvedByServer ? "Resolved" : "Ended"
+            request.finished == nil ? request.waitLabel : request.expired || request.resolvedByServer ? request.closedLabel : "Ended"
         }
         let agent = span.source ?? span.thread.flatMap { workspace.sessions[$0]?.titleForLane }
         let details = [agent, status, span.start.formatted(time), block.primary.elapsed.map(duration)].compactMap { $0 }
@@ -3124,12 +3124,14 @@ struct WorkflowView: View {
             let finished: Date?
             let resolvedByServer: Bool
             let endedWithTurn: Bool?
+            let expired: Bool
 
             init(_ request: HumanRequest) {
                 receipt = request.receipt
                 finished = request.finished
                 resolvedByServer = request.resolvedByServer
                 endedWithTurn = request.endedWithTurn
+                expired = request.expired
             }
         }
 
@@ -3740,15 +3742,33 @@ private final class FilterCell: NSButtonCell {
 struct WorkflowSettingsView: View {
     static let followLiveKey = "workflowFollowLiveByDefault"
 
+    @ObservedObject var workspace: Workspace
     @AppStorage(WorkflowPalette.key) private var colorData = Data()
     @AppStorage(WorkflowSettingsView.followLiveKey) private var followLiveByDefault = true
 
     var body: some View {
         let colors = WorkflowPalette.colors(from: colorData)
+        let replyMinutes = Binding(get: { workspace.asyncQuestionReplyMinutes },
+                                   set: { workspace.setAsyncQuestionReplyMinutes($0) })
         Form {
             Section {
                 Toggle("Follow Live by default", isOn: $followLiveByDefault)
                     .accessibilityIdentifier("workflow-follow-default")
+            }
+            Section("Questions") {
+                LabeledContent("Reply window after turn ends") {
+                    HStack(spacing: Theme.Settings.rowSpacing) {
+                        TextField("Reply window in minutes", value: replyMinutes, format: .number.grouping(.never))
+                            .labelsHidden()
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: Theme.Settings.minutesFieldWidth)
+                            .accessibilityIdentifier("workflow-question-reply-minutes")
+                        Text("min").foregroundStyle(.secondary)
+                        Stepper("Adjust reply window", value: replyMinutes, in: 1...Int.max)
+                            .labelsHidden()
+                    }
+                    .fixedSize()
+                }
             }
             Section("Activity Colors") {
                 ForEach(WorkflowCategory.allCases) { category in
@@ -5057,9 +5077,9 @@ struct RequestDetails: View {
             TimelineView(.periodic(from: .now, by: 1)) { time in
                 let duration = max(0, (request.finished ?? time.date).timeIntervalSince(request.started))
                 let elapsed = Duration.seconds(duration).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated))
-                let state = request.finished == nil ? "Waiting" : request.resolvedByServer ? "Resolved" : "Closed"
+                let state = request.finished == nil ? "Waiting" : request.closedLabel
                 let caption = request.finished == nil ? "Waiting " : state + " after "
-                InspectorStatusBadge(caption + elapsed, state: state)
+                InspectorStatusBadge(request.expired ? state : caption + elapsed, state: state)
             }
             if let turn = request.turn, let status = workspace.turnStatus(turn, thread: request.thread) {
                 LabeledContent("Turn status", value: status)
@@ -5837,7 +5857,7 @@ private struct WorkflowLiveActivity: View {
         let requests = workspace.requests.values.compactMap { request -> Entry? in
             let date = request.finished ?? request.started
             guard let session = byThread[request.thread] else { return nil }
-            let state = request.finished == nil ? request.waitLabel : request.resolvedByServer ? "Resolved" : "Closed"
+            let state = request.finished == nil ? request.waitLabel : request.closedLabel
             return Entry(id: request.id, date: date,
                          title: { Text(verbatim: session.titleForLane + " · " + state + " · " + request.title) },
                          category: .requests, failed: false) { workspace.selectWorkflowRequest(request) }

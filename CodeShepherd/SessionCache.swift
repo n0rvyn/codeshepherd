@@ -78,6 +78,7 @@ actor SessionCache {
             let finished: Date
             let resolvedByServer: Bool?
             let endedWithTurn: Bool?
+            let expired: Bool?
 
             init?(_ request: HumanRequest) {
                 guard let finished = request.finished,
@@ -88,6 +89,7 @@ actor SessionCache {
                 origin = request.origin
                 resolvedByServer = request.resolvedByServer
                 endedWithTurn = request.endedWithTurn
+                expired = request.expired ? true : nil
                 started = request.started
                 message = data
             }
@@ -98,6 +100,7 @@ actor SessionCache {
                 request.finished = finished
                 request.resolvedByServer = resolvedByServer ?? false
                 request.endedWithTurn = endedWithTurn
+                request.expired = expired ?? false
                 return request
             }
         }

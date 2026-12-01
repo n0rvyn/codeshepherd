@@ -64,6 +64,7 @@ enum Theme {
         static let cardInset = Projects.cardInset
         static let cardRadius = Projects.cardRadius
         static let fieldLabelWidth: CGFloat = 108
+        static let minutesFieldWidth: CGFloat = 52
         static let profileInstructionLines = 3...6
         static let profileSpacing = Sidebar.groupSpacing
         static let connectionEditorWidth = NewSession.width
