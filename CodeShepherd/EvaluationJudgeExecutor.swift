@@ -8,6 +8,12 @@ struct EvaluationJudgeTarget: Codable, Equatable, Sendable {
     var connectionIdentity: String? = nil
     var managedAPI: Bool? = nil
 
+    static func environmentKey(_ name: String) -> String? {
+        guard let key = ProcessInfo.processInfo.environment[name], !key.isEmpty,
+              !key.contains(where: \.isWhitespace) else { return nil }
+        return key
+    }
+
     var allowsUnauthenticatedAPI: Bool {
         ["127.0.0.1", "localhost", "::1", "[::1]"].contains(endpoint.host?.lowercased() ?? "")
     }
@@ -17,21 +23,31 @@ struct EvaluationJudgeTarget: Codable, Equatable, Sendable {
         return runtime == .claude ? "Claude Code · Subscription" : "Codex · " + provider
     }
 
+    func matchesApprovedDestination(_ approved: Self) -> Bool {
+        if self == approved { return true }
+        // Migration changes credential storage for the same previously approved OpenAI destination.
+        return managedAPI == true && runtime == .api && provider == ConfiguredLLMAPI.legacyOpenAIID
+            && endpoint == ConfiguredLLMAPI.openAIEndpoint && approved.provider == provider && approved.endpoint == endpoint
+            && connectionIdentity == nil && approved.connectionIdentity == nil
+            && (approved.runtime == nil || approved.runtime == .api)
+            && approved.credentialEnvironment == ConfiguredLLMAPI.legacyOpenAIEnvironment
+    }
+
     init(runtime: SessionEvaluationRoute, provider: String, endpoint: URL, connectionIdentity: String? = nil,
-         managedAPI: Bool? = nil) {
+         managedAPI: Bool? = nil, credentialEnvironment: String? = nil) {
         self.runtime = runtime
         self.provider = provider
         self.endpoint = endpoint
         self.connectionIdentity = connectionIdentity
         self.managedAPI = managedAPI
-        credentialEnvironment = nil
+        self.credentialEnvironment = credentialEnvironment
     }
 
     init(provider choice: AgentProviderChoice) throws {
         provider = choice.id
-        if choice.settingsType == "openai", choice.id == "openai", choice.endpoint == .managed {
-            endpoint = URL(string: "https://api.openai.com/v1/responses")!
-            credentialEnvironment = "OPENAI_API_KEY"
+        if choice.settingsType == "openai", choice.id == ConfiguredLLMAPI.legacyOpenAIID, choice.endpoint == .managed {
+            endpoint = ConfiguredLLMAPI.openAIEndpoint
+            credentialEnvironment = ConfiguredLLMAPI.legacyOpenAIEnvironment
             return
         }
         guard choice.settingsType == "customGateway",
@@ -258,6 +274,7 @@ enum EvaluationJudgeExecutor {
 
     private static func managedCredential(_ target: EvaluationJudgeTarget) throws -> String? {
         if let key = try SessionTurnJudgeKeychain.key(for: target) { return key }
+        if let key = target.credentialEnvironment.flatMap(EvaluationJudgeTarget.environmentKey) { return key }
         if target.allowsUnauthenticatedAPI { return nil }
         throw SessionTurnJudgeError.missingKey
     }

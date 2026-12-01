@@ -663,8 +663,13 @@ private struct APIConfigurationView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .task(id: workspace.connected) {
-            do { inherited = try await workspace.legacyEvaluationAPIs() }
-            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+            inherited = []
+            do {
+                let connections = try await workspace.legacyEvaluationAPIs()
+                if !Task.isCancelled { inherited = connections }
+            } catch {
+                if !Task.isCancelled, workspace.connected { self.error = error.localizedDescription }
+            }
         }
         .sheet(item: $editor) { APIConfigurationEditor(workspace: workspace, destination: $0) }
         .confirmationDialog("Remove API?", isPresented: Binding(get: { removing != nil }, set: { showing in
@@ -675,7 +680,7 @@ private struct APIConfigurationView: View {
                 catch { self.error = error.localizedDescription }
             }
         } message: { api in
-            Text("The saved key will be removed. Profiles using \(api.name) will need another connection.")
+            Text("CodeShepherd will remove this connection and any saved key. Profiles using \(api.name) will need another connection.")
         }
     }
 
@@ -729,22 +734,24 @@ private struct APIConfigurationEditor: View {
     @Environment(\.dismiss) private var dismiss
     let workspace: Workspace
     let destination: Destination
+    @State private var vendor: LLMAPIVendor
     @State private var name: String
     @State private var endpoint: String
     @State private var models: String
     @State private var key = ""
     @State private var hasKey = false
     @State private var error: String?
-    @State private var newID = ConfiguredLLMAPI.idPrefix + UUID().uuidString
 
     init(workspace: Workspace, destination: Destination) {
         self.workspace = workspace
         self.destination = destination
         if case .managed(let api) = destination {
+            _vendor = State(initialValue: api?.vendor ?? .openAI)
             _name = State(initialValue: api?.name ?? "")
-            _endpoint = State(initialValue: api?.endpoint.absoluteString ?? "")
+            _endpoint = State(initialValue: api?.vendor == .custom ? api?.endpoint.absoluteString ?? "" : "")
             _models = State(initialValue: api?.models.joined(separator: ", ") ?? "")
         } else {
+            _vendor = State(initialValue: .custom)
             _name = State(initialValue: "")
             _endpoint = State(initialValue: "")
             _models = State(initialValue: "")
@@ -756,20 +763,37 @@ private struct APIConfigurationEditor: View {
             Text(destination.title).font(Theme.Inspector.titleFont).accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: Design.rowSpacing) {
                 if case .managed = destination {
+                    SettingsFieldRow(title: "Vendor") {
+                        Picker("Vendor", selection: $vendor) {
+                            ForEach(LLMAPIVendor.allCases) { Text($0.name).tag($0) }
+                        }
+                        .onChange(of: vendor) { models = "" }
+                    }
                     SettingsFieldRow(title: "Name") {
                         TextField("Name", text: $name, prompt: Text("Connection name"))
                     }
-                    SettingsFieldRow(title: "Responses URL") {
-                        TextField("Responses URL", text: $endpoint, prompt: Text("https://api.example.com/v1/responses"))
-                    }
-                    SettingsFieldRow(title: "Model IDs") {
-                        TextField("Model IDs", text: $models, prompt: Text("Separate model IDs with commas"))
+                    if vendor == .custom {
+                        SettingsFieldRow(title: "Responses URL") {
+                            TextField("Responses URL", text: $endpoint, prompt: Text("https://api.example.com/v1/responses"))
+                        }
+                    } else {
+                        SettingsFieldRow(title: "Base URL") {
+                            Text(vendor.baseURL).foregroundStyle(.secondary).textSelection(.enabled)
+                                .accessibilityLabel("Base URL, \(vendor.baseURL)")
+                        }
                     }
                 } else if let target = destination.savedTarget {
                     Text(target.endpoint.absoluteString).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 SettingsFieldRow(title: "API key") {
                     SecureField("API key", text: $key, prompt: Text(hasKey ? "Leave blank to keep the saved key" : "API key"))
+                }
+                if case .managed = destination {
+                    if vendor == .custom {
+                        modelField
+                    } else {
+                        DisclosureGroup("Models") { modelField.padding(.top, Design.rowSpacing) }
+                    }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
@@ -790,9 +814,18 @@ private struct APIConfigurationEditor: View {
         .frame(width: Design.connectionEditorWidth)
         .onAppear {
             if let target = destination.savedTarget {
-                do { hasKey = try SessionTurnJudgeKeychain.contains(target) }
+                do {
+                    hasKey = try SessionTurnJudgeKeychain.contains(target)
+                        || (target.managedAPI == true && target.credentialEnvironment.flatMap(EvaluationJudgeTarget.environmentKey) != nil)
+                }
                 catch { self.error = error.localizedDescription }
             }
+        }
+    }
+
+    private var modelField: some View {
+        SettingsFieldRow(title: "Model IDs") {
+            TextField("Model IDs", text: $models, prompt: Text(vendor.defaultModel ?? "Separate model IDs with commas"))
         }
     }
 
@@ -800,7 +833,11 @@ private struct APIConfigurationEditor: View {
         do {
             switch destination {
             case .managed(let previous):
-                let api = try ConfiguredLLMAPI(id: previous?.id ?? newID, name: name, endpoint: endpoint, models: models)
+                let keepEnvironment = vendor == .openAI && previous?.target.credentialEnvironment != nil
+                    && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let api = try ConfiguredLLMAPI(id: previous?.id ?? workspace.newLLMAPIID(for: vendor), name: name,
+                                               endpoint: endpoint, models: models, vendor: vendor,
+                                               usesLegacyEnvironment: keepEnvironment)
                 try workspace.saveLLMAPI(api, key: key)
             case .inherited(_, let target):
                 try SessionTurnJudgeKeychain.save(key, for: target)

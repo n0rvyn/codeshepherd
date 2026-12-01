@@ -709,9 +709,8 @@ final class Workspace: ObservableObject {
     @Published private(set) var agentFocus: String?
     @Published var showingCommandPalette = false
     @Published var settingsSection: SettingsSection = .runtime
-    @Published private(set) var configuredLLMAPIs =
-        UserDefaults.standard.data(forKey: ConfiguredLLMAPI.preferenceKey)
-            .flatMap { try? JSONDecoder().decode([ConfiguredLLMAPI].self, from: $0) } ?? []
+    @Published private(set) var configuredLLMAPIs: [ConfiguredLLMAPI]
+    private let apiPreferences: UserDefaults
     @Published var pane: Pane = .workflow
     @Published var selectedSession: String? {
         didSet {
@@ -1383,7 +1382,12 @@ final class Workspace: ObservableObject {
     private var lastMode: RPC.Mode?
     private var socketPath: String?
 
-    init(telemetry: TelemetryStore? = nil, rpc: RPC? = nil, cache: SessionCache? = nil) {
+    init(telemetry: TelemetryStore? = nil, rpc: RPC? = nil, cache: SessionCache? = nil,
+         apiPreferences: UserDefaults = .standard) {
+        self.apiPreferences = apiPreferences
+        configuredLLMAPIs = ConfiguredLLMAPI.load(from: apiPreferences, hasOpenAIKey: {
+            (try? SessionTurnJudgeKeychain.contains($0)) == true
+        }, hasOpenAIEnvironment: EvaluationJudgeTarget.environmentKey(ConfiguredLLMAPI.legacyOpenAIEnvironment) != nil)
         self.telemetry = telemetry ?? TelemetryStore()
         self.cache = cache ?? (telemetry == nil ? SessionCache(directory: SessionCache.defaultDirectory) : nil)
         let rpc = rpc ?? RPC()
@@ -3081,13 +3085,23 @@ final class Workspace: ObservableObject {
         try await configuredProviders(allowOffline: false)
     }
 
+    func newLLMAPIID(for vendor: LLMAPIVendor) -> String {
+        if vendor == .openAI, !apiPreferences.bool(forKey: ConfiguredLLMAPI.openAIMigrationKey),
+           !configuredLLMAPIs.contains(where: { $0.id == ConfiguredLLMAPI.legacyOpenAIID }) {
+            return ConfiguredLLMAPI.legacyOpenAIID
+        }
+        return ConfiguredLLMAPI.idPrefix + UUID().uuidString
+    }
+
     func saveLLMAPI(_ api: ConfiguredLLMAPI, key: String) throws {
         let previous = configuredLLMAPIs.first { $0.id == api.id }
         let keyTarget = api.target
         let changedEndpoint = previous.map { $0.endpoint != api.endpoint } ?? false
         let hasNewKey = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if !hasNewKey && !keyTarget.allowsUnauthenticatedAPI {
-            guard !changedEndpoint, try SessionTurnJudgeKeychain.contains(keyTarget) else {
+            guard !changedEndpoint,
+                  try SessionTurnJudgeKeychain.contains(keyTarget)
+                    || keyTarget.credentialEnvironment.flatMap(EvaluationJudgeTarget.environmentKey) != nil else {
                 throw ConfiguredLLMAPIError.keyRequired
             }
         }
@@ -3104,7 +3118,10 @@ final class Workspace: ObservableObject {
                 throw error
             }
         }
-        UserDefaults.standard.set(encoded, forKey: ConfiguredLLMAPI.preferenceKey)
+        apiPreferences.set(encoded, forKey: ConfiguredLLMAPI.preferenceKey)
+        if api.id == ConfiguredLLMAPI.legacyOpenAIID {
+            apiPreferences.set(true, forKey: ConfiguredLLMAPI.openAIMigrationKey)
+        }
         configuredLLMAPIs = records
     }
 
@@ -3113,7 +3130,7 @@ final class Workspace: ObservableObject {
         let records = configuredLLMAPIs.filter { $0.id != api.id }
         let encoded = try JSONEncoder().encode(records)
         try SessionTurnJudgeKeychain.remove(api.target)
-        UserDefaults.standard.set(encoded, forKey: ConfiguredLLMAPI.preferenceKey)
+        apiPreferences.set(encoded, forKey: ConfiguredLLMAPI.preferenceKey)
         configuredLLMAPIs = records
     }
 

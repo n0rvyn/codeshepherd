@@ -61,7 +61,7 @@ struct SessionTurnJudgeSettings: View {
                 try Task.checkCancellation()
                 connections += inherited.map { .init(route: .api, provider: $0.target.provider, name: $0.name) }
             } catch {
-                if !Task.isCancelled, connections.isEmpty || (!selection.isEmpty && !selection.hasPrefix(ConfiguredLLMAPI.idPrefix)) {
+                if !Task.isCancelled, connections.isEmpty || (!selection.isEmpty && !connections.contains { $0.provider == selection }) {
                     self.error = error.localizedDescription
                 }
             }
@@ -181,6 +181,7 @@ struct SessionTurnJudgePanel: View {
             do {
                 let target = try await route.target(in: workspace)
                 if target.credentialEnvironment != nil || (target.managedAPI == true && !target.allowsUnauthenticatedAPI),
+                   !(target.managedAPI == true && target.credentialEnvironment.flatMap(EvaluationJudgeTarget.environmentKey) != nil),
                    try !SessionTurnJudgeKeychain.contains(target) {
                     throw SessionTurnJudgeError.missingKey
                 }

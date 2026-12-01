@@ -328,9 +328,8 @@ struct EvaluationExperimentsView: View {
 
     private var insightConnectionName: String {
         guard let provider = SessionTurnJudgeRoute.selected?.provider else { return "Choose in Settings → Insight" }
-        if provider.hasPrefix(ConfiguredLLMAPI.idPrefix) {
-            return workspace.configuredLLMAPIs.first(where: { $0.id == provider })?.name ?? "Unavailable connection"
-        }
+        if let api = workspace.configuredLLMAPIs.first(where: { $0.id == provider }) { return api.name }
+        if provider.hasPrefix(ConfiguredLLMAPI.idPrefix) { return "Unavailable connection" }
         return provider
     }
 
