@@ -88,9 +88,26 @@ xcrun swiftc -parse-as-library Tools/OpenPreview.swift -o .build/open-preview
 
 Use the path of the copied review bundle and its data profile in place of the example paths. Seed ordinary review builds from the regular app's data. Keep verification fixture databases and homes separate from review builds.
 
-The optional Claude Code development build uses the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), which has separate terms for distribution and authentication. For a local development build, run `bash Tools/PrepareClaudeCode.sh`, then open `.build/ClaudeCodeRuntime/Project/CodeShepherd.xcodeproj`. Preparation uses Node.js, npm and XcodeGen to restore the pinned SDK. Xcode copies the prepared dependency into the app. At runtime, Claude Code requires its CLI and Node.js on the local Mac. `AGENTTRACTER_CLAUDE` and `AGENTTRACTER_CLAUDE_NODE` can specify their executable paths.
+## Claude Code setup
 
-Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`.
+The standard Xcode project builds without the Claude adapter. To build with it locally, install the [Claude Code CLI](https://code.claude.com/docs/en/setup), Node.js 20 or later with npm, and XcodeGen. From the repository root, run:
+
+```sh
+bash Tools/PrepareClaudeCode.sh
+open .build/ClaudeCodeRuntime/Project/CodeShepherd.xcodeproj
+```
+
+Build the **CodeShepherd** scheme in that generated project. The preparation script downloads the pinned Claude Agent SDK from npm and the generated project copies it into your local build. The app still uses the `claude` and `node` executables installed on your Mac. If they are installed outside the app's search paths, set `AGENTTRACTER_CLAUDE` and `AGENTTRACTER_CLAUDE_NODE` to their absolute paths in the Xcode scheme's Run environment.
+
+1. Open **Settings → Runtime → Claude Code**. Choose **Add Gateway…**, give it a name and enter the provider's **Base URL**. For a direct Anthropic API connection, use `https://api.anthropic.com` and select `ANTHROPIC_API_KEY`. For a gateway, use the URL and authentication type supplied by its operator.
+2. Enter the credential in the secure field, set any provider-specific model IDs, and select **Save**. CodeShepherd stores the gateway configuration in macOS Keychain.
+3. Choose **Check Setup** and select the saved connection to check its model catalog. In **New Session**, choose the same connection under **Runtime**. API and gateway usage is billed by the selected provider.
+
+The **Subscription** runtime uses the local Claude Code CLI's account. Anthropic's [Agent SDK terms](https://code.claude.com/docs/en/agent-sdk/overview) require prior approval for third-party products offering Claude account login or subscription rate limits. The SDK has [its own license](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/LICENSE.md). Confirm redistribution rights before distributing a build that bundles it. The MIT license covers CodeShepherd's original source.
+
+## Release build
+
+Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`. Homebrew packages are pending. Use the source build above to run CodeShepherd today.
 
 For the acceptance probes, compile the native views and client into the offscreen verification tool.
 
