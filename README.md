@@ -2,6 +2,8 @@
 
 CodeShepherd is a native SwiftUI macOS app for following Codex and Claude Code sessions, handling pending requests, and looking up run telemetry.
 
+CodeShepherd's original source is available under the [MIT License](LICENSE). The generated OpenTelemetry bindings retain the [upstream license](CodeShepherd/OTLPBindings/OpenTelemetry-LICENSE.txt). External runtimes and dependencies are subject to their own terms.
+
 This project was previously named AgentTracter. The App keeps its existing bundle identifier and Application Support paths so it can reopen saved sessions, telemetry and preferences. Existing `AGENTTRACTER_*` overrides and telemetry field names continue to work. Earlier plans and verification records use the names of the artifacts they describe.
 
 ## Run
