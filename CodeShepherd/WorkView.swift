@@ -286,9 +286,9 @@ struct WorkView: View {
                 inspectedShells.removeValue(forKey: thread)
             }
         }
-        .sheet(isPresented: $showReviewSheet) { reviewSheet }
+        .sheet(isPresented: $showReviewSheet) { AnyView(reviewSheet) }
         .sheet(item: $sessionTraces) { traces in
-            VStack(alignment: .leading, spacing: 12) {
+            AnyView(VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("Session Traces").font(.title2.bold())
                     Spacer()
@@ -311,7 +311,7 @@ struct WorkView: View {
                         }.buttonStyle(.plain)
                     }
                 }
-            }.padding(16).frame(width: 510, height: 380)
+            }.padding(16).frame(width: 510, height: 380))
         }
         .sheet(isPresented: Binding(get: { evidenceThreads != nil }, set: { if !$0 { evidenceThreads = nil } })) {
             SourceEvidenceView(operations: workspace.operations, workspace: workspace,
@@ -711,30 +711,7 @@ struct WorkView: View {
                     header(session)
                     tabs(session)
                     Divider()
-                    switch workspace.pane {
-                    case .workflow:
-                        WorkflowView(workspace: workspace, root: session.id, layoutCache: workflowLayout,
-                                     composer: composer(for: session), inspectedShellID: shell?.id, openShell: { command in
-                            if shell?.id == command.id {
-                                inspectedShells.removeValue(forKey: session.id)
-                                return
-                            }
-                            workspace.clearInspectorSelection()
-                            inspectedShells[session.id] = command.id
-                        }, explain: explainEvent, cardToLocate: $workflowCardToLocate)
-                    case .changes: changes(session.id)
-                    case .review: review(session.id)
-                    case .insight:
-                        SessionInsightView(workspace: workspace, judgments: sessionJudgments, session: session.id,
-                                           cache: sessionInsightProjection) { item in
-                            workspace.closeWorkflowTurn()
-                            workspace.revealWorkflowActivity(item)
-                        }
-                        .id(session.id)
-                    case .evaluation:
-                        SessionEvaluationView(coordinator: workspace.sessionEvaluation, workspace: workspace, session: session.id)
-                            .id(session.id)
-                    }
+                    sessionPane(session, shell: shell)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 if showsInspector {
@@ -765,6 +742,32 @@ struct WorkView: View {
                 if workspace.startingSession { ProgressView("Starting session") }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func sessionPane(_ session: Session, shell: SessionShellCommand?) -> AnyView {
+        switch workspace.pane {
+        case .workflow:
+            AnyView(WorkflowView(workspace: workspace, root: session.id, layoutCache: workflowLayout,
+                                 composer: composer(for: session), inspectedShellID: shell?.id, openShell: { command in
+                if shell?.id == command.id {
+                    inspectedShells.removeValue(forKey: session.id)
+                    return
+                }
+                workspace.clearInspectorSelection()
+                inspectedShells[session.id] = command.id
+            }, explain: explainEvent, cardToLocate: $workflowCardToLocate))
+        case .changes: AnyView(changes(session.id))
+        case .review: AnyView(review(session.id))
+        case .insight:
+            AnyView(SessionInsightView(workspace: workspace, judgments: sessionJudgments, session: session.id,
+                                       cache: sessionInsightProjection) { item in
+                workspace.closeWorkflowTurn()
+                workspace.revealWorkflowActivity(item)
+            }.id(session.id))
+        case .evaluation:
+            AnyView(SessionEvaluationView(coordinator: workspace.sessionEvaluation, workspace: workspace, session: session.id)
+                .id(session.id))
         }
     }
 
@@ -1786,7 +1789,7 @@ struct SessionChatComposer: View {
                         .frame(minHeight: ActivityStyle.controlHeight)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SessionSendButtonStyle())
                 .foregroundStyle(canSend ? Color.primary : Color.secondary)
                 .help("\(sendTitle) \(enterSends ? "↩" : "⌘↩")")
                 .sessionControlHover()
@@ -1806,6 +1809,21 @@ struct SessionChatComposer: View {
         }
         .onChange(of: focusRequest, initial: true) { _, request in
             if request != nil { editing = true }
+        }
+    }
+}
+
+private struct SessionSendButtonStyle: PrimitiveButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        if isEnabled {
+            PlainButtonStyle().makeBody(configuration: configuration)
+        } else {
+            // Match the plain button's disabled tint without an opacity layer over each glyph.
+            configuration.label
+                .foregroundStyle(Color.secondary.opacity(0.5))
+                .accessibilityAddTraits(.isButton)
         }
     }
 }

@@ -462,6 +462,27 @@ struct Activity: Identifiable {
     }
 }
 
+final class ActivityRecord {
+    let activity: Activity
+
+    init(_ activity: Activity) { self.activity = activity }
+}
+
+private struct ActivityStore {
+    private var records: [String: ActivityRecord] = [:]
+
+    var count: Int { records.count }
+    subscript(id: String) -> Activity? { records[id]?.activity }
+
+    func record(for id: String) -> ActivityRecord? { records[id] }
+
+    mutating func reserveCapacity(_ capacity: Int) { records.reserveCapacity(capacity) }
+
+    mutating func updateValue(_ activity: Activity, forKey id: String) -> Activity? {
+        records.updateValue(ActivityRecord(activity), forKey: id)?.activity
+    }
+}
+
 struct TurnSpan: Identifiable, Codable, Equatable {
     let id: String
     let thread: String
@@ -805,7 +826,7 @@ final class Workspace: ObservableObject {
     private var cachedWorkbenchTasks: [(session: Session, turn: TurnSpan?, status: String)]?
     private var childrenByParent: [String: [Session]]?
     private var latestTurnsByThread: [String: TurnSpan]?
-    private var activities: [String: Activity] = [:]
+    private var activities = ActivityStore()
     private var pendingHookItems: [String: [String]] = [:]
     private var activityIDsByThread: [String: Set<String>] = [:]
     private var activityIDsByTurn: [String: [String: Set<String>]] = [:]
@@ -3408,14 +3429,19 @@ final class Workspace: ObservableObject {
     }
 
     func workflowActivities(in thread: String) -> [Activity] {
-        let sent = activities(in: thread)
+        workflowActivityRecords(in: thread).map(\.activity)
+    }
+
+    func workflowActivityRecords(in thread: String) -> [ActivityRecord] {
+        let sent = activityIDsByThread[thread]?.compactMap { activities.record(for: $0) } ?? []
         guard let queue = claudeMessageQueues[thread], !queue.isEmpty else { return sent }
         let pendingIDs = Set(queue.map(\.id))
-        return sent.filter { $0.queuedMessageID.map { !pendingIDs.contains($0) } != false } + queue.compactMap { message in
+        return sent.filter { $0.activity.queuedMessageID.map { !pendingIDs.contains($0) } != false } + queue.compactMap { message in
             Activity(item: ["id": message.id.uuidString, "type": "userMessage", "status": "queued",
                             "clientId": Activity.queuedMessagePrefix + message.id.uuidString,
                             "content": [["type": "text", "text": message.text]]],
                      thread: thread, turn: "queue", started: message.queuedAt, finished: message.queuedAt)
+                .map(ActivityRecord.init)
         }
     }
 
