@@ -404,7 +404,8 @@ enum WorkflowPerformance {
         thread(guardian, name: "Guardian review", parent: root)
         item("prompt", "userMessage", thread: root, from: 1, to: 1,
              fields: ["content": [["type": "text", "text": "Investigate checkout failures"]]])
-        item("narrow", "commandExecution", thread: root, from: 6, to: 6, fields: ["command": "Check status"])
+        // Keep the point marker inside the initial vertical viewport so the click reaches its control.
+        item("narrow", "commandExecution", thread: root, from: 10, to: 10, fields: ["command": "Check status"])
         item("plan", "plan", thread: root, from: 15, to: 38, fields: ["text": "Trace checkout"])
         item("tool", "commandExecution", thread: root, from: 41, to: 65, fields: ["command": "Inspect checkout logs"])
         item("coordinate", "collabAgentToolCall", thread: root, from: 68, to: 87, fields: ["tool": "spawnAgent"])
