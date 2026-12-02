@@ -257,9 +257,17 @@ extension Verify {
         try require(!coordinator.sidebarStatus.judging.contains(session) && coordinator.sidebarStatus.unread.contains(session),
                     "Expected only unread after judging finished.")
         await workspace.select(session)
-        workspace.pane = .evaluation
         try require(coordinator.sidebarStatus.unread.contains(session) && !workspace.unreadSessions.contains(session),
-                    "Selecting the session or Evaluation tab cleared the wrong unread marker.")
+                    "Selecting the session cleared the wrong unread marker.")
+        workspace.pane = .evaluation
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 850))
+        defer { window.close() }
+        let completed = try requireValue(coordinator.active(session)?.latestAttempt, "No completed Evaluation result.")
+        let cleared = await wait(.seconds(3)) { !coordinator.sidebarStatus.unread.contains(session) }
+        capture(window, path: directory.appending(path: "sidebar-after-reading-evaluation.png").path)
+        try require(cleared, "The Evaluation page showed the results but the unread marker stayed visible.")
+        let viewed = try await store.viewedSessionEvaluationResults()
+        try require(viewed == [first.id, completed.id], "The displayed results were not marked read on disk.")
     }
 
     @MainActor

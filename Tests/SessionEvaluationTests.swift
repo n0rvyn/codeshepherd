@@ -751,9 +751,9 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertEqual(coordinator.sidebarStatus.judging, [session])
         XCTAssertEqual(coordinator.sidebarStatus.unread, [session])
         await workspace.select(session)
-        try await coordinator.markResultViewed(legacy, session: session)
+        try await coordinator.markResultsViewed([legacy], session: session)
         XCTAssertEqual(coordinator.sidebarStatus.unread, [session])
-        try await coordinator.markResultViewed(first, session: session)
+        try await coordinator.markResultsViewed([first], session: session)
         XCTAssertTrue(coordinator.sidebarStatus.unread.isEmpty)
         release.yield(true)
         try await secondRun.value
@@ -764,9 +764,9 @@ final class SessionEvaluationTests: XCTestCase {
         let reopened = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
         await reopened.start()
         XCTAssertEqual(reopened.sidebarStatus.unread, [session])
-        try await reopened.markResultViewed(second, session: session)
+        try await reopened.markResultsViewed([second], session: session)
         XCTAssertTrue(reopened.sidebarStatus.unread.isEmpty)
-        try await coordinator.markResultViewed(second, session: session)
+        try await coordinator.markResultsViewed([first, second], session: session)
 
         let failedRun = Task { try await coordinator.reEvaluate(session) }
         await fulfillment(of: [received[2]], timeout: 5)

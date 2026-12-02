@@ -393,6 +393,7 @@ struct SessionEvaluationView: View {
     }
 
     var body: some View {
+        let displayedResults = current?.attempts.filter { $0.announcesResult == true } ?? []
         GeometryReader { geometry in
             let contentWidth = min(geometry.size.width - 2 * Design.pageInset, Design.dashboardMaximumWidth)
             let columns = DashboardColumns(width: contentWidth)
@@ -444,16 +445,16 @@ struct SessionEvaluationView: View {
             await workspace.restoreCachedHistory(session)
             perform { try await coordinator.reload(session); await coordinator.reconcile(session) }
         }
+        .task(id: displayedResults.map(\.id)) {
+            do { try await coordinator.markResultsViewed(displayedResults, session: session) }
+            catch { self.error = error.localizedDescription }
+        }
         .sheet(isPresented: $preparing) { prepareSheet }
         .sheet(item: $editing) { EditingSheet(specification: $0) { goal, criteria in
             perform { try await coordinator.edit(session, goal: goal, criteria: criteria) }
         } }
         .sheet(item: $inspecting) { inspection in
             inspectionSheet(inspection)
-                .task(id: inspection.attempt.id) {
-                    do { try await coordinator.markResultViewed(inspection.attempt, session: session) }
-                    catch { self.error = error.localizedDescription }
-                }
         }
         .sheet(item: $destinationReview) { review in
             VStack(alignment: .leading, spacing: Design.spacing) {

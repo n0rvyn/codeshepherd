@@ -59,10 +59,11 @@ final class SessionEvaluationCoordinator: ObservableObject {
         updateUnreadResults(session)
     }
 
-    func markResultViewed(_ attempt: SessionEvaluation.Attempt, session: String) async throws {
-        guard attempt.announcesResult == true, !viewedResults.contains(attempt.id) else { return }
-        try await store.markSessionEvaluationResultViewed(attempt.id)
-        viewedResults.insert(attempt.id)
+    func markResultsViewed(_ attempts: [SessionEvaluation.Attempt], session: String) async throws {
+        let unread = Set(attempts.lazy.filter { $0.announcesResult == true }.map(\.id)).subtracting(viewedResults)
+        guard !unread.isEmpty else { return }
+        try await store.markSessionEvaluationResultsViewed(unread)
+        viewedResults.formUnion(unread)
         updateUnreadResults(session)
     }
 

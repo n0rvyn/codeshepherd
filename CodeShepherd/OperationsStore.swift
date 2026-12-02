@@ -1275,9 +1275,13 @@ actor OperationsStore {
         return viewed
     }
 
-    func markSessionEvaluationResultViewed(_ attemptID: UUID) throws {
-        try open().query("INSERT OR IGNORE INTO session_evaluation_result_views VALUES (?)",
-                         [.text(attemptID.uuidString)])
+    func markSessionEvaluationResultsViewed(_ attemptIDs: Set<UUID>) throws {
+        let db = try open()
+        try db.transaction {
+            for id in attemptIDs {
+                try db.query("INSERT OR IGNORE INTO session_evaluation_result_views VALUES (?)", [.text(id.uuidString)])
+            }
+        }
     }
 
     func createSessionEvaluation(_ value: SessionEvaluation, replacing prior: SessionEvaluation?) throws -> SessionEvaluation {
