@@ -185,6 +185,92 @@ extension Verify {
     }
 
     @MainActor
+    static func verifySessionEvaluationSidebar(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = OperationsStore(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false),
+                                  cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        let session = "evaluation-sidebar"
+        func receive(_ method: String, _ fields: JSONObject) {
+            workspace.consume(["method": method, "params": fields])
+        }
+        receive("thread/started", ["thread": ["id": session, "name": "Review import flow from downloaded files", "cwd": "/tmp"]])
+        receive("thread/started", ["thread": ["id": "selected", "name": "Another session", "cwd": "/tmp"]])
+        await workspace.select("selected")
+        receive("item/completed", ["threadId": session, "turnId": "first",
+            "item": ["type": "userMessage", "id": "user", "content": [["type": "text", "text": "Check the exported rows."]]]])
+        receive("turn/completed", ["threadId": session, "turn": ["id": "first", "status": "completed"]])
+        receive("turn/started", ["threadId": session, "turn": ["id": "second", "status": "inProgress"]])
+        await workspace.setSessionFavorite(true, for: session)
+        let source = try requireValue(workspace.evaluationSources(session).first, "Fixture source missing.")
+        let provider = try requireValue(AgentProviderChoice(["id": "fixture", "baseUrl": "http://127.0.0.1:8765/v1",
+            "settings": ["type": "customGateway", "auth": ["mode": "none"]]]), "Fixture provider")
+        let target = try EvaluationJudgeTarget(provider: provider)
+        var task = SessionEvaluation(id: UUID(), session: session, origin: .local(.codex, id: session), started: .now,
+            generator: .init(role: .generator, version: 1, provider: "fixture", model: "fixture"),
+            evaluator: .init(role: .evaluator, version: 1, provider: "fixture", model: "fixture"),
+            generatorTarget: target, evaluatorTarget: target, sources: [source], watchedTurn: "first")
+        let criterion = SessionEvaluation.Criterion(id: "rows", assertion: "Include all rows.", required: true, method: .semantic,
+            evidence: "Export log", judgment: "Check the number of exported rows.", sources: [source.id])
+        task.specifications = [.init(version: 1, goal: "Export a complete report.", requirements: [], assumptions: [],
+                                      criteria: [criterion], question: nil, sourceIDs: [source.id])]
+        task.reviewedVersion = 1
+        task.automaticStopped = true
+        let evidence = SessionEvaluation.Evidence(id: "check", turn: "first", kind: "commandExecution",
+            title: "Export", detail: "All rows exported", command: nil, exitCode: 0)
+        task.terminals = [.init(turn: "first", status: "completed", ended: .now, evidence: [evidence], deliveryIDs: [])]
+        let first = SessionEvaluation.Attempt(version: 1, turn: "first", automatic: true, started: .now, ended: .now,
+            evidence: [evidence], results: [.init(criterion: "rows", verdict: .pass, evidence: [evidence.id], rationale: "All rows exported.")],
+            announcesResult: true)
+        task.attempts = [first]
+        _ = try await store.createSessionEvaluation(task, replacing: nil)
+        let (replies, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store,
+            resolveTarget: { _, _ in target }, request: { _, model, _ in
+                var reply = replies.makeAsyncIterator()
+                _ = await reply.next()
+                return .init(id: "fixture", model: model,
+                    text: #"{"specificationIssues":[],"results":[{"criterion":"rows","verdict":"pass","evidence":["check"],"rationale":"All rows exported.","missingEvidence":[],"correctiveFeedback":null}]}"#,
+                    inputTokens: nil, outputTokens: nil)
+            })
+        workspace.sessionEvaluation = coordinator
+        await workspace.startSessionEvaluation()
+        let judging = Task { try await coordinator.reEvaluate(session) }
+        let ready = await wait(.seconds(3)) {
+            coordinator.active(session)?.latestAttempt?.ended == nil && coordinator.active(session)?.attempts.count == 2
+        }
+        try require(ready && coordinator.sidebarStatus.judging.contains(session) && coordinator.sidebarStatus.unread.contains(session),
+                    "Expected a running Evaluation and an unread result.")
+        try require(workspace.unreadSessions.contains(session) && workspace.favoriteSessions.contains(session) &&
+                    workspace.workbenchTasks.contains { $0.session.id == session && $0.status == "Running" },
+                    "Expected ordinary unread, Favorites and Running on the same row.")
+        for scheme in [ColorScheme.light, .dark] {
+            let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1050, height: 660), scheme: scheme)
+            try await Task.sleep(for: .milliseconds(250))
+            capture(window, path: directory.appending(path: "sidebar-all-indicators-\(scheme).png").path)
+            window.close()
+        }
+        release.yield(())
+        try await judging.value
+        try require(!coordinator.sidebarStatus.judging.contains(session) && coordinator.sidebarStatus.unread.contains(session),
+                    "Expected only unread after judging finished.")
+        await workspace.select(session)
+        try require(coordinator.sidebarStatus.unread.contains(session) && !workspace.unreadSessions.contains(session),
+                    "Selecting the session cleared the wrong unread marker.")
+        workspace.pane = .evaluation
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 850))
+        defer { window.close() }
+        let completed = try requireValue(coordinator.active(session)?.latestAttempt, "No completed Evaluation result.")
+        let cleared = await wait(.seconds(3)) { !coordinator.sidebarStatus.unread.contains(session) }
+        capture(window, path: directory.appending(path: "sidebar-after-reading-evaluation.png").path)
+        try require(cleared, "The Evaluation page showed the results but the unread marker stayed visible.")
+        let viewed = try await store.viewedSessionEvaluationResults()
+        try require(viewed == [first.id, completed.id], "The displayed results were not marked read on disk.")
+    }
+
+    @MainActor
     static func renderSessionEvaluation(at directory: URL) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

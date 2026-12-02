@@ -26,6 +26,15 @@ enum Theme {
         static let iconWidth: CGFloat = 20
         static let iconSize: CGFloat = 13
         static let activeIconSize: CGFloat = 8
+        static let stackedIconSpacing: CGFloat = 4
+        static let evaluationIconSize: CGFloat = 13
+        static let evaluationUnreadSize: CGFloat = 6
+        static let evaluationRunningTint = Color(nsColor: .systemPurple)
+        static let evaluationUnreadTint = Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                ? NSColor(srgbRed: 1, green: 0.76, blue: 0.36, alpha: 1)
+                : NSColor(srgbRed: 0.60, green: 0.33, blue: 0.02, alpha: 1)
+        })
         static let selectionOpacity = 0.15
 
         static func titleFont(selected: Bool) -> Font {
@@ -304,6 +313,7 @@ struct SidebarRow<Content: View>: View {
     var active = false
     var multiline = false
     var sessionSelection = false
+    var leading: AnyView?
     let action: () -> Void
     @ViewBuilder let content: () -> Content
 
@@ -312,11 +322,14 @@ struct SidebarRow<Content: View>: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: Design.labelSpacing) {
-                Image(systemName: icon)
-                    .font(.system(size: active ? Design.activeIconSize : Design.iconSize, weight: .medium))
-                    .foregroundStyle(active ? Color.green : attention ? Color.orange : Color.secondary)
+                Group {
+                    if let leading {
+                        leading
+                    } else {
+                        SidebarRowIcon(icon: icon, attention: attention, active: active)
+                    }
+                }
                     .frame(width: Design.iconWidth)
-                    .accessibilityHidden(true)
                 content()
             }
             .padding(.horizontal, Design.rowInset)
@@ -337,6 +350,19 @@ struct SidebarRow<Content: View>: View {
         }
         .buttonStyle(.plain)
         .sessionControlHover()
+    }
+}
+
+struct SidebarRowIcon: View {
+    let icon: String
+    let attention: Bool
+    let active: Bool
+
+    var body: some View {
+        Image(systemName: icon)
+            .font(.system(size: active ? Theme.Sidebar.activeIconSize : Theme.Sidebar.iconSize, weight: .medium))
+            .foregroundStyle(active ? Color.green : attention ? Color.orange : Color.secondary)
+            .accessibilityHidden(true)
     }
 }
 

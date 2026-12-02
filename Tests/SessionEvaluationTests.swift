@@ -702,6 +702,87 @@ final class SessionEvaluationTests: XCTestCase {
     }
 
     @MainActor
+    func testSidebarSeparatesRunningAndUnreadResultsAndPersistsExactViews() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = OperationsStore(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false),
+                                  cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        var task = try makeTask()
+        let evidence = SessionEvaluation.Evidence(id: "check", turn: source.turn, kind: "commandExecution",
+            title: "Check", detail: nil, command: criterion.command, exitCode: 0)
+        task.terminals = [.init(turn: source.turn, status: "completed", ended: .now, evidence: [evidence], deliveryIDs: [])]
+        let legacy = SessionEvaluation.Attempt(version: 1, turn: source.turn, automatic: true,
+            started: .now, ended: .now, evidence: [evidence],
+            results: [.init(criterion: criterion.id, verdict: .pass, evidence: [evidence.id], rationale: "Previous result")])
+        task.attempts = [legacy]
+        _ = try await store.createSessionEvaluation(task, replacing: nil)
+
+        let received = (0..<3).map { expectation(description: "Evaluator request \($0 + 1)") }
+        let (replies, release) = AsyncStream<Bool>.makeStream()
+        defer { release.finish() }
+        var requestIndex = 0
+        let target = task.evaluatorTarget
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store,
+            resolveTarget: { _, _ in target }, request: { body, model, _ in
+                received[requestIndex].fulfill()
+                requestIndex += 1
+                var reply = replies.makeAsyncIterator()
+                guard await reply.next() == true else { throw RPCError.rejected("Evaluator unavailable") }
+                return try self.evaluatorFixture(body, model: model)
+            })
+        workspace.sessionEvaluation = coordinator
+        await workspace.startSessionEvaluation()
+        let session = task.session
+        XCTAssertTrue(coordinator.sidebarStatus.unread.isEmpty)
+
+        let firstRun = Task { try await coordinator.reEvaluate(session) }
+        await fulfillment(of: [received[0]], timeout: 5)
+        XCTAssertEqual(coordinator.sidebarStatus.judging, [session])
+        XCTAssertTrue(coordinator.sidebarStatus.unread.isEmpty)
+        release.yield(true)
+        try await firstRun.value
+        let first = try XCTUnwrap(coordinator.active(session)?.latestAttempt)
+        XCTAssertTrue(coordinator.sidebarStatus.judging.isEmpty)
+        XCTAssertEqual(coordinator.sidebarStatus.unread, [session])
+
+        let secondRun = Task { try await coordinator.reEvaluate(session) }
+        await fulfillment(of: [received[1]], timeout: 5)
+        XCTAssertEqual(coordinator.sidebarStatus.judging, [session])
+        XCTAssertEqual(coordinator.sidebarStatus.unread, [session])
+        await workspace.select(session)
+        try await coordinator.markResultsViewed([legacy], session: session)
+        XCTAssertEqual(coordinator.sidebarStatus.unread, [session])
+        try await coordinator.markResultsViewed([first], session: session)
+        XCTAssertTrue(coordinator.sidebarStatus.unread.isEmpty)
+        release.yield(true)
+        try await secondRun.value
+        let second = try XCTUnwrap(coordinator.active(session)?.latestAttempt)
+        XCTAssertEqual(coordinator.sidebarStatus.unread, [session])
+        XCTAssertTrue(coordinator.sidebarStatus.judging.isEmpty)
+
+        let reopened = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+        await reopened.start()
+        XCTAssertEqual(reopened.sidebarStatus.unread, [session])
+        try await reopened.markResultsViewed([second], session: session)
+        XCTAssertTrue(reopened.sidebarStatus.unread.isEmpty)
+        try await coordinator.markResultsViewed([first, second], session: session)
+
+        let failedRun = Task { try await coordinator.reEvaluate(session) }
+        await fulfillment(of: [received[2]], timeout: 5)
+        XCTAssertEqual(coordinator.sidebarStatus.judging, [session])
+        release.yield(false)
+        try await failedRun.value
+        XCTAssertTrue(coordinator.sidebarStatus.judging.isEmpty)
+        XCTAssertTrue(coordinator.sidebarStatus.unread.isEmpty)
+        let final = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+        await final.start()
+        XCTAssertTrue(final.sidebarStatus.unread.isEmpty)
+        let viewed = try await store.viewedSessionEvaluationResults()
+        XCTAssertEqual(viewed, [first.id, second.id])
+    }
+
+    @MainActor
     func testAfterAutomaticLimitRevisedCriteriaCanBeCheckedManually() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
