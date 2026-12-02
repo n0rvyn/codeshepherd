@@ -300,12 +300,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
             if let blocker = workspace.evaluationFeedbackBlocker(session, origin: value.origin) {
                 throw SessionEvaluationError.feedbackBlocked(blocker)
             }
-            do { try await verifyDestination(value, role: .evaluator) }
-            catch SessionEvaluationError.destinationChanged {
-                markDestinationChanged(&value)
-                _ = try await save(value)
-                return
-            }
+            guard try await checkEvaluatorDestination(value) else { return }
             value.autoFeedback = true
             value.paused = false
             value = try await save(value)
@@ -731,23 +726,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard value.canRepair(attempt), !pausing.contains(value.session),
               queuedTerminals[value.session]?.isEmpty != false, let workspace, let version = value.specification else { return }
         guard canRepairCurrentConversation(value, workspace: workspace) else { return }
-        if let blocker = workspace.evaluationFeedbackBlocker(value.session, origin: value.origin) {
-            guard value.issue != blocker else { return }
-            value.issue = blocker
-            _ = try await save(value)
-            return
-        }
+        if try await recordRepairBlockerIfNeeded(value, workspace: workspace) { return }
         guard value.remainingRequests > 0 else {
             value.issue = SessionEvaluationError.exhausted.localizedDescription
             _ = try await save(value)
             return
         }
-        do { try await verifyDestination(value, role: .evaluator) }
-        catch SessionEvaluationError.destinationChanged {
-            markDestinationChanged(&value)
-            _ = try await save(value)
-            return
-        }
+        guard try await checkEvaluatorDestination(value) else { return }
         guard !pausing.contains(value.session), active(value.session)?.revision == value.revision else { return }
         let failures = attempt.results.filter { $0.verdict == .fail && !$0.evidence.isEmpty }
         let lines = failures.compactMap { result -> String? in
@@ -799,23 +784,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
             _ = try await save(value)
             return
         }
-        if let blocker = workspace.evaluationFeedbackBlocker(value.session, origin: value.origin) {
-            guard value.issue != blocker else { return }
-            value.issue = blocker
-            _ = try await save(value)
-            return
-        }
+        if try await recordRepairBlockerIfNeeded(value, workspace: workspace) { return }
         guard canRepairCurrentConversation(value, workspace: workspace) else {
             value.cancelUnsentRepair()
             _ = try await save(value)
             return
         }
-        do { try await verifyDestination(value, role: .evaluator) }
-        catch SessionEvaluationError.destinationChanged {
-            markDestinationChanged(&value)
-            _ = try await save(value)
-            return
-        }
+        guard try await checkEvaluatorDestination(value) else { return }
         guard !pausing.contains(value.session), active(value.session)?.revision == value.revision else { return }
         guard let index = value.dispatches.firstIndex(where: { $0.id == dispatch.id }) else { return }
         value.dispatches[index].state = .sending
@@ -841,6 +816,28 @@ final class SessionEvaluationCoordinator: ObservableObject {
         value.issue = result.issue
         if let turn = result.turn { value.watchedTurn = turn }
         _ = try await save(value)
+    }
+
+    private func recordRepairBlockerIfNeeded(_ value: SessionEvaluation, workspace: Workspace) async throws -> Bool {
+        guard let blocker = workspace.evaluationFeedbackBlocker(value.session, origin: value.origin) else { return false }
+        if value.issue != blocker {
+            var updated = value
+            updated.issue = blocker
+            _ = try await save(updated)
+        }
+        return true
+    }
+
+    private func checkEvaluatorDestination(_ value: SessionEvaluation) async throws -> Bool {
+        do {
+            try await verifyDestination(value, role: .evaluator)
+            return true
+        } catch SessionEvaluationError.destinationChanged {
+            var updated = value
+            markDestinationChanged(&updated)
+            _ = try await save(updated)
+            return false
+        }
     }
 
     private func canRepairCurrentConversation(_ value: SessionEvaluation, workspace: Workspace) -> Bool {

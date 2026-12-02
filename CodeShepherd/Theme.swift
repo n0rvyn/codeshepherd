@@ -299,6 +299,18 @@ struct SettingsFieldRow<Content: View>: View {
 }
 
 extension View {
+    func errorAlert(_ title: LocalizedStringKey, error: Binding<String?>,
+                    enabled: @escaping () -> Bool = { true }) -> some View {
+        alert(title, isPresented: Binding(
+            get: { enabled() && error.wrappedValue != nil },
+            set: { if !$0 { error.wrappedValue = nil } }
+        )) {
+            Button("OK") { error.wrappedValue = nil }
+        } message: {
+            Text(error.wrappedValue ?? "")
+        }
+    }
+
     func settingsCard() -> some View {
         padding(Theme.Settings.cardInset)
             .background(.quaternary.opacity(Theme.Insight.cardOpacity),

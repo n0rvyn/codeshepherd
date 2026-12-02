@@ -139,12 +139,7 @@ struct ExperimentWireEvidence {
                 break
             }
         }
-        let hookActions = observations.filter { $0.kind == .actionFinished }
-        if hookIDs.filter({ $0.started }).count == 1, hookIDs.filter({ !$0.started }).count == 1,
-           Set(hookIDs.map(\.id)).count == 1, hookActions.count == 1, let action = hookActions.first,
-           startedActions.isEmpty || Set([action.target].compactMap { $0 }) == startedActions {
-            linkHook(to: action)
-        }
+        linkSingleHook(hookIDs, actionIDs: startedActions)
     }
 
     mutating func claudeTurn(_ messages: [JSONObject], processStatus: Int32) {
@@ -253,10 +248,14 @@ struct ExperimentWireEvidence {
                 append(.coverage, Observation.Kind.skillInvoked.rawValue, detail: "Claude Code completed the run and reported its Skill calls.")
             }
         }
+        linkSingleHook(hookIDs, actionIDs: Set(requests.keys))
+    }
+
+    private mutating func linkSingleHook(_ hookIDs: [(id: String, started: Bool)], actionIDs: Set<String>) {
         let hookActions = observations.filter { $0.kind == .actionFinished }
         if hookIDs.filter({ $0.started }).count == 1, hookIDs.filter({ !$0.started }).count == 1,
            Set(hookIDs.map(\.id)).count == 1, hookActions.count == 1, let action = hookActions.first,
-           requests.isEmpty || Set(requests.keys) == Set([action.target].compactMap { $0 }) {
+           actionIDs.isEmpty || Set([action.target].compactMap { $0 }) == actionIDs {
             linkHook(to: action)
         }
     }

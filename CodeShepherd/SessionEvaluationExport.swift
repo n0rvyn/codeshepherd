@@ -1,6 +1,9 @@
 import Foundation
 
 enum SessionEvaluationExport {
+    private static let timestampFormat = Date.ISO8601FormatStyle.iso8601.year().month().day()
+        .time(includingFractionalSeconds: true).timeZone(separator: .omitted)
+
     private struct TaskContext: Encodable {
         let id: UUID
         let session: String
@@ -125,10 +128,10 @@ enum SessionEvaluationExport {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var container = encoder.singleValueContainer()
-            try container.encode(date.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true).timeZone(separator: .omitted)))
+            try container.encode(date.formatted(timestampFormat))
         }
         let record = try JSONSerialization.jsonObject(with: encoder.encode(persisted))
-        let timestamp = exportedAt.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true).timeZone(separator: .omitted))
+        let timestamp = exportedAt.formatted(timestampFormat)
         let envelope: JSONObject = [
             "format": "codeshepherd.evaluation-evidence", "schemaVersion": 1, "exportedAt": timestamp,
             "redactionApplied": true,

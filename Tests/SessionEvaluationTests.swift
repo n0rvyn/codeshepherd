@@ -1350,8 +1350,7 @@ final class SessionEvaluationTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let executable = directory.appending(path: "app-server")
-        try #"""
+        let executable = try writeAppServerFixture(in: directory, script: #"""
         #!/usr/bin/python3
         import json, sys
         for line in sys.stdin:
@@ -1368,8 +1367,7 @@ final class SessionEvaluationTests: XCTestCase {
                      "description": "Perform a different task."}
                 ]}]}
             print(json.dumps({"id": request["id"], "result": result}), flush=True)
-        """#.write(to: executable, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        """#)
         let rpc = RPC()
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
                                   cache: SessionCache(directory: directory))
@@ -1430,8 +1428,7 @@ final class SessionEvaluationTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let executable = directory.appending(path: "app-server")
-        try #"""
+        let executable = try writeAppServerFixture(in: directory, script: #"""
         #!/usr/bin/python3
         import json, sys
         sends = 0
@@ -1458,8 +1455,7 @@ final class SessionEvaluationTests: XCTestCase {
                 emit("item/completed", {"threadId":"root","turnId":turn,"item":{"id":"test","type":"commandExecution","command":"check-target","status":"completed","exitCode":0 if sends == 2 else 1}})
                 emit("turn/completed", {"threadId":"root","turn":{"id":turn,"status":"completed"}})
             print(json.dumps({"id":query["id"],"result":value}), flush=True)
-        """#.write(to: executable, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        """#)
         let rpc = RPC()
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: SessionCache(directory: directory))
         let previous = UserDefaults.standard.object(forKey: "codexExecutable")

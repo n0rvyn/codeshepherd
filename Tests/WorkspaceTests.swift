@@ -1,6 +1,41 @@
 import XCTest
 import SQLite3
+import Testing
 @testable import CodeShepherd
+
+func writeAppServerFixture(in directory: URL, script: String) throws -> URL {
+    let executable = directory.appending(path: "app-server")
+    try script.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    return executable
+}
+
+struct TelemetryLinkTests {
+    @Test("Explicit item links distinguish missing, repeated, conflicting, and invalid attributes")
+    func explicitItemLinks() throws {
+        let parsers: [(String, ([JSONObject]) -> String??)] = [
+            ("agenttracter.response.item_id", { TraceOutputLink($0).map(\.itemID) }),
+            ("agenttracter.activity.item_id", { TraceActivityLink($0).map(\.itemID) })
+        ]
+        for (key, parse) in parsers {
+            func field(_ item: String) -> JSONObject { ["key": key, "value": ["stringValue": item]] }
+            let first = field("item-1")
+            let invalid = field("invalid item")
+            let cases: [([JSONObject], String?)] = [
+                ([first], "item-1"),
+                ([first, first], "item-1"),
+                ([first, field("item-2")], nil),
+                ([first, invalid], nil),
+                ([invalid], nil)
+            ]
+            #expect(parse([]) == nil)
+            for (attributes, expected) in cases {
+                let item = try #require(parse(attributes))
+                #expect(item == expected)
+            }
+        }
+    }
+}
 
 final class WorkspaceTests: XCTestCase {
     @MainActor
@@ -8,8 +43,7 @@ final class WorkspaceTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let executable = directory.appending(path: "app-server")
-        try #"""
+        let executable = try writeAppServerFixture(in: directory, script: #"""
         #!/usr/bin/python3
         import json, sys, time
 
@@ -38,8 +72,7 @@ final class WorkspaceTests: XCTestCase {
                     print(json.dumps({"method": "turn/started", "params": {"threadId": "new-4",
                                      "turn": {"id": "recovery", "status": "inProgress"}}}), flush=True)
             print(json.dumps(reply), flush=True)
-        """#.write(to: executable, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        """#)
 
         let rpc = RPC()
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
@@ -172,8 +205,7 @@ final class WorkspaceTests: XCTestCase {
         })
         try await cache.save(index: .init(sessions: records, selected: "gone", lastRefreshed: nil),
                              histories: histories, removing: [])
-        let executable = directory.appending(path: "app-server")
-        try #"""
+        let executable = try writeAppServerFixture(in: directory, script: #"""
         #!/usr/bin/python3
         import json, sys
         for line in sys.stdin:
@@ -192,8 +224,7 @@ final class WorkspaceTests: XCTestCase {
                 message = "temporary service error" if thread == "other-error" else "thread not loaded: " + thread
                 reply = {"id": request["id"], "error": {"code": -32600, "message": message}}
             print(json.dumps(reply), flush=True)
-        """#.write(to: executable, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        """#)
         let rpc = RPC()
         var resumed: [String] = []
         rpc.onRequest = { method, params in

@@ -228,6 +228,11 @@ struct ActivityDiagnostics: Codable {
         })
     }
 
+    static func cachedHook(source: String?, item: String) -> Self {
+        let id = item.hasPrefix("hook:") ? String(item.dropFirst(5)) : item
+        return hook(["sourcePath": source ?? ""], id: id)
+    }
+
     static func hookTitle(_ title: String, source: String?, label: String?, handler: String?) -> String {
         if let label, !label.isEmpty { return title + " · " + label }
         if let handler, let source, !source.isEmpty,
@@ -637,39 +642,16 @@ struct HumanRequest: Identifiable {
 }
 
 struct ProjectInventory {
-    struct Entry: Identifiable {
-        let title: String
-        let status: String?
-        let detail: String?
-        var id: String { [title, status, detail].compactMap { $0 }.joined(separator: "|") }
-    }
+    let entryCount: Int
+    let issues: [String]
 
-    var entries: [Entry] = []
-    var issues: [String] = []
-
-    init(category: String, result: JSONObject) {
-        let records = result.objects("data")
+    init(category: String, records: [JSONObject]) {
         if category == "Skills" {
-            entries = records.flatMap { $0.objects("skills") }.compactMap { item in
-                guard let name = item.string("name") else { return nil }
-                return Entry(title: item.object("interface")?.string("displayName") ?? name,
-                             status: item["enabled"] as? Bool == true ? "Enabled" : "Disabled",
-                             detail: item.string("shortDescription") ?? item.string("description"))
-            }
+            entryCount = records.flatMap { $0.objects("skills") }.count { $0.string("name") != nil }
         } else if category == "Hooks" {
-            entries = records.flatMap { $0.objects("hooks") }.compactMap { item in
-                guard let label = item.string("eventName") else { return nil }
-                return Entry(title: label, status: item.string("trustStatus"),
-                             detail: item.string("statusMessage") ?? item.string("sourcePath"))
-            }
+            entryCount = records.flatMap { $0.objects("hooks") }.count { $0.string("eventName") != nil }
         } else {
-            entries = records.compactMap { item in
-                guard let name = item.string("name") else { return nil }
-                let status = [item.string("runtimeStatus") ?? item.object("runtimeStatus")?.string("type"), item.string("authStatus")].compactMap { $0 }.joined(separator: " · ")
-                let count = item.object("tools")?.count ?? 0
-                return Entry(title: item.object("serverInfo")?.string("title") ?? name,
-                             status: status, detail: item.string("toolsError") ?? "\(count) tools")
-            }
+            entryCount = records.count { $0.string("name") != nil }
         }
         issues = records.flatMap { $0.objects("errors") + $0.objects("warnings") }.compactMap { issue in
             guard let message = issue.string("message") else { return nil }
@@ -677,7 +659,10 @@ struct ProjectInventory {
         }
     }
 
-    init(error: String) { issues = [error] }
+    init(error: String) {
+        entryCount = 0
+        issues = [error]
+    }
 }
 
 @MainActor
@@ -929,8 +914,6 @@ final class Workspace: ObservableObject {
     @Published var executionNoticeCount: Int = 0
     @Published private(set) var setup: [String: ProjectInventory] = [:]
     @Published private(set) var configurationWarnings: [String: String] = [:]
-    @Published private(set) var mcpStartupErrors: [String: String] = [:]
-    @Published private(set) var mcpSetupScope = "Server configuration"
     @Published private(set) var historyCursor: String?
     @Published private(set) var telemetryStatus = "Connect a CodeShepherd server to collect local telemetry."
     @Published private(set) var httpCollector: TelemetryReceiver.Endpoint?
@@ -2809,19 +2792,7 @@ final class Workspace: ObservableObject {
                 await historyLoaded(thread, verifiedVersion: version)
                 return
             }
-            var cursor: String?
-            repeat {
-                var params: JSONObject = ["threadId": thread]
-                if let cursor { params["cursor"] = cursor }
-                let result = try await sessionManager.codex.items(params)
-                for entry in result.objects("data") {
-                    if let item = entry.object("item"), let turn = entry.string("turnId") {
-                        add(item, thread: thread, turn: turn, start: dateFromMilliseconds(entry.number("startedAtMs")),
-                            end: dateFromMilliseconds(entry.number("completedAtMs")))
-                    }
-                }
-                cursor = result.string("nextCursor")
-            } while cursor != nil
+            try await loadActivityPages(thread: thread, turn: nil, legacyTimeline: false)
             try await loadTurnHistory(thread)
             guard connection == connectionRevision else { return }
             await historyLoaded(thread, verifiedVersion: version, completedDelegationBackfill: full)
@@ -2887,15 +2858,25 @@ final class Workspace: ObservableObject {
     }
 
     private func loadTurnItems(thread: String, turn: String) async throws {
+        try await loadActivityPages(thread: thread, turn: turn, legacyTimeline: false)
+    }
+
+    private func loadActivityPages(thread: String, turn: String?, legacyTimeline: Bool) async throws {
+        var params: JSONObject = ["threadId": thread]
+        if let turn { params["turnId"] = turn }
         var cursor: String?
         repeat {
-            var params: JSONObject = ["threadId": thread, "turnId": turn]
             if let cursor { params["cursor"] = cursor }
-            let page = try await sessionManager.codex.items(params)
+            let page = if legacyTimeline {
+                try await rpc.request("thread/timeline/list", params)
+            } else {
+                try await sessionManager.codex.items(params)
+            }
             for entry in page.objects("data") {
-                guard let item = entry.object("item") else { continue }
-                add(item, thread: thread, turn: turn, start: dateFromMilliseconds(entry.number("startedAtMs")),
-                    end: dateFromMilliseconds(entry.number("completedAtMs")))
+                guard let item = entry.object("item"), let itemTurn = turn ?? entry.string("turnId") else { continue }
+                let start = entry.number("startedAtMs") ?? (legacyTimeline ? item.number("startedAtMs") : nil)
+                let end = entry.number("completedAtMs") ?? (legacyTimeline ? item.number("completedAtMs") : nil)
+                add(item, thread: thread, turn: itemTurn, start: dateFromMilliseconds(start), end: dateFromMilliseconds(end))
             }
             cursor = page.string("nextCursor")
         } while cursor != nil
@@ -2914,20 +2895,7 @@ final class Workspace: ObservableObject {
 
     private func loadTimeline(_ thread: String) async -> Bool {
         do {
-            var cursor: String?
-            repeat {
-                var params: JSONObject = ["threadId": thread]
-                if let cursor { params["cursor"] = cursor }
-                let result = try await rpc.request("thread/timeline/list", params)
-                for entry in result.objects("data") {
-                    if let item = entry.object("item"), let turn = entry.string("turnId") {
-                        add(item, thread: thread, turn: turn,
-                            start: dateFromMilliseconds(entry.number("startedAtMs") ?? item.number("startedAtMs")),
-                            end: dateFromMilliseconds(entry.number("completedAtMs") ?? item.number("completedAtMs")))
-                    }
-                }
-                cursor = result.string("nextCursor")
-            } while cursor != nil
+            try await loadActivityPages(thread: thread, turn: nil, legacyTimeline: true)
             return true
         } catch {
             return false
@@ -4228,7 +4196,6 @@ final class Workspace: ObservableObject {
         let scope = sessions.values.first(where: {
             subscribed.contains($0.id) && !$0.cwd.isEmpty && URL(fileURLWithPath: $0.cwd).standardized.path == standardized
         })
-        mcpSetupScope = scope == nil ? "Server configuration" : "Connected session"
         var mcp: JSONObject = ["detail": "toolsAndAuthOnly"]
         if let scope { mcp["threadId"] = scope.id }
         let commands: [(String, String, JSONObject)] = [
@@ -4247,7 +4214,7 @@ final class Workspace: ObservableObject {
                     records += result.objects("data")
                     cursor = result.string("nextCursor")
                 } while cursor != nil
-                setup[label] = ProjectInventory(category: label, result: ["data": records])
+                setup[label] = ProjectInventory(category: label, records: records)
             } catch { setup[label] = ProjectInventory(error: error.localizedDescription) }
         }
     }
@@ -4384,11 +4351,6 @@ final class Workspace: ObservableObject {
             if let cursor, !seen.insert(cursor).inserted { throw MCPIntegrityError.invalidResponse }
         } while cursor != nil
         return try MCPIntegritySnapshot(scope: scope, records: records)
-    }
-
-    private func perform(_ method: String, _ params: JSONObject) async {
-        do { _ = try await rpc.request(method, params) }
-        catch { self.error = error.localizedDescription }
     }
 
     private func upsert(_ record: JSONObject, knownParent: String? = nil, historical: Bool = false) {
@@ -4667,15 +4629,9 @@ final class Workspace: ObservableObject {
             configurationWarnings[[path, summary].compactMap { $0 }.joined(separator: ": ")] =
                 [summary, path, params.string("details")].compactMap { $0 }.joined(separator: "\n")
         case "mcpServer/startupStatus/updated":
-            guard let status = params.string("status"), let server = params.string("name") else { return }
+            guard params.string("status") == "failed", let server = params.string("name"),
+                  let thread = params.string("threadId") else { return }
             let message = params.string("error") ?? params.object("failureReason")?.formattedJSON ?? params.string("failureReason")
-            guard let thread = params.string("threadId") else {
-                let key = [params.string("environmentId"), server].compactMap { $0 }.joined(separator: " / ")
-                if status == "failed" { mcpStartupErrors[key] = message ?? "No diagnostic was saved." }
-                else if status == "ready" || status == "cancelled" { mcpStartupErrors[key] = nil }
-                return
-            }
-            guard status == "failed" else { return }
             ensure(thread)
             let item: JSONObject = ["id": UUID().uuidString, "name": "MCP startup · " + server,
                 "type": "runtimeIssue", "status": "failed",
@@ -4997,7 +4953,8 @@ extension Activity {
         exitCode = cached.exitCode
         reportedDuration = cached.reportedDuration
         skillReadPaths = cached.skillReadPaths
-        diagnostics = cached.diagnostics ?? (cached.kind == "hookRun" ? Self.legacyHook(cached) : nil)
+        diagnostics = cached.diagnostics ?? (cached.kind == "hookRun"
+            ? ActivityDiagnostics.cachedHook(source: cached.detail, item: cached.item) : nil)
         toolServer = cached.toolServer
         if cached.kind == "hookRun", let duration = cached.reportedDuration, duration.isFinite, duration >= 0,
            let previousEnd = cached.finished {
@@ -5013,11 +4970,6 @@ extension Activity {
         delegation = cached.delegation
         changes = cached.changes == SessionCache.History.Item.noChanges
             ? [] : (try JSONSerialization.jsonObject(with: cached.changes) as? [JSONObject] ?? [])
-    }
-
-    private static func legacyHook(_ cached: SessionCache.History.Item) -> ActivityDiagnostics {
-        let id = cached.item.hasPrefix("hook:") ? String(cached.item.dropFirst(5)) : cached.item
-        return ActivityDiagnostics.hook(["sourcePath": cached.detail ?? ""], id: id)
     }
 
     fileprivate func ending(at date: Date) -> Activity {

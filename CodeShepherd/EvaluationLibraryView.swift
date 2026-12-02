@@ -115,11 +115,7 @@ struct EvaluationLibraryView: View {
                       defaultFilename: "Evaluation Dataset") { result in
             if case let .failure(failure) = result { error = failure.localizedDescription }
         }
-        .alert("Evaluation", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK") { error = nil }
-        } message: {
-            Text(error ?? "")
-        }
+        .errorAlert("Evaluation", error: $error)
     }
 
     @ViewBuilder

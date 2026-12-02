@@ -103,8 +103,19 @@ struct EvaluationSignal: Codable, Equatable {
 
     fileprivate static func identifier(_ object: JSONObject?) -> String? {
         guard let raw = object?.string("stringValue"), !raw.isEmpty,
-              !raw.contains(where: \.isWhitespace), EvaluationPrivacy.redact(raw) == raw else { return nil }
+              !raw.contains(where: \.isWhitespace), EvaluationPrivacy.passesRedactionCheck(raw) else { return nil }
         return raw
+    }
+}
+
+private struct TraceItemClaim {
+    let itemID: String?
+
+    init?(_ fields: [JSONObject], key: String) {
+        let reported = fields.filter { $0.string("key") == key }
+        guard !reported.isEmpty else { return nil }
+        let values = reported.compactMap { EvaluationSignal.identifier($0.object("value")) }
+        itemID = values.count == reported.count && Set(values).count == 1 ? values.first : nil
     }
 }
 
@@ -112,10 +123,8 @@ struct TraceOutputLink: Codable, Equatable, Sendable {
     let itemID: String?
 
     init?(_ fields: [JSONObject]) {
-        let reported = fields.filter { $0.string("key") == "agenttracter.response.item_id" }
-        guard !reported.isEmpty else { return nil }
-        let values = reported.compactMap { EvaluationSignal.identifier($0.object("value")) }
-        itemID = values.count == reported.count && Set(values).count == 1 ? values.first : nil
+        guard let claim = TraceItemClaim(fields, key: "agenttracter.response.item_id") else { return nil }
+        itemID = claim.itemID
     }
 
     static func exactItem(in reported: [TelemetryRecord], for span: TelemetryRecord,
@@ -136,10 +145,8 @@ struct TraceActivityLink: Codable, Sendable {
     let itemID: String?
 
     init?(_ fields: [JSONObject]) {
-        let reported = fields.filter { $0.string("key") == "agenttracter.activity.item_id" }
-        guard !reported.isEmpty else { return nil }
-        let values = reported.compactMap { EvaluationSignal.identifier($0.object("value")) }
-        itemID = values.count == reported.count && Set(values).count == 1 ? values.first : nil
+        guard let claim = TraceItemClaim(fields, key: "agenttracter.activity.item_id") else { return nil }
+        itemID = claim.itemID
     }
 
     struct Target {
@@ -1032,8 +1039,8 @@ enum OTLP {
         guard let service = resource["service.name"], !service.isEmpty,
               let instance = resource["service.instance.id"], !instance.isEmpty,
               !resource.values.contains(where: unattributable),
-              let scope, !scope.isEmpty, EvaluationPrivacy.redact(scope) == scope,
-              version.map({ EvaluationPrivacy.redact($0) == $0 }) ?? true, !hasScopeAttributes else { return nil }
+              let scope, !scope.isEmpty, EvaluationPrivacy.passesRedactionCheck(scope),
+              version.map(EvaluationPrivacy.passesRedactionCheck) ?? true, !hasScopeAttributes else { return nil }
         let schemaValues = schemas.map { $0 ?? "" }
         let schemaIdentity = schemaValues.contains(where: { !$0.isEmpty })
             ? (try? JSONEncoder().encode(schemaValues)).map { SHA256.hash(data: $0).description }

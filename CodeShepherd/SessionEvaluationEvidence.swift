@@ -528,13 +528,9 @@ enum SessionEvaluationDecision {
         let content: Any = images.isEmpty ? context : [["type": "input_text", "text": context]] + images
         let instructions = [contract, profile.systemInstructions ?? instructions(for: profile.role), profile.prompt]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
-        var request: JSONObject = [
-            "model": profile.model, "store": false, "tools": [], "tool_choice": "none",
-            "input": [["role": "developer", "content": instructions],
-                      ["role": "user", "content": content]],
-            "text": ["format": ["type": "json_schema", "name": "session_evaluation_" + profile.role.rawValue,
-                                "strict": true, "schema": profile.role == .generator ? draft : verdicts(input: input)]]
-        ]
+        let schema = profile.role == .generator ? draft : verdicts(input: input)
+        var request = EvaluationJudgeExecutor.responsesBody(model: profile.model, instructions: instructions, content: content,
+            format: ("session_evaluation_" + profile.role.rawValue, schema))
         if target?.runtime == .codex, let effort = profile.reasoningEffort {
             request["reasoning"] = ["effort": effort]
         }

@@ -1172,18 +1172,7 @@ struct SessionInsightDashboard: View {
                 .sessionInsightCard(minHeight: panel == .hooks || panel == .recovery ? Theme.Insight.sessionChartHeight : 164)
             }
         }
-        .sheet(item: $explaining) { request in
-            SessionInsightChartExplanation(workspace: workspace, request: request) { activity in
-                explaining = nil
-                open(activity)
-            }
-        }
-        .sheet(item: $inspecting) { metric in
-            SessionInsightEvidenceSheet(metric: metric) { activity in
-                inspecting = nil
-                open(activity)
-            }
-        }
+        .sessionInsightSheets(workspace: workspace, explaining: $explaining, inspecting: $inspecting, open: open)
     }
 
     @ViewBuilder private func hookChart(_ series: [SessionInsightStatistics.Series]) -> some View {
@@ -1300,6 +1289,28 @@ struct SessionInsightDashboard: View {
             .disabled((series.count ?? 0) == 0)
             .accessibilityLabel("\(series.title), \((series.count ?? 0).formatted())")
             .accessibilityHint("Open contributing events")
+    }
+}
+
+extension View {
+    func sessionInsightSheets(
+        workspace: Workspace,
+        explaining: Binding<SessionChartExplanationRequest?>,
+        inspecting: Binding<SessionInsightStatistics.Series?>,
+        open: @escaping (Activity) -> Void
+    ) -> some View {
+        sheet(item: explaining) { request in
+            SessionInsightChartExplanation(workspace: workspace, request: request) { activity in
+                explaining.wrappedValue = nil
+                open(activity)
+            }
+        }
+        .sheet(item: inspecting) { metric in
+            SessionInsightEvidenceSheet(metric: metric) { activity in
+                inspecting.wrappedValue = nil
+                open(activity)
+            }
+        }
     }
 }
 
@@ -1558,20 +1569,15 @@ struct SessionChartExplanationRequest: Identifiable {
         ]
         let schema: JSONObject = ["type": "object", "properties": properties, "required": properties.keys.sorted(),
                                   "additionalProperties": false]
-        let body: JSONObject = [
-            "model": model, "store": false, "tools": [], "tool_choice": "none",
-            "input": [["role": "developer", "content": rules],
-                      ["role": "user", "content": String(decoding: data, as: UTF8.self)]],
-            "text": ["format": ["type": "json_schema", "name": "session_chart_explanation",
-                                "strict": true, "schema": schema]]
-        ]
+        let body = EvaluationJudgeExecutor.responsesBody(model: model, instructions: rules,
+            content: String(decoding: data, as: UTF8.self), format: ("session_chart_explanation", schema))
         return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
     func validate(_ data: Data) throws -> Result {
         guard let result = try? JSONDecoder().decode(Result.self, from: data),
               !result.takeaway.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              [result.takeaway, result.nextCheck ?? ""].allSatisfy({ EvaluationPrivacy.redact($0) == $0 }),
+              [result.takeaway, result.nextCheck ?? ""].allSatisfy(EvaluationPrivacy.passesRedactionCheck),
               result.sourceMetric == nil || example(for: result) != nil else {
             throw EvaluationJudgeExecutionError.invalidEnvelope
         }

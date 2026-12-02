@@ -93,11 +93,7 @@ struct WorkflowOperationsView: View {
         } message: { request in
             Text(request.message)
         }
-        .alert("Workflows", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK") { error = nil }
-        } message: {
-            Text(error ?? "")
-        }
+        .errorAlert("Workflows", error: $error)
     }
 
     @ViewBuilder

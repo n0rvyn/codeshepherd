@@ -121,8 +121,6 @@ struct RunSchedule: Codable, Equatable, Identifiable, Sendable {
 struct OperationRun: Codable, Equatable, Identifiable, Sendable {
     enum State: String, Codable, Sendable {
         case queued, creatingThread, ready, dispatching, running, completed, failed, interrupted
-
-        var isTerminal: Bool { self == .completed || self == .failed || self == .interrupted }
     }
 
     var id: UUID

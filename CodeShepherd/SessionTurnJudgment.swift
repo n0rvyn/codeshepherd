@@ -142,19 +142,15 @@ struct WorkflowEventExplanation: Identifiable {
             "summary": string, "evidence": ["type": "array", "items": string],
             "attention": ["anyOf": [alert, ["type": "null"]]]
         ], "required": ["summary", "evidence", "attention"], "additionalProperties": false]
-        return try JSONSerialization.data(withJSONObject: [
-            "model": model, "store": false, "tools": [], "tool_choice": "none",
-            "input": [["role": "developer", "content": instructions],
-                      ["role": "user", "content": String(decoding: data, as: UTF8.self)]],
-            "text": ["format": ["type": "json_schema", "name": "workflow_event_explanation",
-                                "strict": true, "schema": schema]]
-        ], options: [.sortedKeys])
+        let body = EvaluationJudgeExecutor.responsesBody(model: model, instructions: instructions,
+            content: String(decoding: data, as: UTF8.self), format: ("workflow_event_explanation", schema))
+        return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
     func validate(_ data: Data) throws -> Result {
         guard let result = try? JSONDecoder().decode(Result.self, from: data),
               !result.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              [result.summary, result.attention?.message ?? ""].allSatisfy({ EvaluationPrivacy.redact($0) == $0 }),
+              [result.summary, result.attention?.message ?? ""].allSatisfy(EvaluationPrivacy.passesRedactionCheck),
               Set(result.evidence).isSubset(of: Set(evidence.map(\.id))) else {
             throw EvaluationJudgeExecutionError.invalidEnvelope
         }
@@ -379,12 +375,8 @@ struct SessionTurnJudgeRequest {
         ]
         let schema: JSONObject = ["type": "object", "properties": properties, "required": properties.keys.sorted(),
                                   "additionalProperties": false]
-        let body: JSONObject = [
-            "model": model, "store": false, "tools": [], "tool_choice": "none",
-            "input": [["role": "developer", "content": Self.rules],
-                      ["role": "user", "content": String(decoding: evidence, as: UTF8.self)]],
-            "text": ["format": ["type": "json_schema", "name": "session_turn_judgment", "strict": true, "schema": schema]]
-        ]
+        let body = EvaluationJudgeExecutor.responsesBody(model: model, instructions: Self.rules,
+            content: String(decoding: evidence, as: UTF8.self), format: ("session_turn_judgment", schema))
         return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
@@ -396,7 +388,7 @@ struct SessionTurnJudgeRequest {
               claim.id == result.claimEvent,
               !result.explanation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               [result.claim, result.explanation, result.missingEvidence ?? "", result.nextCheck ?? ""]
-                .allSatisfy({ EvaluationPrivacy.redact($0) == $0 }),
+                .allSatisfy(EvaluationPrivacy.passesRedactionCheck),
               Set(result.evidence).count == result.evidence.count,
               result.evidence.allSatisfy({ activityIDs[$0] != nil }) else {
             throw SessionTurnJudgeError.invalidJudgment
@@ -405,7 +397,7 @@ struct SessionTurnJudgeRequest {
         let cited = Set(result.evidence + [result.claimEvent])
         guard Set(labels.map(\.eventID)).count == labels.count, labels.allSatisfy({
             cited.contains($0.eventID) && !$0.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && EvaluationPrivacy.redact($0.label) == $0.label
+                && EvaluationPrivacy.passesRedactionCheck($0.label)
         }) else { throw SessionTurnJudgeError.invalidJudgment }
         let quote = result.claim.trimmingCharacters(in: .whitespacesAndNewlines)
         guard quote.isEmpty ? result.verdict == .insufficientEvidence : claim.text?.contains(quote) == true else {
@@ -520,11 +512,9 @@ struct SessionInsightChatContext {
             metric labels where useful. Explain what would confirm or overturn a finding when asked. Never claim
             to have inspected new data, changed files, or run a check. Do not invent evidence, causes, or outcomes.
             """
-        return try JSONSerialization.data(withJSONObject: [
-            "model": route.model, "store": false, "tools": [], "tool_choice": "none",
-            "input": [["role": "developer", "content": instructions],
-                      ["role": "user", "content": String(decoding: context, as: UTF8.self)]]
-        ] as JSONObject, options: [.sortedKeys])
+        let body = EvaluationJudgeExecutor.responsesBody(model: route.model, instructions: instructions,
+            content: String(decoding: context, as: UTF8.self))
+        return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
     @MainActor

@@ -591,14 +591,6 @@ struct WorkflowView: View {
             return nil
         }
 
-        var date: Date? {
-            switch entry {
-            case .block(let block): block.primary.span.start
-            case .shell(let command): command.started
-            case .group: nil
-            }
-        }
-
         var items: [Self] {
             if case .group(_, let children, _, _) = entry { return children }
             return [self]
@@ -1072,17 +1064,11 @@ struct WorkflowView: View {
     }
 
     private func verticalActivityHeader(chartWidth: CGFloat) -> some View {
-        let measure = Self.messageFilterTarget != nil
-        return HStack(spacing: 0) {
+        HStack(spacing: 0) {
             Color.clear.frame(width: chartWidth + VerticalDimensions.connector)
             Label("Live activity", systemImage: "dot.radiowaves.left.and.right").font(.caption.weight(.semibold))
             Spacer()
-            Toggle("Your messages", isOn: $showsMyMessages)
-                .toggleStyle(.checkbox).controlSize(.small)
-                .accessibilityIdentifier("workflow-your-messages")
-                .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: {
-                    if !$0.isEmpty { Self.messageFilterTarget?($0) }
-                }
+            WorkflowMessageFilter(isOn: $showsMyMessages)
         }
         .frame(height: 24)
     }
@@ -1343,19 +1329,7 @@ struct WorkflowView: View {
                     }
                     .buttonStyle(.plain)
                     .help(subagentsExpanded ? "Collapse subagents" : "Expand subagents")
-                    .background {
-                        if Self.subagentsTarget != nil {
-                            GeometryReader { proxy in
-                                let frame = proxy.frame(in: .global)
-                                Color.clear.onChange(of: frame, initial: true) {
-                                    Self.subagentsTarget?(subagentsExpanded, CGPoint(x: frame.midX, y: frame.midY))
-                                }
-                                .onChange(of: subagentsExpanded) {
-                                    Self.subagentsTarget?(subagentsExpanded, CGPoint(x: frame.midX, y: frame.midY))
-                                }
-                            }
-                        }
-                    }
+                    .background { subagentsProbe(allowsHitTesting: true) }
                     if rows.expanded {
                         HStack(spacing: 0) {
                             Color.clear.frame(width: Rows.subagentHeading)
@@ -1433,21 +1407,8 @@ struct WorkflowView: View {
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
         .contentShape(Rectangle())
-        .simultaneousGesture(MagnifyGesture()
-            .updating($pinch) { value, state, _ in state = value }
-            .onEnded { value in
-                let base = baseRange(domain, live: now != nil)
-                let next = WorkflowZoom.magnify(base, within: domain, by: value.magnification,
-                                               anchor: timeAnchor(value.startAnchor.y, plotWidth: length + 20))
-                setRange(next, in: domain, live: now != nil)
-                Self.measurement?(.zoom(zoom))
-            })
-        .contextMenu {
-            Button("Inspect visible range") { inspect(range, viewport: range, in: domain, live: now != nil) }
-            Button("Zoom In") { setRange(WorkflowZoom.magnify(range, within: domain, by: 2, anchor: 0.5), in: domain, live: now != nil) }
-            Button("Zoom Out") { setRange(WorkflowZoom.magnify(range, within: domain, by: 0.5, anchor: 0.5), in: domain, live: now != nil) }
-            Button("Show Entire Session") { setRange(domain, in: domain, live: now != nil) }
-        }
+        .simultaneousGesture(plotMagnification(domain: domain, live: now != nil, length: length, axis: \.y))
+        .contextMenu { plotRangeMenu(range: range, domain: domain, live: now != nil) }
 
     }
 
@@ -1512,12 +1473,16 @@ struct WorkflowView: View {
         }
     }
 
-    private func drawVerticalTicks(in context: GraphicsContext, width: CGFloat, range: DateInterval,
-                                   length: CGFloat, now: Date?, labels: Bool) {
+    private func tickStep(duration: TimeInterval, slots: CGFloat) -> TimeInterval {
         let units: [Double] = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5,
                                1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 43200, 86400]
-        let target = range.duration / max(1, length / 80)
-        let step = units.first { $0 >= target } ?? ceil(target / 86400) * 86400
+        let target = duration / max(1, slots)
+        return units.first { $0 >= target } ?? ceil(target / 86400) * 86400
+    }
+
+    private func drawVerticalTicks(in context: GraphicsContext, width: CGFloat, range: DateInterval,
+                                   length: CGFloat, now: Date?, labels: Bool) {
+        let step = tickStep(duration: range.duration, slots: length / 80)
         let start = range.start.timeIntervalSince1970
         let end = range.end.timeIntervalSince1970
         let format: Date.FormatStyle = step < 1 ? .dateTime.minute().second().secondFraction(.fractional(3))
@@ -2057,21 +2022,7 @@ struct WorkflowView: View {
                     Text("Subagents")
                         .font(.subheadline.weight(.semibold))
                         .frame(height: Rows.subagentHeading - 2 * Theme.disclosureHeaderPadding)
-                        .background {
-                            if Self.subagentsTarget != nil {
-                                GeometryReader { proxy in
-                                    let frame = proxy.frame(in: .global)
-                                    Color.clear
-                                        .onChange(of: frame, initial: true) {
-                                            Self.subagentsTarget?(subagentsExpanded, CGPoint(x: frame.midX, y: frame.midY))
-                                        }
-                                        .onChange(of: subagentsExpanded) {
-                                            Self.subagentsTarget?(subagentsExpanded, CGPoint(x: frame.midX, y: frame.midY))
-                                        }
-                                }
-                                .allowsHitTesting(false)
-                            }
-                        }
+                        .background { subagentsProbe(allowsHitTesting: false) }
                 }
                 .disclosureGroupStyle(Theme.timelineDisclosureGroup)
                 .padding(.horizontal, 12)
@@ -2080,6 +2031,20 @@ struct WorkflowView: View {
         }
         .frame(width: Rows.headerWidth)
         .background(.quaternary.opacity(0.15))
+    }
+
+    @ViewBuilder
+    private func subagentsProbe(allowsHitTesting: Bool) -> some View {
+        if Self.subagentsTarget != nil {
+            GeometryReader { proxy in
+                let frame = proxy.frame(in: .global)
+                let center = CGPoint(x: frame.midX, y: frame.midY)
+                Color.clear
+                    .onChange(of: frame, initial: true) { Self.subagentsTarget?(subagentsExpanded, center) }
+                    .onChange(of: subagentsExpanded) { Self.subagentsTarget?(subagentsExpanded, center) }
+            }
+            .allowsHitTesting(allowsHitTesting)
+        }
     }
 
     private func laneHeader<Content: View>(_ height: CGFloat, @ViewBuilder content: () -> Content) -> some View {
@@ -2130,31 +2095,37 @@ struct WorkflowView: View {
                                                              width: width, in: viewport) else { return }
                     inspect(selection, viewport: viewport, in: domain, live: now != nil)
                 })
-            .simultaneousGesture(MagnifyGesture()
-                .updating($pinch) { value, state, _ in state = value }
-                .onEnded { value in
-                    let base = baseRange(domain, live: now != nil)
-                    let next = WorkflowZoom.magnify(base, within: domain,
-                                                   by: value.magnification, anchor: timeAnchor(value.startAnchor.x, plotWidth: width + 20))
-                    setRange(next, in: domain, live: now != nil)
-                    Self.measurement?(.zoom(zoom))
-                })
-            .contextMenu {
-                Button("Inspect visible range") { inspect(range, viewport: range, in: domain, live: now != nil) }
-                Button("Zoom In") {
-                    setRange(WorkflowZoom.magnify(range, within: domain, by: 2, anchor: 0.5),
-                             in: domain, live: now != nil)
-                }
-                Button("Zoom Out") {
-                    setRange(WorkflowZoom.magnify(range, within: domain, by: 0.5, anchor: 0.5),
-                             in: domain, live: now != nil)
-                }
-                Button("Show Entire Session") { setRange(domain, in: domain, live: now != nil) }
-            }
+            .simultaneousGesture(plotMagnification(domain: domain, live: now != nil, length: width, axis: \.x))
+            .contextMenu { plotRangeMenu(range: range, domain: domain, live: now != nil) }
             .onChange(of: geometry.size) { _, _ in locateInteractionTarget(activityBlocks, geometry: geometry) }
             .onChange(of: range) { locateInteractionTarget(activityBlocks, geometry: geometry) }
             .onAppear { locateInteractionTarget(activityBlocks, geometry: geometry) }
         }
+    }
+
+    private func plotMagnification(domain: DateInterval, live: Bool, length: CGFloat,
+                                   axis: KeyPath<UnitPoint, CGFloat>) -> some Gesture {
+        MagnifyGesture()
+            .updating($pinch) { value, state, _ in state = value }
+            .onEnded { value in
+                let base = baseRange(domain, live: live)
+                let anchor = timeAnchor(value.startAnchor[keyPath: axis], plotWidth: length + 20)
+                let next = WorkflowZoom.magnify(base, within: domain, by: value.magnification, anchor: anchor)
+                setRange(next, in: domain, live: live)
+                Self.measurement?(.zoom(zoom))
+            }
+    }
+
+    @ViewBuilder
+    private func plotRangeMenu(range: DateInterval, domain: DateInterval, live: Bool) -> some View {
+        Button("Inspect visible range") { inspect(range, viewport: range, in: domain, live: live) }
+        Button("Zoom In") {
+            setRange(WorkflowZoom.magnify(range, within: domain, by: 2, anchor: 0.5), in: domain, live: live)
+        }
+        Button("Zoom Out") {
+            setRange(WorkflowZoom.magnify(range, within: domain, by: 0.5, anchor: 0.5), in: domain, live: live)
+        }
+        Button("Show Entire Session") { setRange(domain, in: domain, live: live) }
     }
 
     private func plotContent(_ tracks: [Projection], activityBlocks: [[PlotBlock]], layout: Layout,
@@ -2251,6 +2222,11 @@ struct WorkflowView: View {
     }
 
     private func hoverLabel(for block: PlotBlock, point: CGPoint) -> WorkflowBlockHover.Label {
+        let description = blockDescription(block)
+        return .init(id: block.id, title: description.title, details: description.details, point: point)
+    }
+
+    private func blockDescription(_ block: PlotBlock) -> (title: String, details: [String]) {
         let span = block.primary.span
         let time = Date.FormatStyle.dateTime.hour().minute().second()
         if block.marks.count > 1 {
@@ -2259,14 +2235,14 @@ struct WorkflowView: View {
             let failures = block.marks.filter(\.span.failed).count
             let title = WorkflowOverviewLabel.summarize(block.marks.map(\.span.groupLabel))
             let range = (starts.min() ?? span.start).formatted(time) + " – " + (ends.max() ?? span.start).formatted(time)
-            return .init(id: block.id, title: title, details: [range, "\(failures) failed"], point: point)
+            return (title, [range, "\(failures) failed"])
         }
         let status = span.item?.statusLabel ?? span.request.map { request in
             request.finished == nil ? request.waitLabel : request.expired || request.resolvedByServer ? request.closedLabel : "Ended"
         }
         let agent = span.source ?? span.thread.flatMap { workspace.sessions[$0]?.titleForLane }
         let details = [agent, status, span.start.formatted(time), block.primary.elapsed.map(duration)].compactMap { $0 }
-        return .init(id: block.id, title: span.operationName, details: details, point: point)
+        return (span.operationName, details)
     }
 
     private func drawAxis(in context: GraphicsContext, rows: Rows, range: DateInterval, width: CGFloat,
@@ -2284,10 +2260,7 @@ struct WorkflowView: View {
         }
         context.fill(Path(CGRect(x: 0, y: rows.total - 1, width: width + 20, height: 1)),
                      with: .color(.secondary.opacity(0.24)))
-        let units: [Double] = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5,
-                               1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 43200, 86400]
-        let target = range.duration / max(1, Double(width / 96))
-        let step = units.first { $0 >= target } ?? ceil(target / 86400) * 86400
+        let step = tickStep(duration: range.duration, slots: width / 96)
         let start = range.start.timeIntervalSince1970
         let first = ceil(start / step) * step
         let end = range.end.timeIntervalSince1970
@@ -2596,22 +2569,8 @@ struct WorkflowView: View {
     }
 
     private func blockHelp(_ block: PlotBlock) -> String {
-        let span = block.primary.span
-        let time = Date.FormatStyle.dateTime.hour().minute().second()
-        if block.marks.count > 1 {
-            let starts = block.marks.map(\.span.start)
-            let ends = block.marks.map { $0.span.finish ?? $0.span.start }
-            let failures = block.marks.filter(\.span.failed).count
-            let title = WorkflowOverviewLabel.summarize(block.marks.map(\.span.groupLabel))
-            let range = (starts.min() ?? span.start).formatted(time) + " – " + (ends.max() ?? span.start).formatted(time)
-            return [title, range, "\(failures) failed"].joined(separator: " · ")
-        }
-        let status = span.item?.statusLabel ?? span.request.map { request in
-            request.finished == nil ? request.waitLabel : request.expired || request.resolvedByServer ? request.closedLabel : "Ended"
-        }
-        let agent = span.source ?? span.thread.flatMap { workspace.sessions[$0]?.titleForLane }
-        let details = [agent, status, span.start.formatted(time), block.primary.elapsed.map(duration)].compactMap { $0 }
-        return ([span.operationName] + details).joined(separator: " · ")
+        let description = blockDescription(block)
+        return ([description.title] + description.details).joined(separator: " · ")
     }
 
     private func recentRange(in full: DateInterval, duration: TimeInterval) -> DateInterval {
@@ -5772,6 +5731,21 @@ private struct WorkflowTurnPanel: View {
     }
 }
 
+private struct WorkflowMessageFilter: View {
+    @Binding var isOn: Bool
+
+    var body: some View {
+        let measure = WorkflowView.messageFilterTarget != nil
+        Toggle("Your messages", isOn: $isOn)
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+            .accessibilityIdentifier("workflow-your-messages")
+            .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: { frame in
+                if !frame.isEmpty { WorkflowView.messageFilterTarget?(frame) }
+            }
+    }
+}
+
 private struct WorkflowLiveActivity: View {
     @ObservedObject var workspace: Workspace
     let root: String
@@ -5886,7 +5860,6 @@ private struct WorkflowLiveActivity: View {
         let displayed = paired ? [] : entries
         let visible = showsMyMessages ? displayed : displayed.filter { !$0.userMessage }
         let latest = visible.last.map { LatestMessage(id: $0.id, text: $0.message, count: visible.count) }
-        let measuresFilter = WorkflowView.messageFilterTarget != nil
         let measuresJump = WorkflowView.jumpToLatestTarget != nil
         let measuresQuestions = WorkflowView.questionTarget != nil
         let questions = workspace.pending.filter {
@@ -5897,15 +5870,7 @@ private struct WorkflowLiveActivity: View {
             AnyView(HStack {
                 Label("Live activity", systemImage: "dot.radiowaves.left.and.right").font(.caption.weight(.semibold))
                 Spacer()
-                Toggle("Your messages", isOn: $showsMyMessages)
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("workflow-your-messages")
-                    .onGeometryChange(for: CGRect.self) {
-                        measuresFilter ? $0.frame(in: .global) : .zero
-                    } action: { frame in
-                        if !frame.isEmpty { WorkflowView.messageFilterTarget?(frame) }
-                    }
+                WorkflowMessageFilter(isOn: $showsMyMessages)
             })
             if visible.isEmpty {
                 Text("Waiting for activity").font(.caption).foregroundStyle(.secondary)

@@ -159,9 +159,7 @@ struct AgentRuntimeConfigurationView: View {
         } message: {
             Text("Move this session to Archived. You can restore it there.")
         }
-        .alert("Session Runtime", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK") { error = nil }
-        } message: { Text(error ?? "") }
+        .errorAlert("Session Runtime", error: $error)
     }
 
     private func lifecycle(_ session: Session) -> some View {
@@ -1203,71 +1201,5 @@ struct ConfigurationSheet<Content: View>: View {
         }
         .frame(idealWidth: 680, minHeight: 380, idealHeight: 510)
         .disclosureGroupStyle(Theme.disclosureGroup)
-    }
-}
-
-struct ProjectToolsView: View {
-    @ObservedObject var workspace: Workspace
-    @State var directory: String
-    @State private var loading = false
-    @State private var inspectedDirectory: String?
-
-    private var projectDirectory: String {
-        (directory.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-    }
-
-    var body: some View {
-        GroupBox("Project") {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    TextField("Project folder", text: $directory).textFieldStyle(.roundedBorder)
-                        .disabled(loading)
-                    Button("Inspect") {
-                        loading = true
-                        let cwd = projectDirectory
-                        inspectedDirectory = nil
-                        Task {
-                            await workspace.inspectProject(cwd: cwd)
-                            inspectedDirectory = cwd
-                            loading = false
-                        }
-                    }.disabled(projectDirectory.isEmpty || !workspace.connected || loading)
-                }
-                if loading { ProgressView().controlSize(.small) }
-                ForEach(["Skills", "Hooks", "MCP connections"], id: \.self) { category in
-                    DisclosureGroup(category) {
-                        if category == "MCP connections" {
-                            ForEach(workspace.mcpStartupErrors.keys.sorted(), id: \.self) { server in
-                                Label(server + " · " + (workspace.mcpStartupErrors[server] ?? ""),
-                                      systemImage: "exclamationmark.triangle").textSelection(.enabled)
-                            }
-                        }
-                        if inspectedDirectory == projectDirectory, let result = workspace.setup[category] {
-                            VStack(alignment: .leading, spacing: 8) {
-                                if category == "MCP connections" {
-                                    Text(workspace.mcpSetupScope).font(.caption).foregroundStyle(.secondary)
-                                }
-                                if result.entries.isEmpty && result.issues.isEmpty {
-                                    Text("None found").foregroundStyle(.secondary)
-                                }
-                                ForEach(Array(result.entries.enumerated()), id: \.offset) { _, entry in
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        LabeledContent(entry.title, value: entry.status ?? "")
-                                        if let detail = entry.detail {
-                                            Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                                        }
-                                    }
-                                }
-                                ForEach(Array(result.issues.enumerated()), id: \.offset) { _, issue in
-                                    Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
-                                }
-                            }.padding(.vertical, 6)
-                        } else {
-                            Text("Inspect this project to load \(category.lowercased()).").foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
-        }
     }
 }

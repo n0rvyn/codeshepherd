@@ -9,7 +9,7 @@ struct EvaluationModelJudge: Codable, Equatable, Sendable {
         let fields = [provider, model, rubric]
         guard fields.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
         else { throw EvaluationDatasetError.invalid }
-        guard fields.allSatisfy({ EvaluationPrivacy.redact($0) == $0 })
+        guard fields.allSatisfy(EvaluationPrivacy.passesRedactionCheck)
         else { throw EvaluationDatasetError.privateContent }
     }
 }
@@ -92,10 +92,10 @@ struct EvaluationJudgeMeasurement: Codable, Equatable, Identifiable, Sendable {
         guard inputDigest == request.inputDigest, provider == request.input.definition.provider,
               model == request.input.definition.model, score.isFinite,
               !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              EvaluationPrivacy.redact(label) == label else { throw EvaluationDatasetError.judgeMismatch }
+              EvaluationPrivacy.passesRedactionCheck(label) else { throw EvaluationDatasetError.judgeMismatch }
         if let providerResponseID, let servedModel {
             guard [providerResponseID, servedModel].allSatisfy({
-                !$0.isEmpty && !$0.contains(where: \.isWhitespace) && EvaluationPrivacy.redact($0) == $0
+                !$0.isEmpty && !$0.contains(where: \.isWhitespace) && EvaluationPrivacy.passesRedactionCheck($0)
             }) else { throw EvaluationDatasetError.judgeMismatch }
         } else if providerResponseID != nil || servedModel != nil {
             throw EvaluationDatasetError.judgeMismatch
@@ -129,7 +129,6 @@ struct EvaluationJudgeReport: Codable, Equatable, Identifiable, Sendable {
         self.savedAt = savedAt
     }
 
-    var scoresAgree: Bool { first.score == second.score }
     var labelsAgree: Bool { first.label == second.label }
     var scoreDifference: Double? {
         let difference = abs(first.score - second.score)

@@ -1,5 +1,12 @@
 import Foundation
 
+final class RejectHTTPRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 struct TracePropagationProbe {
     struct Observation {
         let focus: TraceFocus
@@ -15,13 +22,6 @@ struct TracePropagationProbe {
             case .transport: "The endpoint did not complete the request."
             case .clientSpanUnavailable: "The client span could not be recorded."
             }
-        }
-    }
-
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
         }
     }
 
@@ -76,7 +76,7 @@ struct TracePropagationProbe {
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
         config.timeoutIntervalForResource = 12
-        let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        let session = URLSession(configuration: config, delegate: RejectHTTPRedirects(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let started = Date.now
         let outcome: String

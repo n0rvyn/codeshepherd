@@ -34,7 +34,7 @@ struct SessionEvaluationProfile: Codable, Equatable {
     func validate() throws {
         guard !provider.isEmpty, !model.isEmpty,
               [provider, model, prompt, displayName, displayDescription, systemInstructions ?? "",
-               userPromptTemplate ?? ""].allSatisfy({ EvaluationPrivacy.redact($0) == $0 }),
+               userPromptTemplate ?? ""].allSatisfy(EvaluationPrivacy.passesRedactionCheck),
               !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               maxOutputTokens.map({ $0 > 0 }) ?? true,
               temperature.map({ $0.isFinite && (0...2).contains($0) }) ?? true,

@@ -125,7 +125,7 @@ struct EvaluationExperimentRuntime {
                       let hook = parsed.object("hookSpecificOutput"),
                       Set(hook.keys) == ["hookEventName", "additionalContext"],
                       hook.string("hookEventName") == "PreToolUse",
-                      let advisory = hook.string("additionalContext"), EvaluationPrivacy.redact(advisory) == advisory else {
+                      let advisory = hook.string("additionalContext"), EvaluationPrivacy.passesRedactionCheck(advisory) else {
                     throw RuntimeError.configuration("The hook returned a decision this advisory fixture cannot execute.")
                 }
                 context = advisory.replacingOccurrences(of: workspacePrefix, with: "")

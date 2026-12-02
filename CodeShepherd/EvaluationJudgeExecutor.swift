@@ -92,13 +92,6 @@ enum EvaluationJudgeExecutionError: LocalizedError {
 enum EvaluationJudgeExecutor {
     private static let requestIdleTimeout: TimeInterval = 120
 
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
-
     private struct StructuredScore: Decodable {
         let score: Double
         let label: String
@@ -155,6 +148,19 @@ enum EvaluationJudgeExecutor {
         return (error as? OpenAIStreamFailure)?.timedOut == true
     }
 
+    static func responsesBody(model: String, instructions: String, content: Any,
+                              format: (name: String, schema: JSONObject)? = nil) -> JSONObject {
+        var body: JSONObject = [
+            "model": model, "store": false, "tools": [], "tool_choice": "none",
+            "input": [["role": "developer", "content": instructions],
+                      ["role": "user", "content": content]]
+        ]
+        if let format {
+            body["text"] = ["format": ["type": "json_schema", "name": format.name, "strict": true, "schema": format.schema]]
+        }
+        return body
+    }
+
     static func run(_ input: EvaluationJudgeInput, target: EvaluationJudgeTarget) async throws
         -> (EvaluationJudgeMeasurement, EvaluationJudgeMeasurement) {
         guard input.definition.provider == target.provider else { throw EvaluationJudgeExecutionError.routeChanged }
@@ -167,11 +173,8 @@ enum EvaluationJudgeExecutor {
                                       "explanation": ["type": ["string", "null"]]]
         let schema: JSONObject = ["type": "object", "properties": properties,
                                   "required": ["score", "label", "explanation"], "additionalProperties": false]
-        let body: JSONObject = [
-            "model": input.definition.model, "store": false, "tools": [], "tool_choice": "none",
-            "input": [["role": "developer", "content": rules], ["role": "user", "content": String(decoding: data, as: UTF8.self)]],
-            "text": ["format": ["type": "json_schema", "name": "judge_result", "strict": true, "schema": schema]]
-        ]
+        let body = responsesBody(model: input.definition.model, instructions: rules,
+                                 content: String(decoding: data, as: UTF8.self), format: ("judge_result", schema))
         var credential: String?
         if target.managedAPI == true {
             credential = try managedCredential(target)
@@ -260,7 +263,7 @@ enum EvaluationJudgeExecutor {
         defer { client.invalidateAndCancel() }
         let result = try await responseObject(request, client: client)
         guard result.string("status") == "completed", let id = result.string("id"), !id.isEmpty,
-              EvaluationPrivacy.redact(id) == id, let actual = result.string("model"),
+              EvaluationPrivacy.passesRedactionCheck(id), let actual = result.string("model"),
               modelMatches(actual, selected: model, endpoint: target.endpoint),
               result.object("reasoning")?.string("effort") == effort,
               let items = result["output"] as? [JSONObject] else {
@@ -317,7 +320,7 @@ enum EvaluationJudgeExecutor {
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
-        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        return URLSession(configuration: configuration, delegate: RejectHTTPRedirects(), delegateQueue: nil)
     }
 
     private static func send(_ request: URLRequest, client: URLSession, reviewed: EvaluationJudgeInput.Request) async throws
@@ -334,7 +337,7 @@ enum EvaluationJudgeExecutor {
         -> Receipt {
         let result = try await responseObject(request, client: client)
         guard result.string("status") == "completed", let id = result.string("id"), !id.isEmpty,
-              !id.contains(where: \.isWhitespace), EvaluationPrivacy.redact(id) == id,
+              !id.contains(where: \.isWhitespace), EvaluationPrivacy.passesRedactionCheck(id),
               let served = result.string("model"), modelMatches(served, selected: model, endpoint: request.url),
               let output = result["output"] as? [JSONObject],
               output.allSatisfy({ ["message", "reasoning"].contains($0.string("type") ?? "") }) else {
