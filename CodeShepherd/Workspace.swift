@@ -60,6 +60,7 @@ struct CodexSlashCommand: Identifiable, Equatable {
     let name: String
     let detail: String
     let skillPath: String?
+    var purpose: String? = nil
 
     var id: String { skillPath ?? name }
 
@@ -3062,7 +3063,7 @@ final class Workspace: ObservableObject {
                   let file = skill.string("path"), file.hasPrefix("/"), seen.insert(file).inserted else { return nil }
             let detail = skill.object("interface")?.string("shortDescription") ??
                 skill.string("shortDescription") ?? skill.string("description") ?? ""
-            return CodexSlashCommand(name: name, detail: detail, skillPath: file)
+            return CodexSlashCommand(name: name, detail: detail, skillPath: file, purpose: skill.string("description"))
         }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
     }
 

@@ -502,10 +502,29 @@ final class SessionEvaluationCoordinator: ObservableObject {
             ]
         }
         if correction != nil { value = try await save(value) }
+        let skills = await invokedSkills(for: value)
+        try Task.checkCancellation()
         let input = try SessionEvaluationDecision.encode(SessionEvaluationDecision.GenerationInput(
             messages: value.sources, previous: value.specification, clarification: correction,
-            references: value.referenceSources ?? [], clarifications: value.clarifications ?? []))
+            references: value.referenceSources ?? [], clarifications: value.clarifications ?? [],
+            invokedSkills: skills.isEmpty ? nil : skills))
         try await finishGeneration(value, input: input, correction: correction, automatic: automatic)
+    }
+
+    private func invokedSkills(for value: SessionEvaluation) async -> [SessionEvaluationDecision.GenerationInput.InvokedSkill] {
+        guard let workspace, let session = workspace.sessions[value.session], session.platform == .codex,
+              value.sources.contains(where: { $0.parts?.contains(where: { $0.type == "skill" }) == true }),
+              let catalog = try? await workspace.codexSlashSkills(cwd: session.cwd) else { return [] }
+        return value.sources.flatMap { source in
+            var matchedPaths: Set<String> = []
+            return (source.parts ?? []).compactMap { part -> SessionEvaluationDecision.GenerationInput.InvokedSkill? in
+                guard part.type == "skill", let name = part.name, let path = part.localReference,
+                      let entry = catalog.first(where: { $0.skillPath == path && $0.name == name }),
+                      let description = entry.purpose?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !description.isEmpty, matchedPaths.insert(path).inserted else { return nil }
+                return .init(sourceID: source.id, name: name, purpose: EvaluationPrivacy.redact(description))
+            }
+        }
     }
 
     private func finishGeneration(_ original: SessionEvaluation, input: String, correction: String?, automatic: Bool) async throws {
