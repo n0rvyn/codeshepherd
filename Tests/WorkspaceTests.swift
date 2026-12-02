@@ -71,11 +71,14 @@ final class WorkspaceTests: XCTestCase {
                 if params["threadId"] == "new-4":
                     print(json.dumps({"method": "turn/started", "params": {"threadId": "new-4",
                                      "turn": {"id": "recovery", "status": "inProgress"}}}), flush=True)
+                elif params["threadId"] in ("new-1", "new-3"):
+                    reply["result"] = {"turn": {"id": params["threadId"] + "-opening", "status": "inProgress"}}
             print(json.dumps(reply), flush=True)
         """#)
 
         let rpc = RPC()
-        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
         let originalExecutable = UserDefaults.standard.object(forKey: "codexExecutable")
         defer { rpc.close(); UserDefaults.standard.set(originalExecutable, forKey: "codexExecutable") }
         workspace.executable = executable.path
@@ -128,6 +131,15 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertFalse(created)
         XCTAssertEqual(workspace.error, "Thread rejected")
         XCTAssertEqual(workspace.selectedSession, "new-4")
+        XCTAssertEqual(workspace.evaluationSources("new-1").map(\.text), ["A slash goal"])
+        XCTAssertEqual(workspace.evaluationSources("new-1").map(\.turn), ["new-1-opening"])
+        XCTAssertEqual(workspace.evaluationSources("new-3").map(\.text), ["A dedicated goal"])
+        XCTAssertTrue(workspace.evaluationSources("new-4").isEmpty)
+        await workspace.flushCache()
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await reopened.restoreSavedData()
+        XCTAssertEqual(reopened.evaluationSources("new-1"), workspace.evaluationSources("new-1"))
+        XCTAssertEqual(reopened.evaluationSources("new-3"), workspace.evaluationSources("new-3"))
     }
 
     @MainActor

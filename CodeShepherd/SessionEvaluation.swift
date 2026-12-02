@@ -82,6 +82,22 @@ struct SessionEvaluation: Codable, Identifiable {
         var title: String { rawValue.capitalized }
     }
 
+    struct OpeningGoal: Codable, Equatable, Sendable {
+        let text: String
+        let redacted: Bool
+        var turn: String?
+
+        init(_ objective: String, turn: String?) {
+            text = EvaluationPrivacy.redact(objective)
+            redacted = text != objective
+            self.turn = turn
+        }
+
+        func source(session: String) -> Source {
+            .init(id: session + "/evaluation-opening-goal", turn: turn ?? "", text: text, redacted: redacted)
+        }
+    }
+
     struct Source: Codable, Identifiable, Equatable {
         struct Part: Codable, Equatable {
             let type: String

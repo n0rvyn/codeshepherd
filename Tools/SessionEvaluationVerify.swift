@@ -3,6 +3,87 @@ import SwiftUI
 
 extension Verify {
     @MainActor
+    static func verifySessionEvaluationOpeningGoal(at directory: URL, destination: String) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try require(!FileManager.default.fileExists(atPath: directory.path), "Choose a fresh verification directory.")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let endpoint = try requireValue(URL(string: destination), "Invalid fixture destination.")
+        try require(endpoint.host == "127.0.0.1", "Use a loopback fixture.")
+        let rpc = RPC()
+        defer { rpc.close() }
+        let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        let target = EvaluationJudgeTarget(runtime: .api, provider: "fixture", endpoint: endpoint)
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory),
+                                                        resolveTarget: { _, _ in target })
+        workspace.sessionEvaluation = coordinator
+        await workspace.startSessionEvaluation()
+        for role in SessionEvaluationRole.allCases {
+            try await coordinator.saveProfile(.init(role: role, provider: "fixture", model: "opening-goal"))
+        }
+        try await workspace.ensureRunConnection()
+        try require(workspace.connected, workspace.error ?? "Could not start Codex.")
+        let session = try await workspace.createSession(cwd: directory.path)
+        let objective = "Verify that the exported CSV preserves leading zeros."
+        let followUp = "Also verify that the header stays unchanged."
+        // Start outside New Session's capture path to exercise recovery of an older rollout.
+        _ = try await rpc.request("thread/goal/set", ["threadId": session, "objective": objective,
+                                                     "status": "active", "origin": "user"])
+        let firstTurnEnded = await wait(.seconds(20)) {
+            workspace.turns.values.contains { $0.thread == session && $0.finished != nil }
+        }
+        try require(firstTurnEnded, "The goal-triggered fixture turn did not end.")
+        _ = try await rpc.request("thread/goal/set", ["threadId": session, "objective": "A later replacement objective.",
+                                                     "status": "paused", "origin": "user"])
+        _ = try await workspace.send(followUp, thread: session)
+        let followUpVisible = await wait(.seconds(12)) { workspace.evaluationSources(session).map(\.text) == [followUp] }
+        try require(followUpVisible, "The ordinary message was missing before goal recovery.")
+        let followUpEnded = await wait(.seconds(12)) {
+            workspace.evaluationSources(session).last.flatMap {
+                workspace.evaluationTerminal(session: session, turn: $0.turn)
+            } != nil
+        }
+        try require(followUpEnded, "The follow-up fixture turn did not end.")
+        let destinations = try await coordinator.destinations()
+        func render(_ label: String) async throws {
+            let sources = workspace.evaluationSources(session)
+            let sheet = SessionEvaluationView(coordinator: coordinator, workspace: workspace, session: session)
+                .prepareSheet(selection: Set(sources.map(\.id)), attachments: [], destinations: destinations)
+                .disclosureGroupStyle(Theme.Evaluation.disclosure)
+                .frame(maxHeight: .infinity)
+                .background(.background)
+            let window = makeRenderWindow(sheet, size: CGSize(width: Theme.Evaluation.sheetWidth, height: 520), scheme: .light)
+            try await Task.sleep(for: .milliseconds(300))
+            capture(window, path: directory.appending(path: label + ".png").path)
+            window.close()
+        }
+        try await render("before")
+        await workspace.restoreEvaluationOpeningGoal(session)
+        await workspace.restoreEvaluationOpeningGoal(session)
+        let sources = workspace.evaluationSources(session)
+        try require(sources.map(\.text) == [objective, followUp], "The original objective was not restored exactly once.")
+        try require(workspace.evaluationTerminal(session: session, turn: sources[0].turn) != nil,
+                    "The goal must retain its original execution turn.")
+        try await render("after")
+        await workspace.flushCache()
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await reopened.restoreSavedData()
+        await reopened.restoreCachedHistory(session)
+        try require(reopened.evaluationSources(session) == sources, "The restored source changed after reopening.")
+
+        try await coordinator.prepare(session: session, sourceIDs: [sources[1].id], approved: destinations)
+        let first = try requireValue(coordinator.active(session), "No specification after selecting the follow-up.")
+        try require(first.invocations.count == 1 && first.excludedSourceIDs == [sources[0].id],
+                    first.issue ?? "Expected the goal to remain excluded.")
+        try await coordinator.prepare(session: session, sourceIDs: [sources[0].id], approved: destinations,
+                                      replacing: first.id)
+        let second = try requireValue(coordinator.active(session), "No specification after selecting the goal.")
+        try require(second.invocations.count == 1 && coordinator.sourceOwners(session)[sources[0].id]?.id == second.id,
+                    second.issue ?? "Expected the goal to be assigned to the new evaluation.")
+        print("Recovered the opening goal from real Codex history, verified cache reopen, and generated with and without it.")
+    }
+
+    @MainActor
     static func verifySessionEvaluationAttachments(at directory: URL, destination: String) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try require(!FileManager.default.fileExists(atPath: directory.path), "Choose a fresh verification directory.")

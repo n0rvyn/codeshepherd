@@ -57,6 +57,10 @@ struct Verify {
             guard args.count == 3 else { exit(2) }
             try await verifySessionEvaluationAttachments(at: URL(fileURLWithPath: args[1], isDirectory: true),
                                                            destination: args[2])
+        case "session-evaluation-opening-goal":
+            guard args.count == 3 else { exit(2) }
+            try await verifySessionEvaluationOpeningGoal(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                           destination: args[2])
         case "session-evaluation-sidebar":
             guard args.count == 2 else { exit(2) }
             try await verifySessionEvaluationSidebar(at: URL(fileURLWithPath: args[1], isDirectory: true))

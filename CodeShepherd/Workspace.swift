@@ -139,6 +139,7 @@ struct Session: Identifiable, Codable, Equatable {
     var conversationID: String?
     var origin: SessionOrigin?
     var launchReceipt: SessionLaunchReceipt?
+    var evaluationOpeningGoal: SessionEvaluation.OpeningGoal?
     var platform: AgentPlatform { (origin ?? .legacy(id)).platform }
     var claudeManaged: Bool?
     var isIdleClaudeTerminal: Bool { status == "terminalIdle" || status == "terminalOpen" }
@@ -1121,13 +1122,37 @@ final class Workspace: ObservableObject {
             else { return false }
             return true
         }
-        return messages.sorted { evaluationActivityOrder($0) < evaluationActivityOrder($1) }.compactMap { activity in
+        let sources: [SessionEvaluation.Source] = messages.sorted {
+            evaluationActivityOrder($0) < evaluationActivityOrder($1)
+        }.compactMap { activity in
             guard let message = activity.detail else { return nil }
             let text = EvaluationPrivacy.redact(message)
             return .init(id: activity.id, turn: activity.turn, text: text,
                          redacted: text != message || activity.evaluationSourceParts?.contains(where: \.redacted) == true,
                          parts: activity.evaluationSourceParts)
         }
+        guard let goal = sessions[session]?.evaluationOpeningGoal else { return sources }
+        return [goal.source(session: session)] + sources
+    }
+
+    func restoreEvaluationOpeningGoal(_ session: String) async {
+        guard let record = sessions[session], record.platform == .codex, record.parent == nil,
+              record.evaluationOpeningGoal?.turn == nil, connected else { return }
+        let origin = evaluationOrigin(session)
+        let connection = connectionRevision
+        guard sessionManager.owns(origin),
+              let result = try? await sessionManager.codex.read(origin.nativeID, includeTurns: false),
+              let thread = result.object("thread"), thread.string("id") == origin.nativeID,
+              let path = thread.string("path"), path.hasPrefix("/") else { return }
+        let goal = await Task.detached(priority: .utility) {
+            SessionCache.openingGoal(in: URL(fileURLWithPath: path), thread: origin.nativeID)
+        }.value
+        guard let goal, !Task.isCancelled, connection == connectionRevision,
+              sessions[session] != nil, evaluationOrigin(session) == origin,
+              sessions[session]?.evaluationOpeningGoal?.turn == nil,
+              sessions[session]?.evaluationOpeningGoal.map({ $0.text == goal.text }) ?? true else { return }
+        sessions[session]?.evaluationOpeningGoal = goal
+        scheduleCacheWrite()
     }
 
     private func evaluationActivityOrder(_ activity: Activity) -> (Date, String) {
@@ -2992,7 +3017,7 @@ final class Workspace: ObservableObject {
             }
             await historyLoaded(id)
             if startsGoal {
-                try await startCodexGoal(text, thread: id, effort: options.effort)
+                try await startCodexGoal(text, thread: id, effort: options.effort, opening: true)
             } else {
                 try await send(text, thread: id, effort: options.effort, skills: skills)
             }
@@ -3102,17 +3127,28 @@ final class Workspace: ObservableObject {
         return argument
     }
 
-    private func startCodexGoal(_ objective: String, thread: String, effort: String? = nil) async throws {
+    private func startCodexGoal(_ objective: String, thread: String, effort: String? = nil, opening: Bool = false) async throws {
         if !subscribed.contains(thread) {
             await subscribe(thread)
             guard subscribed.contains(thread) else { throw RPCError.rejected("Codex could not resume this session.") }
         }
         _ = try await rpc.request("thread/goal/set", ["threadId": thread, "objective": objective,
                                                      "status": "active", "origin": "user"])
+        if opening, sessions[thread] != nil {
+            let firstTurn = turns.values.filter { $0.thread == thread }.min {
+                ($0.started ?? .distantFuture, $0.id) < ($1.started ?? .distantFuture, $1.id)
+            }
+            sessions[thread]?.evaluationOpeningGoal = .init(objective, turn: firstTurn?.id ?? liveTurns[thread])
+            scheduleCacheWrite()
+        }
         if liveTurns[thread] == nil, sessions[thread]?.status != "active" {
-            try await send("Continue working toward the active goal.", thread: thread,
-                           clientMessageID: SessionEvaluation.syntheticPrefix + UUID().uuidString,
-                           effort: effort, requiresIdle: true)
+            let turn = try await send("Continue working toward the active goal.", thread: thread,
+                                      clientMessageID: SessionEvaluation.syntheticPrefix + UUID().uuidString,
+                                      effort: effort, requiresIdle: true)
+            if opening, let turn, sessions[thread]?.evaluationOpeningGoal?.turn == nil {
+                sessions[thread]?.evaluationOpeningGoal?.turn = turn
+                scheduleCacheWrite()
+            }
         }
     }
 
@@ -4371,6 +4407,7 @@ final class Workspace: ObservableObject {
             if session.cwd.isEmpty { session.cwd = previous.cwd }
             session.launchReceipt = session.launchReceipt?.fillingMissing(from: previous.launchReceipt)
                 ?? previous.launchReceipt
+            session.evaluationOpeningGoal = previous.evaluationOpeningGoal
             session.alias = session.alias ?? previous.alias
             session.parent = session.parent ?? previous.parent
             session.guardianReview = previous.guardianReview == true ? true : session.guardianReview ?? previous.guardianReview

@@ -75,6 +75,7 @@ Build the `CodeShepherdVerify` scheme and use these probes with new, project-loc
 ```sh
 "$verify" session-evaluation-render .build/evaluation-renders
 python3 Tools/SessionEvaluationFixture.py "$verify" attachments .build/evaluation-attachments
+python3 Tools/SessionEvaluationFixture.py "$verify" opening-goal .build/evaluation-opening-goal
 python3 Tools/SessionEvaluationFixture.py "$verify" codex .build/evaluation-codex
 python3 Tools/SessionEvaluationFixture.py "$verify" claude .build/evaluation-claude
 ```

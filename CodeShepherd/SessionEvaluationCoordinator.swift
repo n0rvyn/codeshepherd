@@ -213,8 +213,9 @@ final class SessionEvaluationCoordinator: ObservableObject {
             if let reviewedReferenceIDs, reviewedReferenceIDs != Set(references.map(\.id)) {
                 throw SessionEvaluationError.stale
             }
-            let turn = sources.last?.turn
-            let earlierSources = Set(sources.map(\.turn)).subtracting(turn.map { [$0] } ?? [])
+            let sourceTurns = sources.map(\.turn).filter { !$0.isEmpty }
+            let turn = sourceTurns.last
+            let earlierSources = Set(sourceTurns).subtracting(turn.map { [$0] } ?? [])
             let earlierTerminals = earlierSources.compactMap { workspace.evaluationTerminal(session: session, turn: $0) }
                 .sorted { $0.ended < $1.ended }
             let value = SessionEvaluation(id: UUID(), session: session, origin: root.origin ?? .legacy(session),
