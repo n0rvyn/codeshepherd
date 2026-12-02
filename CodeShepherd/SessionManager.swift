@@ -555,10 +555,12 @@ final class ClaudeSessionAdapter {
 
     func evaluate(_ input: SessionEvaluationRuntimeInput, model: String,
                   runtime: ClaudeRuntime) async throws -> EvaluationJudgeExecutor.Receipt {
-        let response = try await client.call("evaluation/run", [
+        var params: JSONObject = [
             "instructions": input.instructions, "context": input.context, "schema": input.schema,
             "model": model, "connectionEnvironment": runtime.environment
-        ])
+        ]
+        if let content = input.claudeContent { params["content"] = content }
+        let response = try await client.call("evaluation/run", params)
         guard let result = response as? JSONObject, let id = result.string("id"),
               let served = result.string("model"), let output = result.string("output") else {
             throw EvaluationJudgeExecutionError.invalidEnvelope

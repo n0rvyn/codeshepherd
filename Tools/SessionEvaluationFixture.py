@@ -1,5 +1,6 @@
 """Verify real runtime adapters using a loopback model fixture and isolated projects."""
 
+import base64
 import http.server
 import json
 import os
@@ -37,8 +38,10 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 
     def evaluator(self, body):
         assert body["tools"] == [] and body["tool_choice"] == "none"
-        data = json.loads(body["input"][-1]["content"])
-        if "evidence" not in data:
+        content = body["input"][-1]["content"]
+        if isinstance(content, list):
+            output = self.attachments(content)
+        elif "evidence" not in (data := json.loads(content)):
             source = data["messages"][0]
             output = {
                 "goal": "Print the GREEN marker through a shell tool.",
@@ -75,6 +78,45 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                         "content": [{"type": "output_text", "text": json.dumps(output)}]}],
         }
         return 200, "application/json", json.dumps(response).encode()
+
+    def attachments(self, content):
+        data = json.loads(content[0]["text"])
+        image, notes, unavailable = (next(row for row in data["attachments"] if row["name"] == name) for name in
+                                     ("layout reference.png", "acceptance notes.md", "unreadable.md"))
+        assert image["sourceID"] == notes["sourceID"] != unavailable["sourceID"]
+        assert {row["sourceID"] for row in data["attachments"]} == {row["id"] for row in data["messages"]}
+        assert image["id"] in content[1]["text"] and content[2]["type"] == "input_image"
+        mime, encoded = content[2]["image_url"].split(",", 1)
+        assert mime == "data:image/png;base64"
+        assert base64.b64decode(encoded, validate=True).startswith(b"\x89PNG\r\n\x1a\n")
+        assert notes["content"] == "BLUE FOOTER TEXT: COBALT-597\n[redacted]"
+        assert "Unreadable" in unavailable["limitation"] and "content" not in unavailable
+        role = "Evaluator" if "evidence" in data else "Specification Generator"
+        print(f"{role} received image bytes, redacted text, source IDs, and the unreadable-file status.", flush=True)
+        assertions = ["Header text is ORCHID-482.", "Footer text is COBALT-597.", "The badge meets its attachment requirement."]
+        if "evidence" not in data:
+            assert "ORCHID-482" not in content[0]["text"]
+            return {"goal": "Verify the fixture", "requirements": assertions, "assumptions": [], "question": None,
+                    "relationship": None, "criteria": [
+                        {"id": f"check-{index}", "assertion": assertion, "required": True,
+                         "evidence": "The supplied attachment and recorded result",
+                         "judgment": "Compare the requested details with recorded output.",
+                         "evidenceRequirements": ["Recorded observation"],
+                         "passCondition": "Observation matches", "failCondition": "Observation differs",
+                         "sources": [source["sourceID"]]}
+                        for index, (assertion, source) in enumerate(zip(assertions, (image, notes, unavailable)))
+                    ]}
+        assert any("unreadable.md" in item for item in data["evidenceLimitations"])
+        observed = {row["id"] for row in data["evidence"]}
+        assert image["id"] in observed and notes["id"] in observed and unavailable["id"] not in observed
+        return {"specificationIssues": [], "results": [
+            {"criterion": criterion["id"], "verdict": "pass" if index < 2 else "unknown",
+             "evidence": [(image, notes)[index]["id"]] if index < 2 else [],
+             "rationale": "Delivered attachment reviewed." if index < 2 else "The badge attachment could not be read.",
+             "missingEvidence": [] if index < 2 else ["The badge attachment"],
+             "correctiveFeedback": None}
+            for index, criterion in enumerate(data["criteria"])
+        ]}
 
     def claude(self, body):
         blocks = []
@@ -121,7 +163,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 
 def main():
     verify, runtime, output = sys.argv[1:]
-    assert runtime in {"codex", "claude"}
+    assert runtime in {"codex", "claude", "attachments"}
     env = os.environ.copy()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -172,6 +214,9 @@ child.on('exit', code => process.exit(code ?? 1));
             "allow": ["Bash(/usr/bin/printf SESSION_EVAL_RESULT_RED)", "Bash(/usr/bin/printf SESSION_EVAL_RESULT_GREEN)"]
         }}))
     try:
+        if runtime == "attachments":
+            return subprocess.run([verify, "session-evaluation-attachments", str(Path(output).resolve()),
+                                   base + "/v1/responses"], env=env, check=False).returncode
         return subprocess.run([verify, "session-evaluation-live", runtime, output], env=env, check=False).returncode
     finally:
         server.shutdown()

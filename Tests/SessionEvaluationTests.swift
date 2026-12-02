@@ -469,6 +469,37 @@ final class SessionEvaluationTests: XCTestCase {
     }
 
     @MainActor
+    func testAttachmentReviewPinsTheFileVersionAndRespectsModelCapabilities() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let notes = folder.appending(path: "acceptance notes.md")
+        try "Approved contents".write(to: notes, atomically: true, encoding: .utf8)
+        let source = SessionEvaluation.Source(id: "root/turn/message", turn: "turn",
+            text: "Check these notes.\n" + notes.path, redacted: false)
+        let references = SessionEvaluationAttachment.references([source], cwd: folder.path)
+        XCTAssertEqual(references.map(\.path), [notes.path])
+        let reviews = await SessionEvaluationAttachment.review(references)
+        let permitted = await SessionEvaluationAttachment.load(reviews)
+        guard case .text(let text) = try XCTUnwrap(permitted.first).content else { return XCTFail("Missing approved text") }
+        XCTAssertEqual(text, "Approved contents")
+        try "Changed contents".write(to: notes, atomically: true, encoding: .utf8)
+        let changed = await SessionEvaluationAttachment.load(reviews)
+        XCTAssertNil(changed.first?.content)
+        XCTAssertEqual(changed.first?.review.limitation, "Changed since review · excluded")
+
+        let image = SessionEvaluationAttachment.Reference(sourceID: source.id, turn: source.turn,
+                                                           path: folder.appending(path: "layout.png").path)
+        let textOnly = EvaluationJudgeTarget(runtime: .codex, provider: "fixture",
+            endpoint: try XCTUnwrap(URL(string: "codeshepherd-runtime://codex")), acceptsImages: false)
+        let unsupported = await SessionEvaluationAttachment.load([
+            .init(reference: image, digest: "prior-reviewed-image", limitation: nil)
+        ], target: textOnly)
+        XCTAssertNil(unsupported.first?.content)
+        XCTAssertEqual(unsupported.first?.review.limitation, "Image input unsupported · excluded")
+    }
+
+    @MainActor
     func testPreparationExclusionOwnershipAndReferenceContextSurviveRestart() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

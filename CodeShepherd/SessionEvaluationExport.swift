@@ -102,6 +102,9 @@ enum SessionEvaluationExport {
                 missing["applicationRequest"] = "A compatible request builder and matching pinned destination could not be established."
             }
             if invocation.output == nil { missing["responseText"] = "No response text was saved for this invocation." }
+            if invocation.attachments?.isEmpty == false {
+                missing["attachmentContents"] = "Attachment contents were not retained in the saved application request."
+            }
             if !missing.isEmpty { unavailable[invocationID] = missing }
         }
 

@@ -230,8 +230,12 @@ async function request(method, params) {
         }, timeoutMS);
         let stream;
         try {
+            async function* attachedPrompt() {
+                yield { type: 'user', session_id: '', parent_tool_use_id: null,
+                        message: { role: 'user', content: params.content } };
+            }
             stream = query({
-                prompt: context,
+                prompt: Array.isArray(params.content) ? attachedPrompt() : context,
                 options: {
                     cwd, model, env: { ...(runtime.env ?? process.env), ENABLE_TOOL_SEARCH: 'false' },
                     settings: runtime.settings, systemPrompt: instructions,

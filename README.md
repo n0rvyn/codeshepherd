@@ -62,6 +62,8 @@ Configure **Specification Generator** and **Evaluator** in **Settings → Evalua
 
 Open **Sessions → Evaluation**, select the original messages, and generate a specification. Review the interpreted goal and success criteria, then choose **Confirm specification** beside the evaluation selector. The Evaluator judges all criteria independently in one model request using recorded evidence from the entire session. Later evidence can supersede earlier results. Later user messages are available through **New Evaluation**. Enable automatic feedback separately to allow actionable failures to continue in the original Codex or app-managed Claude Code session.
 
+**Prepare specification** lists local attachments under their selected source messages. Supported images and redacted UTF-8 text go to the indicated destinations. Evaluation records missing, unsupported or changed files as limitations.
+
 Each task starts with five model requests and permits at most three automatic attempts and two automatic repair rounds. Timed-out specification requests leave the app’s request allowance available. HTTP specification requests use a five-minute idle limit. To retry the current timed-out request, choose **Retry** on its row in **Resources → Resource details**. The task preserves earlier criterion versions, delivery receipts and usage across relaunch. Manual re-evaluation uses the same model allowance and leaves the retry loop stopped. Unknown required criteria and unconfirmed feedback delivery surface human review. **Human Feedback** records an optional Yes/No label separately from the evaluator verdict.
 
 **Resources** shows model requests, tokens, cost, and duration. **Resource details** breaks down evaluation requests and original-session repairs. Claude Code repair cost is an estimate when two consecutive SDK totals establish the cost of that turn. Missing or unattributable measurements stay unavailable.
@@ -72,6 +74,7 @@ Build the `CodeShepherdVerify` scheme and use these probes with new, project-loc
 
 ```sh
 "$verify" session-evaluation-render .build/evaluation-renders
+python3 Tools/SessionEvaluationFixture.py "$verify" attachments .build/evaluation-attachments
 python3 Tools/SessionEvaluationFixture.py "$verify" codex .build/evaluation-codex
 python3 Tools/SessionEvaluationFixture.py "$verify" claude .build/evaluation-claude
 ```

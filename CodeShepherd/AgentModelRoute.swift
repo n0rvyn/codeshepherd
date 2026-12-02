@@ -71,12 +71,14 @@ struct AgentModelChoice: Identifiable {
     let name: String
     let efforts: [String]
     let isDefault: Bool
+    let acceptsImages: Bool?
 
-    init(id: String, name: String, efforts: [String], isDefault: Bool) {
+    init(id: String, name: String, efforts: [String], isDefault: Bool, acceptsImages: Bool? = nil) {
         self.id = id
         self.name = name
         self.efforts = efforts
         self.isDefault = isDefault
+        self.acceptsImages = acceptsImages
     }
 
     init?(_ row: JSONObject) {
@@ -86,6 +88,7 @@ struct AgentModelChoice: Identifiable {
         efforts = row.objects("supportedReasoningEfforts").compactMap { $0.string("reasoningEffort") }
             .filter { AgentLaunchProfile.efforts.contains($0) }
         isDefault = row["isDefault"] as? Bool == true
+        acceptsImages = (row["inputModalities"] as? [String]).map { $0.contains("image") }
     }
 }
 

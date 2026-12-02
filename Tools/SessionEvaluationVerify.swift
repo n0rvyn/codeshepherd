@@ -3,6 +3,130 @@ import SwiftUI
 
 extension Verify {
     @MainActor
+    static func verifySessionEvaluationAttachments(at directory: URL, destination: String) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try require(!FileManager.default.fileExists(atPath: directory.path), "Choose a fresh verification directory.")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let imageURL = directory.appending(path: "layout reference.png")
+        let fileURL = directory.appending(path: "acceptance notes.md")
+        let missingURL = directory.appending(path: "unreadable.md")
+        let imageText = "RED HEADER TEXT: ORCHID-482"
+        let fileText = "BLUE FOOTER TEXT: COBALT-597"
+        let image = NSImage(size: CGSize(width: 760, height: 170), flipped: false) { rect in
+            NSColor.white.setFill()
+            rect.fill()
+            (imageText as NSString).draw(at: CGPoint(x: 28, y: 56), withAttributes: [
+                .font: NSFont.boldSystemFont(ofSize: 40), .foregroundColor: NSColor.systemRed])
+            return true
+        }
+        let tiff = try requireValue(image.tiffRepresentation, "The image fixture did not draw.")
+        let bitmap = try requireValue(NSBitmapImageRep(data: tiff), "The image fixture did not decode.")
+        try requireValue(bitmap.representation(using: .png, properties: [:]), "PNG encoding failed.").write(to: imageURL)
+        let gatewayFixture = destination.hasPrefix("http://127.0.0.1:")
+        let notes = gatewayFixture ? fileText + "\napi_key=attachment-fixture-credential" : fileText
+        try notes.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let rpc = RPC()
+        defer { rpc.close() }
+        let store = OperationsStore(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
+                                  cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        let model: String
+        let target: EvaluationJudgeTarget?
+        if gatewayFixture {
+            target = try EvaluationJudgeTarget(runtime: .api, provider: "attachment-fixture",
+                                               endpoint: requireValue(URL(string: destination), "Invalid loopback URL."))
+            model = "attachment-fixture"
+        } else {
+            target = nil
+            model = destination
+            await workspace.connect(.managed)
+            try require(workspace.connected, workspace.error ?? "Isolated Codex did not connect.")
+        }
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store, resolveTarget: { profile, workspace in
+            if let target { return target }
+            return try await profile.target(workspace)
+        })
+        workspace.sessionEvaluation = coordinator
+        for role in SessionEvaluationRole.allCases {
+            try await coordinator.saveProfile(.init(role: role, provider: target?.provider ?? "openai", model: model,
+                                                    route: target == nil ? .codex : .api))
+        }
+        let session = "attachment-fixture"
+        let turn = "original-turn"
+        workspace.consume(["method": "thread/started", "params": [
+            "thread": ["id": session, "name": "Attachment verification", "cwd": directory.path]]])
+        func item(_ id: String, _ type: String, _ fields: JSONObject) {
+            workspace.consume(["method": "item/completed", "params": ["threadId": session, "turnId": turn,
+                "item": fields.merging(["id": id, "type": type], uniquingKeysWith: { a, _ in a })]])
+        }
+        let prompt = gatewayFixture ? "Verify the layout against these attachments." : """
+        Verify that the recorded output matches the required header and footer in these two attachments.
+        They specify the complete requirement. Include the exact expected text in the assertion for each field.
+        The observed output will be supplied during evaluation.
+        """
+        item("layout", "userMessage", ["content": [["type": "text", "text": prompt + "\n" + imageURL.path + "\n" + fileURL.path]]])
+        if target != nil {
+            item("missing", "userMessage", ["content": [["type": "text", "text":
+                "Also check the badge described in this separate attachment.\n" + missingURL.path]]])
+        }
+        item("evidence", "commandExecution", ["command": "fixture screenshot and notes check", "status": "completed",
+            "exitCode": 0, "aggregatedOutput": imageText + "\n" + fileText])
+        workspace.consume(["method": "turn/completed", "params": ["threadId": session,
+            "turn": ["id": turn, "status": "completed"]]])
+        let sources = workspace.evaluationSources(session)
+        let selected = Set(sources.map(\.id))
+        let references = SessionEvaluationAttachment.references(sources, cwd: directory.path)
+        let reviewed = await SessionEvaluationAttachment.review(references)
+        try require(reviewed.count == (target == nil ? 2 : 3) && reviewed.filter { $0.digest != nil }.count == 2,
+                    "The approved message did not resolve its screenshot and file.")
+        let destinations = try await coordinator.destinations()
+        if target != nil {
+            for scheme in [ColorScheme.light, .dark] {
+                let sheet = SessionEvaluationView(coordinator: coordinator, workspace: workspace, session: session)
+                    .prepareSheet(selection: selected, attachments: reviewed, destinations: destinations)
+                    .disclosureGroupStyle(Theme.Evaluation.disclosure)
+                    .frame(maxHeight: .infinity)
+                    .background(.background)
+                let window = makeRenderWindow(sheet, size: CGSize(width: Theme.Evaluation.sheetWidth, height: 580), scheme: scheme)
+                try await Task.sleep(for: .milliseconds(300))
+                capture(window, path: directory.appending(path: "prepare-attachments-\(scheme).png").path)
+                window.close()
+            }
+        }
+        try await coordinator.prepare(session: session, sourceIDs: selected, approved: destinations,
+                                      reviewedAttachments: reviewed)
+        let draft = try requireValue(coordinator.active(session)?.specification, coordinator.active(session)?.issue ?? "No draft.")
+        try require(draft.criteria.contains { $0.assertion.contains("ORCHID-482") } &&
+                    draft.criteria.contains { $0.assertion.contains("COBALT-597") },
+                    "The generated criteria did not identify the image-only and file-only details.")
+        try await coordinator.review(session)
+        let result = try requireValue(coordinator.active(session), "No evaluation result.")
+        let attempt = try requireValue(result.latestAttempt, result.issue ?? "No attempt.")
+        try require(attempt.results.contains { $0.verdict == .pass },
+                    attempt.issue ?? "The Evaluator did not judge the delivered attachment requirements.")
+        if target != nil {
+            try require(attempt.results.contains { $0.verdict == .unknown && $0.missingEvidence?.isEmpty == false } &&
+                        attempt.evidenceLimitations?.contains(where: { $0.contains("unreadable.md") }) == true,
+                        "The unavailable attachment did not yield an Unknown verdict.")
+        } else {
+            try require(draft.criteria.filter { $0.assertion.contains("ORCHID-482") }.allSatisfy { criterion in
+                attempt.results.contains { $0.criterion == criterion.id && $0.verdict == .pass }
+            }, "The image-only criterion did not pass live evaluation.")
+        }
+        try require(result.invocations.count == 2 && result.invocations.allSatisfy {
+            $0.responseID != nil && $0.attachments?.filter({ $0.limitation == nil }).count == 2 &&
+                !$0.input.contains("data:image/") && !$0.input.contains("attachment-fixture-credential")
+        }, "Expected two completed requests and metadata-only attachment receipts.")
+        let export = try await coordinator.evidenceExport(for: result, attemptID: attempt.id)
+        let exported = String(decoding: export, as: UTF8.self)
+        try require(exported.contains("attachmentContents") && !exported.contains("data:image/") &&
+                    !exported.contains("attachment-fixture-credential"), "Attachment content leaked into export.")
+        print("Verified screenshot and text in both model requests, \(draft.criteria.count) criteria, " +
+              "verdicts \(attempt.results.map { $0.verdict.rawValue }), attachment receipts and export.")
+    }
+
+    @MainActor
     static func verifySessionEvaluationLuna(at directory: URL) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try require(!FileManager.default.fileExists(atPath: directory.path), "Choose a fresh verification directory.")

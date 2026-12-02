@@ -7,6 +7,7 @@ struct EvaluationJudgeTarget: Codable, Equatable, Sendable {
     var runtime: SessionEvaluationRoute? = nil
     var connectionIdentity: String? = nil
     var managedAPI: Bool? = nil
+    var acceptsImages: Bool? = nil
 
     static func environmentKey(_ name: String) -> String? {
         guard let key = ProcessInfo.processInfo.environment[name], !key.isEmpty,
@@ -24,7 +25,9 @@ struct EvaluationJudgeTarget: Codable, Equatable, Sendable {
     }
 
     func matchesApprovedDestination(_ approved: Self) -> Bool {
-        if self == approved { return true }
+        var current = self
+        current.acceptsImages = approved.acceptsImages
+        if current == approved { return true }
         // Migration changes credential storage for the same previously approved OpenAI destination.
         return managedAPI == true && runtime == .api && provider == ConfiguredLLMAPI.legacyOpenAIID
             && endpoint == ConfiguredLLMAPI.openAIEndpoint && approved.provider == provider && approved.endpoint == endpoint
@@ -34,13 +37,14 @@ struct EvaluationJudgeTarget: Codable, Equatable, Sendable {
     }
 
     init(runtime: SessionEvaluationRoute, provider: String, endpoint: URL, connectionIdentity: String? = nil,
-         managedAPI: Bool? = nil, credentialEnvironment: String? = nil) {
+         managedAPI: Bool? = nil, credentialEnvironment: String? = nil, acceptsImages: Bool? = nil) {
         self.runtime = runtime
         self.provider = provider
         self.endpoint = endpoint
         self.connectionIdentity = connectionIdentity
         self.managedAPI = managedAPI
         self.credentialEnvironment = credentialEnvironment
+        self.acceptsImages = acceptsImages
     }
 
     init(provider choice: AgentProviderChoice) throws {

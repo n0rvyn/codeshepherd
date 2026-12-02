@@ -1089,7 +1089,7 @@ final class Workspace: ObservableObject {
         options.thread = thread
         do {
             var request: JSONObject = [
-                "threadId": thread, "input": [["type": "text", "text": input.context, "text_elements": []]],
+                "threadId": thread, "input": input.codexContent,
                 "environments": [], "outputSchema": input.schema
             ]
             if let effort = input.effort { request["effort"] = effort }

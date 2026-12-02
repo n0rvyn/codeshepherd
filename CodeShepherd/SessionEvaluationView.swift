@@ -320,6 +320,8 @@ struct SessionEvaluationView: View {
     @State private var replacingTask: UUID?
     @State private var reviewedProfiles: [SessionEvaluationProfile] = []
     @State private var selectedSources: Set<String> = []
+    @State private var reviewedAttachments: [SessionEvaluationAttachment.Review] = []
+    @State private var preparationSourcesHeight: CGFloat = 0
     @State private var preparing = false
     @State private var preparationError: (message: String, opensProfiles: Bool)?
     @State private var destinations: [SessionEvaluationRole: EvaluationJudgeTarget] = [:]
@@ -449,7 +451,7 @@ struct SessionEvaluationView: View {
             do { try await coordinator.markResultsViewed(displayedResults, session: session) }
             catch { self.error = error.localizedDescription }
         }
-        .sheet(isPresented: $preparing) { prepareSheet }
+        .sheet(isPresented: $preparing) { prepareSheet() }
         .sheet(item: $editing) { EditingSheet(specification: $0) { goal, criteria in
             perform { try await coordinator.edit(session, goal: goal, criteria: criteria) }
         } }
@@ -462,6 +464,11 @@ struct SessionEvaluationView: View {
                     Text("Review Evaluation Destinations").font(.title3.weight(.semibold))
                     Text("Approve where future requests will send task instructions and evidence from the session.")
                         .font(.callout).foregroundStyle(.secondary)
+                    if let attachments = coordinator.records[session]?.first(where: { $0.id == review.id })?.reviewedAttachments,
+                       attachments.contains(where: { $0.digest != nil }) {
+                        Text("Future requests include the approved attachments from the source messages.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }
                 ForEach(SessionEvaluationRole.allCases) { role in
                     if let profile = review.profiles.first(where: { $0.role == role }), let target = review.targets[role] {
@@ -1685,12 +1692,23 @@ struct SessionEvaluationView: View {
         .padding(.vertical, Design.labelSpacing)
     }
 
-    private var prepareSheet: some View {
+    func prepareSheet(selection previewSelection: Set<String>? = nil,
+                      attachments previewAttachments: [SessionEvaluationAttachment.Review]? = nil,
+                      destinations previewDestinations: [SessionEvaluationRole: EvaluationJudgeTarget]? = nil) -> some View {
         let sources = workspace.evaluationSources(session)
         let owners = coordinator.sourceOwners(session)
         let sourceIDs = Set(sources.filter { owners[$0.id] == nil }.map(\.id))
-        let selection = selectedSources.intersection(sourceIDs)
+        let selection = (previewSelection ?? selectedSources).intersection(sourceIDs)
+        let reviewedAttachments = previewAttachments ?? self.reviewedAttachments
+        let destinations = previewDestinations ?? self.destinations
         let references = coordinator.referenceSources(session, selected: selection)
+        let attachmentReferences = SessionEvaluationAttachment.references(
+            sources.filter { selection.contains($0.id) }, cwd: workspace.sessions[session]?.cwd)
+        let attachmentsReady = attachmentReferences == reviewedAttachments.map(\.reference)
+        let attachmentsBySource = attachmentsReady ? Dictionary(grouping: reviewedAttachments, by: \.reference.sourceID) : [:]
+        let sourceListMaximum = Design.sheetHeight * (attachmentReferences.isEmpty ? Design.matrixShare : 1)
+        let initialSourceHeight = Design.sourceRowHeight * CGFloat(sources.count) +
+            Design.rowHeight * CGFloat(attachmentReferences.count)
         return VStack(alignment: .leading, spacing: Design.spacing) {
             Text("Prepare specification").font(.title3.weight(.semibold))
             VStack(alignment: .leading, spacing: Design.rowSpacing) {
@@ -1710,16 +1728,18 @@ struct SessionEvaluationView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: Design.rowSpacing) {
                             ForEach(sources) { source in
-                                prepareSourceRow(source, owner: owners[source.id])
+                                prepareSourceRow(source, owner: owners[source.id], selected: selection.contains(source.id),
+                                                 attachments: attachmentsBySource[source.id] ?? [], destinations: destinations)
                             }
                         }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { preparationSourcesHeight = $0 }
                     }
-                    .frame(height: min(Design.sheetHeight * Design.matrixShare,
-                                       Design.sourceRowHeight * CGFloat(sources.count)))
+                    .frame(height: min(sourceListMaximum,
+                                       preparationSourcesHeight > 0 ? preparationSourcesHeight : initialSourceHeight))
                 }
             }
             Divider()
-            preparationDestinations
+            preparationDestinations(destinations)
             if let prior = records.first(where: { $0.id == replacingTask }) {
                 Text("Generating this evaluation archives “\(taskTitle(prior))” and stops its automatic workflow.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -1732,8 +1752,12 @@ struct SessionEvaluationView: View {
             HStack {
                 Button("Cancel", role: .cancel) { preparing = false }
                 Spacer()
+                if !attachmentsReady {
+                    ProgressView("Checking attachments…").controlSize(.small)
+                }
                 Button("Generate Specification") {
                     let approved = destinations
+                    let attachments = reviewedAttachments
                     preparing = false
                     let previous = replacingTask
                     let profiles = reviewedProfiles
@@ -1741,21 +1765,28 @@ struct SessionEvaluationView: View {
                     perform {
                         try await coordinator.prepare(session: session, sourceIDs: selection, approved: approved,
                                                       replacing: previous, reviewedProfiles: profiles,
-                                                      reviewedReferenceIDs: Set(references.map(\.id)))
+                                                      reviewedReferenceIDs: Set(references.map(\.id)),
+                                                      reviewedAttachments: attachments)
                         if selectedTask.wrappedValue == selectedBeforeSubmit { selectedTask.wrappedValue = nil }
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(destinations.count != SessionEvaluationRole.allCases.count || selection.isEmpty || busy)
+                .disabled(destinations.count != SessionEvaluationRole.allCases.count || selection.isEmpty || busy || !attachmentsReady)
             }
         }.padding(Design.pageInset).frame(width: Design.sheetWidth)
+            .task(id: attachmentReferences.map(\.id)) {
+                guard previewAttachments == nil else { return }
+                let reviewed = await SessionEvaluationAttachment.review(attachmentReferences)
+                if !Task.isCancelled { self.reviewedAttachments = reviewed }
+            }
             .task {
+                guard previewDestinations == nil else { return }
                 do {
                     let profiles = coordinator.profiles
                     let resolved = try await coordinator.destinations()
                     try Task.checkCancellation()
                     reviewedProfiles = profiles
-                    destinations = resolved
+                    self.destinations = resolved
                 } catch {
                     guard !Task.isCancelled else { return }
                     let opensProfiles = (error as? SessionEvaluationError) == .invalidProfile
@@ -1764,9 +1795,11 @@ struct SessionEvaluationView: View {
             }
     }
 
-    private func prepareSourceRow(_ source: SessionEvaluation.Source, owner: SessionEvaluation?) -> some View {
+    private func prepareSourceRow(_ source: SessionEvaluation.Source, owner: SessionEvaluation?, selected: Bool,
+                                  attachments: [SessionEvaluationAttachment.Review],
+                                  destinations: [SessionEvaluationRole: EvaluationJudgeTarget]) -> some View {
         VStack(alignment: .leading, spacing: Design.labelSpacing) {
-            Toggle(isOn: Binding(get: { selectedSources.contains(source.id) }, set: { selected in
+            Toggle(isOn: Binding(get: { selected }, set: { selected in
                 if selected { selectedSources.insert(source.id) } else { selectedSources.remove(source.id) }
             })) {
                 Text(source.text)
@@ -1785,12 +1818,43 @@ struct SessionEvaluationView: View {
                 Text(source.text).font(.callout).foregroundStyle(.primary).textSelection(.enabled)
             }
             .font(.caption).foregroundStyle(.secondary)
+            ForEach(attachments) { attachment in
+                preparationAttachmentRow(attachment, destinations: destinations)
+            }
         }
         .padding(Design.rowInset)
         .background(.quaternary.opacity(Design.cardOpacity), in: RoundedRectangle(cornerRadius: Design.rowRadius))
     }
 
-    private var preparationDestinations: some View {
+    static func preparationAttachmentStatus(_ attachment: SessionEvaluationAttachment.Review,
+                                           destinations: [SessionEvaluationRole: EvaluationJudgeTarget]) -> String {
+        if let limitation = attachment.limitation { return limitation }
+        guard destinations.count == SessionEvaluationRole.allCases.count else { return "Checking destinations…" }
+        let roles = SessionEvaluationRole.allCases.filter { attachment.reference.supported(by: destinations[$0]) }
+        switch roles.count {
+        case 2: return "Shared with both agents"
+        case 1: return "Shared with " + roles[0].title
+        default: return "Image input unsupported · excluded"
+        }
+    }
+
+    func preparationAttachmentRow(_ attachment: SessionEvaluationAttachment.Review,
+                                  destinations: [SessionEvaluationRole: EvaluationJudgeTarget]) -> some View {
+        HStack(spacing: Design.rowSpacing) {
+            Label(attachment.reference.name, systemImage: attachment.reference.isImage ? "photo" : "doc")
+                .lineLimit(1).truncationMode(.middle)
+                .help(attachment.reference.unavailableLabel == nil ? attachment.reference.path : attachment.reference.name)
+            Spacer(minLength: Design.labelSpacing)
+            Text(Self.preparationAttachmentStatus(attachment, destinations: destinations))
+                .foregroundStyle(attachment.limitation == nil ? Color.secondary : Color.orange)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .font(.caption)
+        .padding(Design.labelSpacing)
+        .background(.background.opacity(Design.cardOpacity), in: RoundedRectangle(cornerRadius: Design.rowRadius))
+    }
+
+    private func preparationDestinations(_ destinations: [SessionEvaluationRole: EvaluationJudgeTarget]) -> some View {
         VStack(alignment: .leading, spacing: Design.rowSpacing) {
             if let preparationError {
                 HStack(alignment: .firstTextBaseline, spacing: Design.rowSpacing) {
@@ -1961,6 +2025,8 @@ struct SessionEvaluationView: View {
         selectedSources = active == nil ? Set(sources.map(\.id)) : Set(sources.suffix(1).map(\.id))
         replacingTask = active?.id
         reviewedProfiles = []
+        reviewedAttachments = []
+        preparationSourcesHeight = 0
         preparationError = nil
         error = nil
         preparing = true

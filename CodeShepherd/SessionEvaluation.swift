@@ -237,6 +237,7 @@ struct SessionEvaluation: Codable, Identifiable {
         var ownerPID: Int32? = nil
         var issue: String?
         var timedOut: Bool? = nil
+        var attachments: [SessionEvaluationAttachment.Receipt]? = nil
 
         var requestTimedOut: Bool {
             if let timedOut { return timedOut }
@@ -309,6 +310,7 @@ struct SessionEvaluation: Codable, Identifiable {
     var excludedSourceIDs: Set<String>? = nil
     var referenceSources: [Source]? = nil
     var clarifications: [Source]? = nil
+    var reviewedAttachments: [SessionEvaluationAttachment.Review]? = nil
     var destinationReviewRequired: Bool? = nil
 
     var intentSourceIDs: [String] { sources.map(\.id) + (clarifications ?? []).map(\.id) }
