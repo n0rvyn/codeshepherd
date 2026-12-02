@@ -126,7 +126,9 @@ final class SessionEvaluationCoordinator: ObservableObject {
         let profile = role == .generator ? value.generator : value.evaluator
         let target = role == .generator ? value.generatorTarget : value.evaluatorTarget
         guard value.destinationReviewRequired != true, let current = try? await resolveTarget(profile, workspace),
-              current.matchesApprovedDestination(target) else {
+              current.matchesApprovedDestination(target),
+              value.reviewedAttachments?.contains(where: { $0.digest != nil && $0.reference.isImage }) != true ||
+                (current.acceptsImages != false) == (target.acceptsImages != false) else {
             throw SessionEvaluationError.destinationChanged
         }
         return current
@@ -186,7 +188,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
 
     func prepare(session: String, sourceIDs: Set<String>, approved: [SessionEvaluationRole: EvaluationJudgeTarget],
                  replacing expectedTask: UUID? = nil, reviewedProfiles: [SessionEvaluationProfile]? = nil,
-                 reviewedReferenceIDs: Set<String>? = nil) async throws {
+                 reviewedReferenceIDs: Set<String>? = nil,
+                 reviewedAttachments: [SessionEvaluationAttachment.Review]? = nil) async throws {
         try await perform(session) {
             guard let workspace, let root = workspace.sessions[session],
                   let generator = profiles.first(where: { $0.role == .generator }),
@@ -202,6 +205,10 @@ final class SessionEvaluationCoordinator: ObservableObject {
             let eligible = workspace.evaluationSources(session).filter { owned[$0.id] == nil }
             let sources = eligible.filter { sourceIDs.contains($0.id) }
             guard !sources.isEmpty, sources.count == sourceIDs.count else { throw SessionEvaluationError.invalidSpecification }
+            if let reviewedAttachments,
+               reviewedAttachments.map(\.reference) != SessionEvaluationAttachment.references(sources, cwd: root.cwd) {
+                throw SessionEvaluationError.stale
+            }
             let references = referenceSources(session, selected: sourceIDs)
             if let reviewedReferenceIDs, reviewedReferenceIDs != Set(references.map(\.id)) {
                 throw SessionEvaluationError.stale
@@ -214,7 +221,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 started: .now, generator: generator, evaluator: evaluator, generatorTarget: generatorTarget,
                 evaluatorTarget: evaluatorTarget, sources: sources, watchedTurn: turn, terminals: earlierTerminals,
                 excludedSourceIDs: Set(eligible.map(\.id)).subtracting(sourceIDs),
-                referenceSources: references)
+                referenceSources: references, reviewedAttachments: reviewedAttachments)
             try Task.checkCancellation()
             if let reviewedProfiles, reviewedProfiles != profiles { throw SessionEvaluationError.stale }
             let saved = try await store.createSessionEvaluation(value, replacing: prior)
@@ -293,12 +300,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
             if let blocker = workspace.evaluationFeedbackBlocker(session, origin: value.origin) {
                 throw SessionEvaluationError.feedbackBlocked(blocker)
             }
-            do { try await verifyDestination(value, role: .evaluator) }
-            catch SessionEvaluationError.destinationChanged {
-                markDestinationChanged(&value)
-                _ = try await save(value)
-                return
-            }
+            guard try await checkEvaluatorDestination(value) else { return }
             value.autoFeedback = true
             value.paused = false
             value = try await save(value)
@@ -548,7 +550,10 @@ final class SessionEvaluationCoordinator: ObservableObject {
     private func finishGeneration(_ original: SessionEvaluation, input: String, correction: String?, automatic: Bool) async throws {
         var value = original
         do {
-            let draft = try await invoke(&value, role: .generator, input: input, automatic: automatic) {
+            let attachments = await SessionEvaluationAttachment.load(value.reviewedAttachments ?? [], target: value.generatorTarget)
+            try Task.checkCancellation()
+            let draft = try await invoke(&value, role: .generator, input: input, automatic: automatic,
+                                         attachments: attachments) {
                 try SessionEvaluationDecision.validateDraft($0)
             }
             try append(draft, to: &value, correction: correction)
@@ -628,13 +633,16 @@ final class SessionEvaluationCoordinator: ObservableObject {
             if sidebarStatus.judging.contains(session) { sidebarStatus.judging.remove(session) }
         }
         let history = await workspace?.evaluationHistory(session: value.session, origin: value.origin) ?? []
-        let evidence = Self.sessionEvidence(value.terminals + [terminal] + history)
+        let attachments = await SessionEvaluationAttachment.load(value.reviewedAttachments ?? [], target: value.evaluatorTarget)
+        try Task.checkCancellation()
+        let evidence = Self.sessionEvidence(value.terminals + [terminal] + history) + attachments.compactMap(\.evidence)
         var attempt = SessionEvaluation.Attempt(version: version.version, turn: terminal.turn,
                                                 automatic: automatic, started: .now, evidence: evidence)
         if automatic, let dispatch = value.pendingRepair, dispatch.state == .confirmed, dispatch.turn == terminal.turn {
             attempt.repairDispatchID = dispatch.id
         }
         var limitations = evidence.isEmpty ? ["No evidence is available from this session."] : []
+        limitations.append(contentsOf: attachments.compactMap(\.limitation))
         if let gitLimitation = terminal.gitLimitation { limitations.append(gitLimitation) }
         else if terminal.gitEvidence == nil { limitations.append(SessionEvaluationGit.unavailable) }
         if terminal.status != "completed" {
@@ -646,7 +654,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
             let input = try SessionEvaluationDecision.encode(SessionEvaluationDecision.JudgingInput(
                 messages: value.sources + (value.clarifications ?? []), goal: version.goal, criteria: version.criteria,
                 evidence: evidence, specificationVersion: version.version, evidenceLimitations: limitations))
-            let judgment = try await invoke(&value, role: .evaluator, input: input, automatic: automatic, attempt: attempt) {
+            let judgment = try await invoke(&value, role: .evaluator, input: input, automatic: automatic,
+                                            attempt: attempt, attachments: attachments) {
                 try SessionEvaluationDecision.validateJudgmentEnvelope($0, criteria: version.criteria, evidence: evidence)
             }
             attempt.results = judgment.results
@@ -717,23 +726,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard value.canRepair(attempt), !pausing.contains(value.session),
               queuedTerminals[value.session]?.isEmpty != false, let workspace, let version = value.specification else { return }
         guard canRepairCurrentConversation(value, workspace: workspace) else { return }
-        if let blocker = workspace.evaluationFeedbackBlocker(value.session, origin: value.origin) {
-            guard value.issue != blocker else { return }
-            value.issue = blocker
-            _ = try await save(value)
-            return
-        }
+        if try await recordRepairBlockerIfNeeded(value, workspace: workspace) { return }
         guard value.remainingRequests > 0 else {
             value.issue = SessionEvaluationError.exhausted.localizedDescription
             _ = try await save(value)
             return
         }
-        do { try await verifyDestination(value, role: .evaluator) }
-        catch SessionEvaluationError.destinationChanged {
-            markDestinationChanged(&value)
-            _ = try await save(value)
-            return
-        }
+        guard try await checkEvaluatorDestination(value) else { return }
         guard !pausing.contains(value.session), active(value.session)?.revision == value.revision else { return }
         let failures = attempt.results.filter { $0.verdict == .fail && !$0.evidence.isEmpty }
         let lines = failures.compactMap { result -> String? in
@@ -785,23 +784,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
             _ = try await save(value)
             return
         }
-        if let blocker = workspace.evaluationFeedbackBlocker(value.session, origin: value.origin) {
-            guard value.issue != blocker else { return }
-            value.issue = blocker
-            _ = try await save(value)
-            return
-        }
+        if try await recordRepairBlockerIfNeeded(value, workspace: workspace) { return }
         guard canRepairCurrentConversation(value, workspace: workspace) else {
             value.cancelUnsentRepair()
             _ = try await save(value)
             return
         }
-        do { try await verifyDestination(value, role: .evaluator) }
-        catch SessionEvaluationError.destinationChanged {
-            markDestinationChanged(&value)
-            _ = try await save(value)
-            return
-        }
+        guard try await checkEvaluatorDestination(value) else { return }
         guard !pausing.contains(value.session), active(value.session)?.revision == value.revision else { return }
         guard let index = value.dispatches.firstIndex(where: { $0.id == dispatch.id }) else { return }
         value.dispatches[index].state = .sending
@@ -829,6 +818,28 @@ final class SessionEvaluationCoordinator: ObservableObject {
         _ = try await save(value)
     }
 
+    private func recordRepairBlockerIfNeeded(_ value: SessionEvaluation, workspace: Workspace) async throws -> Bool {
+        guard let blocker = workspace.evaluationFeedbackBlocker(value.session, origin: value.origin) else { return false }
+        if value.issue != blocker {
+            var updated = value
+            updated.issue = blocker
+            _ = try await save(updated)
+        }
+        return true
+    }
+
+    private func checkEvaluatorDestination(_ value: SessionEvaluation) async throws -> Bool {
+        do {
+            try await verifyDestination(value, role: .evaluator)
+            return true
+        } catch SessionEvaluationError.destinationChanged {
+            var updated = value
+            markDestinationChanged(&updated)
+            _ = try await save(updated)
+            return false
+        }
+    }
+
     private func canRepairCurrentConversation(_ value: SessionEvaluation, workspace: Workspace) -> Bool {
         guard let latest = workspace.evaluationSources(value.session).last else { return value.pendingSources.isEmpty }
         return value.sources.contains { $0.id == latest.id }
@@ -836,6 +847,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
 
     private func invoke<Output>(_ value: inout SessionEvaluation, role: SessionEvaluationRole,
                                 input: String, automatic: Bool, attempt: SessionEvaluation.Attempt? = nil,
+                                attachments: [SessionEvaluationAttachment.Input] = [],
                                 decode: (Data) throws -> Output) async throws -> Output {
         guard value.requestsAvailable(for: attempt?.turn, automatic: automatic) > 0 else {
             throw SessionEvaluationError.exhausted
@@ -843,11 +855,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard !automatic || (!value.paused && !pausing.contains(value.session)) else { throw SessionEvaluationError.busy }
         let profile = role == .generator ? value.generator : value.evaluator
         let target = try await verifyDestination(value, role: role)
-        let body = try SessionEvaluationDecision.makeRequest(profile: profile, input: input, target: target)
+        let body = try SessionEvaluationDecision.makeRequest(profile: profile, input: input, target: target,
+                                                             attachments: attachments)
         var entry = SessionEvaluation.Invocation(role: role, profileVersion: profile.version, promptVersion: profile.version,
             provider: target.provider, route: EvaluationPrivacy.redact(target.destination), model: profile.model,
             version: value.specification?.version, attempt: attempt?.id, input: input, started: .now,
             runtime: target.runtime ?? .api, schemaVersion: SessionEvaluation.judgmentSchemaVersion)
+        if !attachments.isEmpty { entry.attachments = attachments.map(\.receipt) }
         if let current = records[value.session]?.first(where: { $0.id == value.id }), current.revision != value.revision {
             if automatic && current.paused { throw SessionEvaluationError.busy }
             throw SessionEvaluationError.stale
@@ -906,6 +920,9 @@ final class SessionEvaluationCoordinator: ObservableObject {
         } catch {
             entry.timedOut = EvaluationJudgeExecutor.isRequestTimeout(error)
             entry.issue = EvaluationPrivacy.redact(error.localizedDescription)
+            if entry.responseID == nil, attachments.contains(where: { $0.content != nil }) {
+                entry.issue = "Attachment delivery was not confirmed. " + (entry.issue ?? "")
+            }
             response = .failure(error)
         }
         entry.ended = .now

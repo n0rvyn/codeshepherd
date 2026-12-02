@@ -133,11 +133,7 @@ struct EvaluationExperimentsView: View {
         }
         .sheet(item: $confirmation) { confirmationSheet($0) }
         .sheet(item: $openedEvidence) { evidenceSheet($0) }
-        .alert("Experiments", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK") { error = nil }
-        } message: {
-            Text(error ?? "")
-        }
+        .errorAlert("Experiments", error: $error)
     }
 
     private var history: some View {

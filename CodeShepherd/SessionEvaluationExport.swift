@@ -1,6 +1,9 @@
 import Foundation
 
 enum SessionEvaluationExport {
+    private static let timestampFormat = Date.ISO8601FormatStyle.iso8601.year().month().day()
+        .time(includingFractionalSeconds: true).timeZone(separator: .omitted)
+
     private struct TaskContext: Encodable {
         let id: UUID
         let session: String
@@ -102,6 +105,9 @@ enum SessionEvaluationExport {
                 missing["applicationRequest"] = "A compatible request builder and matching pinned destination could not be established."
             }
             if invocation.output == nil { missing["responseText"] = "No response text was saved for this invocation." }
+            if invocation.attachments?.isEmpty == false {
+                missing["attachmentContents"] = "Attachment contents were not retained in the saved application request."
+            }
             if !missing.isEmpty { unavailable[invocationID] = missing }
         }
 
@@ -122,10 +128,10 @@ enum SessionEvaluationExport {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var container = encoder.singleValueContainer()
-            try container.encode(date.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true).timeZone(separator: .omitted)))
+            try container.encode(date.formatted(timestampFormat))
         }
         let record = try JSONSerialization.jsonObject(with: encoder.encode(persisted))
-        let timestamp = exportedAt.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true).timeZone(separator: .omitted))
+        let timestamp = exportedAt.formatted(timestampFormat)
         let envelope: JSONObject = [
             "format": "codeshepherd.evaluation-evidence", "schemaVersion": 1, "exportedAt": timestamp,
             "redactionApplied": true,

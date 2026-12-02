@@ -127,13 +127,7 @@ struct RunsView: View {
         }
         .onChange(of: tab) { _, _ in editor = nil }
         .task { await showErrors { try await operations.reload() } }
-        .alert("Runs", isPresented: Binding(get: { operations.error != nil }, set: {
-            if !$0 { operations.error = nil }
-        })) {
-            Button("OK") { operations.error = nil }
-        } message: {
-            Text(operations.error ?? "")
-        }
+        .errorAlert("Runs", error: $operations.error)
     }
 
     private var detailPane: some View {

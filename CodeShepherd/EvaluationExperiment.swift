@@ -41,7 +41,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
 
         var isValid: Bool {
             !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !text.isEmpty &&
-                [name, source, text].allSatisfy { EvaluationPrivacy.redact($0) == $0 } &&
+                [name, source, text].allSatisfy(EvaluationPrivacy.passesRedactionCheck) &&
                 files.allSatisfy(\.isValid) && Set(files.map { $0.path.lowercased() }).count == files.count
         }
     }
@@ -59,7 +59,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
                 }
             } && !components.contains(where: {
                 ["AGENTS.md", "CLAUDE.md", "SKILL.md", "settings.json", "config.toml"].contains(String($0))
-            }) && EvaluationPrivacy.redact(text) == text
+            }) && EvaluationPrivacy.passesRedactionCheck(text)
         }
     }
 
@@ -83,7 +83,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
 
         var isValid: Bool {
             [runtimeVersion, model, provider, workDirectory, permission].allSatisfy {
-                !$0.isEmpty && EvaluationPrivacy.redact($0) == $0
+                !$0.isEmpty && EvaluationPrivacy.passesRedactionCheck($0)
             } && workDirectory.hasPrefix("/") && EvaluationPrivacy.isDigest(fixtureDigest)
         }
     }
@@ -102,7 +102,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
 
         var isValid: Bool {
             !name.isEmpty && !inputMarker.isEmpty &&
-                EvaluationPrivacy.redact(name) == name && EvaluationPrivacy.redact(inputMarker) == inputMarker
+                EvaluationPrivacy.passesRedactionCheck(name) && EvaluationPrivacy.passesRedactionCheck(inputMarker)
         }
     }
 
@@ -116,7 +116,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
             let marker: String
             let present: Bool
 
-            var isValid: Bool { !marker.isEmpty && EvaluationPrivacy.redact(marker) == marker }
+            var isValid: Bool { !marker.isEmpty && EvaluationPrivacy.passesRedactionCheck(marker) }
         }
 
         func isValid(for subject: Subject) -> Bool {
@@ -126,7 +126,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
             case (.agents, .action(let action, _)), (.claude, .action(let action, _)):
                 action.isValid
             case (.hook, .hook(let event, let action, _, _, let output)):
-                !event.isEmpty && EvaluationPrivacy.redact(event) == event && action.isValid && output?.isValid != false
+                !event.isEmpty && EvaluationPrivacy.passesRedactionCheck(event) && action.isValid && output?.isValid != false
             default:
                 false
             }
@@ -151,7 +151,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
         var raw: String? = nil
 
         var isRedacted: Bool {
-            [id, name, target, scope, detail, raw].compactMap { $0 }.allSatisfy { EvaluationPrivacy.redact($0) == $0 }
+            [id, name, target, scope, detail, raw].compactMap { $0 }.allSatisfy(EvaluationPrivacy.passesRedactionCheck)
         }
     }
 
@@ -175,8 +175,8 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
         var effectiveConfigurationDigest: String? = nil
 
         var isRedacted: Bool {
-            EvaluationPrivacy.redact(session) == session &&
-                failure.map { EvaluationPrivacy.redact($0) == $0 } != false &&
+            EvaluationPrivacy.passesRedactionCheck(session) &&
+                failure.map(EvaluationPrivacy.passesRedactionCheck) != false &&
                 observations.allSatisfy(\.isRedacted)
         }
     }
@@ -236,7 +236,7 @@ struct EvaluationExperiment: Codable, Equatable, Identifiable, Sendable {
         try dataset.validatePortable()
         try grader.validate()
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !target.isEmpty, [name, target].allSatisfy({ EvaluationPrivacy.redact($0) == $0 }),
+              !target.isEmpty, [name, target].allSatisfy(EvaluationPrivacy.passesRedactionCheck),
               baseline.isValid, baseline.digest != candidate.digest,
               environment.runtime.comparesRemoval ? validRetirement : candidate.isValid,
               subject == .skill || subject == .hook || (baseline.files.isEmpty && candidate.files.isEmpty),

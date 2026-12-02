@@ -911,10 +911,7 @@ struct SessionInsightSignal: Sendable, Equatable {
                     ? try values.nestedContainer(keyedBy: HookKeys.self, forKey: .diagnostics) : nil
                 let item = try values.decodeIfPresent(String.self, forKey: .item)
                 hookHandler = try saved?.decodeIfPresent(String.self, forKey: .handler)
-                    ?? item.flatMap { raw in
-                        let id = raw.hasPrefix("hook:") ? String(raw.dropFirst(5)) : raw
-                        return ActivityDiagnostics.hook(["sourcePath": source], id: id).handler
-                    }
+                    ?? item.flatMap { ActivityDiagnostics.cachedHook(source: source, item: $0).handler }
                 title = try ActivityDiagnostics.hookTitle(activityTitle, source: source,
                     label: saved?.decodeIfPresent(String.self, forKey: .label), handler: hookHandler)
             } else {

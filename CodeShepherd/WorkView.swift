@@ -343,13 +343,7 @@ struct WorkView: View {
                 Button("Stop turn", role: .destructive) { Task { await workspace.stop(id) } }
             }
         }
-        .alert("CodeShepherd", isPresented: Binding(
-            get: { !showingNewSession && workspace.error != nil }, set: { if !$0 { workspace.error = nil } }
-        )) {
-            Button("OK") { workspace.error = nil }
-        } message: {
-            Text(workspace.error ?? "")
-        }
+        .errorAlert("CodeShepherd", error: $workspace.error) { !showingNewSession }
         .disclosureGroupStyle(Theme.disclosureGroup)
     }
 
@@ -1240,13 +1234,7 @@ private struct NewSessionSheet: View {
             claudeConnectionRevision: workspace.claudeConnectionRevision,
             claudeSubscriptionEnabled: workspace.claudeSubscriptionEnabled
         )).equatable()
-            .alert("CodeShepherd", isPresented: Binding(
-                get: { workspace.error != nil }, set: { if !$0 { workspace.error = nil } }
-            )) {
-                Button("OK") { workspace.error = nil }
-            } message: {
-                Text(workspace.error ?? "")
-            }
+            .errorAlert("CodeShepherd", error: $workspace.error)
     }
 }
 
@@ -2873,18 +2861,7 @@ private struct SessionInsightView: View {
             .rememberSessionScroll("insight")
         }
         .padding(16)
-        .sheet(item: $explaining) { request in
-            SessionInsightChartExplanation(workspace: workspace, request: request) { activity in
-                explaining = nil
-                open(activity)
-            }
-        }
-        .sheet(item: $inspecting) { metric in
-            SessionInsightEvidenceSheet(metric: metric) { activity in
-                inspecting = nil
-                open(activity)
-            }
-        }
+        .sessionInsightSheets(workspace: workspace, explaining: $explaining, inspecting: $inspecting, open: open)
     }
 
     private func turnPicker(_ title: String, choices: [Activity], numbers: [String: Int]) -> some View {

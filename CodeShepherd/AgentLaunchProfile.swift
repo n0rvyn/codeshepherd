@@ -36,7 +36,7 @@ struct AgentLaunchProfile: Codable, Equatable, Identifiable, Sendable {
         if let fallback, (!fallback.canStore || primaryRoute == nil || primaryRoute == fallback) {
             throw AgentLaunchProfileError.invalid
         }
-        guard values.allSatisfy({ EvaluationPrivacy.redact($0) == $0 })
+        guard values.allSatisfy(EvaluationPrivacy.passesRedactionCheck)
         else { throw AgentLaunchProfileError.sensitive }
     }
 

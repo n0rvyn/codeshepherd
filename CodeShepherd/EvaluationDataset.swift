@@ -59,7 +59,7 @@ struct EvaluationDataset: EvaluationRevision, Identifiable {
 
                 func matches(_ text: String) -> Bool {
                     !itemID.isEmpty && !itemID.contains(where: \.isWhitespace) &&
-                        EvaluationPrivacy.redact(itemID) == itemID &&
+                        EvaluationPrivacy.passesRedactionCheck(itemID) &&
                         EvaluationPrivacy.isDigest(originalDigest) && EvaluationPrivacy.digest(text) == reviewedDigest
                 }
             }
@@ -106,7 +106,7 @@ struct EvaluationDataset: EvaluationRevision, Identifiable {
     func validateDraft() throws {
         guard version > 0, contentIsValid else { throw EvaluationDatasetError.invalid }
         let text = [name] + cases.flatMap { [$0.label, $0.input, $0.original, $0.expected] }
-        guard text.allSatisfy({ EvaluationPrivacy.redact($0) == $0 }) else { throw EvaluationDatasetError.privateContent }
+        guard text.allSatisfy(EvaluationPrivacy.passesRedactionCheck) else { throw EvaluationDatasetError.privateContent }
     }
 
     func validatePortable() throws {
@@ -125,7 +125,7 @@ struct EvaluationGrader: EvaluationRevision, Identifiable {
     func validate() throws {
         guard version > 0, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { throw EvaluationDatasetError.invalid }
-        guard EvaluationPrivacy.redact(name) == name else { throw EvaluationDatasetError.privateContent }
+        guard EvaluationPrivacy.passesRedactionCheck(name) else { throw EvaluationDatasetError.privateContent }
         if let modelJudge {
             guard overrideCheck == nil else { throw EvaluationDatasetError.invalid }
             try modelJudge.validate()
@@ -156,7 +156,7 @@ struct EvaluationCandidate: EvaluationRevision, Identifiable {
               identities.count == outputs.count,
               identities.isSubset(of: Set(snapshot.cases.map(\.id))) else { throw EvaluationDatasetError.invalid }
         let strings = [name, configuration] + outputs.map(\.text)
-        guard strings.allSatisfy({ EvaluationPrivacy.redact($0) == $0 }) else { throw EvaluationDatasetError.privateContent }
+        guard strings.allSatisfy(EvaluationPrivacy.passesRedactionCheck) else { throw EvaluationDatasetError.privateContent }
     }
 }
 
@@ -273,6 +273,10 @@ enum EvaluationPrivacy {
         guard let credentialPattern else { return "[redacted]" }
         return credentialPattern.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
                                                           withTemplate: "[redacted]")
+    }
+
+    static func passesRedactionCheck(_ text: String) -> Bool {
+        redact(text) == text
     }
 
     static func containsRecognizedCredential(_ text: String) -> Bool {

@@ -7,6 +7,12 @@ struct Verify {
     static func main() async {
         setlinebuf(stdout)
         let args = Array(CommandLine.arguments.dropFirst())
+        do { try await run(args) }
+        catch { print(error.localizedDescription); exit(1) }
+    }
+
+    @MainActor
+    private static func run(_ args: [String]) async throws {
         switch args.first {
         case "render":
             guard args.count == 2 else { exit(2) }
@@ -20,18 +26,14 @@ struct Verify {
             await verifySessions(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "guardian-review":
             guard args.count == 4 else { exit(2) }
-            do {
-                try await verifyGuardianReview(parent: args[1], review: args[2],
-                                               at: URL(fileURLWithPath: args[3], isDirectory: true))
-            } catch { print(error.localizedDescription); exit(1) }
+            try await verifyGuardianReview(parent: args[1], review: args[2],
+                                           at: URL(fileURLWithPath: args[3], isDirectory: true))
         case "repair-history":
             guard args.count == 4 else { exit(2) }
-            do {
-                try await verifyHistoryRepair(thread: args[1], turn: args[2],
-                                              at: URL(fileURLWithPath: args[3], isDirectory: true))
-            } catch { print(error.localizedDescription); exit(1) }
+            try await verifyHistoryRepair(thread: args[1], turn: args[2],
+                                          at: URL(fileURLWithPath: args[3], isDirectory: true))
         case "goal":
-            await verifyGoal()
+            try await verifyGoal()
         case "operations":
             guard args.count == 2 || (args.count == 3 && args[2] == "recover") else { exit(2) }
             await verifyOperations(at: URL(fileURLWithPath: args[1], isDirectory: true), recover: args.count == 3)
@@ -46,96 +48,77 @@ struct Verify {
             await renderPlatform(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "session-evaluation-live":
             guard args.count == 3, ["codex", "claude"].contains(args[1]) else { exit(2) }
-            do { try await verifySessionEvaluationLive(claude: args[1] == "claude",
-                at: URL(fileURLWithPath: args[2], isDirectory: true)) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await verifySessionEvaluationLive(claude: args[1] == "claude",
+                                                  at: URL(fileURLWithPath: args[2], isDirectory: true))
         case "session-evaluation-render":
             guard args.count == 2 else { exit(2) }
-            do { try await renderSessionEvaluation(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await renderSessionEvaluation(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "session-evaluation-attachments":
+            guard args.count == 3 else { exit(2) }
+            try await verifySessionEvaluationAttachments(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                           destination: args[2])
         case "session-evaluation-sidebar":
             guard args.count == 2 else { exit(2) }
-            do { try await verifySessionEvaluationSidebar(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await verifySessionEvaluationSidebar(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "session-evaluation-luna":
             guard args.count == 2 else { exit(2) }
-            do { try await verifySessionEvaluationLuna(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await verifySessionEvaluationLuna(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "workbench-render":
             guard args.count == 2 else { exit(2) }
             await renderWorkbench(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "inspector-media":
             guard args.count == 3 else { exit(2) }
-            do {
-                try await verifyInspectorMedia(at: URL(fileURLWithPath: args[1], isDirectory: true),
-                                               image: URL(fileURLWithPath: args[2]))
-            } catch { print(error.localizedDescription); exit(1) }
+            try await verifyInspectorMedia(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                           image: URL(fileURLWithPath: args[2]))
         case "workflow-message-images":
             guard args.count == 3 else { exit(2) }
-            do {
-                try await verifyWorkflowMessageImages(at: URL(fileURLWithPath: args[1], isDirectory: true),
-                                                      image: URL(fileURLWithPath: args[2]))
-            } catch { print(error.localizedDescription); exit(1) }
+            try await verifyWorkflowMessageImages(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                  image: URL(fileURLWithPath: args[2]))
         case "waterfall-render", "vertical-workflow-render":
             guard args.count == 2 || args.count == 3 else { exit(2) }
-            do {
-                try await renderWaterfall(at: URL(fileURLWithPath: args[1], isDirectory: true),
-                                          hookEvents: args.count == 3 ? URL(fileURLWithPath: args[2]) : nil,
-                                          verticalReview: args[0] == "vertical-workflow-render")
-            }
-            catch { print(error.localizedDescription); exit(1) }
+            try await renderWaterfall(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                      hookEvents: args.count == 3 ? URL(fileURLWithPath: args[2]) : nil,
+                                      verticalReview: args[0] == "vertical-workflow-render")
         case "repeated-activity":
             guard args.count == 2 else { exit(2) }
-            do { try await verifyRepeatedActivity(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await verifyRepeatedActivity(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "session-timing":
             guard args.count == 2 else { exit(2) }
-            do { try await verifySessionTiming(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await verifySessionTiming(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "session-insight-profile":
             guard args.count == 3 else { exit(2) }
-            do { try await profileSessionInsight(cache: URL(fileURLWithPath: args[1], isDirectory: true),
-                                                output: URL(fileURLWithPath: args[2], isDirectory: true)) }
-            catch { puts(error.localizedDescription); exit(1) }
+            try await profileSessionInsight(cache: URL(fileURLWithPath: args[1], isDirectory: true),
+                                            output: URL(fileURLWithPath: args[2], isDirectory: true))
         case "workflow-stability":
             guard args.count == 2 else { exit(2) }
-            do { try await verifyWorkflowStability(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await verifyWorkflowStability(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "workflow-shell":
             guard args.count == 2 else { exit(2) }
-            do { try await verifyIdleWorkflowShell(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { puts(error.localizedDescription); exit(1) }
+            try await verifyIdleWorkflowShell(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "workflow-message-connectors":
             guard args.count == 2 else { exit(2) }
-            do { try await verifyWorkflowMessageConnectors(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { puts(error.localizedDescription); exit(1) }
+            try await verifyWorkflowMessageConnectors(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "session-chat":
             guard args.count == 2 else { exit(2) }
-            do { try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true))
         case "conversation-cache-render":
             guard args.count == 3 else { exit(2) }
-            do { try await renderCachedConversation(directory: URL(fileURLWithPath: args[1], isDirectory: true),
-                                                    output: args[2]) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await renderCachedConversation(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                output: args[2])
         case "session-judge":
             guard args.count == 2 || args.count == 3 else { exit(2) }
-            do { try await verifySessionJudge(path: args[1], chartPath: args.count == 3 ? args[2] : nil) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await verifySessionJudge(path: args[1], chartPath: args.count == 3 ? args[2] : nil)
         case "event-explain":
             guard args.count == 2 else { exit(2) }
-            do { try await verifyWorkflowExplanation(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await verifyWorkflowExplanation(at: URL(fileURLWithPath: args[1], isDirectory: true))
         case "insights-cache-render", "hook-cache-render":
             guard args.count == 3 || (args.count == 4 && args[0] == "hook-cache-render") else { exit(2) }
-            do { try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true), path: args[2],
-                                                hookItem: args.count == 4 ? args[3] : nil) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true), path: args[2],
+                                            hookItem: args.count == 4 ? args[3] : nil)
         case "turn-cache-render":
             guard args.count == 4 else { exit(2) }
-            do { try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true),
-                                                path: args[2], turnID: args[3]) }
-            catch { print(error.localizedDescription); exit(1) }
+            try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                                            path: args[2], turnID: args[3])
         case "workbench-live":
             guard args.count == 3 else { exit(2) }
             await verifyWorkbenchLive(at: URL(fileURLWithPath: args[1], isDirectory: true), executable: args[2])
@@ -145,13 +128,13 @@ struct Verify {
                                     codexEndpoint: args[2], claudeEndpoint: args[3],
                                     hookRevisions: URL(fileURLWithPath: args[4], isDirectory: true))
         case "parallel":
-            await parallel()
+            try await parallel()
         case "prompt":
             guard args.count >= 2, ["approval", "option"].contains(args[1]) else { exit(2) }
-            await prompt(approval: args[1] == "approval")
+            try await prompt(approval: args[1] == "approval")
         case "history", "setup":
             guard args.count == 2 else { exit(2) }
-            await history(id: args[1], forkSession: args[0] == "history")
+            try await history(id: args[1], forkSession: args[0] == "history")
         default:
             print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | workflow-message-images <output-directory> <png> | waterfall-render <fixture-directory> | vertical-workflow-render <fixture-directory> | workflow-stability <output-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
@@ -3738,161 +3721,143 @@ struct Verify {
     }
 
     @MainActor
-    static func history(id: String, forkSession: Bool) async {
+    static func history(id: String, forkSession: Bool) async throws {
         let rpc = RPC()
+        defer { rpc.close() }
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
         await workspace.connect(.managed)
-        guard workspace.connected else { print(workspace.error ?? "Did not initialize"); exit(1) }
-        do {
-            let stored = try await rpc.request("thread/read", ["threadId": id, "includeTurns": false])
-            guard let cwd = stored.object("thread")?.string("cwd"),
-                  URL(fileURLWithPath: cwd).lastPathComponent.hasPrefix("agenttracter-") else {
-                throw RPCError.rejected("The history check requires a thread created by the verification tool.")
-            }
-            await workspace.openTelemetrySession(id)
-            let loadedItems = workspace.lanes(id).reduce(0) { $0 + workspace.activity(for: $1.session.id).count }
-            guard loadedItems > 0 else { throw RPCError.rejected(workspace.error ?? "No persisted items were loaded.") }
-            print("Loaded \(loadedItems) historical items and \(workspace.lanes(id).count) agent lanes.")
-            await workspace.inspectProject(cwd: cwd)
-            for (name, inventory) in workspace.setup.sorted(by: { $0.key < $1.key }) {
-                print("Project Setup \(name): \(inventory.entries.count) entries, \(inventory.issues.count) issues")
-            }
-            guard workspace.setup.count == 3 else { throw RPCError.rejected("Did not retrieve every project setup category.") }
-            if let issues = workspace.setup["MCP connections"]?.issues, !issues.isEmpty {
-                throw RPCError.rejected(issues.joined(separator: "\n"))
-            }
-            if forkSession {
-                await workspace.fork(id)
-                guard let fork = workspace.selectedSession, fork != id else { throw RPCError.rejected(workspace.error ?? "Fork did not create a session.") }
-                await workspace.subscribe(fork)
-                print("Created and opened a fork of the test session.")
-            }
-        } catch {
-            print(error.localizedDescription)
-            rpc.close()
-            exit(1)
+        guard workspace.connected else { throw RPCError.rejected(workspace.error ?? "Did not initialize") }
+        let stored = try await rpc.request("thread/read", ["threadId": id, "includeTurns": false])
+        guard let cwd = stored.object("thread")?.string("cwd"),
+              URL(fileURLWithPath: cwd).lastPathComponent.hasPrefix("agenttracter-") else {
+            throw RPCError.rejected("The history check requires a thread created by the verification tool.")
         }
-        rpc.close()
+        await workspace.openTelemetrySession(id)
+        let loadedItems = workspace.lanes(id).reduce(0) { $0 + workspace.activity(for: $1.session.id).count }
+        guard loadedItems > 0 else { throw RPCError.rejected(workspace.error ?? "No persisted items were loaded.") }
+        print("Loaded \(loadedItems) historical items and \(workspace.lanes(id).count) agent lanes.")
+        await workspace.inspectProject(cwd: cwd)
+        for (name, inventory) in workspace.setup.sorted(by: { $0.key < $1.key }) {
+            print("Project Setup \(name): \(inventory.entryCount) entries, \(inventory.issues.count) issues")
+        }
+        guard workspace.setup.count == 3 else { throw RPCError.rejected("Did not retrieve every project setup category.") }
+        if let issues = workspace.setup["MCP connections"]?.issues, !issues.isEmpty {
+            throw RPCError.rejected(issues.joined(separator: "\n"))
+        }
+        if forkSession {
+            await workspace.fork(id)
+            guard let fork = workspace.selectedSession, fork != id else { throw RPCError.rejected(workspace.error ?? "Fork did not create a session.") }
+            await workspace.subscribe(fork)
+            print("Created and opened a fork of the test session.")
+        }
     }
 
     @MainActor
-    static func prompt(approval: Bool) async {
+    static func prompt(approval: Bool) async throws {
         let rpc = RPC()
+        defer { rpc.close() }
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
         await workspace.connect(.managed)
-        guard workspace.connected else { print(workspace.error ?? "Did not initialize"); exit(1) }
+        guard workspace.connected else { throw RPCError.rejected(workspace.error ?? "Did not initialize") }
         let directory = FileManager.default.temporaryDirectory.appending(path: "agenttracter-check-" + UUID().uuidString)
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            var settings: JSONObject = ["cwd": directory.path, "historyMode": "paginated"]
-            if approval { settings["approvalPolicy"] = "untrusted" }
-            let start = try await rpc.request("thread/start", settings)
-            guard let thread = start.object("thread")?.string("id"), let model = start.string("model") else {
-                throw RPCError.rejected("Codex did not create the test thread.")
-            }
-            print("Test thread: \(thread), mode: \(approval ? "approval" : "option")")
-            fflush(stdout)
-            let marker = approval ? "APPROVAL_COMPLETE" : "OPTION_COMPLETE"
-            let text = approval
-                ? "Run exactly /usr/bin/printf AGENTTRACTER_APPROVAL_OK with the shell tool and then say APPROVAL_COMPLETE."
-                : "Use request_user_input to ask one question with options Cedar and Birch. Then output OPTION_COMPLETE and the chosen option."
-            var params: JSONObject = [
-                "threadId": thread, "input": [["type": "text", "text": text, "text_elements": []]],
-                "effort": "low"
-            ]
-            if !approval {
-                params["collaborationMode"] = ["mode": "plan", "settings": [
-                    "model": model, "reasoning_effort": "low", "developer_instructions": NSNull()
-                ]]
-            }
-            let result = try await rpc.request("turn/start", params)
-            guard let turn = result.object("turn")?.string("id") else { throw RPCError.rejected("No turn ID.") }
-            func matching() -> HumanRequest? {
-                workspace.pending.first { request in
-                    guard request.thread == thread, request.turn == turn else { return false }
-                    if approval {
-                        return request.method == "item/commandExecution/requestApproval" &&
-                            isApprovalCommand(request.data.string("command"))
-                    }
-                    return request.questions.count == 1 &&
-                        (request.questions.first?.objects("options").contains { isCedar($0.string("label")) } ?? false)
-                }
-            }
-            guard await wait(.seconds(45), for: { matching() != nil || workspace.error != nil }),
-                  let request = matching() else {
-                let items = workspace.activity(for: thread)
-                print("Observed: \(workspace.observedMethods.sorted()), items: \(items.map { $0.kind + " " + $0.title })")
-                throw RPCError.rejected(workspace.error ?? "Expected request was not sent.")
-            }
-            workspace.select(request)
-            if let path = ProcessInfo.processInfo.environment["AGENTTRACTER_VERIFY_PNG"] {
-                _ = NSApplication.shared.setActivationPolicy(.prohibited)
-                render(workspace, path: path)
-            }
-            if approval {
-                workspace.reply(request, result: request.decision(accept: true))
-            } else if let question = request.questions.first, let id = question.string("id"),
-                      let label = question.objects("options").compactMap({ $0.string("label") }).first(where: isCedar) {
-                workspace.reply(request, result: request.response(answers: [id: label]))
-            }
-            guard await wait(.seconds(45), for: {
-                workspace.requests[request.id]?.finished != nil &&
-                    workspace.activity(for: thread).contains {
-                        $0.kind == "agentMessage" && $0.detail?.contains(marker) == true &&
-                            (approval || $0.detail?.contains("Cedar") == true)
-                    }
-            }) else { throw RPCError.rejected(workspace.error ?? "Request was not resolved with the expected continuation.") }
-            print("Request \(request.method) resolved and original turn continued.")
-        } catch {
-            print(error.localizedDescription)
-            rpc.close()
-            exit(1)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var settings: JSONObject = ["cwd": directory.path, "historyMode": "paginated"]
+        if approval { settings["approvalPolicy"] = "untrusted" }
+        let start = try await rpc.request("thread/start", settings)
+        guard let thread = start.object("thread")?.string("id"), let model = start.string("model") else {
+            throw RPCError.rejected("Codex did not create the test thread.")
         }
-        rpc.close()
+        print("Test thread: \(thread), mode: \(approval ? "approval" : "option")")
+        fflush(stdout)
+        let marker = approval ? "APPROVAL_COMPLETE" : "OPTION_COMPLETE"
+        let text = approval
+            ? "Run exactly /usr/bin/printf AGENTTRACTER_APPROVAL_OK with the shell tool and then say APPROVAL_COMPLETE."
+            : "Use request_user_input to ask one question with options Cedar and Birch. Then output OPTION_COMPLETE and the chosen option."
+        var params: JSONObject = [
+            "threadId": thread, "input": [["type": "text", "text": text, "text_elements": []]],
+            "effort": "low"
+        ]
+        if !approval {
+            params["collaborationMode"] = ["mode": "plan", "settings": [
+                "model": model, "reasoning_effort": "low", "developer_instructions": NSNull()
+            ]]
+        }
+        let result = try await rpc.request("turn/start", params)
+        guard let turn = result.object("turn")?.string("id") else { throw RPCError.rejected("No turn ID.") }
+        func matching() -> HumanRequest? {
+            workspace.pending.first { request in
+                guard request.thread == thread, request.turn == turn else { return false }
+                if approval {
+                    return request.method == "item/commandExecution/requestApproval" &&
+                        isApprovalCommand(request.data.string("command"))
+                }
+                return request.questions.count == 1 &&
+                    (request.questions.first?.objects("options").contains { isCedar($0.string("label")) } ?? false)
+            }
+        }
+        guard await wait(.seconds(45), for: { matching() != nil || workspace.error != nil }),
+              let request = matching() else {
+            let items = workspace.activity(for: thread)
+            print("Observed: \(workspace.observedMethods.sorted()), items: \(items.map { $0.kind + " " + $0.title })")
+            throw RPCError.rejected(workspace.error ?? "Expected request was not sent.")
+        }
+        workspace.select(request)
+        if let path = ProcessInfo.processInfo.environment["AGENTTRACTER_VERIFY_PNG"] {
+            _ = NSApplication.shared.setActivationPolicy(.prohibited)
+            render(workspace, path: path)
+        }
+        if approval {
+            workspace.reply(request, result: request.decision(accept: true))
+        } else if let question = request.questions.first, let id = question.string("id"),
+                  let label = question.objects("options").compactMap({ $0.string("label") }).first(where: isCedar) {
+            workspace.reply(request, result: request.response(answers: [id: label]))
+        }
+        guard await wait(.seconds(45), for: {
+            workspace.requests[request.id]?.finished != nil &&
+                workspace.activity(for: thread).contains {
+                    $0.kind == "agentMessage" && $0.detail?.contains(marker) == true &&
+                        (approval || $0.detail?.contains("Cedar") == true)
+                }
+        }) else { throw RPCError.rejected(workspace.error ?? "Request was not resolved with the expected continuation.") }
+        print("Request \(request.method) resolved and original turn continued.")
     }
 
     @MainActor
-    static func parallel() async {
+    static func parallel() async throws {
         let rpc = RPC()
+        defer { rpc.close() }
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
         await workspace.connect(.managed)
-        guard workspace.connected else { print(workspace.error ?? "Did not initialize"); exit(1) }
+        guard workspace.connected else { throw RPCError.rejected(workspace.error ?? "Did not initialize") }
         let directory = FileManager.default.temporaryDirectory.appending(path: "agenttracter-parallel-" + UUID().uuidString)
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let start = try await rpc.request("thread/start", ["cwd": directory.path, "historyMode": "paginated"])
-            guard let thread = start.object("thread")?.string("id") else { throw RPCError.rejected("No test thread.") }
-            print("Parallel test thread: \(thread)")
-            fflush(stdout)
-            let prompt = """
-                Explicitly spawn two Codex subagents before waiting, one to compute 3+4 and the other 6+8.                 Run them in parallel. Wait for and report both results. Do not run shell commands.
-                """
-            _ = try await rpc.request("turn/start", [
-                "threadId": thread, "effort": "low",
-                "input": [["type": "text", "text": prompt, "text_elements": []]]
-            ])
-            var observedOverlap = false
-            let completed = await wait(.seconds(70)) {
-                let children = workspace.lanes(thread).dropFirst().map(\.session)
-                observedOverlap = observedOverlap || children.filter { $0.status == "active" }.count >= 2
-                return children.count >= 2 && workspace.liveTurns[thread] == nil &&
-                    workspace.activity(for: thread).contains { $0.kind == "agentMessage" && $0.finished != nil }
-            }
-            let childCount = workspace.lanes(thread).count - 1
-            let related = workspace.activity(for: thread).filter { $0.kind.hasPrefix("collab") }.map(\.title)
-            print("Subagent lanes: \(childCount), active overlap: \(observedOverlap), turn completed: \(completed), coordination: \(related)")
-            if let path = ProcessInfo.processInfo.environment["AGENTTRACTER_VERIFY_PNG"] {
-                _ = NSApplication.shared.setActivationPolicy(.prohibited)
-                await workspace.select(thread)
-                render(workspace, path: path)
-            }
-            guard completed, observedOverlap else { throw RPCError.rejected(workspace.error ?? "Could not verify parallel execution.") }
-        } catch {
-            print(error.localizedDescription)
-            rpc.close()
-            exit(1)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let start = try await rpc.request("thread/start", ["cwd": directory.path, "historyMode": "paginated"])
+        guard let thread = start.object("thread")?.string("id") else { throw RPCError.rejected("No test thread.") }
+        print("Parallel test thread: \(thread)")
+        fflush(stdout)
+        let prompt = """
+            Explicitly spawn two Codex subagents before waiting, one to compute 3+4 and the other 6+8.                 Run them in parallel. Wait for and report both results. Do not run shell commands.
+            """
+        _ = try await rpc.request("turn/start", [
+            "threadId": thread, "effort": "low",
+            "input": [["type": "text", "text": prompt, "text_elements": []]]
+        ])
+        var observedOverlap = false
+        let completed = await wait(.seconds(70)) {
+            let children = workspace.lanes(thread).dropFirst().map(\.session)
+            observedOverlap = observedOverlap || children.filter { $0.status == "active" }.count >= 2
+            return children.count >= 2 && workspace.liveTurns[thread] == nil &&
+                workspace.activity(for: thread).contains { $0.kind == "agentMessage" && $0.finished != nil }
         }
-        rpc.close()
+        let childCount = workspace.lanes(thread).count - 1
+        let related = workspace.activity(for: thread).filter { $0.kind.hasPrefix("collab") }.map(\.title)
+        print("Subagent lanes: \(childCount), active overlap: \(observedOverlap), turn completed: \(completed), coordination: \(related)")
+        if let path = ProcessInfo.processInfo.environment["AGENTTRACTER_VERIFY_PNG"] {
+            _ = NSApplication.shared.setActivationPolicy(.prohibited)
+            await workspace.select(thread)
+            render(workspace, path: path)
+        }
+        guard completed, observedOverlap else { throw RPCError.rejected(workspace.error ?? "Could not verify parallel execution.") }
     }
 
     static func isCedar(_ value: String?) -> Bool {
@@ -4411,32 +4376,26 @@ struct Verify {
     }
 
     @MainActor
-    static func verifyGoal() async {
+    static func verifyGoal() async throws {
         let rpc = RPC()
+        defer { rpc.close() }
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
         let directory = FileManager.default.temporaryDirectory.appending(path: "agenttracter-goal-" + UUID().uuidString)
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let objective = "Reply GOAL_FIXTURE_OK and mark the goal complete."
-            let created = await workspace.newSession(cwd: directory.path, prompt: objective, input: .goal)
-            guard created, workspace.mode == .managed, let id = workspace.selectedSession else {
-                throw RPCError.rejected(workspace.error ?? "New Session did not open the goal.")
-            }
-            let response = try await rpc.request("thread/goal/get", ["threadId": id])
-            try require(response.object("goal")?.string("objective") == objective, "Goal was not stored on the original thread.")
-            let answered = await wait(.seconds(30)) {
-                workspace.error != nil || workspace.activity(for: id).contains {
-                    $0.kind == "agentMessage" && $0.detail?.contains("GOAL_FIXTURE_OK") == true
-                }
-            }
-            try require(answered && workspace.error == nil, workspace.error ?? "The agent did not run the new goal.")
-            print("New Session started Codex, set the persisted goal, and displayed the agent’s output.")
-        } catch {
-            print(error.localizedDescription)
-            rpc.close()
-            exit(1)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let objective = "Reply GOAL_FIXTURE_OK and mark the goal complete."
+        let created = await workspace.newSession(cwd: directory.path, prompt: objective, input: .goal)
+        guard created, workspace.mode == .managed, let id = workspace.selectedSession else {
+            throw RPCError.rejected(workspace.error ?? "New Session did not open the goal.")
         }
-        rpc.close()
+        let response = try await rpc.request("thread/goal/get", ["threadId": id])
+        try require(response.object("goal")?.string("objective") == objective, "Goal was not stored on the original thread.")
+        let answered = await wait(.seconds(30)) {
+            workspace.error != nil || workspace.activity(for: id).contains {
+                $0.kind == "agentMessage" && $0.detail?.contains("GOAL_FIXTURE_OK") == true
+            }
+        }
+        try require(answered && workspace.error == nil, workspace.error ?? "The agent did not run the new goal.")
+        print("New Session started Codex, set the persisted goal, and displayed the agent’s output.")
     }
 
     @MainActor

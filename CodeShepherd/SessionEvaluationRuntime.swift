@@ -15,18 +15,43 @@ struct SessionEvaluationCandidate: Identifiable {
 struct SessionEvaluationRuntimeInput {
     let instructions: String
     let context: String
+    let codexContent: [JSONObject]
+    let claudeContent: [JSONObject]?
     let schema: JSONObject
     let effort: String?
 
     init(_ body: Data) throws {
         guard let request = try JSONSerialization.jsonObject(with: body) as? JSONObject,
               let instructions = request.objects("input").first?.string("content"),
-              let context = request.objects("input").last?.string("content"),
+              let user = request.objects("input").last,
+              let context = user.string("content") ?? user.objects("content").first?.string("text"),
               let schema = request.object("text")?.object("format")?.object("schema") else {
             throw SessionEvaluationError.invalidSpecification
         }
         self.instructions = instructions
         self.context = context
+        var codex: [JSONObject] = []
+        var claude: [JSONObject] = []
+        for part in user.objects("content") {
+            switch part.string("type") {
+            case "input_text":
+                guard let text = part.string("text") else { throw SessionEvaluationError.invalidSpecification }
+                codex.append(["type": "text", "text": text, "text_elements": []])
+                claude.append(["type": "text", "text": text])
+            case "input_image":
+                let prefix = "data:image/png;base64,"
+                guard let url = part.string("image_url"), url.hasPrefix(prefix) else {
+                    throw SessionEvaluationError.invalidSpecification
+                }
+                codex.append(["type": "image", "url": url])
+                claude.append(["type": "image", "source": ["type": "base64", "media_type": "image/png",
+                                                           "data": String(url.dropFirst(prefix.count))]])
+            default:
+                throw SessionEvaluationError.invalidSpecification
+            }
+        }
+        codexContent = codex.isEmpty ? [["type": "text", "text": context, "text_elements": []]] : codex
+        claudeContent = claude.isEmpty ? nil : claude
         self.schema = schema
         effort = request.object("reasoning")?.string("effort")
     }
@@ -150,7 +175,7 @@ extension Workspace {
         case .codex:
             let providers = try await configuredProviders(allowOffline: true)
             guard let provider = providers.first(where: { $0.id == profile.provider }),
-                  try await configuredModels(provider: profile.provider, allowOffline: true).contains(where: { $0.id == profile.model }) else {
+                  let model = try await configuredModels(provider: profile.provider, allowOffline: true).first(where: { $0.id == profile.model }) else {
                 throw EvaluationJudgeExecutionError.unsupportedProvider
             }
             let endpoint: URL
@@ -162,7 +187,7 @@ extension Workspace {
                 endpoint = URL(string: "codeshepherd-runtime://codex")!
             }
             return .init(runtime: .codex, provider: profile.provider, endpoint: endpoint,
-                         connectionIdentity: evaluationConnectionIdentity)
+                         connectionIdentity: evaluationConnectionIdentity, acceptsImages: model.acceptsImages)
         case .claude:
             guard profile.provider != ClaudeRuntime.subscriptionID || claudeSubscriptionEnabled,
                   let runtime = try await ClaudeRuntimeStore.resolve(profile.provider),

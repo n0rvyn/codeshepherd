@@ -12,7 +12,7 @@ enum AgentProviderEndpoint: Codable, Equatable, Sendable {
     }
 
     static func reviewedURL(_ value: String) -> Self? {
-        guard EvaluationPrivacy.redact(value) == value,
+        guard EvaluationPrivacy.passesRedactionCheck(value),
               let url = TracePropagationProbe.endpoint(value),
               URLComponents(url: url, resolvingAgainstBaseURL: false)?.query == nil else { return nil }
         return .url(url.absoluteString)
@@ -33,7 +33,7 @@ struct AgentModelRoute: Codable, Equatable, Sendable {
 
     var label: String { "\(model) · \(provider) · \(endpoint.label)" }
     var canStore: Bool {
-        [provider, model].allSatisfy { !$0.isEmpty && EvaluationPrivacy.redact($0) == $0 } && endpoint.canStore
+        [provider, model].allSatisfy { !$0.isEmpty && EvaluationPrivacy.passesRedactionCheck($0) } && endpoint.canStore
     }
 }
 
@@ -46,7 +46,7 @@ struct AgentProviderChoice: Identifiable {
     let authMode: String?
 
     init?(_ row: JSONObject) {
-        guard let id = row.string("id"), !id.isEmpty, EvaluationPrivacy.redact(id) == id else { return nil }
+        guard let id = row.string("id"), !id.isEmpty, EvaluationPrivacy.passesRedactionCheck(id) else { return nil }
         self.id = id
         name = EvaluationPrivacy.redact(row.string("name") ?? id)
         let settings = row.object("settings")
@@ -71,21 +71,24 @@ struct AgentModelChoice: Identifiable {
     let name: String
     let efforts: [String]
     let isDefault: Bool
+    let acceptsImages: Bool?
 
-    init(id: String, name: String, efforts: [String], isDefault: Bool) {
+    init(id: String, name: String, efforts: [String], isDefault: Bool, acceptsImages: Bool? = nil) {
         self.id = id
         self.name = name
         self.efforts = efforts
         self.isDefault = isDefault
+        self.acceptsImages = acceptsImages
     }
 
     init?(_ row: JSONObject) {
-        guard let model = row.string("model"), !model.isEmpty, EvaluationPrivacy.redact(model) == model else { return nil }
+        guard let model = row.string("model"), !model.isEmpty, EvaluationPrivacy.passesRedactionCheck(model) else { return nil }
         id = model
         name = EvaluationPrivacy.redact(row.string("displayName") ?? model)
         efforts = row.objects("supportedReasoningEfforts").compactMap { $0.string("reasoningEffort") }
             .filter { AgentLaunchProfile.efforts.contains($0) }
         isDefault = row["isDefault"] as? Bool == true
+        acceptsImages = (row["inputModalities"] as? [String]).map { $0.contains("image") }
     }
 }
 
@@ -142,10 +145,10 @@ struct ConfiguredLLMAPI: Codable, Identifiable, Equatable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if models.isEmpty, let model = vendor.defaultModel { models = [model] }
         let endpoint = vendor == .custom ? endpoint : vendor.baseURL
-        guard !name.isEmpty, EvaluationPrivacy.redact(name) == name else { throw ConfiguredLLMAPIError.invalidName }
+        guard !name.isEmpty, EvaluationPrivacy.passesRedactionCheck(name) else { throw ConfiguredLLMAPIError.invalidName }
         guard !models.isEmpty, Set(models).count == models.count,
-              models.allSatisfy({ EvaluationPrivacy.redact($0) == $0 }) else { throw ConfiguredLLMAPIError.invalidModels }
-        guard EvaluationPrivacy.redact(endpoint) == endpoint, let base = TracePropagationProbe.endpoint(endpoint),
+              models.allSatisfy(EvaluationPrivacy.passesRedactionCheck) else { throw ConfiguredLLMAPIError.invalidModels }
+        guard EvaluationPrivacy.passesRedactionCheck(endpoint), let base = TracePropagationProbe.endpoint(endpoint),
               URLComponents(url: base, resolvingAgainstBaseURL: false)?.query == nil else {
             throw ConfiguredLLMAPIError.invalidEndpoint
         }
