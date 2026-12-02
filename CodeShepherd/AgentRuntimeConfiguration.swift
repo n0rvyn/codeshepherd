@@ -589,7 +589,7 @@ struct SettingsCenter: View {
         case .evaluationProfiles:
             SessionEvaluationProfilesView(coordinator: workspace.sessionEvaluation, workspace: workspace)
         case .workflow:
-            WorkflowSettingsView()
+            WorkflowSettingsView(workspace: workspace)
                 .scrollContentBackground(.hidden)
         case .insight:
             SessionTurnJudgeSettings(workspace: workspace)

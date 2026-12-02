@@ -60,6 +60,7 @@ struct CodexSlashCommand: Identifiable, Equatable {
     let name: String
     let detail: String
     let skillPath: String?
+    var purpose: String? = nil
 
     var id: String { skillPath ?? name }
 
@@ -514,6 +515,7 @@ struct HumanRequest: Identifiable {
     var finished: Date?
     var resolvedByServer = false
     var endedWithTurn: Bool?
+    var expired = false
     var answeredQuestionIDs: Set<String> = []
 
     init?(message: JSONObject, received: Date = .now, origin: SessionOrigin? = nil) {
@@ -610,6 +612,7 @@ struct HumanRequest: Identifiable {
         }
     }
     var waitLabel: String { questions.isEmpty ? "Awaiting approval" : "Awaiting answer" }
+    var closedLabel: String { expired ? "Expired" : resolvedByServer ? "Resolved" : "Closed" }
     var approvalDecisions: [String] {
         (data["availableDecisions"] as? [Any])?.compactMap { $0 as? String } ?? ["accept", "decline"]
     }
@@ -1350,6 +1353,11 @@ final class Workspace: ObservableObject {
     private var subscribing: Set<String> = []
     private var titleJobs: Set<String> = []
     private var observedQuestionAnswers: [String: [String: Date]] = [:]
+    private static let asyncQuestionReplyMinutesKey = "asyncQuestionReplyMinutes"
+    private static let defaultAsyncQuestionReplyMinutes = 5
+    @Published private(set) var asyncQuestionReplyMinutes: Int
+    private var asyncQuestionExpiryTask: Task<Void, Never>?
+    private var asyncQuestionRefreshQueued = false
     private var hiddenCachedSessions: [String: Session] = [:]
     private var loadedHistory: Set<String> = []
     private var delegationBackfills: Set<String> = []
@@ -1385,6 +1393,8 @@ final class Workspace: ObservableObject {
     init(telemetry: TelemetryStore? = nil, rpc: RPC? = nil, cache: SessionCache? = nil,
          apiPreferences: UserDefaults = .standard) {
         self.apiPreferences = apiPreferences
+        let savedReplyMinutes = apiPreferences.integer(forKey: Self.asyncQuestionReplyMinutesKey)
+        asyncQuestionReplyMinutes = savedReplyMinutes > 0 ? savedReplyMinutes : Self.defaultAsyncQuestionReplyMinutes
         configuredLLMAPIs = ConfiguredLLMAPI.load(from: apiPreferences, hasOpenAIKey: {
             (try? SessionTurnJudgeKeychain.contains($0)) == true
         }, hasOpenAIEnvironment: EvaluationJudgeTarget.environmentKey(ConfiguredLLMAPI.legacyOpenAIEnvironment) != nil)
@@ -1419,6 +1429,7 @@ final class Workspace: ObservableObject {
     }
 
     func saveBeforeQuit() async {
+        asyncQuestionExpiryTask?.cancel()
         sessionManager.claude.client.close()
         receiver?.stop()
         await stopGRPCCollector()
@@ -1478,6 +1489,7 @@ final class Workspace: ObservableObject {
                 if history.includesPrompts == true { cachedPrompts.insert(id) }
                 historyVersions[id] = history.verifiedVersion
             }
+            queueAsyncQuestionExpiryRefresh()
         } catch {
             cacheHistoryReads.subtract(ids)
             cacheError = "Couldn’t read saved history. " + error.localizedDescription
@@ -1616,6 +1628,55 @@ final class Workspace: ObservableObject {
 
     var pending: [HumanRequest] {
         requests.values.filter { $0.finished == nil }.sorted { $0.started < $1.started }
+    }
+
+    func setAsyncQuestionReplyMinutes(_ minutes: Int) {
+        guard minutes > 0, minutes != asyncQuestionReplyMinutes else { return }
+        asyncQuestionReplyMinutes = minutes
+        apiPreferences.set(minutes, forKey: Self.asyncQuestionReplyMinutesKey)
+        refreshAsyncQuestionExpiry()
+    }
+
+    private func asyncQuestionDeadline(_ request: HumanRequest) -> Date? {
+        guard request.isAsyncQuestion, let turnID = request.turn,
+              let turn = turns[turnID], turn.thread == request.thread, let finished = turn.finished else { return nil }
+        return finished.addingTimeInterval(Double(asyncQuestionReplyMinutes) * 60)
+    }
+
+    private func queueAsyncQuestionExpiryRefresh() {
+        guard !asyncQuestionRefreshQueued else { return }
+        asyncQuestionRefreshQueued = true
+        Task { [weak self] in
+            guard let self else { return }
+            self.asyncQuestionRefreshQueued = false
+            self.refreshAsyncQuestionExpiry()
+        }
+    }
+
+    private func refreshAsyncQuestionExpiry() {
+        asyncQuestionExpiryTask?.cancel()
+        asyncQuestionExpiryTask = nil
+        let now = Date.now
+        var nextDeadline: Date?
+        for request in requests.values where request.isAsyncQuestion && request.finished == nil {
+            guard let deadline = asyncQuestionDeadline(request) else { continue }
+            if deadline <= now {
+                var expired = request
+                expired.finished = max(request.started, deadline)
+                expired.expired = true
+                requests[request.id] = expired
+                scheduleCacheWrite(history: request.thread)
+            } else {
+                nextDeadline = min(nextDeadline ?? deadline, deadline)
+            }
+        }
+        guard let nextDeadline else { return }
+        let interval = min(nextDeadline.timeIntervalSince(now), 24 * 60 * 60)
+        asyncQuestionExpiryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(interval))
+            guard !Task.isCancelled else { return }
+            self?.refreshAsyncQuestionExpiry()
+        }
     }
 
     struct ProjectActivity {
@@ -1919,7 +1980,15 @@ final class Workspace: ObservableObject {
             }
             await loadSessions(quietly: quietly)
             if let loaded = await discoverLoaded() { await hideUnavailableCachedSessions(loaded: loaded) }
-            if let selectedSession { await history(selectedSession) }
+            let selected = selectedSession
+            if let selected { await history(selected) }
+            let connection = connectionRevision
+            let questionRoots = Set(pending.lazy.filter {
+                $0.isAsyncQuestion && self.asyncQuestionDeadline($0) == nil && self.sessionManager.owns($0.origin)
+            }.map { self.root(for: $0.thread) })
+            for root in questionRoots where root != selected && connection == connectionRevision {
+                await history(root)
+            }
             if evaluationStarted {
                 for session in sessionEvaluation.records.keys where evaluationOrigin(session).platform == .codex {
                     Task { await self.sessionEvaluation.reconcile(session) }
@@ -2994,7 +3063,7 @@ final class Workspace: ObservableObject {
                   let file = skill.string("path"), file.hasPrefix("/"), seen.insert(file).inserted else { return nil }
             let detail = skill.object("interface")?.string("shortDescription") ??
                 skill.string("shortDescription") ?? skill.string("description") ?? ""
-            return CodexSlashCommand(name: name, detail: detail, skillPath: file)
+            return CodexSlashCommand(name: name, detail: detail, skillPath: file, purpose: skill.string("description"))
         }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
     }
 
@@ -3690,6 +3759,7 @@ final class Workspace: ObservableObject {
                     defer { awaitingAcknowledgement.remove(current.id) }
                     guard connection == connectionRevision,
                           let pending = requests[current.id], pending.finished == nil,
+                          asyncQuestionDeadline(pending).map({ $0 > .now }) != false,
                           pending.answeredQuestionIDs == current.answeredQuestionIDs,
                           sessionChatAction(for: current.thread) == action else { return }
                     do {
@@ -3764,6 +3834,7 @@ final class Workspace: ObservableObject {
 
     func canReply(to request: HumanRequest) -> Bool {
         guard let live = requests[request.id], live.finished == nil else { return false }
+        if let deadline = asyncQuestionDeadline(live), deadline <= .now { return false }
         if request.isAsyncQuestion, case .unavailable = sessionChatAction(for: request.thread) { return false }
         guard request.origin == sessionManager.origin(for: request.thread),
               request.platform == .claudeCode ? liveTurns[request.thread] == request.turn : connected else { return false }
@@ -4349,6 +4420,7 @@ final class Workspace: ObservableObject {
                              evaluationExecutionCost: previous?.evaluationExecutionCost,
                              evaluationGitEvidence: previous?.evaluationGitEvidence,
                              evaluationGitLimitation: previous?.evaluationGitLimitation)
+        if turns[id]?.finished != previous?.finished { queueAsyncQuestionExpiryRefresh() }
         scheduleCacheWrite(history: thread, checkpoint: false)
     }
 
@@ -4693,6 +4765,7 @@ final class Workspace: ObservableObject {
                requests[request.id] == nil {
                 requests[request.id] = request
                 reconcileAsyncQuestion(request)
+                queueAsyncQuestionExpiryRefresh()
             }
             if kind == "userMessage" {
                 let replies = item.objects("content").flatMap { HumanRequest.asyncAnswers(in: $0.string("text") ?? "") }
@@ -4741,7 +4814,10 @@ final class Workspace: ObservableObject {
             guard let id = reply["questionItemId"], reply["answer"] != nil else { continue }
             if observedQuestionAnswers[thread]?[id] == nil { observedQuestionAnswers[thread, default: [:]][id] = date }
         }
-        for request in pending where request.thread == thread && request.isAsyncQuestion { reconcileAsyncQuestion(request) }
+        for request in requests.values where request.thread == thread && request.isAsyncQuestion &&
+            (request.finished == nil || request.expired) {
+            reconcileAsyncQuestion(request)
+        }
     }
 
     private func reconcileAsyncQuestion(_ request: HumanRequest) {
@@ -4752,8 +4828,10 @@ final class Workspace: ObservableObject {
         if answered.count == questionIDs.count, let finished = answered.compactMap({ timestamps[$0] }).max() {
             requests[request.id]?.finished = max(request.started, finished)
             requests[request.id]?.resolvedByServer = true
+            requests[request.id]?.expired = false
             awaitingAcknowledgement.remove(request.id)
             scheduleCacheWrite(history: request.thread)
+            queueAsyncQuestionExpiryRefresh()
         }
     }
 

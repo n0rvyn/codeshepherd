@@ -199,6 +199,57 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testAsyncQuestionReplyWindowExpiresFromTheOriginalTurnEnd() async throws {
+        let suite = "CodeShepherd.QuestionWindow." + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), apiPreferences: preferences)
+        XCTAssertEqual(workspace.asyncQuestionReplyMinutes, 5)
+        let now = Date.now
+        workspace.consume(["method": "turn/started", "params": [
+            "threadId": "root", "turn": ["id": "original", "status": "inProgress"]
+        ]], received: now.addingTimeInterval(-600))
+        workspace.consume(["method": "item/completed", "params": [
+            "threadId": "root", "turnId": "original",
+            "item": ["id": "choice", "type": "agentMessage", "text": "Which build?",
+                     "questions": [["title": "Which build?", "options": ["Debug", "Release"]]]]
+        ]], received: now.addingTimeInterval(-590))
+        let question = try XCTUnwrap(workspace.pending.first)
+        workspace.setAsyncQuestionReplyMinutes(1)
+        XCTAssertEqual(workspace.pending.first?.id, question.id)
+
+        let ended = Date.now.addingTimeInterval(-59)
+        workspace.consume(["method": "turn/completed", "params": [
+            "threadId": "root", "turn": ["id": "original", "status": "completed"]
+        ]], received: ended)
+        workspace.consume(["method": "turn/started", "params": [
+            "threadId": "root", "turn": ["id": "later", "status": "inProgress"]
+        ]])
+        workspace.consume(["id": 0, "method": "item/tool/requestUserInput", "params": [
+            "threadId": "root", "turnId": "later", "itemId": "blocking",
+            "questions": [["id": "blocking", "question": "Proceed?"]]
+        ]])
+        XCTAssertEqual(workspace.pending.count, 2)
+        let limit = ContinuousClock.now + .seconds(4)
+        while workspace.requests[question.id]?.expired != true, ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(workspace.pending.map(\.method), ["item/tool/requestUserInput"])
+        let expired = try XCTUnwrap(workspace.requests[question.id])
+        XCTAssertTrue(expired.expired)
+        XCTAssertEqual(expired.finished, ended.addingTimeInterval(60))
+        XCTAssertFalse(expired.resolvedByServer)
+        XCTAssertFalse(workspace.canReply(to: expired))
+        XCTAssertEqual(workspace.activities(in: "root").first { $0.kind == "agentMessage" }?.detail, "Which build?")
+        let saved = try XCTUnwrap(SessionCache.History.ResolvedRequest(expired))
+        let roundTrip = try JSONDecoder().decode(SessionCache.History.ResolvedRequest.self,
+                                                 from: JSONEncoder().encode(saved))
+        XCTAssertEqual(try roundTrip.restore()?.closedLabel, "Expired")
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), apiPreferences: preferences)
+        XCTAssertEqual(reopened.asyncQuestionReplyMinutes, 1)
+    }
+
+    @MainActor
     func testCodexRuntimeUsesReportedValuesAndSurvivesSparseSessionUpdates() throws {
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
         func started(_ record: JSONObject) {

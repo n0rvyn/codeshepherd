@@ -1234,6 +1234,86 @@ final class SessionEvaluationTests: XCTestCase {
     }
 
     @MainActor
+    func testGeneratorReceivesPurposeForExactInvokedSkills() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appending(path: "app-server")
+        try #"""
+        #!/usr/bin/python3
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            result = {"data": []}
+            if request["method"] == "skills/list":
+                result = {"data": [{"cwd": "/tmp", "skills": [
+                    {"name": "dev-workflow:issue", "path": "/skills/issue/SKILL.md", "enabled": True,
+                     "description": "Create a GitHub issue. api_key=fixture-secret-value",
+                     "shortDescription": "GitHub"},
+                    {"name": "other:issue", "path": "/skills/other/SKILL.md", "enabled": True,
+                     "description": "Perform a different task."}
+                ]}]}
+            print(json.dumps({"id": request["id"], "result": result}), flush=True)
+        """#.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
+                                  cache: SessionCache(directory: directory))
+        let previous = UserDefaults.standard.object(forKey: "codexExecutable")
+        defer { rpc.close(); UserDefaults.standard.set(previous, forKey: "codexExecutable") }
+        workspace.executable = executable.path
+        let provider = try XCTUnwrap(AgentProviderChoice(["id": "fixture", "baseUrl": "http://127.0.0.1:8765/v1",
+            "settings": ["type": "customGateway", "auth": ["mode": "none"]]]))
+        let target = try EvaluationJudgeTarget(provider: provider)
+        var requests: [JSONObject] = []
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory),
+            resolveTarget: { _, _ in target }, request: { body, model, _ in
+                let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? JSONObject)
+                let user = try XCTUnwrap(request.objects("input").first { $0.string("role") == "user" }?.string("content"))
+                requests.append(try XCTUnwrap(JSONSerialization.jsonObject(with: Data(user.utf8)) as? JSONObject))
+                return .init(id: UUID().uuidString, model: model,
+                    text: #"{"goal":"Identify the requested result","requirements":[],"assumptions":[],"criteria":[],"question":"What result?"}"#,
+                    inputTokens: 1, outputTokens: 1)
+            })
+        workspace.sessionEvaluation = coordinator
+        await workspace.startSessionEvaluation()
+        for role in SessionEvaluationRole.allCases {
+            try await coordinator.saveProfile(.init(role: role, provider: "fixture", model: "fixture"))
+        }
+        await workspace.connect(.managed)
+        XCTAssertTrue(workspace.connected, workspace.error ?? "")
+        let approved = try await coordinator.destinations()
+        let skill = ["type": "skill", "name": "dev-workflow:issue", "path": "/skills/issue/SKILL.md"]
+        let stale = ["type": "skill", "name": "other:issue", "path": "/skills/issue/SKILL.md"]
+        for (id, content) in [
+            ("filing", [["type": "text", "text": "File an issue for editable provider URLs."], skill, skill, stale]),
+            ("development", [["type": "text", "text": "Build editable provider URLs."]]),
+            ("unresolved", [["type": "text", "text": "Use this skill for editable provider URLs."], stale])
+        ] {
+            workspace.consume(["method": "thread/started", "params": ["thread": ["id": id, "cwd": "/tmp"]]])
+            workspace.consume(["method": "item/completed", "params": ["threadId": id, "turnId": "turn",
+                "item": ["id": id, "type": "userMessage", "content": content]]])
+            let source = try XCTUnwrap(workspace.evaluationSources(id).first)
+            try await coordinator.prepare(session: id, sourceIDs: [source.id], approved: approved)
+            let request = try XCTUnwrap(requests.last)
+            XCTAssertEqual(request.objects("messages").first?.string("id"), source.id)
+            if id == "filing" {
+                let context = request.objects("invokedSkills")
+                XCTAssertEqual(context.count, 1)
+                XCTAssertEqual(context.first?.keys.sorted(), ["name", "purpose", "sourceID"])
+                XCTAssertEqual(context.first?.string("sourceID"), source.id)
+                XCTAssertEqual(context.first?.string("name"), "dev-workflow:issue")
+                XCTAssertEqual(context.first?.string("purpose"), "Create a GitHub issue. [redacted]")
+            } else {
+                XCTAssertNil(request["invokedSkills"])
+            }
+        }
+        XCTAssertEqual(requests.count, 3)
+    }
+
+    @MainActor
     func testCodexTerminalDrivesTwoSameSessionRepairsAndStopsAfterPass() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

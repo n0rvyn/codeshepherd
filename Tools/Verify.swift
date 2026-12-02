@@ -917,7 +917,7 @@ struct Verify {
         try await switchTo(thread)
         let backInWorkflow = await wait(.seconds(3)) { workspace.selectedSession == thread && workspace.pane == .workflow }
         try require(backInWorkflow, "The original session did not restore Workflow.")
-        renderView(WorkflowSettingsView().defaultAppStorage(defaults),
+        renderView(WorkflowSettingsView(workspace: workspace).defaultAppStorage(defaults),
                    path: directory.appending(path: "Workflow-Settings.png").path)
         puts("Verified independent session tabs and Conversation scroll, plus the Follow Live default and unread dot.")
     }
