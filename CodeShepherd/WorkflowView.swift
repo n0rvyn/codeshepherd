@@ -11,6 +11,7 @@ struct WorkflowView: View {
     @MainActor static var verticalCardLayoutTarget: (([String: CGRect], CGRect) -> Void)?
     @MainActor static var verticalCardReturnFinished: ((String) -> Void)?
     @MainActor static var connectorMotionTarget: ((CGFloat?) -> Void)?
+    @MainActor static var connectorEndpointsTarget: (([(id: String, source: CGPoint, end: CGPoint)]) -> Void)?
     @MainActor static var messageDisclosureTarget: (id: String, locate: (CGRect) -> Void)?
     @MainActor static var expandedMessageTarget: (id: String, locate: (CGRect) -> Void)?
     @MainActor static var groupDisclosureTarget: (id: String, locate: (CGRect) -> Void)?
@@ -1607,7 +1608,8 @@ struct WorkflowView: View {
                 guard let block = item.block, !block.rect.isEmpty else { return nil }
                 let rect = verticalRect(block.rect)
                 let x = min(chartWidth, max(VerticalDimensions.ruler, rect.maxX - verticalLaneOffset))
-                let y = connectorSourceY(block, viewport: viewport)
+                // Nearby messages can share a rounded marker. Its center is on the painted right edge.
+                let y = block.message ? rect.midY : connectorSourceY(block, viewport: viewport)
                 let targetY = bubble.top + min(18, bubble.headerHeight / 2)
                 return ConnectorRoute(block: block, source: CGPoint(x: x, y: y),
                                       end: CGPoint(x: chartWidth + VerticalDimensions.connector, y: targetY),
@@ -1627,6 +1629,7 @@ struct WorkflowView: View {
     private func verticalConnectors(_ bubbles: ArraySlice<Bubble>, chartWidth: CGFloat, colors: [WorkflowCategory: Color],
                                     viewport: CGRect) -> some View {
         let routes = connectorRoutes(bubbles, chartWidth: chartWidth, viewport: viewport)
+        Self.connectorEndpointsTarget?(routes.map { ($0.block.id, $0.source, $0.end) })
         let focused = routes.first { selected($0.block) }
         let targetID = Self.connectorTarget?.id
         let measured = routes.first { $0.block.id == targetID }
