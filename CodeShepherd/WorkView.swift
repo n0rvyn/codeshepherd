@@ -511,6 +511,7 @@ struct WorkView: View {
                             selected: workspace.selectedSession == task.session.id,
                             attention: task.status == "Needs you" || task.status == "Failed",
                             active: live, unread: workspace.unreadSessions.contains(task.session.id),
+                            evaluationSession: task.session.id,
                             sessionActivity: { workspace.sessionLastActivity(task.session.id) },
                             removeFavorite: favorite ? {
                                 Task { await workspace.setSessionFavorite(false, for: task.session.id) }
@@ -606,15 +607,22 @@ struct WorkView: View {
 
     private func sideRow(_ title: String, detail: String? = nil, summary: String? = nil, icon: String,
                          selected: Bool, attention: Bool = false, active: Bool = false, showArrow: Bool = false,
-                         notice: Int = 0, unread: Bool = false, sessionActivity: (() -> Date?)? = nil,
+                         notice: Int = 0, unread: Bool = false, evaluationSession: String? = nil,
+                         sessionActivity: (() -> Date?)? = nil,
                          removeFavorite: (() -> Void)? = nil,
                          action: @escaping () -> Void) -> some View {
         let spacing = Theme.Sidebar.labelSpacing
         let horizontalInset = Theme.Sidebar.rowInset
         let unreadSize: CGFloat = 7
         let favoriteHitPadding: CGFloat = 5
+        let leading = evaluationSession.map { session in
+            AnyView(SessionEvaluationRowIcons(
+                session: session, status: workspace.sessionEvaluation.sidebarStatus,
+                sessionIcon: SidebarRowIcon(icon: icon, attention: attention, active: active)))
+        }
         return SidebarRow(icon: icon, selected: selected, attention: attention, active: active,
-                          multiline: detail != nil, sessionSelection: sessionActivity != nil, action: action) {
+                          multiline: detail != nil, sessionSelection: sessionActivity != nil,
+                          leading: leading, action: action) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(Theme.Sidebar.titleFont(selected: selected)).lineLimit(1)
                 if let detail {
@@ -2540,6 +2548,41 @@ private struct SessionTabButton: View {
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct SessionEvaluationRowIcons: View {
+    let session: String
+    @ObservedObject var status: SessionEvaluationCoordinator.SidebarStatus
+    let sessionIcon: SidebarRowIcon
+
+    private typealias Design = Theme.Sidebar
+
+    var body: some View {
+        let running = status.judging.contains(session)
+        let unread = status.unread.contains(session)
+        VStack(spacing: Design.stackedIconSpacing) {
+            sessionIcon
+            if running || unread {
+                let label = running && unread ? "Evaluation running, unread Evaluation result"
+                    : running ? "Evaluation running" : "Unread Evaluation result"
+                Image(systemName: "checklist")
+                    .font(.system(size: Design.evaluationIconSize, weight: .semibold))
+                    .foregroundStyle(running ? Design.evaluationRunningTint : Color.secondary)
+                    .overlay(alignment: .bottomTrailing) {
+                        if unread {
+                            Circle()
+                                .fill(Design.evaluationUnreadTint)
+                                .frame(width: Design.evaluationUnreadSize, height: Design.evaluationUnreadSize)
+                                .overlay { Circle().strokeBorder(Design.background, lineWidth: 0.75) }
+                                .offset(x: 2, y: 2)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .accessibilityLabel(label)
+                    .help(label)
+            }
+        }
     }
 }
 

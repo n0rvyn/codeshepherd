@@ -1267,6 +1267,19 @@ actor OperationsStore {
         return try rows(open(), "SELECT payload FROM session_evaluations ORDER BY rowid DESC")
     }
 
+    func viewedSessionEvaluationResults() throws -> Set<UUID> {
+        var viewed: Set<UUID> = []
+        try open().query("SELECT attempt_id FROM session_evaluation_result_views") { row in
+            if let id = UUID(uuidString: Database.text(row, 0)) { viewed.insert(id) }
+        }
+        return viewed
+    }
+
+    func markSessionEvaluationResultViewed(_ attemptID: UUID) throws {
+        try open().query("INSERT OR IGNORE INTO session_evaluation_result_views VALUES (?)",
+                         [.text(attemptID.uuidString)])
+    }
+
     func createSessionEvaluation(_ value: SessionEvaluation, replacing prior: SessionEvaluation?) throws -> SessionEvaluation {
         let db = try open()
         return try db.transaction {
@@ -1430,6 +1443,7 @@ actor OperationsStore {
                 id TEXT PRIMARY KEY, session TEXT NOT NULL, active INTEGER NOT NULL,
                 revision INTEGER NOT NULL, payload BLOB NOT NULL);
             CREATE UNIQUE INDEX IF NOT EXISTS session_evaluation_active ON session_evaluations(session) WHERE active = 1;
+            CREATE TABLE IF NOT EXISTS session_evaluation_result_views (attempt_id TEXT PRIMARY KEY NOT NULL);
             CREATE TABLE IF NOT EXISTS evaluation_datasets (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS evaluation_graders (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS evaluation_candidates (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));

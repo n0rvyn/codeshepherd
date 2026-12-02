@@ -4,17 +4,25 @@ import Darwin
 
 @MainActor
 final class SessionEvaluationCoordinator: ObservableObject {
+    @MainActor
+    final class SidebarStatus: ObservableObject {
+        @Published fileprivate(set) var judging: Set<String> = []
+        @Published fileprivate(set) var unread: Set<String> = []
+    }
+
     @Published private(set) var records: [String: [SessionEvaluation]] = [:]
     @Published private(set) var profiles: [SessionEvaluationProfile] = []
     @Published private(set) var working: Set<String> = []
     @Published var error: String?
 
+    let sidebarStatus = SidebarStatus()
     private weak var workspace: Workspace?
     private let store: OperationsStore
     private let request: ((Data, String, EvaluationJudgeTarget) async throws -> EvaluationJudgeExecutor.Receipt)?
     private let resolveTarget: (SessionEvaluationProfile, Workspace) async throws -> EvaluationJudgeTarget
     private var queuedTerminals: [String: [SessionEvaluation.Terminal]] = [:]
     private var pausing: Set<String> = []
+    private var viewedResults: Set<UUID> = []
 
     init(workspace: Workspace, store: OperationsStore,
          resolveTarget: @escaping (SessionEvaluationProfile, Workspace) async throws -> EvaluationJudgeTarget =
@@ -40,6 +48,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
     func start() async {
         do {
             profiles = try await store.sessionEvaluationProfiles()
+            viewedResults.formUnion(try await store.viewedSessionEvaluationResults())
             let saved = try await store.sessionEvaluations()
             for value in saved.reversed() { publish(value) }
         } catch { self.error = error.localizedDescription }
@@ -47,6 +56,14 @@ final class SessionEvaluationCoordinator: ObservableObject {
 
     func reload(_ session: String) async throws {
         records[session] = try await store.sessionEvaluations(session: session)
+        updateUnreadResults(session)
+    }
+
+    func markResultViewed(_ attempt: SessionEvaluation.Attempt, session: String) async throws {
+        guard attempt.announcesResult == true, !viewedResults.contains(attempt.id) else { return }
+        try await store.markSessionEvaluationResultViewed(attempt.id)
+        viewedResults.insert(attempt.id)
+        updateUnreadResults(session)
     }
 
     func saveProfile(_ profile: SessionEvaluationProfile) async throws {
@@ -604,6 +621,11 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard let version = value.specification, value.reviewedVersion == version.version,
               !automatic || (!value.archived && !value.completed && !value.automaticStopped && !value.paused && value.remainingAttempts > 0)
         else { throw SessionEvaluationError.invalidSpecification }
+        let session = value.session
+        sidebarStatus.judging.insert(session)
+        defer {
+            if sidebarStatus.judging.contains(session) { sidebarStatus.judging.remove(session) }
+        }
         let history = await workspace?.evaluationHistory(session: value.session, origin: value.origin) ?? []
         let evidence = Self.sessionEvidence(value.terminals + [terminal] + history)
         var attempt = SessionEvaluation.Attempt(version: version.version, turn: terminal.turn,
@@ -646,6 +668,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
             attempt.issue = EvaluationPrivacy.redact(error.localizedDescription)
         }
         attempt.ended = .now
+        if !attempt.results.isEmpty { attempt.announcesResult = true }
         if let index = value.attempts.firstIndex(where: { $0.id == attempt.id }) {
             value.attempts[index] = attempt
         } else {
@@ -671,6 +694,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
             value.issue = attempt.issue ?? "The latest manual check did not establish that all required criteria pass."
         }
         value = try await save(value)
+        sidebarStatus.judging.remove(session)
         if automatic && value.canRepair(attempt) { try await repair(value, attempt: attempt) }
     }
 
@@ -938,5 +962,15 @@ final class SessionEvaluationCoordinator: ObservableObject {
             prior[index] = value
         } else { prior.insert(value, at: 0) }
         records[value.session] = prior
+        updateUnreadResults(value.session)
+    }
+
+    private func updateUnreadResults(_ session: String) {
+        let hasUnread = records[session]?.contains { task in
+            task.attempts.contains { $0.announcesResult == true && !viewedResults.contains($0.id) }
+        } == true
+        guard hasUnread != sidebarStatus.unread.contains(session) else { return }
+        if hasUnread { sidebarStatus.unread.insert(session) }
+        else { sidebarStatus.unread.remove(session) }
     }
 }

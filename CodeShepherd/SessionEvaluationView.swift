@@ -450,6 +450,10 @@ struct SessionEvaluationView: View {
         } }
         .sheet(item: $inspecting) { inspection in
             inspectionSheet(inspection)
+                .task(id: inspection.attempt.id) {
+                    do { try await coordinator.markResultViewed(inspection.attempt, session: session) }
+                    catch { self.error = error.localizedDescription }
+                }
         }
         .sheet(item: $destinationReview) { review in
             VStack(alignment: .leading, spacing: Design.spacing) {

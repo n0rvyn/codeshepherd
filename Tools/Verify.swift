@@ -53,6 +53,10 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             do { try await renderSessionEvaluation(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
             catch { print(error.localizedDescription); exit(1) }
+        case "session-evaluation-sidebar":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifySessionEvaluationSidebar(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { print(error.localizedDescription); exit(1) }
         case "session-evaluation-luna":
             guard args.count == 2 else { exit(2) }
             do { try await verifySessionEvaluationLuna(at: URL(fileURLWithPath: args[1], isDirectory: true)) }

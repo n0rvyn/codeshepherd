@@ -189,6 +189,7 @@ struct SessionEvaluation: Codable, Identifiable {
         var repairDispatchID: UUID? = nil
         var evidenceLimitations: [String]? = nil
         var judgmentSchemaVersion: Int? = nil
+        var announcesResult: Bool? = nil
 
         var specificationWarning: String? {
             guard let specificationIssues, !specificationIssues.isEmpty else { return nil }
