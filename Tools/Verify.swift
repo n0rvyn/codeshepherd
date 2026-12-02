@@ -101,6 +101,10 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             do { try await verifyIdleWorkflowShell(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
             catch { puts(error.localizedDescription); exit(1) }
+        case "workflow-message-connectors":
+            guard args.count == 2 else { exit(2) }
+            do { try await verifyWorkflowMessageConnectors(at: URL(fileURLWithPath: args[1], isDirectory: true)) }
+            catch { puts(error.localizedDescription); exit(1) }
         case "session-chat":
             guard args.count == 2 else { exit(2) }
             do { try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true)) }
@@ -457,6 +461,116 @@ struct Verify {
         let wheel = try requireValue(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                                              wheel1: pixels, wheel2: 0, wheel3: 0), "Could not create a conversation wheel event.")
         scroll.scrollWheel(with: try requireValue(NSEvent(cgEvent: wheel), "Could not route the conversation wheel event."))
+    }
+
+    @MainActor
+    private static func verifyWorkflowMessageConnectors(at directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        UserDefaults.standard.setVolatileDomain(["workflow.orientation": "vertical"], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        let thread = "message-connectors"
+        let turn = "turn"
+        let start = Date.now.addingTimeInterval(-120)
+        func emit(_ method: String, _ params: JSONObject, at seconds: TimeInterval) {
+            workspace.consume(["method": method, "params": params], received: start.addingTimeInterval(seconds))
+        }
+        func item(_ id: String, type: String, at seconds: TimeInterval, fields: JSONObject) {
+            let item = fields.merging(["id": id, "type": type]) { _, value in value }
+            let params: JSONObject = ["threadId": thread, "turnId": turn, "item": item]
+            emit("item/started", params, at: seconds)
+            emit("item/completed", params, at: seconds)
+        }
+        emit("thread/started", ["thread": ["id": thread, "name": "Message connectors", "cwd": directory.path,
+                                          "status": ["type": "idle"]]], at: 0)
+        emit("turn/started", ["threadId": thread, "turn": ["id": turn, "status": "inProgress"]], at: 0)
+        item("first", type: "userMessage", at: 45, fields: ["content": [["type": "text", "text": "Review the export settings."]]])
+        item("read", type: "commandExecution", at: 45.5, fields: ["command": "cat ExportSettings.swift", "status": "completed"])
+        let followUp = Array(repeating: "Confirm the CSV headers and preserve their order.", count: 9).joined(separator: " ")
+        item("second", type: "userMessage", at: 46, fields: ["content": [["type": "text", "text": followUp]]])
+        item("finish", type: "agentMessage", at: 100, fields: ["text": "Export review complete."])
+        emit("turn/completed", ["threadId": thread, "turn": ["id": turn, "status": "completed"]], at: 101)
+        await workspace.select(thread)
+
+        let firstID = "\(thread)/\(turn)/first"
+        let secondID = "\(thread)/\(turn)/second"
+        let controlID = "\(thread)/\(turn)/read"
+        var marks: [String: CGRect] = [:]
+        var cards: [String: CGRect] = [:]
+        var lines: [String: (source: CGPoint, end: CGPoint)] = [:]
+        var viewport = CGRect.zero
+        var disclosure: CGRect?
+        var expanded: CGRect?
+        WorkflowView.plotBlockFrames = { marks = $0 }
+        WorkflowView.verticalCardLayoutTarget = { frames, bounds in
+            cards = frames
+            viewport = bounds
+        }
+        WorkflowView.connectorEndpointsTarget = { routes in
+            lines = Dictionary(routes.map { ($0.id, ($0.source, $0.end)) }, uniquingKeysWith: { first, _ in first })
+        }
+        WorkflowView.messageDisclosureTarget = (secondID, { disclosure = $0 })
+        WorkflowView.expandedMessageTarget = (secondID, { expanded = $0 })
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 780), scheme: .dark)
+        defer {
+            window.close()
+            WorkflowView.plotBlockFrames = nil
+            WorkflowView.verticalCardLayoutTarget = nil
+            WorkflowView.connectorEndpointsTarget = nil
+            WorkflowView.messageDisclosureTarget = nil
+            WorkflowView.expandedMessageTarget = nil
+        }
+        func verifyEndpoints(_ state: String) async throws {
+            let ready = await wait(.seconds(3)) { marks["first"] != nil && [firstID, secondID, controlID].allSatisfy { cards[$0] != nil && lines[$0] != nil } }
+            try require(ready, "Missing message marks, cards or connectors in \(state). Cards: \(cards.keys.sorted()); lines: \(lines.keys.sorted())")
+            capture(window, path: directory.appending(path: state + ".png").path)
+            let mark = try requireValue(marks["first"], "Missing shared message mark.")
+            try require(marks["second"] == nil, "The two messages should share one rendered mark in this fixture.")
+            for id in [firstID, secondID, controlID] {
+                let line = try requireValue(lines[id], "Missing connector for \(id).")
+                let card = try requireValue(cards[id], "Missing card for \(id).")
+                try require(abs(line.end.x - card.minX) < 1 && (card.minY..<card.maxY).contains(line.end.y),
+                            "The connector for \(id) missed its card in \(state).")
+                if id != controlID {
+                    try require(abs(line.source.x - mark.maxX) < 1 && abs(line.source.y - mark.midY) < 1.2,
+                                "The connector for \(id) missed the straight edge of its mark in \(state). Source: \(line.source); mark: \(mark)")
+                }
+            }
+        }
+        try await verifyEndpoints("Messages")
+        let button = try requireValue(disclosure, "Missing the second message disclosure.")
+        try pressWorkflowControl(CGPoint(x: button.midX, y: button.midY), in: window)
+        let didExpand = await wait(.seconds(3)) { expanded != nil }
+        try require(didExpand, "The second message did not expand.")
+        try await verifyEndpoints("Expanded-Message")
+        let message = try requireValue(workspace.activities(in: thread).first { $0.id == secondID }, "Missing the second message.")
+        let fullCardWidth = try requireValue(cards[secondID], "Missing the expanded card.").width
+        workspace.revealWorkflowActivity(message)
+        let inspectorOpened = await wait(.seconds(3)) {
+            workspace.workflowInspectorDestination == .activity(secondID) &&
+                (cards[secondID]?.width ?? fullCardWidth) < fullCardWidth - 1
+        }
+        try require(inspectorOpened, "The Inspector did not open for the second message.")
+        try await verifyEndpoints("Inspector-Open")
+        workspace.clearInspectorSelection()
+        let inspectorClosed = await wait(.seconds(3)) { cards[secondID]?.width == fullCardWidth }
+        try require(inspectorClosed, "The card did not return to its full width after closing the Inspector.")
+        try await verifyEndpoints("Inspector-Closed")
+        let host = try requireValue(window.contentView, "Missing the native Workflow host.")
+        let scroll = try requireValue(verticalWorkflowViewport(in: host), "Missing the vertical Workflow scroll view.")
+        let clip = scroll.contentView
+        let document = try requireValue(scroll.documentView, "Missing the Workflow scroll document.")
+        let maximumY = document.bounds.height - clip.bounds.height
+        try require(maximumY > 4, "The Workflow fixture does not have room to scroll.")
+        let originalY = viewport.minY
+        let targetY = clip.bounds.minY > maximumY / 2 ? max(0, maximumY - 15) : min(15, maximumY)
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: targetY))
+        scroll.reflectScrolledClipView(clip)
+        let scrolled = await wait(.seconds(3)) { abs(viewport.minY - originalY) > 1 }
+        try require(scrolled, "The Workflow viewport did not scroll.")
+        try await verifyEndpoints("Scrolled")
+        puts("Verified two user connections and one command connection through scrolling, disclosure, and Inspector changes.")
     }
 
     @MainActor
