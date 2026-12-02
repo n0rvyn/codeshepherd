@@ -103,13 +103,17 @@ final class SessionManager {
     }
 
     func create(platform: AgentPlatform, cwd: String, prompt: String, input: Workspace.SessionInput,
-                evidence: Set<UUID>, options: SessionLaunchOptions, skills: [CodexSlashCommand]) async -> Bool {
+                evidence: Set<UUID>, options: SessionLaunchOptions, skills: [CodexSlashCommand],
+                onCreated: () -> Void) async -> Bool {
         switch platform {
         case .codex:
             return await workspace.createCodexSession(cwd: cwd, prompt: prompt, input: input,
-                                                      evidence: evidence, options: options, slashSelections: skills)
+                                                      evidence: evidence, options: options, slashSelections: skills,
+                                                      onCreated: onCreated)
         case .claudeCode:
-            return await workspace.createClaudeSession(cwd: cwd, prompt: prompt, options: options)
+            let created = await workspace.createClaudeSession(cwd: cwd, prompt: prompt, options: options)
+            if created { onCreated() }
+            return created
         }
     }
 

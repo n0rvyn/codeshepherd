@@ -812,6 +812,8 @@ final class Workspace: ObservableObject {
     }
     @Published private(set) var connecting = false
     @Published private(set) var startingSession = false
+    @Published private var submittingInitialCodexInput: String?
+    private static let initialCodexInputIssueTitle = String(localized: "First submission needs attention")
     @Published private(set) var lastRefreshed: Date? {
         didSet { scheduleCacheWrite() }
     }
@@ -2976,13 +2978,14 @@ final class Workspace: ObservableObject {
     @discardableResult
     func newSession(platform: AgentPlatform = .codex, cwd: String, prompt: String, input: SessionInput = .task,
                     evidence: Set<UUID> = [], options: SessionLaunchOptions = .init(),
-                    slashSelections: [CodexSlashCommand] = []) async -> Bool {
+                    slashSelections: [CodexSlashCommand] = [], onCreated: () -> Void = {}) async -> Bool {
         await sessionManager.create(platform: platform, cwd: cwd, prompt: prompt, input: input,
-                                    evidence: evidence, options: options, skills: slashSelections)
+                                    evidence: evidence, options: options, skills: slashSelections, onCreated: onCreated)
     }
 
     func createCodexSession(cwd: String, prompt: String, input: SessionInput, evidence: Set<UUID>,
-                            options: SessionLaunchOptions, slashSelections: [CodexSlashCommand]) async -> Bool {
+                            options: SessionLaunchOptions, slashSelections: [CodexSlashCommand],
+                            onCreated: () -> Void) async -> Bool {
         guard !startingSession else { return false }
         let submission = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         error = nil
@@ -2991,8 +2994,11 @@ final class Workspace: ObservableObject {
             return false
         }
         startingSession = true
-        defer { startingSession = false }
-        var created = false
+        defer {
+            submittingInitialCodexInput = nil
+            startingSession = false
+        }
+        var created: String?
         do {
             try await ensureRunConnection()
             let command = try await resolveCodexSlash(submission, cwd: cwd, selections: slashSelections,
@@ -3004,12 +3010,14 @@ final class Workspace: ObservableObject {
             let settings = CodexSessionAdapter.settings(for: options)
             let launch = try await startSession(cwd: cwd, settings: settings, executionTemplate: nil, evidence: evidence)
             let id = launch.id
-            created = true
+            created = id
+            submittingInitialCodexInput = id
             selectedSession = id
             selectedRequest = nil
             selectedActivity = nil
             page = .work
             pane = .workflow
+            onCreated()
             guard options.model.map({ $0 == launch.response.string("model") }) ?? true,
                   options.effort.map({ $0 == launch.response.string("reasoningEffort") }) ?? true else {
                 throw RPCError.rejected("Codex did not apply the selected model or reasoning effort.")
@@ -3020,8 +3028,21 @@ final class Workspace: ObservableObject {
             } else {
                 try await send(text, thread: id, effort: options.effort, skills: skills)
             }
-        } catch { self.error = error.localizedDescription }
-        return created
+        } catch {
+            if let created {
+                let message: String
+                switch error as? RPCError {
+                case .timedOut, .offline:
+                    message = String(localized: "\(error.localizedDescription) Check this session’s conversation and goal before sending again.")
+                default:
+                    message = error.localizedDescription
+                }
+                recordSessionIssue(.init(title: Self.initialCodexInputIssueTitle, message: message, turn: nil), thread: created)
+            } else {
+                self.error = error.localizedDescription
+            }
+        }
+        return created != nil
     }
 
     func codexSlashSkills(cwd: String) async throws -> [CodexSlashCommand] {
@@ -3451,6 +3472,7 @@ final class Workspace: ObservableObject {
         }
         guard sessionControlsAvailable(for: thread) else { return .unavailable("Connect to Codex to send a message.") }
         if let turn = liveTurns[thread], turns[turn]?.finished == nil { return .steer(turn) }
+        if submittingInitialCodexInput == thread { return .unavailable(String(localized: "Waiting for Codex to confirm the first submission.")) }
         if session.status == "active" { return .unavailable("Waiting for the active turn to become available.") }
         return .send
     }
@@ -4513,7 +4535,9 @@ final class Workspace: ObservableObject {
                        ended: method == "turn/completed" ? received : nil)
             if method == "turn/started" {
                 if !alreadyStarted && !alreadyFinished { startEvaluationGit(session: thread, turn: id) }
-                if sessionIssues[thread]?.title == "Session error" { recordSessionIssue(nil, thread: thread) }
+                if let issue = sessionIssues[thread], issue.title == "Session error" || issue.title == Self.initialCodexInputIssueTitle {
+                    recordSessionIssue(nil, thread: thread)
+                }
                 sessions[thread]?.status = "active"
                 liveTurns[thread] = id
                 operationsObserver?.observeExecutionStart(thread: thread, turn: id,

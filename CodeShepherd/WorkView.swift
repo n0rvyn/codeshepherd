@@ -344,7 +344,7 @@ struct WorkView: View {
             }
         }
         .alert("CodeShepherd", isPresented: Binding(
-            get: { workspace.error != nil }, set: { if !$0 { workspace.error = nil } }
+            get: { !showingNewSession && workspace.error != nil }, set: { if !$0 { workspace.error = nil } }
         )) {
             Button("OK") { workspace.error = nil }
         } message: {
@@ -1230,6 +1230,13 @@ private struct NewSessionSheet: View {
             claudeConnectionRevision: workspace.claudeConnectionRevision,
             claudeSubscriptionEnabled: workspace.claudeSubscriptionEnabled
         )).equatable()
+            .alert("CodeShepherd", isPresented: Binding(
+                get: { workspace.error != nil }, set: { if !$0 { workspace.error = nil } }
+            )) {
+                Button("OK") { workspace.error = nil }
+            } message: {
+                Text(workspace.error ?? "")
+            }
     }
 }
 
@@ -1433,9 +1440,10 @@ private struct NewSessionForm: View, Equatable {
         let evidence = sharedEvidence
         let platform = platform
         Task {
-            let started = await workspace.newSession(platform: platform, cwd: folder, prompt: text, input: mode,
-                                                     evidence: evidence, options: launch, slashSelections: commands)
-            if started { dismiss() }
+            await workspace.newSession(platform: platform, cwd: folder, prompt: text, input: mode,
+                                       evidence: evidence, options: launch, slashSelections: commands) {
+                dismiss()
+            }
         }
     }
 }

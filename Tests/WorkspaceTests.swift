@@ -4,6 +4,100 @@ import SQLite3
 
 final class WorkspaceTests: XCTestCase {
     @MainActor
+    func testNewCodexSessionHandoffPrecedesFirstSubmissionAndKeepsRejectedThread() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appending(path: "app-server")
+        try #"""
+        #!/usr/bin/python3
+        import json, sys, time
+
+        starts = 0
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request["method"]
+            params = request.get("params", {})
+            reply = {"id": request["id"], "result": {"data": []}}
+            if method == "thread/start":
+                starts += 1
+                if starts == 5:
+                    reply = {"id": request["id"], "error": {"code": -32602, "message": "Thread rejected"}}
+                else:
+                    reply["result"] = {"thread": {"id": f"new-{starts}", "cwd": params["cwd"],
+                                                  "status": {"type": "idle"}}}
+            elif method == "thread/goal/set":
+                time.sleep(0.2)
+                if params["objective"] == "Rejected objective":
+                    reply = {"id": request["id"], "error": {"code": -32602, "message": "Goal rejected"}}
+            elif method == "turn/start":
+                time.sleep(0.2)
+                if params["threadId"] == "new-4":
+                    print(json.dumps({"method": "turn/started", "params": {"threadId": "new-4",
+                                     "turn": {"id": "recovery", "status": "inProgress"}}}), flush=True)
+            print(json.dumps(reply), flush=True)
+        """#.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
+        let originalExecutable = UserDefaults.standard.object(forKey: "codexExecutable")
+        defer { rpc.close(); UserDefaults.standard.set(originalExecutable, forKey: "codexExecutable") }
+        workspace.executable = executable.path
+        await workspace.connect(.managed)
+        XCTAssertTrue(workspace.connected, workspace.error ?? "")
+
+        var starts = 0
+        var handedOff: String?
+        var submissionMethods: [String] = []
+        rpc.onRequest = { method, params in
+            if method == "thread/start" { starts += 1 }
+            if method == "thread/goal/set" || method == "turn/start" {
+                XCTAssertEqual(params.string("threadId"), handedOff, "The sheet's dismissal must precede submission.")
+                submissionMethods.append(method)
+            }
+        }
+        let inputs: [(Workspace.SessionInput, String, [String])] = [
+            (.task, "/goal A slash goal", ["thread/goal/set", "turn/start"]),
+            (.task, "An ordinary task", ["turn/start"]),
+            (.goal, "A dedicated goal", ["thread/goal/set", "turn/start"]),
+            (.task, "/goal Rejected objective", ["thread/goal/set"])
+        ]
+        for (index, input) in inputs.enumerated() {
+            handedOff = nil
+            submissionMethods.removeAll()
+            let id = "new-\(index + 1)"
+            let created = await workspace.newSession(cwd: directory.path, prompt: input.1, input: input.0) {
+                XCTAssertNil(handedOff)
+                XCTAssertEqual(workspace.selectedSession, id)
+                XCTAssertNotNil(workspace.sessions[id])
+                guard case .unavailable = workspace.sessionChatAction(for: id) else {
+                    return XCTFail("The composer accepted another send before Codex acknowledged the first submission.")
+                }
+                handedOff = id
+            }
+            XCTAssertTrue(created)
+            XCTAssertEqual(handedOff, id)
+            XCTAssertEqual(submissionMethods, input.2)
+            XCTAssertNil(workspace.error)
+        }
+        XCTAssertEqual(workspace.sessionIssue(for: "new-4")?.message, "Goal rejected")
+        XCTAssertEqual(workspace.sessionChatAction(for: "new-4"), .send)
+        try await workspace.sendSessionChat("Continue in this session", thread: "new-4", action: .send)
+        XCTAssertNil(workspace.sessionIssue(for: "new-4"))
+        XCTAssertEqual(starts, 4, "Recovery must use the original thread.")
+
+        let created = await workspace.newSession(cwd: directory.path, prompt: "Rejected launch") {
+            XCTFail("The sheet dismissed even though Codex rejected thread creation.")
+        }
+        XCTAssertFalse(created)
+        XCTAssertEqual(workspace.error, "Thread rejected")
+        XCTAssertEqual(workspace.selectedSession, "new-4")
+    }
+
+    @MainActor
     func testSessionSwitchRestoresTabAndInspectorWithoutOverwritingOtherSessions() async throws {
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
         for id in ["a", "b"] {
