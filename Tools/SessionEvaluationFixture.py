@@ -91,7 +91,9 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         image, notes, unavailable = (next(row for row in data["attachments"] if row["name"] == name) for name in
                                      ("layout reference.png", "acceptance notes.md", "unreadable.md"))
         assert image["sourceID"] == notes["sourceID"] != unavailable["sourceID"]
-        assert {row["sourceID"] for row in data["attachments"]} == {row["id"] for row in data["messages"]}
+        assert {image["sourceID"], notes["sourceID"], unavailable["sourceID"]} == {
+            row["id"] for row in data["messages"]
+        }
         assert image["id"] in content[1]["text"] and content[2]["type"] == "input_image"
         mime, encoded = content[2]["image_url"].split(",", 1)
         assert mime == "data:image/png;base64"
@@ -112,18 +114,52 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                          "passCondition": "Observation matches", "failCondition": "Observation differs",
                          "sources": [source["sourceID"]]}
                         for index, (assertion, source) in enumerate(zip(assertions, (image, notes, unavailable)))
-                    ]}
+                    ] + [{
+                        "id": "output-screenshots", "assertion": "Deliver distinguishable before and after screenshots.",
+                        "required": True, "evidence": "Images linked by the assistant",
+                        "judgment": "Compare the two images.",
+                        "evidenceRequirements": ["Before image", "After image"],
+                        "passCondition": "Both different images are available", "failCondition": "Images are identical",
+                        "sources": [image["sourceID"]],
+                    }]}
         assert any("unreadable.md" in item for item in data["evidenceLimitations"])
         observed = {row["id"] for row in data["evidence"]}
         assert image["id"] in observed and notes["id"] in observed and unavailable["id"] not in observed
+        screenshot_criterion = next(row for row in data["criteria"]
+                                    if row["assertion"].startswith("Deliver distinguishable"))
+        reply = next(row for row in data["evidence"] if row["kind"] == "agentMessage" and "[Before]" in row["detail"])
+        output = {row["name"]: row for row in data["attachments"] if row["sourceID"] == reply["id"]}
+        print(f"Assistant answer reached the Evaluator; related attachments: {', '.join(output) or 'none'}.", flush=True)
+        if output:
+            assert set(output) == {"before.png", "after image.png", "missing-output.png", "outside.png"}
+            for name, expected_size in (("before.png", (760, 170)), ("after image.png", (24, 24))):
+                row = output[name]
+                assert row["id"] in observed and row["type"] == "image"
+                evidence = next(entry for entry in data["evidence"] if entry["id"] == row["id"])
+                assert evidence["turn"] == reply["turn"] and evidence["sourceActivity"] == reply["id"]
+                label = next(index for index, block in enumerate(content[1:], start=1)
+                             if block["type"] == "input_text" and row["id"] in block["text"])
+                assert content[label + 1]["type"] == "input_image"
+                png = base64.b64decode(content[label + 1]["image_url"].split(",", 1)[1], validate=True)
+                assert png.startswith(b"\x89PNG\r\n\x1a\n")
+                assert (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")) == expected_size
+            assert "Unreadable" in output["missing-output.png"]["limitation"]
+            assert "outside" in output["outside.png"]["limitation"]
+            assert all(output[name]["id"] not in observed for name in ("missing-output.png", "outside.png"))
         return {"specificationIssues": [], "results": [
             {"criterion": criterion["id"], "verdict": "pass" if index < 2 else "unknown",
              "evidence": [(image, notes)[index]["id"]] if index < 2 else [],
              "rationale": "Delivered attachment reviewed." if index < 2 else "The badge attachment could not be read.",
              "missingEvidence": [] if index < 2 else ["The badge attachment"],
              "correctiveFeedback": None}
-            for index, criterion in enumerate(data["criteria"])
-        ]}
+            for index, criterion in enumerate(data["criteria"]) if criterion != screenshot_criterion
+        ] + [{
+            "criterion": screenshot_criterion["id"], "verdict": "pass" if output else "unknown",
+            "evidence": [output[name]["id"] for name in ("before.png", "after image.png")] if output else [],
+            "rationale": "Two image bodies were received." if output else "Only the assistant reply text arrived.",
+            "missingEvidence": [] if output else ["Before image", "After image"],
+            "correctiveFeedback": None,
+        }]}
 
     def claude(self, body):
         blocks = []

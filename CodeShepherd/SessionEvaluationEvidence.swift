@@ -125,21 +125,68 @@ enum SessionEvaluationAttachment {
         }.value
     }
 
+    static func outputImages(_ evidence: [SessionEvaluation.Evidence], cwd: String?,
+                             target: EvaluationJudgeTarget) async -> [Input] {
+        await Task.detached(priority: .utility) {
+            let project = cwd.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0).resolvingSymlinksInPath() : nil }
+            return evidence.flatMap { entry -> [Input] in
+                guard entry.kind == "agentMessage", let text = entry.detail,
+                      let message = try? AttributedString(markdown: text,
+                          options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return [] }
+                var seen = Set<String>()
+                return message.runs.compactMap { run in
+                    guard let link = run.link ?? run.imageURL,
+                          link.scheme == nil || link.isFileURL,
+                          link.host() == nil || (link.isFileURL && link.host() == "localhost") else { return nil }
+                    let path = link.path(percentEncoded: false)
+                    guard !path.isEmpty, !path.contains("\0"), !path.contains("[redacted]"),
+                          UTType(filenameExtension: (path as NSString).pathExtension)?.conforms(to: .image) == true
+                    else { return nil }
+                    let local = path.hasPrefix("/") ? URL(fileURLWithPath: path) : project?.appending(path: path)
+                    let resolved = local?.standardizedFileURL.path ?? path
+                    guard seen.insert(resolved).inserted else { return nil }
+                    let reference = Reference(sourceID: entry.id, turn: entry.turn, path: resolved)
+                    guard let project else {
+                        return unavailable(reference, "Session project folder unavailable · excluded")
+                    }
+                    guard reference.supported(by: target) else {
+                        return unavailable(reference, "Image input unsupported · excluded")
+                    }
+                    return read(reference, within: project.path)
+                }
+            }
+        }.value
+    }
+
     private static func unavailable(_ reference: Reference, _ reason: String) -> Input {
         .init(review: .init(reference: reference, digest: nil, limitation: reason), content: nil)
     }
 
-    private static func read(_ reference: Reference) -> Input {
+    private static func read(_ reference: Reference, within project: String? = nil) -> Input {
         guard reference.unavailableLabel == nil else { return unavailable(reference, "Source contents unavailable · excluded") }
         let ext = URL(fileURLWithPath: reference.path).pathExtension.lowercased()
         let type = UTType(filenameExtension: ext)
         let imageFile = type?.conforms(to: .image) == true
         let textFile = type?.conforms(to: .text) == true || ["md", "json", "yaml", "yml", "log", "toml"].contains(ext)
         guard imageFile || textFile else { return unavailable(reference, "Unsupported file type · excluded") }
+        let outsideProject = "Image outside the session project · excluded"
+        if let project {
+            let canonicalPath = URL(fileURLWithPath: reference.path).resolvingSymlinksInPath().path
+            guard canonicalPath.hasPrefix(project + "/") else { return unavailable(reference, outsideProject) }
+        }
         let fd = open(reference.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return unavailable(reference, "Unreadable · excluded") }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+        if let project {
+            // Check the opened file before reading bytes, even if a parent symlink changed during open.
+            var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            let openedPath = pathBuffer.withUnsafeMutableBufferPointer { buffer -> String? in
+                guard let path = buffer.baseAddress, fcntl(fd, F_GETPATH, path) == 0 else { return nil }
+                return String(cString: path)
+            }
+            guard openedPath?.hasPrefix(project + "/") == true else { return unavailable(reference, outsideProject) }
+        }
         var status = stat()
         guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
               let data = try? handle.readToEnd(), !data.isEmpty else {
