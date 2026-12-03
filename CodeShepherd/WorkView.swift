@@ -538,7 +538,7 @@ struct WorkView: View {
 
     private var multiAgent: some View {
         VStack(spacing: 0) {
-            if workspace.page != .runs {
+            if workspace.page != .runs && workspace.page != .approvals {
                 Text(workspace.page.rawValue)
                     .font(.title3.bold())
                     .accessibilityAddTraits(.isHeader)
@@ -557,24 +557,7 @@ struct WorkView: View {
                 WorkflowOperationsView(operations: workspace.operations, focusedExecution: workspace.workflowFocus,
                     openSchedule: { id in openRunOrEval(.schedules, id) }) { id in openRunOrEval(.runs, id) }
             } else {
-                HSplitView {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
-                            if workspace.pending.isEmpty {
-                                ContentUnavailableView("No pending requests", systemImage: "checkmark.circle")
-                            }
-                            ForEach(workspace.pending) { request in
-                                let agent = workspace.sessions[request.thread]
-                                sideRow(request.title, detail: agent?.alias ?? agent?.title, icon: "exclamationmark.triangle",
-                                        selected: workspace.selectedRequest == request.id, attention: true, showArrow: true) {
-                                    workspace.select(request)
-                                }
-                            }
-                        }.padding(12)
-                    }.frame(minWidth: 220, idealWidth: 260, maxWidth: 345, maxHeight: .infinity)
-                    InspectorView(workspace: workspace)
-                        .frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
-                }
+                ApprovalsView(workspace: workspace, operations: workspace.operations)
             }
         }
     }

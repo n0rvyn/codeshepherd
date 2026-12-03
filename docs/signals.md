@@ -233,6 +233,11 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - `item/tool/requestUserInput`
 - `mcpServer/elicitation/request`
 
+Approvals displays the recognized empty Chrome Computer Use form as **Allow** or **Decline**.
+Both reply to the original elicitation ID. **Allow** returns `accept` with an empty object,
+and **Decline** returns `decline` with null content. Other MCP forms and URL requests keep
+their existing reply behavior. Decision Profiles rank only actions the request supports.
+
 ### Server requests handled by other clients or outside this workflow
 
 - `account/chatgptAuthTokens/refresh`

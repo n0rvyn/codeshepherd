@@ -5021,6 +5021,7 @@ private struct InspectorLinkSurface: ViewModifier {
 
 struct RequestDetails: View {
     @MainActor static var sendAnswerTarget: ((String, CGRect) -> Void)?
+    @MainActor static var computerUseActionTarget: ((UUID, Bool, CGRect) -> Void)?
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
     @SessionRemembered("request.selected") private var selected: [String: String] = [:]
@@ -5028,14 +5029,31 @@ struct RequestDetails: View {
     @SessionRemembered("request.custom") private var custom: [String: String] = [:]
     @SessionRemembered("request.elicitation") private var elicitationJSON = "{}"
     @State private var showingGuidance = false
+    @State private var loadingRecommendation = false
     @SessionRemembered("request.guidance") private var guidance = ""
     @SessionRemembered("request.turnContextOpen") private var turnContextOpen = false
 
+    private var profile: DecisionProfile? {
+        guard workspace.page == .approvals, request.finished == nil,
+              request.supportsDecisionRecommendation else { return nil }
+        return workspace.decisionProfiles.active
+    }
+
+    private var facts: DecisionProfile.Facts? { workspace.decisionFacts(for: request) }
+    private var recommendation: DecisionProfile.Recommendation? {
+        profile == nil ? nil : workspace.approvalRecommendation(for: request)
+    }
+    private var prefersDecline: Bool { recommendation?.suggestedAction == .decline }
+    private var prefersCancel: Bool { recommendation?.suggestedAction == .cancel }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            InspectorHeading(request.title, icon: request.host == nil ? "person.crop.circle.badge.questionmark" : "globe",
+            let session = workspace.sessions[request.thread]
+            let sessionTitle = workspace.page == .approvals ? session?.alias ?? session?.title : session?.titleForLane
+            InspectorHeading(request.title, icon: request.computerUseApp != nil ? "macwindow" :
+                                request.host == nil ? "person.crop.circle.badge.questionmark" : "globe",
                              tint: WorkflowCategory.requests.defaultColor,
-                             subtitle: workspace.sessions[request.thread]?.titleForLane ?? "Codex agent")
+                             subtitle: sessionTitle ?? "Codex agent")
             TimelineView(.periodic(from: .now, by: 1)) { time in
                 let duration = max(0, (request.finished ?? time.date).timeIntervalSince(request.started))
                 let elapsed = Duration.seconds(duration).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated))
@@ -5052,6 +5070,9 @@ struct RequestDetails: View {
             Divider()
             if let host = request.host {
                 LabeledContent("Host") { Text(host).font(.system(.callout, design: .monospaced)).textSelection(.enabled) }
+            }
+            if let app = request.computerUseApp {
+                LabeledContent("App", value: app)
             }
             if request.questions.isEmpty {
                 LabeledContent("Scope", value: request.method == "item/permissions/requestApproval" ? "This turn" : "This request")
@@ -5094,10 +5115,17 @@ struct RequestDetails: View {
             }
             if !request.questions.isEmpty {
                 questions
+            } else if request.isEmptyMCPApproval {
+                computerUseApproval
             } else if request.method == "mcpServer/elicitation/request" {
                 elicitation
             } else if request.finished == nil {
+                decisionSuggestion
                 approvalButtons
+            }
+            if workspace.page == .approvals && request.finished == nil {
+                Button("Open Session") { workspace.selectWorkflowRequest(request) }
+                    .buttonStyle(.link)
             }
             if workspace.awaitingAcknowledgement.contains(request.id) {
                 Label("Waiting for \(request.platform.title) to confirm",
@@ -5106,6 +5134,87 @@ struct RequestDetails: View {
         }
         .disabled(request.finished == nil && !workspace.canReply(to: request))
         .sheet(isPresented: $showingGuidance) { guidanceSheet }
+        .task(id: profile == nil ? nil : workspace.approvalSuggestionKey(for: request)) {
+            guard profile != nil, workspace.approvalSuggestionKey(for: request) != nil,
+                  recommendation == .noMatch else { return }
+            loadingRecommendation = true
+            defer { loadingRecommendation = false }
+            await workspace.requestApprovalRecommendation(for: request)
+        }
+    }
+
+    @ViewBuilder private var decisionSuggestion: some View {
+        if loadingRecommendation && recommendation == .noMatch {
+            ProgressView("Getting recommendation…").controlSize(.small)
+        } else if let profile, let recommendation {
+            VStack(alignment: .leading, spacing: Theme.Inspector.listSpacing) {
+                Label(recommendation.title, systemImage: recommendation.suggestedAction == nil
+                      ? "hand.raised" : "checkmark.shield").font(.headline)
+                switch recommendation {
+                case .suggested:
+                    if let facts {
+                        Text("\(profile.name) · Matching \(facts.kind.title) rule")
+                        LabeledContent("Project", value: facts.project)
+                    }
+                case .conflictingRules:
+                    Text("Matching rules in \(profile.name) suggest different decisions.")
+                case .noMatch:
+                    Text("No applicable recommendation in \(profile.name).")
+                case .manual(let reason), .rule(_, _, let reason):
+                    Text(reason)
+                case .model(_, _, let reason, let evidence):
+                    Text(reason)
+                    ForEach(evidence) { source in
+                        if let path = source.path, let lines = source.lineRange {
+                            Text("\(path):\(lines) · \(source.excerpt ?? source.summary)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(recommendation.suggestedAction == nil ? Color.secondary : Color.primary)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.Inspector.cardPadding)
+            .background(Theme.accent.opacity(Theme.Inspector.badgeOpacity),
+                        in: RoundedRectangle(cornerRadius: Theme.Inspector.cardRadius))
+        }
+    }
+
+    private var computerUseApproval: some View {
+        VStack(alignment: .leading, spacing: Theme.Inspector.pageSpacing) {
+            if let message = request.data.string("message") { Text(message).textSelection(.enabled) }
+            if request.finished == nil {
+                decisionSuggestion
+                HStack {
+                    computerUseButton(allow: false)
+                    computerUseButton(allow: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func computerUseButton(allow: Bool) -> some View {
+        let button = Button {
+            workspace.reply(request, result: request.computerUseDecision(allow: allow))
+        } label: {
+            Text(allow ? "Allow" : "Decline")
+        }
+        Group {
+            if allow != prefersDecline { button.buttonStyle(PrimaryButtonStyle()) }
+            else { button.buttonStyle(.bordered) }
+        }
+        .background {
+            if Self.computerUseActionTarget != nil {
+                GeometryReader { proxy in
+                    Color.clear.onAppear { Self.computerUseActionTarget?(request.receipt, allow, proxy.frame(in: .global)) }
+                        .onChange(of: proxy.frame(in: .global)) { _, frame in
+                            Self.computerUseActionTarget?(request.receipt, allow, frame)
+                        }
+                }.allowsHitTesting(false)
+            }
+        }
     }
 
     private var approvalButtons: some View {
@@ -5114,20 +5223,21 @@ struct RequestDetails: View {
             HStack {
                 if decisions.contains("decline") || decisions.contains("cancel") {
                     let decline = decisions.contains("decline")
-                    Button {
+                    let button = Button {
                         workspace.reply(request, result: decline ? request.decision(accept: false) : ["decision": "cancel"])
                     } label: {
                         Text(decline ? "Decline" : "Cancel").frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
+                    if (decline && prefersDecline) || (!decline && prefersCancel) { button.buttonStyle(PrimaryButtonStyle()) }
+                    else { button.buttonStyle(.bordered) }
                 }
                 if decisions.contains("accept") {
-                    Button { workspace.reply(request, result: request.decision(accept: true)) } label: {
+                    let button = Button { workspace.reply(request, result: request.decision(accept: true)) } label: {
                         Text(request.method == "item/permissions/requestApproval" ? "Grant for this turn" : "Approve once")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .keyboardShortcut(.return, modifiers: .command)
+                    if prefersDecline || prefersCancel { button.buttonStyle(.bordered) }
+                    else { button.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.return, modifiers: .command) }
                 }
             }
             if request.platform.supports(.declineWithGuidance), decisions.contains("decline"), let turn = request.turn,

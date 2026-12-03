@@ -21,6 +21,8 @@ Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app 
 - **Multi-Agent → Runs** keeps versioned templates, one-time and daily schedules, and run history. Schedules run while the app is open and the Mac is awake. Missed occurrences are skipped. On a daylight-saving transition, a daily schedule keeps only the first instance of a repeated local time and skips a nonexistent time. A schedule retains the template version it was created with.
 - Open a run’s **Session** to follow the live activity and answer requests in **Needs you**. Run History distinguishes App Server session token counts, turn-linked telemetry, and exporter-wide averages. Select a final response to save an eval, then rerun the exact-match or contains check offline.
 - **Needs you** shows requests from connected sessions and rules triggered since launch. Select a request to answer the original question, permission request, or command in **Multi-Agent → Approvals** and see the server-confirmed outcome. Select a rule to inspect the exact turn. Dismissing a rule from **Needs you** leaves its entry in the FinOps journal.
+- **Approvals** separates pending requests and history. Under **Settings → Decision Profiles**, choose the projects and approval types, configure an optional LLM request, and add exact rules. The editor previews the rendered system and user messages, output schema, and selected project excerpts. Remote connections receive project excerpts only after you enable them for that endpoint. Exact rules take priority. With a model profile active, opening an eligible request can return a model recommendation. Clicking an action sends your decision to the original request.
+  In the saved profile, `projectContext.remoteDestinations` contains `{ "connectionId": "…", "endpoint": "…" }` entries. Both values must match before the app includes project excerpts in a remote request. Changing a connection’s endpoint requires enabling excerpts for the new endpoint.
 - Open a trace through **Session evidence → Session Traces** for the span waterfall, correlated events, and span inspector. Open a session link to inspect its work. **Latency…** switches between **Histogram** and **Heatmap** for each measured model or tool.
 - **FinOps → Usage source** switches between Codex and OpenTelemetry counters. The totals, filters, model details, and CSV follow the selected source. OpenTelemetry estimates show **Unavailable** until a compatible tariff is supported.
 - **Prompt Cache**, below the FinOps group rows, compares reported cache reads and writes using the current source and filters. It distinguishes measured zero from an unreported count.
@@ -135,6 +137,12 @@ AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" session-chat .bu
 "$verify" platform-render /tmp/agenttracter-platform-render
 "$verify" prompt approval
 "$verify" prompt option
+approval_fixture="$(mktemp -d "$PWD/.build/approvals.XXXXXX")"
+cp Tools/ApprovalFixture.py "$approval_fixture/app-server"
+"$verify" approvals-render "$approval_fixture/render" "$approval_fixture/app-server"
+profile_fixture="$(mktemp -d "$PWD/.build/decision-profile.XXXXXX")"
+cp Tools/ApprovalFixture.py "$profile_fixture/app-server"
+CODESHEPHERD_APPROVAL_MODEL_FIXTURE=1 "$verify" decision-profile-render "$profile_fixture/render" "$profile_fixture/app-server"
 "$verify" parallel
 CODEX_HOME="$(mktemp -d)" "$verify" render .build/CodeShepherd-preview.png
 CODEX_HOME="$(mktemp -d)" "$verify" waterfall-render .build/waterfall-preview

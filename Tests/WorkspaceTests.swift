@@ -39,6 +39,133 @@ struct TelemetryLinkTests {
 
 final class WorkspaceTests: XCTestCase {
     @MainActor
+    func testDecisionProfilesAreExplicitScopedAndPersistent() throws {
+        let domain = "CodeShepherdTests.DecisionProfiles." + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { preferences.removePersistentDomain(forName: domain) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), apiPreferences: preferences)
+        let project = "/tmp/docs"
+        let rule = DecisionProfile.Rule(project: project, kind: .computerUse, target: "Google Chrome", action: .accept)
+        var profile = DecisionProfile(name: "Docs review", rules: [rule])
+        let legacy: JSONObject = [
+            "id": profile.id.uuidString, "name": profile.name,
+            "rules": [["id": rule.id.uuidString, "project": project, "kind": "computerUse",
+                       "target": "Google Chrome", "action": "accept"]]
+        ]
+        let migrated = try JSONDecoder().decode(DecisionProfile.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertEqual(migrated.rules, [rule])
+        XCTAssertNil(migrated.llm)
+        XCTAssertTrue(workspace.saveDecisionProfile(profile))
+        XCTAssertNil(workspace.decisionProfiles.active)
+        workspace.selectDecisionProfile(profile.id)
+
+        let restored = Workspace(telemetry: TelemetryStore(persistence: false), apiPreferences: preferences)
+        XCTAssertEqual(restored.decisionProfiles.active?.id, profile.id)
+        XCTAssertEqual(restored.decisionProfiles.active?.rules, profile.rules)
+        let facts = DecisionProfile.Facts(project: project, kind: .computerUse, target: rule.target)
+        XCTAssertEqual(profile.recommendation(for: facts), .suggested(.accept, .computerUse))
+        XCTAssertEqual(profile.recommendation(for: .init(project: project + "-other", kind: .computerUse,
+                                                         target: rule.target)), .noMatch)
+        XCTAssertEqual(profile.recommendation(for: .init(project: project, kind: .computerUse,
+                                                         target: rule.target, actions: [.decline])),
+                       .manual("The matching rule uses an action unavailable on this request."))
+        XCTAssertEqual(profile.recommendation(for: nil), .noMatch)
+        let file = project + "/README.md"
+        var fileParams: JSONObject = ["threadId": "thread", "turnId": "turn", "itemId": "file"]
+        func fileRequest() throws -> HumanRequest {
+            try XCTUnwrap(HumanRequest(message: ["id": 2, "method": "item/fileChange/requestApproval",
+                                                  "params": fileParams]))
+        }
+        let changedFile: JSONObject = ["path": file]
+        XCTAssertEqual(try fileRequest().decisionFacts(project: project, changedFiles: [changedFile])?.target, file)
+        XCTAssertNil(try fileRequest().decisionFacts(project: project, changedFiles: []))
+        workspace.consume(["id": 2, "method": "item/fileChange/requestApproval", "params": fileParams])
+        let pending = try XCTUnwrap(workspace.pending.first)
+        workspace.select(pending)
+        workspace.approvalsSection = .history
+        workspace.select(pending)
+        XCTAssertEqual(workspace.approvalsSection, .pending)
+        fileParams["grantRoot"] = project
+        XCTAssertNil(try fileRequest().decisionFacts(project: project, changedFiles: [changedFile]))
+        var conflict = DecisionProfile.Rule(project: project, kind: rule.kind, target: rule.target)
+        conflict.action = .decline
+        profile.rules.append(conflict)
+        XCTAssertTrue(restored.saveDecisionProfile(profile))
+        XCTAssertEqual(restored.decisionProfiles.active?.recommendation(for: facts), .conflictingRules)
+        restored.removeDecisionProfile(profile.id)
+        XCTAssertNil(restored.decisionProfiles.active)
+    }
+
+    func testChromeConsentOnlyClassifiesTheKnownEmptyForm() throws {
+        let prompt = "Allow Computer Use to use ‘Google Chrome’?"
+        let empty: JSONObject = ["type": "object", "properties": [:] as JSONObject]
+        func request(server: String, schema: JSONObject, mode: String = "form", message: String = prompt,
+                     url: String? = nil) throws -> HumanRequest {
+            var params: JSONObject = ["serverName": server, "threadId": "thread", "mode": mode,
+                                      "message": message, "requestedSchema": schema]
+            if let url { params["url"] = url }
+            return try XCTUnwrap(HumanRequest(message: ["id": 1, "method": "mcpServer/elicitation/request",
+                                                         "params": params]))
+        }
+        let chrome = try request(server: "cua_repl", schema: empty)
+        XCTAssertEqual(chrome.computerUseApp, "Google Chrome")
+        XCTAssertEqual(chrome.title, "Computer Use approval")
+        XCTAssertEqual(chrome.computerUseDecision(allow: true).string("action"), "accept")
+        XCTAssertEqual(chrome.computerUseDecision(allow: true).object("content")?.isEmpty, true)
+        XCTAssertEqual(chrome.computerUseDecision(allow: false).string("action"), "decline")
+        XCTAssertTrue(chrome.computerUseDecision(allow: false)["content"] is NSNull)
+        XCTAssertNil(try request(server: "another", schema: empty).computerUseApp)
+        XCTAssertNil(try request(server: "cua_repl", schema: empty, mode: "url",
+                                 url: "https://example.com").computerUseApp)
+        XCTAssertNil(try request(server: "cua_repl", schema: empty, message: prompt + " Extra text.").computerUseApp)
+        XCTAssertEqual(try request(server: "cua_repl", schema: empty,
+                                   message: "Allow Computer Use to use ‘Notes’?").computerUseApp, "Notes")
+        XCTAssertEqual(try request(server: "another", schema: empty)
+            .decisionFacts(project: "/tmp/docs")?.kind, .mcpApproval)
+        XCTAssertNil(try request(server: "cua_repl", schema: ["type": "object", "properties": [
+            "field": ["type": "string"]
+        ]]).computerUseApp)
+    }
+
+    func testApprovalModelRequestScopesProjectExcerptsAndValidatesActions() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder.appending(path: ".git"), withIntermediateDirectories: true)
+        let instructions = "Use xcodebuild test from the project root.\nUse the green app icon.\n"
+        try instructions.write(to: folder.appending(path: "AGENTS.md"), atomically: true, encoding: .utf8)
+        try instructions.write(to: folder.appending(path: "CLAUDE.md"), atomically: true, encoding: .utf8)
+        let facts = DecisionProfile.Facts(project: folder.path, kind: .command, target: "xcodebuild test",
+                                          actions: [.decline])
+        let context = ApprovalContext(facts: facts, runtime: "Codex", reason: "Review {{allowed_actions}}",
+                                      targetPaths: [])
+        let excerpts = context.projectInstructions(sources: [.agents, .claude])
+        XCTAssertEqual(excerpts.map(\.path), ["AGENTS.md"])
+        XCTAssertEqual(excerpts.first?.lineRange, "1")
+        var llm = DecisionProfile.LLM()
+        llm.connectionId = "test"
+        llm.modelId = "example-model"
+        var profile = DecisionProfile(name: "Review", llm: llm)
+        let remote = EvaluationJudgeTarget(runtime: .api, provider: "test", endpoint: URL(string: "https://example.test/responses")!)
+        let blocked = try ApprovalModelRequest(profile: profile, context: context, excerpts: excerpts, target: remote)
+        XCTAssertTrue(blocked.excerptsExcluded)
+        XCTAssertFalse(blocked.userMessage.contains("Use xcodebuild test from"))
+        profile.projectContext = .init(remoteDestinations: [.init(connectionId: "test", endpoint: remote.endpoint)])
+        let payload = try ApprovalModelRequest(profile: profile, context: context, excerpts: excerpts, target: remote)
+        XCTAssertTrue(payload.userMessage.contains("Use xcodebuild test from"))
+        XCTAssertTrue(payload.userMessage.contains("Review {{allowed_actions}}"))
+        XCTAssertFalse(payload.userMessage.contains("Approve once"))
+        let changed = EvaluationJudgeTarget(runtime: .api, provider: "test", endpoint: URL(string: "https://changed.test/responses")!)
+        XCTAssertTrue(try ApprovalModelRequest(profile: profile, context: context, excerpts: excerpts, target: changed).excerpts.isEmpty)
+        XCTAssertThrowsError(try payload.recommendation(
+            #"{"outcome":"recommend","actionId":"accept","rationale":"Use the rule","evidenceIds":["project-1"]}"#))
+        XCTAssertThrowsError(try payload.recommendation(
+            #"{"outcome":"recommend","actionId":"decline","rationale":"Use the rule","evidenceIds":["unavailable"]}"#))
+        XCTAssertEqual(try payload.recommendation(
+            #"{"outcome":"recommend","actionId":"decline","rationale":"Use the rule","evidenceIds":["project-1"]}"#),
+            .model(.decline, .command, "Use the rule", excerpts))
+    }
+
+    @MainActor
     func testNewCodexSessionHandoffPrecedesFirstSubmissionAndKeepsRejectedThread() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

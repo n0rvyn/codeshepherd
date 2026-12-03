@@ -66,7 +66,7 @@ struct SecurityView: View {
             } else {
                 HSplitView {
                     Table(visible, selection: $selected) {
-                        TableColumn("Request") { request in Text(request.latest.kind.title) }
+                        TableColumn("Request") { request in Text(request.latest.requestTitle) }
                         TableColumn("Session") { request in
                             if let thread = request.latest.thread {
                                 Text(workspace.sessions[thread]?.title ?? thread).lineLimit(1)
@@ -138,7 +138,7 @@ struct SecurityView: View {
     private func inspector(_ request: Request) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text(request.latest.kind.title).font(.title2.bold())
+                Text(request.latest.requestTitle).font(.title2.bold())
                 if let live = workspace.pending.first(where: { $0.receipt == request.id }) {
                     Button("Open Approval") { workspace.select(live) }
                 } else if let thread = request.latest.thread {
