@@ -141,6 +141,44 @@ actor SessionCache {
 
     init(directory: URL) { self.directory = directory }
 
+    // The current goal can be edited or cleared. Recover only the original goal
+    // recorded before the thread's first execution, when that execution was goal-triggered.
+    static func openingGoal(in url: URL, thread: String) -> SessionEvaluation.OpeningGoal? {
+        guard url.pathExtension == "jsonl",
+              (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+              let file = fopen(url.path, "r") else { return nil }
+        var line: UnsafeMutablePointer<CChar>?
+        var capacity = 0
+        defer { free(line); fclose(file) }
+        func next() -> JSONObject? {
+            let count = getline(&line, &capacity, file)
+            guard count > 0, let line else { return nil }
+            return (try? JSONSerialization.jsonObject(with: Data(bytes: line, count: count))) as? JSONObject
+        }
+        guard let header = next(), header.string("type") == "session_meta",
+              let metadata = header.object("payload"),
+              (metadata.string("session_id") ?? metadata.string("id")) == thread else { return nil }
+        var objective: String?
+        while let entry = next() {
+            guard entry.string("type") == "event_msg", let event = entry.object("payload") else { continue }
+            switch event.string("type") {
+            case "thread_goal_updated":
+                if objective == nil, let goal = event.object("goal"), goal.string("threadId") == thread,
+                   let text = goal.string("objective"), !text.isEmpty { objective = text }
+            case "user_message", "thread_goal_cleared":
+                return nil
+            case "task_started":
+                guard let objective, let attribution = event.object("turn_attribution"),
+                      attribution.string("turn_trigger") == "goal",
+                      let turn = attribution.string("turn_id"), !turn.isEmpty else { return nil }
+                return .init(objective, turn: turn)
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
     func index() throws -> Index? { try read(Index.self, from: directory.appending(path: "index.json")) }
 
     func chatShellCommands(for id: String) throws -> [SessionShellCommand] {

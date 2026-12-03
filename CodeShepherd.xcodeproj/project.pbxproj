@@ -16,6 +16,7 @@
 		066E09342C47EC055DD058A5 /* AgentRuntimeConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7EF185A3B482A02A391A84A /* AgentRuntimeConfiguration.swift */; };
 		06E6F7DC5E93395079AB37E8 /* EvaluationExperimentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD76A1BC3876837230570ADE /* EvaluationExperimentsView.swift */; };
 		0809D49787E9214F2EFADAD1 /* EvaluationExperiment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F82002516156CB90C81A324 /* EvaluationExperiment.swift */; };
+		09CAE9E5BA2735C05FF03DCF /* ApprovalsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25684980C2973D6C6B8167CE /* ApprovalsView.swift */; };
 		09FD1947ECB3A8547F791B61 /* SecurityAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 992F76671D782B2DA71D89AB /* SecurityAudit.swift */; };
 		0A554CD34906D2B6F8F26D63 /* SessionEvaluationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9017819647AB2D585BAFBC61 /* SessionEvaluationCoordinator.swift */; };
 		0A82F44D15288B4B06033066 /* SessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC7BFE3B5F487E9EE18DC695 /* SessionManager.swift */; };
@@ -36,6 +37,7 @@
 		11AB598EDD8D44BFB4C94736 /* UnixWebSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E42D5E5E0CF589DD46C1537 /* UnixWebSocket.swift */; };
 		11DCDE379A23E2ECE7ACF33E /* GRPCCore in Frameworks */ = {isa = PBXBuildFile; productRef = 640D5E81F255D1D721E608F1 /* GRPCCore */; };
 		12BBAED915E52F4F0096EDCC /* OperationsCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABF166567CE307C91D433131 /* OperationsCoordinator.swift */; };
+		14A243D78B5FA4DA6C80A880 /* DecisionProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2511153DABD6E07BE28FE7FA /* DecisionProfiles.swift */; };
 		1749F99B832E93789DE9461C /* SessionInsightDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED419ED8EA6F2EC65D58E894 /* SessionInsightDashboard.swift */; };
 		1989BE7D0F83D828745CAE81 /* UnixWebSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E42D5E5E0CF589DD46C1537 /* UnixWebSocket.swift */; };
 		19A2EF26881B43C1F5C27822 /* TraceExtractorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A505335C9651FDC8BBFB7C10 /* TraceExtractorView.swift */; };
@@ -54,6 +56,7 @@
 		2904D7691B83AC66E4734837 /* MCPIntegrity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2891FE72B157338BC923B92 /* MCPIntegrity.swift */; };
 		2983183D5AE70C38EAE582C6 /* common.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 637E3B81AF79F71608CFFD88 /* common.pb.swift */; };
 		2C26C9ABE5AE959118377699 /* ManagedProcessUsageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43ED31B3E9BAD73A092B3203 /* ManagedProcessUsageView.swift */; };
+		2C9BA3D2B5F47A7301A45D62 /* ApprovalsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25684980C2973D6C6B8167CE /* ApprovalsView.swift */; };
 		2DAB9EF01187FDA1E1228156 /* AgentHandoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3F56A368EAD4CF7561D8700 /* AgentHandoff.swift */; };
 		2DFAC9A131CDA42386E7D5CE /* SessionEvaluationRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = D64D2D27C325764C686DFA40 /* SessionEvaluationRuntime.swift */; };
 		2E1202EF65D36F441C2ACE4C /* CommandPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 121E935036F5856033ABD92B /* CommandPalette.swift */; };
@@ -240,12 +243,14 @@
 		DE544811B1F40142DFBF52B2 /* GRPCTelemetryReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F13FBB8846922BF0CA68422 /* GRPCTelemetryReceiver.swift */; };
 		DFBCF5ACDA2C94644A3DF27E /* GRPCTelemetryReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F13FBB8846922BF0CA68422 /* GRPCTelemetryReceiver.swift */; };
 		E0CF69FE33059023A5091BBF /* logs.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00F80B3322260C8A740E71E /* logs.pb.swift */; };
+		E1A49EF65B5CEF8BB049B5D6 /* ApprovalsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25684980C2973D6C6B8167CE /* ApprovalsView.swift */; };
 		E1D9A7B11635712C3170AA47 /* MCPIntegrityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6420178C8160C4B22C7B81A /* MCPIntegrityView.swift */; };
 		E43AC66A5316D12F7EEF738F /* ClaudeCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBFA4B9DBE1833EEADDF8A2F /* ClaudeCode.swift */; };
 		E471D9021014CD8F674B9A92 /* OpenTelemetry-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = 4891836564C1A3F0FEBCD68A /* OpenTelemetry-LICENSE.txt */; };
 		E4FA341F9ECCA3326F2F36DA /* EvaluationDataset.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE6A55B6261924BBA8027B68 /* EvaluationDataset.swift */; };
 		E6D46CB7C89FCA8F183DCE2F /* CommandPaletteShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81D5761B830DDE82847D575F /* CommandPaletteShortcut.swift */; };
 		E7DBB4C7C9E63A539C47D4EB /* AgentLaunchProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57CAC4518E25CB39C4721912 /* AgentLaunchProfile.swift */; };
+		E90D6236CEE79734B01462AE /* DecisionProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2511153DABD6E07BE28FE7FA /* DecisionProfiles.swift */; };
 		E9222F651AF055187AF6ACBC /* FinOpsBillingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F14BDD601CEEE7CDCD52EF6 /* FinOpsBillingView.swift */; };
 		EB22DECA07909C143D4269B4 /* EvaluationJudgeExecutor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3D16011BE160ADA363E8988 /* EvaluationJudgeExecutor.swift */; };
 		EC1317DBB3355B92693252B0 /* SessionCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1927116C1FEA1105BED6EC /* SessionCache.swift */; };
@@ -254,6 +259,7 @@
 		EDBB7004403B849D5ED470B4 /* RPC.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EE26593E09456B53F8BF897 /* RPC.swift */; };
 		EDE6C4BE2C481BCE8FDDF480 /* common.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 637E3B81AF79F71608CFFD88 /* common.pb.swift */; };
 		EDFEE076FB3A8C2A628B505F /* FinOpsAttributionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD9E81C8011628427CDDBFD2 /* FinOpsAttributionView.swift */; };
+		F1207BBF00E76ABA4865026F /* DecisionProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2511153DABD6E07BE28FE7FA /* DecisionProfiles.swift */; };
 		F3642FF26760B21F21F9EE3F /* MCPIntegrityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6420178C8160C4B22C7B81A /* MCPIntegrityView.swift */; };
 		F70C8837F6C7F69E3F2F5D8A /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 818966A26FD5CDDE1C9BA7B2 /* Workspace.swift */; };
 		F73A2B5CB77B79DEF593D419 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC21F55FF238837823E058AB /* Theme.swift */; };
@@ -291,6 +297,8 @@
 		121E935036F5856033ABD92B /* CommandPalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandPalette.swift; sourceTree = "<group>"; };
 		16E3A4879D091D56B312A7E4 /* WorkflowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkflowView.swift; sourceTree = "<group>"; };
 		1D1927116C1FEA1105BED6EC /* SessionCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCache.swift; sourceTree = "<group>"; };
+		2511153DABD6E07BE28FE7FA /* DecisionProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecisionProfiles.swift; sourceTree = "<group>"; };
+		25684980C2973D6C6B8167CE /* ApprovalsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalsView.swift; sourceTree = "<group>"; };
 		25F5A23AB2D2BD7A462442FC /* EvaluationJudgePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvaluationJudgePanel.swift; sourceTree = "<group>"; };
 		27AC46656ABC0BD93989C59B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		295AF8A64B5FE6916F48531D /* InspectorImagePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorImagePreview.swift; sourceTree = "<group>"; };
@@ -443,11 +451,13 @@
 				E7EF185A3B482A02A391A84A /* AgentRuntimeConfiguration.swift */,
 				916B71F687A4069337C9DF29 /* AgentTopologyView.swift */,
 				9B3647583BFA140600FCAB3C /* ApprovalReminders.swift */,
+				25684980C2973D6C6B8167CE /* ApprovalsView.swift */,
 				27AC46656ABC0BD93989C59B /* Assets.xcassets */,
 				EBFA4B9DBE1833EEADDF8A2F /* ClaudeCode.swift */,
 				479E8F9349C194098E4C1AF0 /* CodeShepherdApp.swift */,
 				121E935036F5856033ABD92B /* CommandPalette.swift */,
 				81D5761B830DDE82847D575F /* CommandPaletteShortcut.swift */,
+				2511153DABD6E07BE28FE7FA /* DecisionProfiles.swift */,
 				BBEC983097D74FCAEABA7F79 /* EvaluationCSV.swift */,
 				CE6A55B6261924BBA8027B68 /* EvaluationDataset.swift */,
 				2F82002516156CB90C81A324 /* EvaluationExperiment.swift */,
@@ -745,9 +755,11 @@
 				066E09342C47EC055DD058A5 /* AgentRuntimeConfiguration.swift in Sources */,
 				853766AD0749B069A363CD10 /* AgentTopologyView.swift in Sources */,
 				7A03138A9E51FEABD47E36AC /* ApprovalReminders.swift in Sources */,
+				E1A49EF65B5CEF8BB049B5D6 /* ApprovalsView.swift in Sources */,
 				A412DAAFF76653231433D272 /* ClaudeCode.swift in Sources */,
 				2E1202EF65D36F441C2ACE4C /* CommandPalette.swift in Sources */,
 				76510C32616D04E06C879EBF /* CommandPaletteShortcut.swift in Sources */,
+				F1207BBF00E76ABA4865026F /* DecisionProfiles.swift in Sources */,
 				7028546C6A86B60EBF514085 /* EvaluationCSV.swift in Sources */,
 				E4FA341F9ECCA3326F2F36DA /* EvaluationDataset.swift in Sources */,
 				0809D49787E9214F2EFADAD1 /* EvaluationExperiment.swift in Sources */,
@@ -834,9 +846,11 @@
 				B5C71D357746D9AE61C0B38A /* AgentRuntimeConfiguration.swift in Sources */,
 				6205DA123BB75D1C2FB2091C /* AgentTopologyView.swift in Sources */,
 				D713CA820A4F23E208070334 /* ApprovalReminders.swift in Sources */,
+				2C9BA3D2B5F47A7301A45D62 /* ApprovalsView.swift in Sources */,
 				E43AC66A5316D12F7EEF738F /* ClaudeCode.swift in Sources */,
 				FAA956DE9EBF9B5135604B01 /* CommandPalette.swift in Sources */,
 				98D19BDD1DB57CC2ED45C023 /* CommandPaletteShortcut.swift in Sources */,
+				E90D6236CEE79734B01462AE /* DecisionProfiles.swift in Sources */,
 				0EB17CC4864FBDECA4EA4FDF /* EvaluationCSV.swift in Sources */,
 				59A9AEAB45896E481356CE7E /* EvaluationDataset.swift in Sources */,
 				FBD356394F54CA5E8ABA040E /* EvaluationExperiment.swift in Sources */,
@@ -923,10 +937,12 @@
 				587C79F26A6CE180575685F6 /* AgentRuntimeConfiguration.swift in Sources */,
 				4FB7E8AE6DF116A84BC2A2CD /* AgentTopologyView.swift in Sources */,
 				302DE2E625236DD75C581640 /* ApprovalReminders.swift in Sources */,
+				09CAE9E5BA2735C05FF03DCF /* ApprovalsView.swift in Sources */,
 				0EDDCE96AE479BDC1233879F /* ClaudeCode.swift in Sources */,
 				1DCCAD06B5DA69BF794923D6 /* CodeShepherdApp.swift in Sources */,
 				1EBA7E3D75954691D242AFEA /* CommandPalette.swift in Sources */,
 				E6D46CB7C89FCA8F183DCE2F /* CommandPaletteShortcut.swift in Sources */,
+				14A243D78B5FA4DA6C80A880 /* DecisionProfiles.swift in Sources */,
 				2373E51C86A0CDB11F6B0287 /* EvaluationCSV.swift in Sources */,
 				B1A52A4AD9511DF3D3771FD3 /* EvaluationDataset.swift in Sources */,
 				60A361A8D5F3FD62C2BB1ED3 /* EvaluationExperiment.swift in Sources */,
@@ -1121,14 +1137,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.2.5;
+				MARKETING_VERSION = 0.2.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.norvyn.CodeShepherd;
 				SDKROOT = macosx;
 			};
@@ -1242,14 +1258,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.2.5;
+				MARKETING_VERSION = 0.2.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.norvyn.CodeShepherd;
 				SDKROOT = macosx;
 			};

@@ -20,6 +20,9 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if self.path.startswith("/fixture-execution/"):
+            self.send_error(400, "Execution intentionally disabled in the opening goal probe")
+            return
         if self.path.startswith("/v1/messages"):
             status, content_type, output = self.claude(self.body())
         elif self.path == "/v1/responses":
@@ -39,7 +42,11 @@ class Gateway(http.server.BaseHTTPRequestHandler):
     def evaluator(self, body):
         assert body["tools"] == [] and body["tool_choice"] == "none"
         content = body["input"][-1]["content"]
-        if isinstance(content, list):
+        if body["model"] == "opening-goal":
+            self.server.opening_goal_requests.append(json.loads(content))
+            output = {"goal": "Verify CSV behavior", "requirements": [], "assumptions": [],
+                      "criteria": [], "question": "Which example should I check?", "relationship": None}
+        elif isinstance(content, list):
             output = self.attachments(content)
         elif "evidence" not in (data := json.loads(content)):
             source = data["messages"][0]
@@ -163,13 +170,26 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 
 def main():
     verify, runtime, output = sys.argv[1:]
-    assert runtime in {"codex", "claude", "attachments"}
+    assert runtime in {"codex", "claude", "attachments", "opening-goal"}
     env = os.environ.copy()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_port}"
     env["CODESHEPHERD_EVALUATION_FIXTURE_ENDPOINT"] = base + "/v1"
+    if runtime == "opening-goal":
+        codex_home = Path(output).resolve().with_name(Path(output).name + "-codex-home")
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text(f"""model = "fixture-execution"
+model_provider = "fixture"
+[model_providers.fixture]
+name = "Fixture"
+base_url = "{base}/fixture-execution/v1"
+request_max_retries = 0
+stream_max_retries = 0
+""")
+        env["CODEX_HOME"] = str(codex_home)
+        server.opening_goal_requests = []
     if runtime == "claude":
         config = Path(output).parent / (Path(output).name + "-claude-config")
         config.mkdir(parents=True, exist_ok=True)
@@ -214,6 +234,19 @@ child.on('exit', code => process.exit(code ?? 1));
             "allow": ["Bash(/usr/bin/printf SESSION_EVAL_RESULT_RED)", "Bash(/usr/bin/printf SESSION_EVAL_RESULT_GREEN)"]
         }}))
     try:
+        if runtime == "opening-goal":
+            result = subprocess.run([verify, "session-evaluation-opening-goal", str(Path(output).resolve()),
+                                     base + "/v1/responses"], env=env, check=False)
+            if result.returncode:
+                return result.returncode
+            requests = server.opening_goal_requests
+            assert len(requests) == 2
+            assert [row["text"] for row in requests[0]["messages"]] == ["Also verify that the header stays unchanged."]
+            assert [row["text"] for row in requests[1]["messages"]] == [
+                "Verify that the exported CSV preserves leading zeros."]
+            assert all(not row["referenceContext"] for row in requests)
+            print("Loopback server received exactly the selected source in each generator request.")
+            return 0
         if runtime == "attachments":
             return subprocess.run([verify, "session-evaluation-attachments", str(Path(output).resolve()),
                                    base + "/v1/responses"], env=env, check=False).returncode

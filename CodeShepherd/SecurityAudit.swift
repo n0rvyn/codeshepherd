@@ -138,6 +138,9 @@ struct SecurityAuditEvent: Codable, Identifiable, Equatable, Sendable {
     let decision: Decision?
     let grant: Grant?
     let sensitiveCategories: [SensitiveCategory]?
+    let computerUseApp: String?
+
+    var requestTitle: String { computerUseApp ?? kind.title }
 
     var id: ID { ID(receipt: receipt, phase: phase) }
 
@@ -149,6 +152,7 @@ struct SecurityAuditEvent: Codable, Identifiable, Equatable, Sendable {
         self.thread = UUID(uuidString: request.thread) == nil ? nil : request.thread
         self.turn = request.turn.flatMap { UUID(uuidString: $0) == nil ? nil : $0 }
         self.time = time
+        self.computerUseApp = request.computerUseApp
         self.decision = response.map { Decision.from(kind: kind, response: $0) }
         let grant: Grant?
         if kind == .access, phase == .received {

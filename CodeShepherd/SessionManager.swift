@@ -606,6 +606,12 @@ final class ClaudeSessionAdapter {
             }
         } else {
             params["command"] = EvaluationPrivacy.redact(input.formattedJSON)
+            params["approvalCommand"] = input.string("command").map(EvaluationPrivacy.redact) ??
+                (tool + " " + EvaluationPrivacy.redact(input.formattedJSON))
+            params["approvalFilePath"] = input.string("file_path")
+            if tool == "WebFetch", let url = input.string("url"), let host = URL(string: url)?.host {
+                params["networkApprovalContext"] = ["host": host]
+            }
         }
         return HumanRequest(message: ["id": id, "method": method, "params": params], origin: origin)
     }

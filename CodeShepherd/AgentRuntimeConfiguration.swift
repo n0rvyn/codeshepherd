@@ -506,6 +506,7 @@ enum SettingsSection: String, Hashable {
     case runtime = "Runtime"
     case apiConfiguration = "API Configuration"
     case evaluationProfiles = "Evaluation Profiles"
+    case decisionProfiles = "Decision Profiles"
 
     var icon: String {
         switch self {
@@ -516,6 +517,7 @@ enum SettingsSection: String, Hashable {
         case .runtime: "gearshape"
         case .apiConfiguration: "network"
         case .evaluationProfiles: "list.bullet.clipboard"
+        case .decisionProfiles: "checkmark.shield"
         }
     }
 }
@@ -531,7 +533,7 @@ struct SettingsCenter: View {
         HStack(spacing: .zero) {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Sidebar.groupSpacing) {
-                    group("Agents", sections: [.runtime, .apiConfiguration, .evaluationProfiles])
+                    group("Agents", sections: [.runtime, .apiConfiguration, .evaluationProfiles, .decisionProfiles])
                     group("Workspace", sections: [.workflow, .insight, .shortcuts, .notifications])
                 }
                 .padding(Theme.Sidebar.inset)
@@ -543,12 +545,14 @@ struct SettingsCenter: View {
             Divider()
 
             VStack(alignment: .leading, spacing: .zero) {
-                Text(workspace.settingsSection.rawValue)
-                    .font(Theme.Inspector.titleFont)
-                    .accessibilityAddTraits(.isHeader)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(Design.contentInset)
-                Divider()
+                if workspace.settingsSection != .decisionProfiles {
+                    Text(workspace.settingsSection.rawValue)
+                        .font(Theme.Inspector.titleFont)
+                        .accessibilityAddTraits(.isHeader)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(Design.contentInset)
+                    Divider()
+                }
                 detail
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
@@ -586,6 +590,8 @@ struct SettingsCenter: View {
             APIConfigurationView(workspace: workspace)
         case .evaluationProfiles:
             SessionEvaluationProfilesView(coordinator: workspace.sessionEvaluation, workspace: workspace)
+        case .decisionProfiles:
+            DecisionProfilesView(workspace: workspace)
         case .workflow:
             WorkflowSettingsView(workspace: workspace)
                 .scrollContentBackground(.hidden)

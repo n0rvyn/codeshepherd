@@ -17,6 +17,14 @@ struct Verify {
         case "render":
             guard args.count == 2 else { exit(2) }
             await render(path: args[1])
+        case "approvals-render":
+            guard args.count == 3 else { exit(2) }
+            try await renderApprovals(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                      server: URL(fileURLWithPath: args[2]).standardizedFileURL)
+        case "decision-profile-render":
+            guard args.count == 3 else { exit(2) }
+            try await renderDecisionProfile(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                            server: URL(fileURLWithPath: args[2]).standardizedFileURL)
         case "existing":
             await attachment()
         case "live":
@@ -56,6 +64,10 @@ struct Verify {
         case "session-evaluation-attachments":
             guard args.count == 3 else { exit(2) }
             try await verifySessionEvaluationAttachments(at: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                           destination: args[2])
+        case "session-evaluation-opening-goal":
+            guard args.count == 3 else { exit(2) }
+            try await verifySessionEvaluationOpeningGoal(at: URL(fileURLWithPath: args[1], isDirectory: true),
                                                            destination: args[2])
         case "session-evaluation-sidebar":
             guard args.count == 2 else { exit(2) }
@@ -3147,6 +3159,214 @@ struct Verify {
         defer { window.close() }
         try await Task.sleep(for: .milliseconds(250))
         capture(window, path: path)
+    }
+
+    @MainActor
+    static func renderApprovals(at directory: URL, server: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let domain = "CodeShepherdVerify.Approvals." + UUID().uuidString
+        let preferences = try requireValue(UserDefaults(suiteName: domain), "Could not isolate approval preferences.")
+        let originalExecutable = UserDefaults.standard.object(forKey: "codexExecutable")
+        let rpc = RPC()
+        defer {
+            rpc.close()
+            UserDefaults.standard.set(originalExecutable, forKey: "codexExecutable")
+            preferences.removePersistentDomain(forName: domain)
+            RequestDetails.computerUseActionTarget = nil
+        }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, apiPreferences: preferences)
+        workspace.operations = OperationsCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+        workspace.operationsObserver = workspace.operations
+        workspace.executable = server.path
+        let responseLog = server.deletingLastPathComponent().appending(path: "responses.jsonl")
+        try require(!FileManager.default.fileExists(atPath: responseLog.path), "Use a fresh fixture directory.")
+        let rule = DecisionProfile.Rule(project: "/tmp/docs-audit", kind: .computerUse,
+                                        target: "Google Chrome", action: .accept)
+        let profile = DecisionProfile(name: "Project Review", rules: [rule])
+        try require(workspace.saveDecisionProfile(profile), "Could not save the fixture decision profile.")
+        workspace.selectDecisionProfile(profile.id)
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not connect to the app-server fixture.")
+        let ready = await wait(.seconds(3)) { workspace.pending.count == 4 }
+        try require(ready, "Expected two Chrome decisions and two ordinary MCP requests.")
+
+        func pending(_ wireID: Int) throws -> HumanRequest {
+            try requireValue(workspace.pending.first { ($0.wireID as? Int) == wireID },
+                             "Expected pending wire request \(wireID).")
+        }
+        let allowRequest = try pending(101)
+        let declineRequest = try pending(102)
+        let formRequest = try pending(103)
+        let urlRequest = try pending(104)
+        try require(allowRequest.computerUseApp == "Google Chrome" && declineRequest.computerUseApp == "Google Chrome" &&
+                    formRequest.computerUseApp == nil && urlRequest.computerUseApp == nil, "Consent classification changed.")
+        try require(profile.recommendation(for: workspace.decisionFacts(for: allowRequest)) == .suggested(.accept, .computerUse),
+                    "The profile did not match the live project and consent target.")
+        var controls: [UUID: [Bool: CGRect]] = [:]
+        RequestDetails.computerUseActionTarget = { receipt, allow, frame in controls[receipt, default: [:]][allow] = frame }
+        workspace.select(allowRequest)
+        let window = makeRenderWindow(WorkView(workspace: workspace))
+        defer { window.close() }
+        let firstShown = await wait(.seconds(3)) { controls[allowRequest.receipt]?[true] != nil }
+        try require(firstShown, "The native Allow button did not render.")
+        try require(!FileManager.default.fileExists(atPath: responseLog.path), "Showing a suggestion submitted a response.")
+        capture(window, path: directory.appending(path: "Pending.png").path)
+
+        func choose(_ allow: Bool, on request: HumanRequest) async throws {
+            workspace.select(request)
+            let shown = await wait(.seconds(3)) { controls[request.receipt]?[allow] != nil }
+            try require(shown, "The requested native action did not render.")
+            let frame = try requireValue(controls[request.receipt]?[allow], "Missing native action geometry.")
+            try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window)
+            let resolved = await wait(.seconds(3)) { workspace.requests[request.id]?.resolvedByServer == true }
+            try require(resolved, "The original request was not resolved after the native click.")
+        }
+        try await choose(true, on: allowRequest)
+        capture(window, path: directory.appending(path: "Resolved.png").path)
+        try await choose(false, on: declineRequest)
+
+        workspace.select(formRequest)
+        try await Task.sleep(for: .milliseconds(120))
+        capture(window, path: directory.appending(path: "MCP-Form.png").path)
+        try require(workspace.reply(formRequest, result: ["action": "accept", "content": ["name": "fixture"]]),
+                    "The generic form reply failed.")
+        workspace.select(urlRequest)
+        try await Task.sleep(for: .milliseconds(120))
+        capture(window, path: directory.appending(path: "MCP-URL.png").path)
+        try require(workspace.reply(urlRequest, result: ["action": "accept", "content": NSNull()]),
+                    "The generic URL reply failed.")
+        let finished = await wait(.seconds(3)) {
+            workspace.pending.isEmpty && allowRequest.turn.flatMap { workspace.turns[$0]?.status } == "completed"
+        }
+        try require(finished, "The original fixture turn did not complete.")
+        await workspace.operations.flushSecurityAudit()
+        let audit = try await workspace.operations.securityAudit()
+        try require(audit.contains { $0.receipt == allowRequest.receipt && $0.decision == .approved } &&
+                    audit.contains { $0.receipt == declineRequest.receipt && $0.decision == .declined },
+                    "Approval history did not capture both decisions.")
+        workspace.approvalsSection = .history
+        let historyWindow = makeRenderWindow(WorkView(workspace: workspace))
+        defer { historyWindow.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        capture(historyWindow, path: directory.appending(path: "History.png").path)
+        let settings = DecisionProfilesView(workspace: workspace)
+            .background(Color(nsColor: .windowBackgroundColor))
+        capture(makeRenderWindow(settings, size: CGSize(width: 800, height: 620)),
+                path: directory.appending(path: "Decision-Profiles.png").path)
+        print("Native Allow and Decline clicks reached the original fixture requests, both ordinary MCP replies resolved, and the original turn completed.")
+    }
+
+    @MainActor
+    static func renderDecisionProfile(at directory: URL, server: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fixture = server.deletingLastPathComponent()
+        let domain = "CodeShepherdVerify.DecisionProfile." + UUID().uuidString
+        let preferences = try requireValue(UserDefaults(suiteName: domain), "Could not isolate the verification preferences.")
+        let originalExecutable = UserDefaults.standard.object(forKey: "codexExecutable")
+        let rpc = RPC()
+        defer {
+            rpc.close()
+            UserDefaults.standard.set(originalExecutable, forKey: "codexExecutable")
+            preferences.removePersistentDomain(forName: domain)
+        }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, apiPreferences: preferences)
+        workspace.operations = OperationsCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+        workspace.executable = server.path
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not connect to the approval fixture.")
+        let ready = await wait(.seconds(3)) { workspace.pending.count == 1 }
+        try require(ready, "Expected one pending command approval.")
+        let request = try requireValue(workspace.pending.first, "The fixture request is unavailable.")
+        let port = try String(contentsOf: fixture.appending(path: "model-port"), encoding: .utf8)
+        let api = try ConfiguredLLMAPI(id: workspace.newLLMAPIID(for: .custom), name: "Local test connection",
+                                       endpoint: "http://127.0.0.1:" + port, models: "approval-test")
+        try workspace.saveLLMAPI(api, key: "")
+        var llm = DecisionProfile.LLM()
+        llm.connectionId = api.id
+        llm.modelId = "approval-test"
+        let profile = DecisionProfile(name: "Approval Assistant", llm: llm)
+        try require(workspace.saveDecisionProfile(profile), "Could not save the model profile.")
+        workspace.selectDecisionProfile(profile.id)
+        workspace.select(request)
+        let approvals = makeRenderWindow(WorkView(workspace: workspace))
+        defer { approvals.close() }
+        let suggested = await wait(.seconds(6)) { workspace.approvalRecommendation(for: request)?.suggestedAction == .decline }
+        try require(suggested, "The configured test API did not produce the expected recommendation.")
+        try require(!FileManager.default.fileExists(atPath: fixture.appending(path: "responses.jsonl").path),
+                    "The model recommendation sent an approval reply.")
+        capture(approvals, path: directory.appending(path: "Approval-Suggestion.png").path)
+        var listFrames: [DecisionProfilesView.Target: CGRect] = [:]
+        var tabFrames: [DecisionProfileEditor.Page: CGRect] = [:]
+        var backFrame: CGRect?
+        var saveFrame: CGRect?
+        var testFrame: CGRect?
+        DecisionProfilesView.buttonTarget = { listFrames[$0] = $1 }
+        DecisionProfileEditor.tabTarget = { tabFrames[$0] = $1 }
+        DecisionProfileEditor.backTarget = { backFrame = $0 }
+        DecisionProfileEditor.saveTarget = { saveFrame = $0 }
+        DecisionProfileEditor.testRequestTarget = { testFrame = $0 }
+        defer {
+            DecisionProfilesView.buttonTarget = nil
+            DecisionProfileEditor.tabTarget = nil
+            DecisionProfileEditor.backTarget = nil
+            DecisionProfileEditor.saveTarget = nil
+            DecisionProfileEditor.testRequestTarget = nil
+        }
+        workspace.settingsSection = .decisionProfiles
+        let settings = SettingsCenter(workspace: workspace, shortcut: CommandPaletteShortcut(defaults: preferences),
+                                      reminders: ApprovalReminders(defaults: preferences))
+        let editor = makeRenderWindow(settings, size: CGSize(width: 900, height: 600), scheme: .dark)
+        defer { editor.close() }
+        func click(_ frame: CGRect?, _ title: String) throws {
+            let frame = try requireValue(frame, "Missing native \(title) button.")
+            try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: editor)
+        }
+        let listReady = await wait(.seconds(2)) { listFrames[.newProfile] != nil }
+        try require(listReady, "Decision Profiles did not open from Settings.")
+        try click(listFrames[.newProfile], "New Profile")
+        let newReady = await wait(.seconds(2)) { tabFrames[.profile] != nil && backFrame != nil }
+        try require(newReady, "The new profile did not open inside Settings.")
+        capture(editor, path: directory.appending(path: "Decision-Profile-New.png").path)
+        listFrames.removeAll()
+        try click(backFrame, "Decision Profiles")
+        let backReady = await wait(.seconds(2)) { listFrames[.edit(profile.id)] != nil }
+        try require(backReady, "Back did not return to the profile list.")
+        tabFrames.removeAll()
+        try click(listFrames[.edit(profile.id)], "Edit Profile")
+        let editReady = await wait(.seconds(2)) { tabFrames[.prompts] != nil }
+        try require(editReady, "The saved profile did not open.")
+        capture(editor, path: directory.appending(path: "Decision-Profile-Editor.png").path)
+        try click(tabFrames[.prompts], "Prompts")
+        try await Task.sleep(for: .milliseconds(200))
+        capture(editor, path: directory.appending(path: "Decision-Profile-Prompts.png").path)
+        try click(tabFrames[.test], "Test")
+        let testReady = await wait(.seconds(3)) { testFrame != nil }
+        try require(testReady, "The Test tab did not expose Test request.")
+        try await Task.sleep(for: .milliseconds(200))
+        try click(testFrame, "Test request")
+        let modelLog = fixture.appending(path: "model-requests.jsonl")
+        let previewTested = await wait(.seconds(4)) {
+            (try? String(contentsOf: modelLog, encoding: .utf8).split(separator: "\n").count) == 2
+        }
+        try require(previewTested, "The preview Test request did not send its rendered payload.")
+        try require(!FileManager.default.fileExists(atPath: fixture.appending(path: "responses.jsonl").path),
+                    "Preview testing sent an approval reply.")
+        try await Task.sleep(for: .milliseconds(125))
+        capture(editor, path: directory.appending(path: "Decision-Profile-Tested.png").path)
+        try require(workspace.reply(request, result: request.decision(accept: true)), "The explicit override could not be sent.")
+        let resolved = await wait(.seconds(3)) { workspace.requests[request.id]?.resolvedByServer == true }
+        try require(resolved, "The fixture did not acknowledge the explicit override.")
+        let version = workspace.decisionProfiles.active?.version
+        listFrames.removeAll()
+        try click(saveFrame, "Save Profile")
+        let saved = await wait(.seconds(2)) {
+            listFrames[.newProfile] != nil && workspace.decisionProfiles.active?.version != version
+        }
+        try require(saved && workspace.decisionProfiles.active?.llm == llm,
+                    "Saving after switching tabs did not preserve the model configuration.")
+        print("Settings opened New and Edit, switched all three tabs, tested the configured request, and saved the original profile configuration. Only the explicit Approve override resolved the pending request.")
     }
 
     @MainActor

@@ -446,6 +446,7 @@ struct SessionEvaluationView: View {
             await workspace.startSessionEvaluation()
             await workspace.restoreCachedHistory(session)
             perform { try await coordinator.reload(session); await coordinator.reconcile(session) }
+            await workspace.restoreEvaluationOpeningGoal(session)
         }
         .task(id: displayedResults.map(\.id)) {
             do { try await coordinator.markResultsViewed(displayedResults, session: session) }
@@ -2020,6 +2021,13 @@ struct SessionEvaluationView: View {
     }
 
     private func beginPreparing() {
+        perform {
+            await workspace.restoreEvaluationOpeningGoal(session)
+            showSourceReview()
+        }
+    }
+
+    private func showSourceReview() {
         destinations = [:]
         let sources = unassignedSources
         selectedSources = active == nil ? Set(sources.map(\.id)) : Set(sources.suffix(1).map(\.id))

@@ -139,6 +139,7 @@ struct Session: Identifiable, Codable, Equatable {
     var conversationID: String?
     var origin: SessionOrigin?
     var launchReceipt: SessionLaunchReceipt?
+    var evaluationOpeningGoal: SessionEvaluation.OpeningGoal?
     var platform: AgentPlatform { (origin ?? .legacy(id)).platform }
     var claudeManaged: Bool?
     var isIdleClaudeTerminal: Bool { status == "terminalIdle" || status == "terminalOpen" }
@@ -612,7 +613,8 @@ struct HumanRequest: Identifiable {
         case "item/commandExecution/requestApproval": return "Run command"
         case "item/fileChange/requestApproval": return "Change files"
         case "item/permissions/requestApproval": return "Grant access"
-        case "mcpServer/elicitation/request": return data.string("serverName") ?? "MCP request"
+        case "mcpServer/elicitation/request":
+            return computerUseApp == nil ? data.string("serverName") ?? "MCP request" : "Computer Use approval"
         default: return questions.first?.string("header") ?? "Answer a question"
         }
     }
@@ -698,6 +700,18 @@ final class Workspace: ObservableObject {
     @Published var showingCommandPalette = false
     @Published var settingsSection: SettingsSection = .runtime
     @Published private(set) var configuredLLMAPIs: [ConfiguredLLMAPI]
+    @Published private(set) var decisionProfiles = DecisionProfile.Preferences()
+    struct ApprovalSuggestionKey: Hashable {
+        let receipt: UUID
+        let profile: UUID
+        let version: Int?
+        let facts: DecisionProfile.Facts
+        let endpoint: URL
+    }
+    @Published private var modelApprovalSuggestions: [ApprovalSuggestionKey: DecisionProfile.Recommendation] = [:]
+    private var pendingApprovalSuggestions: Set<ApprovalSuggestionKey> = []
+    enum ApprovalsSection: Hashable { case pending, history }
+    @Published var approvalsSection: ApprovalsSection = .pending
     private let apiPreferences: UserDefaults
     @Published var pane: Pane = .workflow
     @Published var selectedSession: String? {
@@ -1121,13 +1135,37 @@ final class Workspace: ObservableObject {
             else { return false }
             return true
         }
-        return messages.sorted { evaluationActivityOrder($0) < evaluationActivityOrder($1) }.compactMap { activity in
+        let sources: [SessionEvaluation.Source] = messages.sorted {
+            evaluationActivityOrder($0) < evaluationActivityOrder($1)
+        }.compactMap { activity in
             guard let message = activity.detail else { return nil }
             let text = EvaluationPrivacy.redact(message)
             return .init(id: activity.id, turn: activity.turn, text: text,
                          redacted: text != message || activity.evaluationSourceParts?.contains(where: \.redacted) == true,
                          parts: activity.evaluationSourceParts)
         }
+        guard let goal = sessions[session]?.evaluationOpeningGoal else { return sources }
+        return [goal.source(session: session)] + sources
+    }
+
+    func restoreEvaluationOpeningGoal(_ session: String) async {
+        guard let record = sessions[session], record.platform == .codex, record.parent == nil,
+              record.evaluationOpeningGoal?.turn == nil, connected else { return }
+        let origin = evaluationOrigin(session)
+        let connection = connectionRevision
+        guard sessionManager.owns(origin),
+              let result = try? await sessionManager.codex.read(origin.nativeID, includeTurns: false),
+              let thread = result.object("thread"), thread.string("id") == origin.nativeID,
+              let path = thread.string("path"), path.hasPrefix("/") else { return }
+        let goal = await Task.detached(priority: .utility) {
+            SessionCache.openingGoal(in: URL(fileURLWithPath: path), thread: origin.nativeID)
+        }.value
+        guard let goal, !Task.isCancelled, connection == connectionRevision,
+              sessions[session] != nil, evaluationOrigin(session) == origin,
+              sessions[session]?.evaluationOpeningGoal?.turn == nil,
+              sessions[session]?.evaluationOpeningGoal.map({ $0.text == goal.text }) ?? true else { return }
+        sessions[session]?.evaluationOpeningGoal = goal
+        scheduleCacheWrite()
     }
 
     private func evaluationActivityOrder(_ activity: Activity) -> (Date, String) {
@@ -1385,6 +1423,10 @@ final class Workspace: ObservableObject {
         }, hasOpenAIEnvironment: EvaluationJudgeTarget.environmentKey(ConfiguredLLMAPI.legacyOpenAIEnvironment) != nil)
         self.telemetry = telemetry ?? TelemetryStore()
         self.cache = cache ?? (telemetry == nil ? SessionCache(directory: SessionCache.defaultDirectory) : nil)
+        if let data = apiPreferences.data(forKey: DecisionProfile.Preferences.key),
+           let saved = try? JSONDecoder().decode(DecisionProfile.Preferences.self, from: data) {
+            decisionProfiles = saved
+        }
         let rpc = rpc ?? RPC()
         self.rpc = rpc
         rpc.onMessage = { [weak self] in self?.consume($0) }
@@ -1613,6 +1655,131 @@ final class Workspace: ObservableObject {
 
     var pending: [HumanRequest] {
         requests.values.filter { $0.finished == nil }.sorted { $0.started < $1.started }
+    }
+
+    func decisionFacts(for request: HumanRequest) -> DecisionProfile.Facts? {
+        guard let cwd = sessions[request.thread]?.cwd, cwd.hasPrefix("/") else { return nil }
+        return request.decisionFacts(project: cwd, changedFiles: activity(for: request)?.changes ?? [])
+    }
+
+    func approvalContext(for request: HumanRequest) -> ApprovalContext? {
+        guard request.supportsDecisionRecommendation, let facts = decisionFacts(for: request),
+              !facts.actions.isEmpty else { return nil }
+        var paths = activity(for: request)?.changes.compactMap { $0.string("path") } ?? []
+        if let path = request.data.string("approvalFilePath") { paths.append(path) }
+        let project = URL(fileURLWithPath: facts.project, isDirectory: true)
+        paths = paths.map { URL(fileURLWithPath: $0, relativeTo: project).standardizedFileURL.path }
+        let workingDirectory: String?
+        if let cwd = request.data.string("cwd") {
+            workingDirectory = cwd
+        } else {
+            workingDirectory = facts.kind == .command ? facts.project : nil
+        }
+        return .init(facts: facts, runtime: request.platform.title,
+                     reason: request.data.string("reason") ?? request.data.string("message"), targetPaths: paths,
+                     workingDirectory: workingDirectory)
+    }
+
+    func approvalSuggestionKey(for request: HumanRequest) -> ApprovalSuggestionKey? {
+        guard request.finished == nil, let profile = decisionProfiles.active, let llm = profile.llm,
+              let facts = approvalContext(for: request)?.facts, profile.effectiveScope.includes(facts),
+              profile.recommendation(for: facts) == .noMatch,
+              let api = configuredLLMAPIs.first(where: { $0.id == llm.connectionId }),
+              api.supportsModel(llm.modelId) else { return nil }
+        return .init(receipt: request.receipt, profile: profile.id, version: profile.version, facts: facts, endpoint: api.endpoint)
+    }
+
+    func approvalRecommendation(for request: HumanRequest) -> DecisionProfile.Recommendation? {
+        guard request.finished == nil, request.supportsDecisionRecommendation, let profile = decisionProfiles.active else { return nil }
+        let facts = approvalContext(for: request)?.facts
+        if let facts, !profile.effectiveScope.includes(facts) { return nil }
+        let exact = profile.recommendation(for: facts)
+        if exact != .noMatch { return exact }
+        if let key = approvalSuggestionKey(for: request), let result = modelApprovalSuggestions[key] { return result }
+        if profile.llm != nil && facts != nil && approvalSuggestionKey(for: request) == nil {
+            return .manual("The configured model connection is unavailable.")
+        }
+        return .noMatch
+    }
+
+    func approvalModelRequest(profile: DecisionProfile, context: ApprovalContext) async throws -> (ApprovalModelRequest, EvaluationJudgeTarget) {
+        guard let llm = profile.llm,
+              let api = configuredLLMAPIs.first(where: { $0.id == llm.connectionId }), api.supportsModel(llm.modelId) else {
+            throw EvaluationJudgeExecutionError.unsupportedProvider
+        }
+        let target = api.target
+        let projectContext = profile.effectiveProjectContext
+        let excerpts = projectContext.permits(target)
+            ? await Task.detached { context.projectInstructions(sources: projectContext.sources) }.value : []
+        try Task.checkCancellation()
+        guard configuredLLMAPIs.first(where: { $0.id == api.id }) == api else {
+            throw EvaluationJudgeExecutionError.routeChanged
+        }
+        return (try ApprovalModelRequest(profile: profile, context: context, excerpts: excerpts, target: target), target)
+    }
+
+    func requestApprovalRecommendation(for request: HumanRequest) async {
+        guard let live = requests[request.id], canReply(to: request),
+              let key = approvalSuggestionKey(for: live), modelApprovalSuggestions[key] == nil,
+              let profile = decisionProfiles.active, let context = approvalContext(for: live),
+              pendingApprovalSuggestions.insert(key).inserted else { return }
+        defer { pendingApprovalSuggestions.remove(key) }
+        let recommendation: DecisionProfile.Recommendation
+        do {
+            let (payload, target) = try await approvalModelRequest(profile: profile, context: context)
+            guard let current = requests[request.id], canReply(to: current),
+                  approvalSuggestionKey(for: current) == key else { return }
+            let response = try await EvaluationJudgeExecutor.requestDecision(body: payload.body, model: payload.model, target: target)
+            recommendation = try payload.recommendation(response.text)
+        } catch {
+            guard !Task.isCancelled else { return }
+            recommendation = .manual("Couldn’t get a valid recommendation from the configured model.")
+        }
+        guard !Task.isCancelled, let current = requests[request.id], canReply(to: current),
+              approvalSuggestionKey(for: current) == key else { return }
+        let pendingReceipts = Set(pending.map(\.receipt))
+        modelApprovalSuggestions = modelApprovalSuggestions.filter { pendingReceipts.contains($0.key.receipt) }
+        modelApprovalSuggestions[key] = recommendation
+    }
+
+    @discardableResult
+    func saveDecisionProfile(_ profile: DecisionProfile) -> Bool {
+        guard profile.isValid else { return false }
+        var preferences = decisionProfiles
+        var saved = profile
+        saved.name = saved.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        saved.version = (preferences.profiles.first { $0.id == saved.id }?.version ?? 0) + 1
+        if let index = preferences.profiles.firstIndex(where: { $0.id == saved.id }) {
+            preferences.profiles[index] = saved
+        } else {
+            preferences.profiles.append(saved)
+        }
+        return saveDecisionProfiles(preferences)
+    }
+
+    func selectDecisionProfile(_ id: UUID?) {
+        guard id == nil || decisionProfiles.profiles.contains(where: { $0.id == id }) else { return }
+        var preferences = decisionProfiles
+        preferences.activeID = id
+        _ = saveDecisionProfiles(preferences)
+    }
+
+    func removeDecisionProfile(_ id: UUID) {
+        var preferences = decisionProfiles
+        preferences.profiles.removeAll { $0.id == id }
+        if preferences.activeID == id { preferences.activeID = nil }
+        _ = saveDecisionProfiles(preferences)
+    }
+
+    private func saveDecisionProfiles(_ preferences: DecisionProfile.Preferences) -> Bool {
+        do {
+            apiPreferences.set(try JSONEncoder().encode(preferences), forKey: DecisionProfile.Preferences.key)
+            decisionProfiles = preferences
+            return true
+        } catch {
+            self.error = "Couldn’t save Decision Profiles. " + error.localizedDescription
+            return false
+        }
     }
 
     func setAsyncQuestionReplyMinutes(_ minutes: Int) {
@@ -2418,6 +2585,7 @@ final class Workspace: ObservableObject {
     }
 
     private func select(_ request: HumanRequest, on destination: Page) {
+        if destination == .approvals { approvalsSection = .pending }
         selectedSession = root(for: request.thread)
         selectedWorkflowAgent = nil
         workflowSelection = []
@@ -2992,7 +3160,7 @@ final class Workspace: ObservableObject {
             }
             await historyLoaded(id)
             if startsGoal {
-                try await startCodexGoal(text, thread: id, effort: options.effort)
+                try await startCodexGoal(text, thread: id, effort: options.effort, opening: true)
             } else {
                 try await send(text, thread: id, effort: options.effort, skills: skills)
             }
@@ -3102,17 +3270,28 @@ final class Workspace: ObservableObject {
         return argument
     }
 
-    private func startCodexGoal(_ objective: String, thread: String, effort: String? = nil) async throws {
+    private func startCodexGoal(_ objective: String, thread: String, effort: String? = nil, opening: Bool = false) async throws {
         if !subscribed.contains(thread) {
             await subscribe(thread)
             guard subscribed.contains(thread) else { throw RPCError.rejected("Codex could not resume this session.") }
         }
         _ = try await rpc.request("thread/goal/set", ["threadId": thread, "objective": objective,
                                                      "status": "active", "origin": "user"])
+        if opening, sessions[thread] != nil {
+            let firstTurn = turns.values.filter { $0.thread == thread }.min {
+                ($0.started ?? .distantFuture, $0.id) < ($1.started ?? .distantFuture, $1.id)
+            }
+            sessions[thread]?.evaluationOpeningGoal = .init(objective, turn: firstTurn?.id ?? liveTurns[thread])
+            scheduleCacheWrite()
+        }
         if liveTurns[thread] == nil, sessions[thread]?.status != "active" {
-            try await send("Continue working toward the active goal.", thread: thread,
-                           clientMessageID: SessionEvaluation.syntheticPrefix + UUID().uuidString,
-                           effort: effort, requiresIdle: true)
+            let turn = try await send("Continue working toward the active goal.", thread: thread,
+                                      clientMessageID: SessionEvaluation.syntheticPrefix + UUID().uuidString,
+                                      effort: effort, requiresIdle: true)
+            if opening, let turn, sessions[thread]?.evaluationOpeningGoal?.turn == nil {
+                sessions[thread]?.evaluationOpeningGoal?.turn = turn
+                scheduleCacheWrite()
+            }
         }
     }
 
@@ -4371,6 +4550,7 @@ final class Workspace: ObservableObject {
             if session.cwd.isEmpty { session.cwd = previous.cwd }
             session.launchReceipt = session.launchReceipt?.fillingMissing(from: previous.launchReceipt)
                 ?? previous.launchReceipt
+            session.evaluationOpeningGoal = previous.evaluationOpeningGoal
             session.alias = session.alias ?? previous.alias
             session.parent = session.parent ?? previous.parent
             session.guardianReview = previous.guardianReview == true ? true : session.guardianReview ?? previous.guardianReview

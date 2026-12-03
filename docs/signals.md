@@ -47,6 +47,7 @@ The App Server inventory below was generated from installed Codex CLI **0.169.1*
 - The Claude bridge matches saved transcripts from the Agent SDK to active interactive sessions reported by `claude agents --json` using the native session ID. This read-only observation refreshes with the session list. The app uses its existing SDK events for sessions it starts.
 - **Queue** holds follow-up messages in the app and sends them in order after successful turns. Stopping or failing a turn pauses the queue. **Send now** adds a message to the current SDK input stream. The bridge uses Claude's echoed user message IDs to keep the session open if the current result arrives before the follow-up is processed. Workflow displays these messages in the standard message cards with **You · Queue** or **You · Steer** as the sender.
 - Codex slash suggestions in New Session and the Live activity composer preload and share the current working directory's enabled `skills/list` entries. The app refreshes the catalog on `skills/changed` or reconnection. Skill completion works at the caret, including within a prompt, and a plugin short name completes to `/plugin:skill`. Selected inline skills retain the draft text and add the exact skill name and path as structured input in `turn/start` or `turn/steer`. A leading `/goal` uses `thread/goal/set` with user origin.
+- Session Evaluation saves an acknowledged opening Codex goal as a selectable source. For older sessions, it uses the rollout path from `thread/read` and requires a goal update before the first execution and a goal-triggered first turn. This preserves the opening objective when the current goal has since changed.
 - **Choose from Codex** saves a reviewed provider, catalog model and endpoint. If Codex exposes an environment credential reference, the picker displays its name. The credential value stays in Codex's environment. The app validates each reviewed route with `modelProvider/list` and the provider-scoped `model/list`. A missing provider, changed endpoint, missing catalog model or unsupported reasoning effort can select an explicitly reviewed fallback before any turn starts. An unconfirmed response stops validation. Run History shows the selected endpoint and the reason for using the fallback. The app checks the selected endpoint again immediately before dispatch. Existing revisions with a manually entered pair use exact model and provider readback.
 - Eval cases snapshot only the explicitly selected final-answer item of the recorded root turn. Checks rerun locally from that versioned snapshot.
 - An isolated Codex 0.170.0 run kept the provider's message item ID in both the live final-answer item and the reopened App Server history. The provider's response ID appeared only in the opt-in raw completion notifications. Raw item notifications reported the item and turn, while raw completion notifications reported the response and turn. Neither payload contained both IDs. In a turn that made two provider requests, the tool item and final-answer item preceded their respective completion notifications. Restarting App Server restored the final item but replayed neither raw notification. The captured OTLP traces carried exact turn scope on some spans and contained neither provider ID.
@@ -231,6 +232,11 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - `item/permissions/requestApproval`
 - `item/tool/requestUserInput`
 - `mcpServer/elicitation/request`
+
+Approvals displays the recognized empty Chrome Computer Use form as **Allow** or **Decline**.
+Both reply to the original elicitation ID. **Allow** returns `accept` with an empty object,
+and **Decline** returns `decline` with null content. Other MCP forms and URL requests keep
+their existing reply behavior. Decision Profiles rank only actions the request supports.
 
 ### Server requests handled by other clients or outside this workflow
 

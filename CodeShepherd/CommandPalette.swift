@@ -37,7 +37,7 @@ struct CommandPalette: View {
             matches.append(Result(id: "settings", title: "Settings", detail: nil, icon: "gearshape",
                                   destination: .settings(nil)))
         }
-        for section in [SettingsSection.runtime, .apiConfiguration, .evaluationProfiles]
+        for section in [SettingsSection.runtime, .apiConfiguration, .evaluationProfiles, .decisionProfiles]
             where !text.isEmpty && section.rawValue.localizedCaseInsensitiveContains(text) {
             matches.append(Result(id: section.rawValue, title: section.rawValue, detail: "Settings", icon: section.icon,
                                   destination: .settings(section)))
