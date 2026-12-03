@@ -6,6 +6,7 @@ import Darwin
 final class SessionEvaluationCoordinator: ObservableObject {
     @MainActor
     final class SidebarStatus: ObservableObject {
+        @Published fileprivate(set) var generatingSpecification: Set<String> = []
         @Published fileprivate(set) var judging: Set<String> = []
         @Published fileprivate(set) var unread: Set<String> = []
     }
@@ -176,7 +177,17 @@ final class SessionEvaluationCoordinator: ObservableObject {
         }, uniquingKeysWith: { first, _ in first })
     }
 
-    func referenceSources(_ session: String, selected: Set<String>) -> [SessionEvaluation.Source] {
+    func availableSources(_ session: String, scope: SessionEvaluation.SourceScope) -> [SessionEvaluation.Source] {
+        guard let workspace else { return [] }
+        let sources = workspace.evaluationSources(session)
+        if scope == .fullSession { return sources }
+        let owned = sourceOwners(session)
+        return sources.filter { owned[$0.id] == nil }
+    }
+
+    func referenceSources(_ session: String, selected: Set<String>, scope: SessionEvaluation.SourceScope = .newMessages)
+        -> [SessionEvaluation.Source] {
+        guard scope == .newMessages else { return [] }
         guard let workspace else { return [] }
         let owners = sourceOwners(session)
         let timeline = workspace.evaluationSources(session)
@@ -189,7 +200,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
     func prepare(session: String, sourceIDs: Set<String>, approved: [SessionEvaluationRole: EvaluationJudgeTarget],
                  replacing expectedTask: UUID? = nil, reviewedProfiles: [SessionEvaluationProfile]? = nil,
                  reviewedReferenceIDs: Set<String>? = nil,
-                 reviewedAttachments: [SessionEvaluationAttachment.Review]? = nil) async throws {
+                 reviewedAttachments: [SessionEvaluationAttachment.Review]? = nil,
+                 scope: SessionEvaluation.SourceScope = .newMessages) async throws {
         try await perform(session) {
             guard let workspace, let root = workspace.sessions[session],
                   let generator = profiles.first(where: { $0.role == .generator }),
@@ -201,15 +213,14 @@ final class SessionEvaluationCoordinator: ObservableObject {
             if let reviewedProfiles, reviewedProfiles != profiles { throw SessionEvaluationError.stale }
             let prior = active(session)
             guard prior?.id == expectedTask else { throw SessionEvaluationError.stale }
-            let owned = sourceOwners(session)
-            let eligible = workspace.evaluationSources(session).filter { owned[$0.id] == nil }
+            let eligible = availableSources(session, scope: scope)
             let sources = eligible.filter { sourceIDs.contains($0.id) }
             guard !sources.isEmpty, sources.count == sourceIDs.count else { throw SessionEvaluationError.invalidSpecification }
             if let reviewedAttachments,
                reviewedAttachments.map(\.reference) != SessionEvaluationAttachment.references(sources, cwd: root.cwd) {
                 throw SessionEvaluationError.stale
             }
-            let references = referenceSources(session, selected: sourceIDs)
+            let references = referenceSources(session, selected: sourceIDs, scope: scope)
             if let reviewedReferenceIDs, reviewedReferenceIDs != Set(references.map(\.id)) {
                 throw SessionEvaluationError.stale
             }
@@ -222,11 +233,11 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 started: .now, generator: generator, evaluator: evaluator, generatorTarget: generatorTarget,
                 evaluatorTarget: evaluatorTarget, sources: sources, watchedTurn: turn, terminals: earlierTerminals,
                 excludedSourceIDs: Set(eligible.map(\.id)).subtracting(sourceIDs),
-                referenceSources: references, reviewedAttachments: reviewedAttachments)
+                referenceSources: references, reviewedAttachments: reviewedAttachments, sourceScope: scope)
             try Task.checkCancellation()
             if let reviewedProfiles, reviewedProfiles != profiles { throw SessionEvaluationError.stale }
             let saved = try await store.createSessionEvaluation(value, replacing: prior)
-            publish(saved)
+            try await reload(session)
             if let turn, let terminal = workspace.evaluationTerminal(session: session, turn: turn) {
                 try await ingest(terminal, session: session)
             } else {
@@ -249,17 +260,20 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 throw SessionEvaluationError.stale
             }
             guard value.remainingRequests > 0 else { throw SessionEvaluationError.exhausted }
-            try await finishGeneration(value, input: retry.request.input,
-                                       correction: retry.context.clarification, automatic: false)
+            try await withSpecificationGeneration(session) {
+                try await finishGeneration(value, input: retry.request.input,
+                                           correction: retry.context.clarification, automatic: false)
+            }
         }
     }
 
     func review(_ session: String, task: UUID? = nil, version expectedVersion: Int? = nil) async throws {
         try await perform(session) {
-            guard var value = active(session), let version = value.specification,
-                  value.needsSpecificationConfirmation else { throw SessionEvaluationError.invalidSpecification }
+            guard var value = active(session) else { throw SessionEvaluationError.invalidSpecification }
             guard task == nil || value.id == task,
-                  expectedVersion == nil || version.version == expectedVersion else { throw SessionEvaluationError.stale }
+                  expectedVersion == nil || value.specification?.version == expectedVersion else { throw SessionEvaluationError.stale }
+            guard let version = value.specification,
+                  value.needsSpecificationConfirmation else { throw SessionEvaluationError.invalidSpecification }
             value.reviewedVersion = version.version
             if value.destinationReviewRequired != true { value.issue = nil }
             value = try await save(value)
@@ -514,22 +528,30 @@ final class SessionEvaluationCoordinator: ObservableObject {
     }
 
     private func generate(_ original: SessionEvaluation, clarification: String?, automatic: Bool) async throws {
-        var value = original
-        let correction = clarification.map(EvaluationPrivacy.redact)
-        if let clarification, let correction {
-            value.clarifications = (value.clarifications ?? []) + [
-                .init(id: UUID().uuidString, turn: value.watchedTurn ?? "", text: correction,
-                      redacted: correction != clarification)
-            ]
+        try await withSpecificationGeneration(original.session) {
+            var value = original
+            let correction = clarification.map(EvaluationPrivacy.redact)
+            if let clarification, let correction {
+                value.clarifications = (value.clarifications ?? []) + [
+                    .init(id: UUID().uuidString, turn: value.watchedTurn ?? "", text: correction,
+                          redacted: correction != clarification)
+                ]
+            }
+            if correction != nil { value = try await save(value) }
+            let skills = await invokedSkills(for: value)
+            try Task.checkCancellation()
+            let input = try SessionEvaluationDecision.encode(SessionEvaluationDecision.GenerationInput(
+                messages: value.sources, previous: value.specification, clarification: correction,
+                references: value.referenceSources ?? [], clarifications: value.clarifications ?? [],
+                invokedSkills: skills.isEmpty ? nil : skills))
+            try await finishGeneration(value, input: input, correction: correction, automatic: automatic)
         }
-        if correction != nil { value = try await save(value) }
-        let skills = await invokedSkills(for: value)
-        try Task.checkCancellation()
-        let input = try SessionEvaluationDecision.encode(SessionEvaluationDecision.GenerationInput(
-            messages: value.sources, previous: value.specification, clarification: correction,
-            references: value.referenceSources ?? [], clarifications: value.clarifications ?? [],
-            invokedSkills: skills.isEmpty ? nil : skills))
-        try await finishGeneration(value, input: input, correction: correction, automatic: automatic)
+    }
+
+    private func withSpecificationGeneration(_ session: String, _ action: () async throws -> Void) async rethrows {
+        sidebarStatus.generatingSpecification.insert(session)
+        defer { sidebarStatus.generatingSpecification.remove(session) }
+        try await action()
     }
 
     private func invokedSkills(for value: SessionEvaluation) async -> [SessionEvaluationDecision.GenerationInput.InvokedSkill] {

@@ -318,6 +318,7 @@ struct SessionEvaluationView: View {
         return Binding(get: { selection.current }, set: { selection.current = $0 })
     }
     @State private var replacingTask: UUID?
+    @State private var preparationScope: SessionEvaluation.SourceScope = .newMessages
     @State private var reviewedProfiles: [SessionEvaluationProfile] = []
     @State private var selectedSources: Set<String> = []
     @State private var reviewedAttachments: [SessionEvaluationAttachment.Review] = []
@@ -390,8 +391,7 @@ struct SessionEvaluationView: View {
     private var current: SessionEvaluation? { records.first { $0.id == selectedTask.wrappedValue } ?? active }
     private var busy: Bool { coordinator.working.contains(session) }
     private var unassignedSources: [SessionEvaluation.Source] {
-        let owners = coordinator.sourceOwners(session)
-        return workspace.evaluationSources(session).filter { owners[$0.id] == nil }
+        coordinator.availableSources(session, scope: .newMessages)
     }
 
     var body: some View {
@@ -452,7 +452,7 @@ struct SessionEvaluationView: View {
             do { try await coordinator.markResultsViewed(displayedResults, session: session) }
             catch { self.error = error.localizedDescription }
         }
-        .sheet(isPresented: $preparing) { prepareSheet() }
+        .sheet(isPresented: $preparing) { prepareSheet(scope: preparationScope) }
         .sheet(item: $editing) { EditingSheet(specification: $0) { goal, criteria in
             perform { try await coordinator.edit(session, goal: goal, criteria: criteria) }
         } }
@@ -572,6 +572,8 @@ struct SessionEvaluationView: View {
             Divider()
             Button("New Evaluation") { beginPreparing() }
                 .disabled(busy || unassignedSources.isEmpty)
+            Button("New Full Evaluation") { beginPreparing(scope: .fullSession) }
+                .disabled(busy || coordinator.availableSources(session, scope: .fullSession).isEmpty)
         } label: {
             Label(taskTitle(value), systemImage: attachmentOnly(value) ? "paperclip" : "checklist")
                 .lineLimit(1)
@@ -1695,14 +1697,15 @@ struct SessionEvaluationView: View {
 
     func prepareSheet(selection previewSelection: Set<String>? = nil,
                       attachments previewAttachments: [SessionEvaluationAttachment.Review]? = nil,
-                      destinations previewDestinations: [SessionEvaluationRole: EvaluationJudgeTarget]? = nil) -> some View {
+                      destinations previewDestinations: [SessionEvaluationRole: EvaluationJudgeTarget]? = nil,
+                      scope: SessionEvaluation.SourceScope = .newMessages) -> some View {
         let sources = workspace.evaluationSources(session)
-        let owners = coordinator.sourceOwners(session)
+        let owners = scope == .fullSession ? [:] : coordinator.sourceOwners(session)
         let sourceIDs = Set(sources.filter { owners[$0.id] == nil }.map(\.id))
         let selection = (previewSelection ?? selectedSources).intersection(sourceIDs)
         let reviewedAttachments = previewAttachments ?? self.reviewedAttachments
         let destinations = previewDestinations ?? self.destinations
-        let references = coordinator.referenceSources(session, selected: selection)
+        let references = coordinator.referenceSources(session, selected: selection, scope: scope)
         let attachmentReferences = SessionEvaluationAttachment.references(
             sources.filter { selection.contains($0.id) }, cwd: workspace.sessions[session]?.cwd)
         let attachmentsReady = attachmentReferences == reviewedAttachments.map(\.reference)
@@ -1724,7 +1727,9 @@ struct SessionEvaluationView: View {
                         .disabled(selection.isEmpty)
                 }
                 if sources.isEmpty {
-                    Text("No unassigned source messages in this session.").font(.callout).foregroundStyle(.secondary)
+                    let message: LocalizedStringKey = scope == .fullSession ? "No source messages in this session."
+                        : "No unassigned source messages in this session."
+                    Text(message).font(.callout).foregroundStyle(.secondary)
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: Design.rowSpacing) {
@@ -1740,7 +1745,7 @@ struct SessionEvaluationView: View {
                 }
             }
             Divider()
-            preparationDestinations(destinations)
+            preparationDestinations(destinations, scope: scope)
             if let prior = records.first(where: { $0.id == replacingTask }) {
                 Text("Generating this evaluation archives “\(taskTitle(prior))” and stops its automatic workflow.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -1767,7 +1772,7 @@ struct SessionEvaluationView: View {
                         try await coordinator.prepare(session: session, sourceIDs: selection, approved: approved,
                                                       replacing: previous, reviewedProfiles: profiles,
                                                       reviewedReferenceIDs: Set(references.map(\.id)),
-                                                      reviewedAttachments: attachments)
+                                                      reviewedAttachments: attachments, scope: scope)
                         if selectedTask.wrappedValue == selectedBeforeSubmit { selectedTask.wrappedValue = nil }
                     }
                 }
@@ -1855,7 +1860,8 @@ struct SessionEvaluationView: View {
         .background(.background.opacity(Design.cardOpacity), in: RoundedRectangle(cornerRadius: Design.rowRadius))
     }
 
-    private func preparationDestinations(_ destinations: [SessionEvaluationRole: EvaluationJudgeTarget]) -> some View {
+    private func preparationDestinations(_ destinations: [SessionEvaluationRole: EvaluationJudgeTarget],
+                                         scope: SessionEvaluation.SourceScope) -> some View {
         VStack(alignment: .leading, spacing: Design.rowSpacing) {
             if let preparationError {
                 HStack(alignment: .firstTextBaseline, spacing: Design.rowSpacing) {
@@ -1889,7 +1895,10 @@ struct SessionEvaluationView: View {
                     Text(SessionEvaluation.initialRequestAllowance.formatted()).monospacedDigit()
                 }
             }
-            Text("Selected messages define the task. Previously assigned messages shown above are reference context. The evaluator receives evidence from the entire session.")
+            let message: LocalizedStringKey = scope == .fullSession
+                ? "Selected messages define the task. The evaluator receives evidence from the entire session."
+                : "Selected messages define the task. Previously assigned messages shown above are reference context. The evaluator receives evidence from the entire session."
+            Text(message)
                 .font(.caption).foregroundStyle(.secondary)
         }
         .font(.callout)
@@ -2020,17 +2029,18 @@ struct SessionEvaluationView: View {
         if let activity = workspace.workflowActivity(id) { workspace.revealWorkflowActivity(activity) }
     }
 
-    private func beginPreparing() {
+    private func beginPreparing(scope: SessionEvaluation.SourceScope = .newMessages) {
         perform {
             await workspace.restoreEvaluationOpeningGoal(session)
-            showSourceReview()
+            showSourceReview(scope: scope)
         }
     }
 
-    private func showSourceReview() {
+    private func showSourceReview(scope: SessionEvaluation.SourceScope) {
         destinations = [:]
-        let sources = unassignedSources
-        selectedSources = active == nil ? Set(sources.map(\.id)) : Set(sources.suffix(1).map(\.id))
+        preparationScope = scope
+        let sources = coordinator.availableSources(session, scope: scope)
+        selectedSources = scope == .fullSession || active == nil ? Set(sources.map(\.id)) : Set(sources.suffix(1).map(\.id))
         replacingTask = active?.id
         reviewedProfiles = []
         reviewedAttachments = []
