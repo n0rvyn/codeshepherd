@@ -129,19 +129,22 @@ extension Verify {
             return try await profile.target(workspace)
         })
         workspace.sessionEvaluation = coordinator
+        if gatewayFixture { await workspace.startSessionEvaluation() }
         for role in SessionEvaluationRole.allCases {
             try await coordinator.saveProfile(.init(role: role, provider: target?.provider ?? "openai", model: model,
                                                     route: target == nil ? .codex : .api))
         }
         let session = "attachment-fixture"
         let turn = "original-turn"
+        let project = directory.appending(path: "project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         workspace.consume(["method": "thread/started", "params": [
-            "thread": ["id": session, "name": "Attachment verification", "cwd": directory.path]]])
+            "thread": ["id": session, "name": "Attachment verification", "cwd": project.path]]])
         func item(_ id: String, _ type: String, _ fields: JSONObject) {
             workspace.consume(["method": "item/completed", "params": ["threadId": session, "turnId": turn,
                 "item": fields.merging(["id": id, "type": type], uniquingKeysWith: { a, _ in a })]])
         }
-        let prompt = gatewayFixture ? "Verify the layout against these attachments." : """
+        let prompt = gatewayFixture ? "Verify the layout against these attachments and show before and after screenshots." : """
         Verify that the recorded output matches the required header and footer in these two attachments.
         They specify the complete requirement. Include the exact expected text in the assertion for each field.
         The observed output will be supplied during evaluation.
@@ -153,11 +156,14 @@ extension Verify {
         }
         item("evidence", "commandExecution", ["command": "fixture screenshot and notes check", "status": "completed",
             "exitCode": 0, "aggregatedOutput": imageText + "\n" + fileText])
-        workspace.consume(["method": "turn/completed", "params": ["threadId": session,
-            "turn": ["id": turn, "status": "completed"]]])
+        func completeTurn() {
+            workspace.consume(["method": "turn/completed", "params": ["threadId": session,
+                "turn": ["id": turn, "status": "completed"]]])
+        }
+        if !gatewayFixture { completeTurn() }
         let sources = workspace.evaluationSources(session)
         let selected = Set(sources.map(\.id))
-        let references = SessionEvaluationAttachment.references(sources, cwd: directory.path)
+        let references = SessionEvaluationAttachment.references(sources, cwd: project.path)
         let reviewed = await SessionEvaluationAttachment.review(references)
         try require(reviewed.count == (target == nil ? 2 : 3) && reviewed.filter { $0.digest != nil }.count == 2,
                     "The approved message did not resolve its screenshot and file.")
@@ -182,6 +188,30 @@ extension Verify {
                     draft.criteria.contains { $0.assertion.contains("COBALT-597") },
                     "The generated criteria did not identify the image-only and file-only details.")
         try await coordinator.review(session)
+        if gatewayFixture {
+            let before = project.appending(path: "before.png")
+            let after = project.appending(path: "after image.png")
+            let missing = project.appending(path: "missing-output.png")
+            let outside = project.appending(path: "outside.png")
+            try FileManager.default.createSymbolicLink(at: outside, withDestinationURL: imageURL)
+            try FileManager.default.copyItem(at: imageURL, to: before)
+            let afterImage = NSImage(size: CGSize(width: 24, height: 24), flipped: false) { rect in
+                NSColor.systemBlue.setFill()
+                rect.fill()
+                return true
+            }
+            let afterTIFF = try requireValue(afterImage.tiffRepresentation, "The after screenshot did not draw.")
+            let afterBitmap = try requireValue(NSBitmapImageRep(data: afterTIFF), "The after screenshot did not decode.")
+            try requireValue(afterBitmap.representation(using: .png, properties: [:]), "PNG encoding failed.").write(to: after)
+            item("assistant-output", "agentMessage", ["phase": "final_answer", "text":
+                "[Before](\(before.path)) · ![After](<./after image.png>) · " +
+                "[Missing](\(missing.path)) · [Symlink](\(outside.path)) · [Remote](https://example.invalid/remote.png)"])
+            completeTurn()
+            let judged = await wait(.seconds(8)) {
+                coordinator.active(session)?.latestAttempt?.ended != nil
+            }
+            try require(judged, coordinator.active(session)?.issue ?? "No assessment of the assistant answer.")
+        }
         let result = try requireValue(coordinator.active(session), "No evaluation result.")
         let attempt = try requireValue(result.latestAttempt, result.issue ?? "No attempt.")
         try require(attempt.results.contains { $0.verdict == .pass },
@@ -190,13 +220,18 @@ extension Verify {
             try require(attempt.results.contains { $0.verdict == .unknown && $0.missingEvidence?.isEmpty == false } &&
                         attempt.evidenceLimitations?.contains(where: { $0.contains("unreadable.md") }) == true,
                         "The unavailable attachment did not yield an Unknown verdict.")
+            let screenshotCriterion = draft.criteria.first { $0.assertion.hasPrefix("Deliver distinguishable") }
+            let screenshots = attempt.results.first { $0.criterion == screenshotCriterion?.id }
+            try require(screenshots?.verdict == .pass && screenshots?.evidence.count == 2,
+                        "Assistant screenshot criterion: \(screenshots?.verdict.rawValue ?? "missing").")
         } else {
             try require(draft.criteria.filter { $0.assertion.contains("ORCHID-482") }.allSatisfy { criterion in
                 attempt.results.contains { $0.criterion == criterion.id && $0.verdict == .pass }
             }, "The image-only criterion did not pass live evaluation.")
         }
         try require(result.invocations.count == 2 && result.invocations.allSatisfy {
-            $0.responseID != nil && $0.attachments?.filter({ $0.limitation == nil }).count == 2 &&
+            let expectedReceipts = gatewayFixture && $0.role == .evaluator ? 4 : 2
+            return $0.responseID != nil && $0.attachments?.filter({ $0.limitation == nil }).count == expectedReceipts &&
                 !$0.input.contains("data:image/") && !$0.input.contains("attachment-fixture-credential")
         }, "Expected two completed requests and metadata-only attachment receipts.")
         let export = try await coordinator.evidenceExport(for: result, attemptID: attempt.id)

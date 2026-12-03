@@ -634,9 +634,15 @@ final class SessionEvaluationCoordinator: ObservableObject {
             if sidebarStatus.judging.contains(session) { sidebarStatus.judging.remove(session) }
         }
         let history = await workspace?.evaluationHistory(session: value.session, origin: value.origin) ?? []
-        let attachments = await SessionEvaluationAttachment.load(value.reviewedAttachments ?? [], target: value.evaluatorTarget)
+        let sessionEvidence = Self.sessionEvidence(value.terminals + [terminal] + history)
+        let reviewed = value.reviewedAttachments ?? []
+        let target = value.evaluatorTarget
+        let cwd = workspace?.sessions[session]?.cwd
+        async let sourceAttachments = SessionEvaluationAttachment.load(reviewed, target: target)
+        async let outputImages = SessionEvaluationAttachment.outputImages(sessionEvidence, cwd: cwd, target: target)
+        let attachments = await sourceAttachments + outputImages
         try Task.checkCancellation()
-        let evidence = Self.sessionEvidence(value.terminals + [terminal] + history) + attachments.compactMap(\.evidence)
+        let evidence = sessionEvidence + attachments.compactMap(\.evidence)
         var attempt = SessionEvaluation.Attempt(version: version.version, turn: terminal.turn,
                                                 automatic: automatic, started: .now, evidence: evidence)
         if automatic, let dispatch = value.pendingRepair, dispatch.state == .confirmed, dispatch.turn == terminal.turn {
@@ -856,6 +862,12 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard !automatic || (!value.paused && !pausing.contains(value.session)) else { throw SessionEvaluationError.busy }
         let profile = role == .generator ? value.generator : value.evaluator
         let target = try await verifyDestination(value, role: role)
+        if target.acceptsImages == false && attachments.contains(where: {
+            if case .image = $0.content { return true }
+            return false
+        }) {
+            throw SessionEvaluationError.destinationChanged
+        }
         let body = try SessionEvaluationDecision.makeRequest(profile: profile, input: input, target: target,
                                                              attachments: attachments)
         var entry = SessionEvaluation.Invocation(role: role, profileVersion: profile.version, promptVersion: profile.version,
