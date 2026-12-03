@@ -1331,10 +1331,14 @@ actor OperationsStore {
             "SELECT payload FROM session_evaluations WHERE session = ?", [.text(value.session)])
         let identifiers = Set(value.sources.map(\.id))
         let prior = siblings.first { $0.id == value.id }
+        let scope = value.sourceScope ?? .newMessages
         let additions = identifiers.subtracting(prior?.sources.map(\.id) ?? [])
         guard identifiers.count == value.sources.count,
-              prior.map({ $0.origin == value.origin && Set($0.sources.map(\.id)).isSubset(of: identifiers) }) ?? true,
-              !siblings.contains(where: { task in
+              prior.map({
+                  $0.origin == value.origin && ($0.sourceScope ?? .newMessages) == scope &&
+                      Set($0.sources.map(\.id)).isSubset(of: identifiers)
+              }) ?? true,
+              scope == .fullSession || !siblings.contains(where: { task in
                   task.id != value.id && task.origin == value.origin &&
                       task.sources.contains { additions.contains($0.id) }
               }) else { throw SessionEvaluationError.stale }

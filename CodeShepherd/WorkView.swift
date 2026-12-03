@@ -2530,16 +2530,17 @@ private struct SessionEvaluationRowIcons: View {
     private typealias Design = Theme.Sidebar
 
     var body: some View {
-        let running = status.judging.contains(session)
+        let generating = status.generatingSpecification.contains(session)
+        let judging = status.judging.contains(session)
+        let busy = generating || judging
         let unread = status.unread.contains(session)
         VStack(spacing: Design.stackedIconSpacing) {
             sessionIcon
-            if running || unread {
-                let label = running && unread ? "Evaluation running, unread Evaluation result"
-                    : running ? "Evaluation running" : "Unread Evaluation result"
-                Image(systemName: "checklist")
+            if busy || unread {
+                let label = indicatorLabel(generating: generating, judging: judging, unread: unread)
+                Image(systemName: generating ? "doc.text" : "checklist")
                     .font(.system(size: Design.evaluationIconSize, weight: .semibold))
-                    .foregroundStyle(running ? Design.evaluationRunningTint : Color.secondary)
+                    .foregroundStyle(busy ? Design.evaluationRunningTint : Color.secondary)
                     .overlay(alignment: .bottomTrailing) {
                         if unread {
                             Circle()
@@ -2554,6 +2555,16 @@ private struct SessionEvaluationRowIcons: View {
                     .help(label)
             }
         }
+    }
+
+    private func indicatorLabel(generating: Bool, judging: Bool, unread: Bool) -> LocalizedStringKey {
+        if generating {
+            return unread ? "Generating specification, unread Evaluation result" : "Generating specification"
+        }
+        if judging {
+            return unread ? "Evaluation running, unread Evaluation result" : "Evaluation running"
+        }
+        return "Unread Evaluation result"
     }
 }
 

@@ -447,9 +447,12 @@ extension Verify {
         let provider = try requireValue(AgentProviderChoice(["id": "fixture", "baseUrl": "http://127.0.0.1:8765/v1",
             "settings": ["type": "customGateway", "auth": ["mode": "none"]]]), "Fixture provider")
         let target = try EvaluationJudgeTarget(provider: provider)
+        let generator = try await store.saveSessionEvaluationProfile(
+            .init(role: .generator, provider: "fixture", model: "sidebar-generator"))
+        let evaluator = try await store.saveSessionEvaluationProfile(
+            .init(role: .evaluator, provider: "fixture", model: "fixture"))
         var task = SessionEvaluation(id: UUID(), session: session, origin: .local(.codex, id: session), started: .now,
-            generator: .init(role: .generator, version: 1, provider: "fixture", model: "fixture"),
-            evaluator: .init(role: .evaluator, version: 1, provider: "fixture", model: "fixture"),
+            generator: generator, evaluator: evaluator,
             generatorTarget: target, evaluatorTarget: target, sources: [source], watchedTurn: "first")
         let criterion = SessionEvaluation.Criterion(id: "rows", assertion: "Include all rows.", required: true, method: .semantic,
             evidence: "Export log", judgment: "Check the number of exported rows.", sources: [source.id])
@@ -466,9 +469,16 @@ extension Verify {
         task.attempts = [first]
         _ = try await store.createSessionEvaluation(task, replacing: nil)
         let (replies, release) = AsyncStream<Void>.makeStream()
+        let (drafts, releaseDraft) = AsyncStream<Result<String, Error>>.makeStream()
         defer { release.finish() }
+        defer { releaseDraft.finish() }
         let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store,
             resolveTarget: { _, _ in target }, request: { _, model, _ in
+                if model == generator.model {
+                    var draft = drafts.makeAsyncIterator()
+                    guard let response = await draft.next() else { throw CancellationError() }
+                    return .init(id: "draft", model: model, text: try response.get(), inputTokens: nil, outputTokens: nil)
+                }
                 var reply = replies.makeAsyncIterator()
                 _ = await reply.next()
                 return .init(id: "fixture", model: model,
@@ -477,6 +487,29 @@ extension Verify {
             })
         workspace.sessionEvaluation = coordinator
         await workspace.startSessionEvaluation()
+        func generationPending(_ session: String) async -> Bool {
+            await wait(.seconds(3)) {
+                coordinator.active(session)?.invocations.contains { $0.role == .generator && $0.ended == nil } == true
+            }
+        }
+        func captureSidebar(_ name: String) async throws {
+            let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 850), scheme: .dark)
+            defer { window.close() }
+            try await Task.sleep(for: .milliseconds(250))
+            capture(window, path: directory.appending(path: "\(name).png").path)
+        }
+        let timeout = EvaluationJudgeExecutionError.timedOut(idleLimit: 300)
+        let regenerating = Task { try await coordinator.generateAgain(session, clarification: nil) }
+        let regeneratingPending = await generationPending(session)
+        try require(regeneratingPending && coordinator.sidebarStatus.generatingSpecification == [session] &&
+                    coordinator.sidebarStatus.unread.contains(session) && coordinator.sidebarStatus.judging.isEmpty,
+                    "Expected the generating indicator and the unread result on the same session.")
+        try await captureSidebar("sidebar-generating-and-unread")
+        releaseDraft.yield(.failure(timeout))
+        try await regenerating.value
+        try require(coordinator.sidebarStatus.generatingSpecification.isEmpty && coordinator.sidebarStatus.unread.contains(session),
+                    "A timed-out generation should clear its indicator and retain unread results.")
+
         let judging = Task { try await coordinator.reEvaluate(session) }
         let ready = await wait(.seconds(3)) {
             coordinator.active(session)?.latestAttempt?.ended == nil && coordinator.active(session)?.attempts.count == 2
@@ -508,6 +541,179 @@ extension Verify {
         try require(cleared, "The Evaluation page showed the results but the unread marker stayed visible.")
         let viewed = try await store.viewedSessionEvaluationResults()
         try require(viewed == [first.id, completed.id], "The displayed results were not marked read on disk.")
+
+        let newSession = "selected"
+        await workspace.select(newSession)
+        workspace.pane = .evaluation
+        receive("turn/started", ["threadId": newSession, "turn": ["id": "draft-turn", "status": "inProgress"]])
+        receive("item/completed", ["threadId": newSession, "turnId": "draft-turn",
+            "item": ["type": "userMessage", "id": "draft-user", "content": [["type": "text", "text": "Verify the exported rows."]]]])
+        let draftSource = try requireValue(workspace.evaluationSources(newSession).first, "Missing first specification source.")
+        let destinations = try await coordinator.destinations()
+        let preparing = Task {
+            try await coordinator.prepare(session: newSession, sourceIDs: [draftSource.id], approved: destinations)
+        }
+        let preparingPending = await generationPending(newSession)
+        try require(preparingPending && coordinator.sidebarStatus.generatingSpecification == [newSession] &&
+                    coordinator.active(newSession)?.specification == nil,
+                    "First generation should mark only its own card before a specification exists.")
+        try await captureSidebar("sidebar-generating-first-specification")
+        await workspace.select(session)
+        try require(coordinator.sidebarStatus.generatingSpecification == [newSession],
+                    "Switching sessions hid the running generator.")
+        func releaseSpecification(for source: SessionEvaluation.Source, goal: String) {
+            releaseDraft.yield(.success("""
+                {"goal":"\(goal)","requirements":[],"assumptions":[],"criteria":[
+                  {"id":"rows","assertion":"Include every row.","required":true,"method":"semantic",
+                   "evidence":"Export log","judgment":"Check the row count.","sources":["\(source.id)"],
+                   "evidenceRequirements":["Export log"],"passCondition":"All rows included",
+                   "failCondition":"Rows are missing"}],"question":null}
+                """))
+        }
+        releaseSpecification(for: draftSource, goal: "Verify the exported rows")
+        try await preparing.value
+        try require(coordinator.active(newSession)?.specification?.version == 1 &&
+                    coordinator.sidebarStatus.generatingSpecification.isEmpty,
+                    "A saved first specification should clear the generating indicator.")
+        await workspace.select(newSession)
+        workspace.pane = .evaluation
+        try await captureSidebar("sidebar-specification-ready")
+
+        let original = try requireValue(coordinator.active(newSession), "Missing original specification.")
+        try require(original.needsSpecificationConfirmation, "The original specification should initially be confirmable.")
+        receive("turn/completed", ["threadId": newSession, "turn": ["id": "draft-turn", "status": "completed"]])
+        receive("turn/started", ["threadId": newSession, "turn": ["id": "follow-up", "status": "inProgress"]])
+        receive("item/completed", ["threadId": newSession, "turnId": "follow-up",
+            "item": ["type": "userMessage", "id": "follow-up-user",
+                     "content": [["type": "text", "text": "Check the next export as well."]]]])
+        let followUp = try requireValue(workspace.evaluationSources(newSession).last, "Missing follow-up.")
+        try require(followUp.id != draftSource.id, "The follow-up source must differ from the original.")
+
+        let replacementWindow = makeRenderWindow(WorkView(workspace: workspace),
+            size: CGSize(width: 1420, height: 850), scheme: .dark)
+        defer { replacementWindow.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        let replacing = Task {
+            try await coordinator.prepare(session: newSession, sourceIDs: [followUp.id], approved: destinations,
+                                          replacing: original.id)
+        }
+        let replacementPending = await generationPending(newSession)
+        try require(replacementPending, "The follow-up did not start a new specification.")
+        releaseSpecification(for: followUp, goal: "Verify the next export")
+        try await replacing.value
+        let current = try requireValue(coordinator.active(newSession), "Missing replacement specification.")
+        try require(current.id != original.id && current.needsSpecificationConfirmation,
+                    "Only the replacement should be active and confirmable.")
+        try await coordinator.review(newSession, task: current.id, version: 1)
+        try require(coordinator.active(newSession)?.reviewedVersion == 1, "The replacement did not confirm.")
+
+        workspace.sessionViewState(for: newSession).value("evaluation/selection", initial: Optional<UUID>.none).current = original.id
+        try await Task.sleep(for: .milliseconds(250))
+        capture(replacementWindow, path: directory.appending(path: "evaluation-previous-specification.png").path)
+        let archived = try requireValue(coordinator.records[newSession]?.first { $0.id == original.id },
+                                        "The old specification is missing from the selector.")
+        let persisted = try await store.sessionEvaluations(session: newSession).first { $0.id == original.id }
+        try require(archived.archived && !archived.needsSpecificationConfirmation && archived.revision == persisted?.revision,
+                    "The selector still offers confirmation for the archived specification.")
+        do {
+            try await coordinator.review(newSession, task: original.id, version: 1)
+            try require(false, "A confirmation for the archived specification was accepted.")
+        } catch SessionEvaluationError.stale {}
+        print("Verified follow-up replacement, archived selector state, and stale confirmation rejection.")
+
+        let requestTimeout = Task { try await coordinator.generateAgain(newSession, clarification: nil) }
+        let timeoutPending = await generationPending(newSession)
+        try require(timeoutPending && coordinator.sidebarStatus.generatingSpecification == [newSession],
+                    "Regeneration should show the indicator.")
+        releaseDraft.yield(.failure(timeout))
+        try await requestTimeout.value
+        let timedOut = try requireValue(coordinator.active(newSession), "Missing task after timeout.")
+        let retryRequest = try requireValue(timedOut.specificationRetry?.request, "The timed-out request is not retryable.")
+        let retry = Task { try await coordinator.retrySpecification(newSession, task: timedOut.id, request: retryRequest.id) }
+        let retryPending = await generationPending(newSession)
+        try require(retryPending && coordinator.sidebarStatus.generatingSpecification == [newSession],
+                    "A retried generation should show the indicator.")
+        retry.cancel()
+        try await retry.value
+        try require(coordinator.sidebarStatus.generatingSpecification.isEmpty &&
+                    coordinator.active(newSession)?.invocations.last?.ended != nil,
+                    "Cancellation should end the request and clear the generating indicator.")
+        print("Verified first generation, regeneration timeout, retry cancellation, switching sessions, and independent unread indicators.")
+
+        let full = SessionEvaluationCoordinator(workspace: workspace, store: store, resolveTarget: { _, _ in target },
+            request: { body, model, _ in
+                let request = try requireValue(JSONSerialization.jsonObject(with: body) as? JSONObject, "Invalid full request.")
+                let content = try requireValue(request.objects("input").last?.string("content"), "Missing request content.")
+                let input = try requireValue(JSONSerialization.jsonObject(with: Data(content.utf8)) as? JSONObject,
+                                             "Missing structured evaluation input.")
+                let result: String
+                if model == generator.model {
+                    let messageIDs = input.objects("messages").compactMap { $0.string("id") }
+                    try require(messageIDs == [draftSource.id, followUp.id] && input.objects("referenceContext").isEmpty,
+                                "The generator must receive both selected messages as intent and omit the deselected message.")
+                    result = """
+                        {"goal":"Verify both exports","requirements":[],"assumptions":[],"criteria":[
+                          {"id":"rows","assertion":"Both exports include every row.","required":true,"method":"semantic",
+                           "evidence":"Export check exit status","judgment":"Check both exports.","sources":["\(draftSource.id)","\(followUp.id)"],
+                           "evidenceRequirements":["Export check"],"passCondition":"Both exports pass the check",
+                           "failCondition":"An export fails the check"}],"question":null}
+                        """
+                } else {
+                    let criterionID = try requireValue(input.objects("criteria").first?.string("id"),
+                                                      "The evaluator did not receive the saved criterion.")
+                    let check = try requireValue(input.objects("evidence").first { $0.string("command") == "check-both-exports" },
+                                                 "The evaluator did not receive the completed turn's check.")
+                    let evidenceID = try requireValue(check.string("id"), "Missing evidence ID.")
+                    result = """
+                        {"specificationIssues":[],"results":[{"criterion":"\(criterionID)","verdict":"pass",
+                          "evidence":["\(evidenceID)"],"rationale":"Both exports passed the check.",
+                          "missingEvidence":[],"correctiveFeedback":null}]}
+                        """
+                }
+                return .init(id: "full-specification", model: model, text: result, inputTokens: nil, outputTokens: nil)
+            })
+        workspace.sessionEvaluation = full
+        await full.start()
+        try require(full.availableSources(newSession, scope: .newMessages).isEmpty &&
+                    full.availableSources(newSession, scope: .fullSession).map(\.id) == [draftSource.id, followUp.id],
+                    "Full evaluation must be available when all sources already belong to earlier evaluations.")
+        receive("item/completed", ["threadId": newSession, "turnId": "follow-up",
+            "item": ["type": "commandExecution", "id": "check-exports", "command": "check-both-exports",
+                     "status": "completed", "exitCode": 0]])
+        receive("turn/completed", ["threadId": newSession, "turn": ["id": "follow-up", "status": "completed"]])
+        receive("item/completed", ["threadId": newSession, "turnId": "extra",
+            "item": ["type": "userMessage", "id": "extra-user",
+                     "content": [["type": "text", "text": "Unrelated follow-up to exclude."]]]])
+        let extra = try requireValue(workspace.evaluationSources(newSession).first { $0.turn == "extra" }, "Missing extra source.")
+        let idle = await wait(.seconds(3)) { full.working.isEmpty }
+        try require(idle, "The previous evaluation did not settle.")
+        let all = Set(full.availableSources(newSession, scope: .fullSession).map(\.id))
+        let sheet = SessionEvaluationView(coordinator: full, workspace: workspace, session: newSession)
+            .prepareSheet(selection: all, attachments: [], destinations: destinations, scope: .fullSession)
+            .disclosureGroupStyle(Theme.Evaluation.disclosure)
+            .background(.background)
+        let sheetWindow = makeRenderWindow(sheet, size: CGSize(width: Theme.Evaluation.sheetWidth, height: 580), scheme: .dark)
+        try await Task.sleep(for: .milliseconds(250))
+        capture(sheetWindow, path: directory.appending(path: "full-evaluation-source-review.png").path)
+        sheetWindow.close()
+
+        let selected: Set<String> = [draftSource.id, followUp.id]
+        try await full.prepare(session: newSession, sourceIDs: selected, approved: destinations,
+                               replacing: current.id, reviewedReferenceIDs: [], reviewedAttachments: [], scope: .fullSession)
+        let fullTask = try requireValue(full.active(newSession), "The full specification was not saved.")
+        try require(fullTask.needsSpecificationConfirmation && fullTask.sourceScope == .fullSession &&
+                    fullTask.specification?.sourceIDs == [draftSource.id, followUp.id] &&
+                    fullTask.excludedSourceIDs == [extra.id],
+                    fullTask.issue ?? "Selected older and newer messages must become formal specification sources.")
+        try await full.review(newSession, task: fullTask.id, version: 1)
+        let saved = try await store.sessionEvaluations(session: newSession)
+        try require(saved.count == 3 && saved.dropFirst().allSatisfy(\.archived) &&
+                    saved.first?.reviewedVersion == 1 && saved.first?.latestAttempt?.results.first?.verdict == .pass &&
+                    full.availableSources(newSession, scope: .newMessages).map(\.id) == [extra.id],
+                    "Confirming the full specification should evaluate the completed turn and preserve the two older records.")
+        workspace.sessionViewState(for: newSession).value("evaluation/selection", initial: Optional<UUID>.none).current = nil
+        try await captureSidebar("full-evaluation-completed")
+        print("Verified full-session source reuse, source deselection, archived records, and an Evaluation attempt after confirmation.")
     }
 
     @MainActor

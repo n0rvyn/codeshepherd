@@ -77,6 +77,10 @@ struct SessionEvaluation: Codable, Identifiable {
     static let syntheticPrefix = "codeshepherd-synthetic:"
     static let feedbackPrefix = "codeshepherd-evaluation:"
 
+    enum SourceScope: String, Codable {
+        case newMessages, fullSession
+    }
+
     enum Verdict: String, Codable, CaseIterable {
         case pending, pass, fail, unknown
         var title: String { rawValue.capitalized }
@@ -328,6 +332,7 @@ struct SessionEvaluation: Codable, Identifiable {
     var clarifications: [Source]? = nil
     var reviewedAttachments: [SessionEvaluationAttachment.Review]? = nil
     var destinationReviewRequired: Bool? = nil
+    var sourceScope: SourceScope? = nil
 
     var intentSourceIDs: [String] { sources.map(\.id) + (clarifications ?? []).map(\.id) }
 
