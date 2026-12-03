@@ -1650,6 +1650,8 @@ struct Verify {
         try pressSessionRow(point, in: agents)
         let agentOpened = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.selectedWorkflowAgent == worker }
         try require(agentOpened, "The subagent card did not open its exact Workflow inspector.")
+        try await verifyInsightTurnLink(workspace, in: directory, size: CGSize(width: 1360, height: 1000),
+                                        sourceID: root + "/second/Verify export fixture")
         puts("Verified the time partition, live MCP chart refresh, and native navigation from timing, MCP, and subagent rows.")
     }
 
@@ -2632,7 +2634,8 @@ struct Verify {
         }
         try await pressInspector(.hooks)
         let expanded = await wait(.seconds(2)) { inspectorPoints[.activity(nearbyHookID)] != nil }
-        try require(expanded, "The Hooks title did not expand the list.")
+        if !expanded { snapshot("Inspector-Hooks-Failure") }
+        try require(expanded, "Expanding Nearby activity → Hooks did not expose \(nearbyHookID).")
         try await Task.sleep(for: .milliseconds(350))
         snapshot("Inspector-Hooks-Expanded")
         try await pressInspector(.activity(nearbyHookID))
@@ -3059,38 +3062,9 @@ struct Verify {
                                                      "cachedInputTokens": 0, "outputTokens": 0]])
         try require(noInput.cacheHitRate == nil && cacheMiss.cacheHitRate == 0,
                     "Insight must distinguish no input from a measured zero cache hit rate.")
-        var insightTab: CGPoint?
-        var workflowSource: CGPoint?
-        WorkView.sessionInsightTarget = ("tab", { insightTab = $0 })
-        defer { WorkView.sessionInsightTarget = nil }
-        // Mount a fresh window so the tab probe runs when the controls first appear.
-        let insightWindow = makeRenderWindow(WorkView(workspace: workspace),
-                                             size: CGSize(width: size.width, height: size.height + 300),
-                                             scheme: .dark)
-        defer { insightWindow.close() }
-        let tabReady = await wait(.seconds(2)) { insightTab != nil }
-        try require(tabReady, "The session Insight tab did not render.")
-        let sourceID = root + "/" + root + "-turn/read"
-        WorkView.sessionInsightTarget = ("workflow:" + sourceID, { workflowSource = $0 })
-        try pressSessionRow(insightTab, in: insightWindow)
-        func clickInsight(_ point: CGPoint?, window: NSWindow) throws {
-            let source = try requireValue(point, "The Insight control did not render.")
-            let host = try requireValue(window.contentView, "The Insight window has no native host.")
-            let point = CGPoint(x: source.x, y: window.frame.height - source.y)
-            if let button = host.hitTest(point) as? NSButton { button.performClick(nil) }
-            else { try pressSessionRow(source, in: window) }
-        }
-        let sourceReady = await wait(.seconds(2)) { workspace.pane == .insight && workflowSource != nil }
-        try require(sourceReady, "The Turn review did not show its time chart on opening Insight.")
-        try await Task.sleep(for: .milliseconds(180))
-        capture(insightWindow, path: directory.appending(path: "Session-Insight.png").path)
-        try clickInsight(workflowSource, window: insightWindow)
-        let insightOpened = await wait(.seconds(2)) {
-            workspace.pane == .workflow && workspace.activity?.id == sourceID
-        }
-        try require(insightOpened, "Session Insight did not open the originating session, turn and tool.")
-        print("Verified per-thread cumulative token counts, initially visible Turn review, and exact longest tool selection.")
-        fflush(stdout)
+        try await verifyInsightTurnLink(workspace, in: directory, size: CGSize(width: size.width, height: size.height + 300),
+                                        sourceID: root + "/" + root + "-turn/read")
+        print("Verified per-thread cumulative token counts and the Turn review link.")
 
         let missingThread = UUID().uuidString.lowercased()
         emit("thread/started", ["thread": ["id": missingThread, "name": "Missing session",
@@ -3120,6 +3094,79 @@ struct Verify {
             try require(renderedStatuses == ["failed", "blocked"], "The App Server trace must exercise both outcomes.")
         }
         print("Verified native Inspector selection from Live activity, the hook block, Insights and the session warning.")
+    }
+
+    @MainActor
+    private static func verifyInsightTurnLink(_ workspace: Workspace, in directory: URL, size: CGSize,
+                                              sourceID: String) async throws {
+        let source = try requireValue(workspace.workflowActivity(sourceID), "Missing fixture activity \(sourceID).")
+        let turn = try requireValue(workspace.turns[source.turn], "Missing fixture turn \(source.turn).")
+        let timing = SessionInsightTurnTiming(turn: turn,
+            activities: workspace.activities(in: source.thread, turn: source.turn),
+            requests: workspace.requests.values.filter { $0.thread == source.thread && $0.turn == source.turn })
+        let longest = timing?.longest?.source.id
+        try require(longest == sourceID,
+                    "Expected \(sourceID) as the longest event in \(turn.id), found \(longest ?? "none").")
+
+        var tab: CGPoint?
+        WorkView.sessionInsightTarget = ("tab", { tab = $0 })
+        defer { WorkView.sessionInsightTarget = nil }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: size, scheme: .dark)
+        defer { window.close() }
+        window.setFrameOrigin(CGPoint(x: -size.width - 100, y: -size.height - 100))
+        window.orderFront(nil)
+        func snapshot(_ name: String) {
+            capture(window, path: directory.appending(path: name + ".png").path)
+        }
+        func check(_ condition: Bool, _ message: String) throws {
+            if !condition { snapshot("Session-Insight-Failure") }
+            try require(condition, message)
+        }
+        let tabReady = await wait(.seconds(2)) { tab != nil }
+        try check(tabReady, "The session Insight tab did not render.")
+        var link: CGPoint?
+        WorkView.sessionInsightTarget = ("workflow:" + sourceID, { link = $0 })
+        try pressSessionRow(tab, in: window)
+        let opened = await wait(.seconds(2)) { workspace.pane == .insight }
+        try check(opened, "Clicking Insight left the session on \(workspace.pane.rawValue).")
+
+        let initialLink = await wait(.seconds(2)) { link != nil }
+        if !initialLink {
+            snapshot("Session-Insight-Before-Scroll")
+            let host = try requireValue(window.contentView, "The Insight window has no native host.")
+            func viewport(in view: NSView) -> NSScrollView? {
+                if let scroll = view as? NSScrollView, scroll.bounds.width > host.bounds.width / 2,
+                   scroll.bounds.height > host.bounds.height / 2 { return scroll }
+                return view.subviews.lazy.compactMap(viewport).first
+            }
+            let scroll = try requireValue(viewport(in: host), "The Insight pane has no scrolling viewport.")
+            let clip = scroll.contentView
+            let visible = await wait(.seconds(2)) {
+                host.layoutSubtreeIfNeeded()
+                guard link == nil else { return true }
+                let offset = clip.isFlipped ? clip.documentRect.height : -clip.documentRect.height
+                let bottom = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: offset))
+                if bottom.origin != clip.bounds.origin {
+                    clip.scroll(to: bottom.origin)
+                    scroll.reflectScrolledClipView(clip)
+                }
+                return false
+            }
+            try check(visible, "Turn review did not expose the Longest recorded link for \(sourceID) after scrolling Insight.")
+        }
+        snapshot("Session-Insight")
+        // The lazy stack can refine its estimated height when the chart mounts.
+        // Allow the geometry probe to report the position in the settled viewport.
+        try await Task.sleep(for: .milliseconds(180))
+        do {
+            try pressWorkflowControl(try requireValue(link, "Missing Longest recorded link."), in: window)
+        } catch {
+            snapshot("Session-Insight-Failure")
+            throw error
+        }
+        let selected = await wait(.seconds(2)) { workspace.pane == .workflow && workspace.activity?.id == sourceID }
+        try check(selected, "Longest recorded should open Workflow activity \(sourceID), found \(workspace.activity?.id ?? "none") in \(workspace.pane.rawValue).")
+        print("Verified Turn review → Longest recorded → Workflow activity \(sourceID).")
     }
 
     @MainActor

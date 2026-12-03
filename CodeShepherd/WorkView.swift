@@ -953,9 +953,8 @@ struct WorkView: View {
     @ViewBuilder
     static func sessionInsightProbe(_ id: String) -> some View {
         if let target = sessionInsightTarget, target.id == id {
-            GeometryReader { proxy in
-                let frame = proxy.frame(in: .global)
-                Color.clear.onAppear { target.locate(CGPoint(x: frame.midX, y: frame.midY)) }
+            Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                if !frame.isEmpty { target.locate(CGPoint(x: frame.midX, y: frame.midY)) }
             }
             .allowsHitTesting(false)
         }
