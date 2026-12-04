@@ -344,6 +344,7 @@ struct SessionEvaluation: Codable, Identifiable {
     var reviewedAttachments: [SessionEvaluationAttachment.Review]? = nil
     var destinationReviewRequired: Bool? = nil
     var sourceScope: SourceScope? = nil
+    var generationContextTurns: [String]? = nil
 
     var intentSourceIDs: [String] { sources.map(\.id) + (clarifications ?? []).map(\.id) }
 

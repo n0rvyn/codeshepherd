@@ -225,6 +225,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 throw SessionEvaluationError.stale
             }
             let sourceTurns = sources.map(\.turn).filter { !$0.isEmpty }
+            let contextTurns = Self.generationContextTurns(
+                timeline: workspace.evaluationSources(session), selected: sourceIDs)
             let turn = sourceTurns.last
             let earlierSources = Set(sourceTurns).subtracting(turn.map { [$0] } ?? [])
             let earlierTerminals = earlierSources.compactMap { workspace.evaluationTerminal(session: session, turn: $0) }
@@ -233,7 +235,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 started: .now, generator: generator, evaluator: evaluator, generatorTarget: generatorTarget,
                 evaluatorTarget: evaluatorTarget, sources: sources, watchedTurn: turn, terminals: earlierTerminals,
                 excludedSourceIDs: Set(eligible.map(\.id)).subtracting(sourceIDs),
-                referenceSources: references, reviewedAttachments: reviewedAttachments, sourceScope: scope)
+                referenceSources: references, reviewedAttachments: reviewedAttachments, sourceScope: scope,
+                generationContextTurns: contextTurns)
             try Task.checkCancellation()
             if let reviewedProfiles, reviewedProfiles != profiles { throw SessionEvaluationError.stale }
             let saved = try await store.createSessionEvaluation(value, replacing: prior)
@@ -545,11 +548,12 @@ final class SessionEvaluationCoordinator: ObservableObject {
             }
             if correction != nil { value = try await save(value) }
             let skills = await invokedSkills(for: value)
+            let executionContext = await generationContext(for: value)
             try Task.checkCancellation()
             let input = try SessionEvaluationDecision.encode(SessionEvaluationDecision.GenerationInput(
                 messages: value.sources, previous: value.specification, clarification: correction,
                 references: value.referenceSources ?? [], clarifications: value.clarifications ?? [],
-                invokedSkills: skills.isEmpty ? nil : skills))
+                invokedSkills: skills.isEmpty ? nil : skills, executionContext: executionContext))
             try await finishGeneration(value, input: input, correction: correction, automatic: automatic)
         }
     }
@@ -558,6 +562,50 @@ final class SessionEvaluationCoordinator: ObservableObject {
         sidebarStatus.generatingSpecification.insert(session)
         defer { sidebarStatus.generatingSpecification.remove(session) }
         try await action()
+    }
+
+    private static func generationContextTurns(timeline: [SessionEvaluation.Source], selected: Set<String>) -> [String] {
+        var context: [String] = []
+        var seen: Set<String> = []
+        var currentTurn: String?
+        var previousTurn: String?
+        for source in timeline where !source.turn.isEmpty {
+            if source.turn != currentTurn {
+                previousTurn = currentTurn
+                currentTurn = source.turn
+            }
+            if selected.contains(source.id) {
+                for turn in [previousTurn, source.turn].compactMap({ $0 }) where seen.insert(turn).inserted {
+                    context.append(turn)
+                }
+            }
+        }
+        return context
+    }
+
+    private func generationContext(for value: SessionEvaluation) async -> [SessionEvaluationDecision.GenerationInput.ExecutionReference] {
+        guard let turns = value.generationContextTurns, !turns.isEmpty,
+              let workspace, workspace.evaluationOrigin(value.session) == value.origin else { return [] }
+        if turns.contains(where: { workspace.turns[$0] == nil }) {
+            await workspace.restoreCachedHistory(value.session)
+        }
+        guard workspace.evaluationOrigin(value.session) == value.origin else { return [] }
+        let allowedTurns = Set(turns)
+        let saved = value.terminals.filter { allowedTurns.contains($0.turn) }
+        let observed = turns.compactMap { workspace.evaluationTerminal(session: value.session, turn: $0) }
+        return Self.sessionEvidence(saved + observed).compactMap { evidence in
+            switch evidence.kind {
+            case "agentMessage":
+                guard let text = evidence.detail, !text.isEmpty else { return nil }
+                return .init(id: evidence.id, turn: evidence.turn, kind: evidence.kind, text: text)
+            case "commandExecution":
+                guard let command = evidence.command, let exitCode = evidence.exitCode else { return nil }
+                return .init(id: evidence.id, turn: evidence.turn, kind: evidence.kind,
+                             command: command, exitCode: exitCode)
+            default:
+                return nil
+            }
+        }
     }
 
     private func invokedSkills(for value: SessionEvaluation) async -> [SessionEvaluationDecision.GenerationInput.InvokedSkill] {
