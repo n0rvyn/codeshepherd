@@ -261,7 +261,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
             }
             guard value.remainingRequests > 0 else { throw SessionEvaluationError.exhausted }
             try await withSpecificationGeneration(session) {
-                try await finishGeneration(value, input: retry.request.input,
+                var input = retry.request.input
+                if let reason = retry.request.specificationRejection,
+                   var context = try JSONSerialization.jsonObject(with: Data(input.utf8)) as? JSONObject {
+                    context["generatorFeedback"] = reason
+                    input = String(decoding: try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys]), as: UTF8.self)
+                }
+                try await finishGeneration(value, input: input,
                                            correction: retry.context.clarification, automatic: false)
             }
         }
@@ -575,17 +581,20 @@ final class SessionEvaluationCoordinator: ObservableObject {
         do {
             let attachments = await SessionEvaluationAttachment.load(value.reviewedAttachments ?? [], target: value.generatorTarget)
             try Task.checkCancellation()
-            let draft = try await invoke(&value, role: .generator, input: input, automatic: automatic,
-                                         attachments: attachments) {
-                try SessionEvaluationDecision.validateDraft($0)
+            try await invoke(&value, role: .generator, input: input, automatic: automatic,
+                             attachments: attachments) { data, current in
+                let draft = try SessionEvaluationDecision.validateDraft(data)
+                try append(draft, to: &current, correction: correction)
             }
-            try append(draft, to: &value, correction: correction)
+            return
         } catch SessionEvaluationError.busy {
             return
         } catch SessionEvaluationError.destinationChanged {
             markDestinationChanged(&value)
         } catch {
-            value.issue = EvaluationPrivacy.redact(error.localizedDescription)
+            let reason = EvaluationPrivacy.redact(error.localizedDescription)
+            if value.issue == reason { return }
+            value.issue = reason
         }
         _ = try await save(value)
     }
@@ -684,8 +693,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 messages: value.sources + (value.clarifications ?? []), goal: version.goal, criteria: version.criteria,
                 evidence: evidence, specificationVersion: version.version, evidenceLimitations: limitations))
             let judgment = try await invoke(&value, role: .evaluator, input: input, automatic: automatic,
-                                            attempt: attempt, attachments: attachments) {
-                try SessionEvaluationDecision.validateJudgmentEnvelope($0, criteria: version.criteria, evidence: evidence)
+                                            attempt: attempt, attachments: attachments) { data, _ in
+                try SessionEvaluationDecision.validateJudgmentEnvelope(data, criteria: version.criteria, evidence: evidence)
             }
             attempt.results = judgment.results
             attempt.specificationIssues = judgment.specificationIssues
@@ -877,7 +886,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
     private func invoke<Output>(_ value: inout SessionEvaluation, role: SessionEvaluationRole,
                                 input: String, automatic: Bool, attempt: SessionEvaluation.Attempt? = nil,
                                 attachments: [SessionEvaluationAttachment.Input] = [],
-                                decode: (Data) throws -> Output) async throws -> Output {
+                                decode: (Data, inout SessionEvaluation) throws -> Output) async throws -> Output {
         guard value.requestsAvailable(for: attempt?.turn, automatic: automatic) > 0 else {
             throw SessionEvaluationError.exhausted
         }
@@ -911,7 +920,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
         let maySend = { [self] in
             !automatic || (!pausing.contains(session) && active(session).map { $0.id == taskID && !$0.paused } == true)
         }
-        let response: Result<Output, Error>
+        let response: Result<Data, Error>
         do {
             let receipt = try await call(body, model: profile.model, target: target, role: role, maySend: maySend)
             entry.servedModel = receipt.model
@@ -934,7 +943,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
                     Decimal(output) * outputRate) / 1_000_000
                 entry.costEstimated = true
             }
-            response = .success(try decode(Data((entry.output ?? receipt.text).utf8)))
+            response = .success(Data((entry.output ?? receipt.text).utf8))
         } catch SessionEvaluationError.busy {
             // The runtime reached its send boundary after Pause took effect. Release the unused claim.
             while let current = records[session]?.first(where: { $0.id == taskID }) {
@@ -963,6 +972,17 @@ final class SessionEvaluationCoordinator: ObservableObject {
         entry.ended = .now
         if let current = records[value.session]?.first(where: { $0.id == value.id }) { value = current }
         guard let index = value.invocations.firstIndex(where: { $0.id == entry.id }) else { throw SessionEvaluationError.stale }
+        let result: Result<Output, Error>
+        switch response {
+        case .success(let data):
+            result = Result { try decode(data, &value) }
+            if case .failure(let error) = result {
+                entry.issue = EvaluationPrivacy.redact(error.localizedDescription)
+                if role == .generator { value.issue = entry.issue }
+            }
+        case .failure(let error):
+            result = .failure(error)
+        }
         value.invocations[index] = entry
         if entry.issue == SessionEvaluationError.destinationChanged.localizedDescription, let attempt,
            let attemptIndex = value.attempts.firstIndex(where: { $0.id == attempt.id }) {
@@ -970,7 +990,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
             value.attempts[attemptIndex].issue = entry.issue
         }
         value = try await save(value)
-        return try response.get()
+        return try result.get()
     }
 
     private func call(_ body: Data, model: String, target: EvaluationJudgeTarget, role: SessionEvaluationRole,

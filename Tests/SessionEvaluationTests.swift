@@ -264,6 +264,71 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertEqual(requests, 2)
     }
 
+    @MainActor
+    func testRejectedSpecificationRecordsFailureAndRetriesWithFeedback() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = OperationsStore(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        var task = try makeTask()
+        task.specifications = []
+        task.reviewedVersion = nil
+        let target = task.generatorTarget
+        let reason = SessionEvaluationError.missingRequiredCriterion.localizedDescription
+        let sourceID = source.id
+        var requests = 0
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store,
+            resolveTarget: { _, _ in target }, request: { _, model, _ in
+                requests += 1
+                let required = requests == 3
+                let criteria: [JSONObject] = (1...(requests == 1 ? 1 : 3)).map { index in
+                    ["id": "criterion-\(index)", "assertion": "Check result \(index).", "required": required && index == 1,
+                     "judgment": "Required", "evidence": "Recorded result", "sources": [sourceID],
+                     "evidenceRequirements": ["Result"], "passCondition": "Match", "failCondition": "Mismatch"]
+                }
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "goal": "Check results", "criteria": criteria, "requirements": [], "assumptions": [], "question": NSNull()
+                ])
+                return .init(id: "generator-\(requests)", model: model, text: String(decoding: data, as: UTF8.self),
+                             inputTokens: 1136, outputTokens: requests == 1 ? 499 : 920)
+            })
+        _ = try await store.createSessionEvaluation(task, replacing: nil)
+        try await coordinator.reload(task.session)
+        try await coordinator.generateAgain(task.session, clarification: nil)
+
+        for expectedRequests in 1...2 {
+            let rejected = try XCTUnwrap(coordinator.active(task.session))
+            let request = try XCTUnwrap(rejected.specificationRetry?.request)
+            XCTAssertNil(rejected.specification)
+            XCTAssertEqual(rejected.issue, reason)
+            XCTAssertEqual(request.issue, reason)
+            XCTAssertEqual(request.specificationRejection, reason)
+            XCTAssertNotNil(request.output)
+            XCTAssertEqual(requests, expectedRequests)
+            XCTAssertEqual(rejected.usedRequestCount, expectedRequests)
+            XCTAssertTrue(rejected.attempts.isEmpty)
+            if expectedRequests == 1 {
+                var legacy = rejected
+                legacy.invocations[0].issue = nil
+                legacy.issue = SessionEvaluationError.invalidSpecification.localizedDescription
+                XCTAssertEqual(legacy.specificationRetry?.request.specificationRejection, reason)
+            }
+            try await coordinator.retrySpecification(task.session, task: task.id, request: request.id)
+        }
+
+        let saved = try await store.sessionEvaluations(session: task.session)
+        let accepted = try XCTUnwrap(saved.first)
+        XCTAssertEqual(accepted.specification?.criteria.count, 3)
+        XCTAssertTrue(accepted.needsSpecificationConfirmation)
+        XCTAssertNil(accepted.issue)
+        XCTAssertNil(accepted.invocations.last?.issue)
+        XCTAssertTrue(accepted.attempts.isEmpty)
+        for request in accepted.invocations.dropFirst() {
+            let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(request.input.utf8)) as? JSONObject)
+            XCTAssertEqual(input["generatorFeedback"] as? String, reason)
+        }
+    }
+
     func testOpenAIStreamValidatesCompletedResponseAndPreservesUsage() async throws {
         let receipt = try await runOpenAIStreamFixture("completed")
         XCTAssertEqual(receipt.id, "resp_fixture")

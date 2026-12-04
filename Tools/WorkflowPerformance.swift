@@ -11,6 +11,133 @@ enum WorkflowPerformance {
         case unrelatedActivityRefresh
         case sessionTabHit(Workspace.Pane)
         case sessionSwitch(String)
+        case waterfallScroll(String)
+    }
+
+    static func waterfallScroll(in directory: URL) throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let workspace = makeWaterfallScrollWorkspace()
+        let window = makeWindow(workspace)
+        defer { window.close() }
+        _ = try render(window)
+        func wheelSurface(in view: NSView) -> WorkflowPanSurface.PlotView? {
+            if let surface = view as? WorkflowPanSurface.PlotView, case .sharedVertical = surface.mode {
+                return surface
+            }
+            return view.subviews.lazy.compactMap(wheelSurface).first
+        }
+        guard let host = window.contentView, let surface = wheelSurface(in: host),
+              let clip = surface.enclosingScrollView?.contentView, clip.isFlipped,
+              case .sharedVertical(let chartWidth) = surface.mode else {
+            throw Failure.waterfallScroll("Missing flipped shared chart viewport")
+        }
+        func wheel(_ delta: Int32, onChart: Bool) throws {
+            guard let input = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                      wheel1: delta, wheel2: 0, wheel3: 0),
+                  let event = NSEvent(cgEvent: input) else { throw Failure.eventConstruction }
+            let visible = surface.visibleRect
+            let point = CGPoint(x: onChart ? chartWidth / 2 : (surface.bounds.width + chartWidth) / 2,
+                                y: visible.midY)
+            guard event.hasPreciseScrollingDeltas, surface.route(event, at: point) else {
+                throw Failure.waterfallScroll("Precise wheel event did not reach the chart")
+            }
+        }
+        func layout() {
+            RunLoop.main.run(until: Date.now.addingTimeInterval(0.001))
+            host.layoutSubtreeIfNeeded()
+        }
+        let steps = 24
+        let stride: Int32 = 64
+        let top = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: -clip.documentRect.height)).minY
+        let bottom = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: clip.documentRect.height)).minY
+        let startingY = top + 128
+        guard bottom >= startingY + CGFloat(steps) * CGFloat(stride) + 128 else {
+            throw Failure.waterfallScroll("Fixture did not expose enough vertical history")
+        }
+        try wheel(Int32((clip.bounds.minY - startingY).rounded()), onChart: true)
+        layout()
+        let start = clip.bounds.minY
+        guard abs(start - startingY) < 2 else {
+            throw Failure.waterfallScroll("Fixture did not reach its starting offset")
+        }
+        let startImage = try render(window)
+        try save(startImage, to: directory.appending(path: "start.png"))
+        print("Waterfall viewport capture \(startImage.pixelsWide) × \(startImage.pixelsHigh) pixels")
+        var csv = ["trial,direction,step,offset,update_ms,paint_ms,total_ms"]
+        for trial in 0...3 {
+            for (direction, delta) in [("down", -stride), ("up", stride)] {
+                var updates: [Double] = []
+                var totals: [Double] = []
+                for step in 1...steps {
+                    let before = clip.bounds.minY
+                    let began = ContinuousClock.now
+                    try wheel(delta, onChart: step.isMultiple(of: 2))
+                    layout()
+                    let updated = ContinuousClock.now
+                    let image = try render(window)
+                    let finished = ContinuousClock.now
+                    let after = clip.bounds.minY
+                    guard abs(after - before + CGFloat(delta)) < 2 else {
+                        throw Failure.waterfallScroll("Wrong offset walking \(direction) at step \(step): \(before) → \(after)")
+                    }
+                    if trial == 0, step == steps {
+                        try save(image, to: directory.appending(path: "\(direction).png"))
+                    }
+                    guard trial > 0 else { continue }
+                    let update = Benchmark.milliseconds(began.duration(to: updated))
+                    let paint = Benchmark.milliseconds(updated.duration(to: finished))
+                    let total = Benchmark.milliseconds(began.duration(to: finished))
+                    updates.append(update)
+                    totals.append(total)
+                    csv.append("\(trial),\(direction),\(step),\(after),\(update),\(paint),\(total)")
+                }
+                if trial > 0 {
+                    print(String(format: "%@[%d] update p95 %.2f ms, bitmap p95 %.2f ms",
+                                 direction, trial,
+                                 Benchmark.percentile95(updates), Benchmark.percentile95(totals)))
+                }
+            }
+            guard abs(clip.bounds.minY - start) < 2 else {
+                throw Failure.waterfallScroll("Reverse replay did not return to its starting offset")
+            }
+        }
+        try (csv.joined(separator: "\n") + "\n").write(to: directory.appending(path: "scroll.csv"),
+                                                      atomically: true, encoding: .utf8)
+        let stationary = try (0..<steps).map { _ in
+            let began = ContinuousClock.now
+            _ = try render(window)
+            return Benchmark.milliseconds(began.duration(to: .now))
+        }
+        print(String(format: "Stationary bitmap p95 %.2f ms", Benchmark.percentile95(stationary)))
+    }
+
+    private static func makeWaterfallScrollWorkspace() -> Workspace {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        let root = "scroll-session"
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+        let lanes = [root] + (1...5).map { "scroll-agent-\($0)" }
+        for lane in lanes {
+            var thread: JSONObject = ["id": lane, "name": lane, "status": ["type": "idle"]]
+            if lane != root { thread["parentThreadId"] = root }
+            workspace.consume(["method": "thread/started", "params": ["thread": thread]], received: time)
+        }
+        for index in 0..<3_600 {
+            let id = "event-\(index)"
+            let message = index.isMultiple(of: 4)
+            let lane = message || !index.isMultiple(of: 3) ? root : lanes[1 + index / 3 % 5]
+            let at = time.addingTimeInterval(Double(index))
+            let item: JSONObject = message
+                ? ["id": id, "type": "agentMessage", "text": "Read source and checked the result."]
+                : ["id": id, "type": "commandExecution", "command": "Inspect source \(index)",
+                   "status": "completed", "durationMs": index.isMultiple(of: 5) ? 18_000 : 450]
+            workspace.consume(["method": "item/completed", "params": [
+                "threadId": lane, "turnId": "turn-\(index / 40)",
+                "completedAtMs": at.timeIntervalSince1970 * 1000, "item": item
+            ]], received: at)
+        }
+        workspace.selectedSession = root
+        return workspace
     }
 
     static func sessionSwitch(in directory: URL) async throws {

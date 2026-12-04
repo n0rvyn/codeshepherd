@@ -53,11 +53,13 @@ struct SessionEvaluationProfile: Codable, Equatable {
 enum SessionEvaluationError: LocalizedError, Equatable {
     case invalidProfile, invalidSpecification, invalidJudgment, stale, busy, exhausted, unavailable, destinationChanged
     case feedbackBlocked(String)
+    case missingRequiredCriterion
 
     var errorDescription: String? {
         switch self {
         case .invalidProfile: "Configure both profiles in Settings → Evaluation Profiles."
         case .invalidSpecification: "Review the goal and required criteria before continuing."
+        case .missingRequiredCriterion: "The draft must contain at least one required criterion."
         case .invalidJudgment: "The evaluator returned invalid verdicts or evidence references."
         case .stale: "The evaluation changed. Reload the latest record."
         case .busy: "An evaluation operation is already in progress."
@@ -156,8 +158,8 @@ struct SessionEvaluation: Codable, Identifiable {
         var correction: String?
 
         func validate() throws {
+            guard criteria.contains(where: \.required) else { throw SessionEvaluationError.missingRequiredCriterion }
             guard !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !criteria.isEmpty, criteria.contains(where: \.required),
                   Set(criteria.map(\.id)).count == criteria.count,
                   criteria.allSatisfy({ criterion in
                       [criterion.id, criterion.assertion, criterion.evidence, criterion.judgment].allSatisfy {
@@ -267,6 +269,15 @@ struct SessionEvaluation: Codable, Identifiable {
         }
 
         var usesRequestAllowance: Bool { role != .generator || !requestTimedOut }
+
+        var specificationRejection: String? {
+            guard role == .generator, ended != nil, !requestTimedOut, let output else { return nil }
+            if let issue { return issue }
+            // Earlier builds stored this rejection on the evaluation only.
+            guard let draft = try? SessionEvaluationDecision.validateDraft(Data(output.utf8)),
+                  draft.question == nil, !draft.criteria.contains(where: \.required) else { return nil }
+            return SessionEvaluationError.missingRequiredCriterion.localizedDescription
+        }
     }
 
     struct SpecificationRetry {
@@ -364,7 +375,10 @@ struct SessionEvaluation: Codable, Identifiable {
     var specificationRetry: SpecificationRetry? {
         guard !archived, !completed, !automaticStopped, destinationReviewRequired != true,
               let request = invocations.last(where: { $0.role == .generator }),
-              request.ended != nil, request.requestTimedOut, let requestIssue = request.issue, requestIssue == issue,
+              request.ended != nil, let issue,
+              (request.requestTimedOut || request.specificationRejection != nil),
+              request.issue == issue || (request.issue == nil &&
+                  issue == SessionEvaluationError.invalidSpecification.localizedDescription),
               request.version == specification?.version,
               let context = try? JSONDecoder().decode(SpecificationRetry.Context.self, from: Data(request.input.utf8)),
               context.followUp == nil else { return nil }

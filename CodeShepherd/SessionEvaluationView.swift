@@ -660,7 +660,9 @@ struct SessionEvaluationView: View {
             .padding(Design.rowInset)
             .background((value.completed ? verdictColor(.pass) : Theme.accent).opacity(Design.emphasisOpacity),
                         in: RoundedRectangle(cornerRadius: Design.rowRadius))
-            if let issue = value.issue { Label(issue, systemImage: "exclamationmark.circle").font(.caption) }
+            if let issue = value.specificationRetry?.request.specificationRejection ?? value.issue {
+                Label(issue, systemImage: "exclamationmark.circle").font(.caption)
+            }
             if let issue = result?.issue, issue != value.issue {
                 Label(issue, systemImage: "exclamationmark.circle").font(.caption)
                     .foregroundStyle(verdictColor(.unknown))
@@ -897,7 +899,8 @@ struct SessionEvaluationView: View {
 
     private func requestRow(_ call: SessionEvaluation.Invocation, value: SessionEvaluation, canRetry: Bool) -> some View {
         let running = !value.archived && isRunning(call)
-        let status = requestStatus(call, running: running)
+        let rejection = call.specificationRejection
+        let status = requestStatus(call, running: running, rejection: rejection)
         return VStack(alignment: .leading, spacing: Design.rowSpacing) {
             resourceColumns {
                 resourceRequest(call.role.title, detail: requestConnection(call) + " · " + (call.servedModel ?? call.model))
@@ -917,7 +920,7 @@ struct SessionEvaluationView: View {
                     else { Text("—") }
                 }.monospacedDigit()
             }
-            if let issue = call.issue {
+            if let issue = rejection ?? call.issue {
                 HStack(alignment: .firstTextBaseline, spacing: Design.rowSpacing) {
                     Text(issue).foregroundStyle(.secondary).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
@@ -936,14 +939,21 @@ struct SessionEvaluationView: View {
                     }
                 }
             }
+            if rejection != nil, let draft = call.output {
+                DisclosureGroup("Rejected draft") {
+                    Text(draft).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Design.rowInset)
         .background(call.requestTimedOut ? verdictColor(.unknown).opacity(Design.alternateRowOpacity) : .clear)
     }
 
-    private func requestStatus(_ call: SessionEvaluation.Invocation, running: Bool) -> (title: String, icon: String, tint: Color) {
+    private func requestStatus(_ call: SessionEvaluation.Invocation, running: Bool,
+                               rejection: String?) -> (title: String, icon: String, tint: Color) {
         if running { return ("Running", "hourglass", Design.requestTint) }
+        if rejection != nil { return ("Specification rejected", "xmark.circle", verdictColor(.fail)) }
         if call.requestTimedOut { return ("Timed out", "clock", verdictColor(.unknown)) }
         if call.issue?.localizedCaseInsensitiveContains("timed out") == true {
             return ("Timed out", "clock", verdictColor(.unknown))
@@ -1321,6 +1331,11 @@ struct SessionEvaluationView: View {
                 LabeledContent("Model request allowance", value: "\(value.requestAllowance)")
                 Button("Generate Specification") { perform { try await coordinator.generateAgain(session, clarification: nil) } }
                     .disabled(busy || value.remainingRequests == 0 || value.destinationReviewRequired == true)
+            } else if let request = value.specificationRetry?.request, request.specificationRejection != nil {
+                Button("Retry specification") {
+                    perform { try await coordinator.retrySpecification(session, task: value.id, request: request.id) }
+                }
+                .disabled(busy || value.remainingRequests == 0)
             } else if value.specificationRetry == nil {
                 Button("Retry specification") { perform { try await coordinator.generateAgain(session, clarification: nil) } }
                     .disabled(busy || value.remainingRequests == 0 || value.destinationReviewRequired == true)

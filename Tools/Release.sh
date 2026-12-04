@@ -35,6 +35,24 @@ run_check() {
 }
 run_check check "$evidence" cold-render.log
 run_check interactions "$evidence/interactions" interactions.log
+run_check waterfall-scroll "$evidence/waterfall-scroll" waterfall-scroll.log
+if ! awk -v budget=90 '
+  /^(down|up)\[[123]\] update p95 / && $4 ~ /^[0-9]+\.[0-9]+$/ { readings[$1] = $4 + 0 }
+  END {
+    for (trial in readings) {
+      count++
+      if (readings[trial] > worst) worst = readings[trial]
+    }
+    if (count != 6) {
+      print "Waterfall scroll check did not report all six direction and trial measurements."
+      exit 1
+    }
+    printf "Waterfall scroll worst update p95 %.2f ms (budget %.2f ms)\n", worst, budget
+    if (worst > budget) print "Performance warning: waterfall-scroll exceeded its update budget."
+  }
+' "$evidence/waterfall-scroll.log" | tee "$evidence/waterfall-scroll-budget.log"; then
+  failed=1
+fi
 run_check session-tabs "$evidence/session-tabs" session-tabs.log
 run_check storage "$evidence" storage.log
 if (( failed )); then

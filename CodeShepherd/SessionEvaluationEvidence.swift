@@ -465,8 +465,11 @@ enum SessionEvaluationDecision {
     }
 
     private static let criterion = object([
-        "id": string, "assertion": string, "required": ["type": "boolean"],
-        "evidence": string, "judgment": string, "sources": array(string),
+        "id": string, "assertion": string,
+        "required": ["type": "boolean", "description": "True when this criterion is mandatory for task success."],
+        "evidence": string,
+        "judgment": ["type": "string", "description": "Explain how to judge the evidence for this criterion."],
+        "sources": array(string),
         "evidenceRequirements": array(string), "passCondition": string, "failCondition": string
     ])
     private static let draft = object([
@@ -511,6 +514,10 @@ enum SessionEvaluationDecision {
                 if the user also asks to make them. If the skill purpose is unavailable and the user’s message leaves
                 the deliverable materially ambiguous, ask a focused clarification.
                 Put the exact designated message or clarification IDs in each criterion's sources field. Give each new criterion its own distinct short ID.
+                Set required to true for mandatory criteria and false for optional criteria.
+                Use judgment to explain how to judge the evidence. Every draft with question set to null must
+                include at least one criterion with required set to true. If generatorFeedback is present,
+                correct the reported validation problem using the original task intent.
                 Preserve the IDs of unchanged assertions from the previous specification. Express any required command
                 or exit outcome in the criterion rubric. Describe the observation that would prove the outcome; allow
                 equivalent evidence when the user did not require a specific command. Never authorize execution. Return a specific
