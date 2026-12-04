@@ -782,6 +782,9 @@ extension Verify {
         workspace.sessionViewState(for: session).disclosure("evaluation/intent").wrappedValue = true
         workspace.sessionViewState(for: session).disclosure("evaluation/goal").wrappedValue = true
         workspace.sessionViewState(for: session).disclosure("evaluation/criteria").wrappedValue = true
+        if workspace.sessionEvaluation.active(session)?.invocations.contains(where: { $0.specificationRejection != nil }) == true {
+            workspace.sessionViewState(for: session).disclosure("evaluation/resources").wrappedValue = true
+        }
         workspace.pane = .evaluation
         for width in [1840, 1420, 1050] {
             for scheme in [ColorScheme.light, .dark] {
