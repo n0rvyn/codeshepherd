@@ -49,8 +49,8 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
-        MARKETING_VERSION: "0.2.8"
-        CURRENT_PROJECT_VERSION: "10"
+        MARKETING_VERSION: "0.2.9"
+        CURRENT_PROJECT_VERSION: "11"
   CodeShepherdTests:
     type: bundle.unit-test
     platform: macOS
