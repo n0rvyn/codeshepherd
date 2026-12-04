@@ -1,5 +1,42 @@
 # Performance baseline
 
+## Vertical Workflow scroll baseline
+
+Run the Release benchmark on the reference Intel Mac with macOS 15.8.3 and Xcode 26.3 (17C529).
+
+```sh
+xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherdPerformance \
+  -configuration Release -destination 'platform=macOS' -derivedDataPath .build/Xcode \
+  ARCHS=x86_64 build
+.build/Xcode/Build/Products/Release/CodeShepherdPerformance waterfall-scroll \
+  .build/performance/waterfall-scroll
+```
+
+The fixture has 3,600 commands and messages across a main session and five subagents. The vertical chart shows the latest four minutes, including overlapping commands. The offscreen 1,420 × 850 point window receives 24 precise wheel events of 64 points in each direction, over both the chart and the cards. One warm-up round precedes three recorded rounds. The probe checks every scroll offset and the return to the starting position. It writes the viewport captures and per-event update, bitmap draw, and total times to the output directory.
+
+The update time includes native wheel routing, the main run loop, and AppKit layout. Bitmap draw is the cost of capturing the whole window after that update. Compare runs at the same backing scale. Use the update time to judge the scrolling work and the snapshots to check the visible result. Measuring display presentation cadence requires a separate on-screen trace.
+
+In two 1× control replays, update p95 was 106–119 ms down and 103–104 ms up. A separate six-second warm CPU sample spent about two thirds of main-thread samples on the wheel update's run-loop pass. Most of those stacks entered AppKit layout and SwiftUI view updates. Skipping duplicate writes to the latest-position state reduced update p95 to 69–76 ms down and 69–73 ms up. A separate scroll-position binding gave little additional improvement. Skipping connector shapes outside the viewport took another 2–6 ms off update p95 in those comparisons, with identical start, down, and up captures. [Control runs and experiments](../.build/waterfall-scroll/) · [Warm CPU sample](../.build/waterfall-scroll/control-warm-sample/cpu-sample.txt)
+
+Replacing the native wheel route’s pending SwiftUI target with user-positioned state passed the steady wheel replay. It prevented the selected activity from scrolling out of view in the Inspector replay, including the 1,600-point replay with normal WindowServer access. Restoring the explicit target restored Locate at 1,200 and 1,600 points. The next CPU sample concentrated in AppKit layout, with activity card construction among the SwiftUI work. [Wheel handoff failure](../.build/waterfall-scroll/desktop-handoff-1600.log) · [Restored Inspector replay](../.build/waterfall-scroll/desktop-restored-1600.log) · [Second CPU sample](../.build/waterfall-scroll/candidate-warm-sample/cpu-sample.txt)
+
+The scoped scroll binding with the original card buffer measured 72.4 ms down and 73.3 ms up in an alternating 1× run. The smaller-buffer build with the original binding measured 92–97 ms down and 86–93 ms up across two runs. The optimized chart keeps the scoped binding and the original card buffer. [Scoped experiment](../.build/waterfall-scroll/quiet-scoped/scroll.csv) · [Smaller-buffer runs](../.build/waterfall-scroll/quiet-viewport-b/scroll.csv)
+
+The exact Release executable was run twice between two unmodified controls at 1×. These are per-process p95 values across 72 recorded events in each direction.
+
+| Wheel direction | Control update p95 | Optimized update p95 |
+| --- | ---: | ---: |
+| Down | 111.4–118.6 ms | 74.3–79.8 ms |
+| Up | 104.4–106.8 ms | 66.7–67.0 ms |
+
+The control and optimized windows showed the same activity cards and connector geometry at each sampled position. On 1× captures, pixel differences were confined to the agent lanes. The standard native replay passed, including scrolling across history edges and connector selection. Inspector pinning and Locate passed in the separate 1,200- and 1,600-point native replays with normal WindowServer access. [Control and optimized readings](../.build/waterfall-scroll/) · [Capture comparison](../.build/waterfall-scroll/capture-comparison.png) · [Full native replay](../.build/waterfall-scroll/scoped-native-default.log) · [Inspector at 1,200 points](../.build/waterfall-scroll/scoped-native-1200.log) · [Inspector at 1,600 points](../.build/waterfall-scroll/scoped-native-1600.log)
+
+At 2×, update p95 fell from 120.8 to 82.3 ms down and from 123.7 to 79.4 ms up. All three paired 2× captures were pixel-identical. The final warm CPU sample still spent most of its update time in AppKit and SwiftUI layout. A stationary Retina bitmap capture took 53.5 ms p95. [Retina control](../.build/waterfall-scroll/retina-control/scroll.csv) · [Retina optimized](../.build/waterfall-scroll/retina-optimized/scroll.csv) · [Final CPU sample](../.build/waterfall-scroll/final-warm-sample/cpu-sample.txt)
+
+The release command records six update p95 values and warns when any exceeds 90 ms. A replay failure or missing trial fails the check. All 3,600 fixture activities remained selectable, and the existing interaction and session tab checks passed. The cold-render check exceeded its 350 ms median budget on both the untouched control (618.9 ms) and the optimized build (614.8 ms). [Release regression reports](../.build/waterfall-scroll/release-regression/)
+
+## Existing reference workloads
+
 A three-second CPU stack sample of the open macOS app showed SwiftUI repeatedly building timeline span controls and sorting span arrays during updates. The measured footprint of that running instance was 526 MB. Those observations identified where to focus the isolated comparison.
 
 Two runs per build on macOS 15.8.3, Intel, with the same synthetic history and release optimization. Render timing covers the first offscreen native Workflow render. Peak RSS covers that benchmark process. History and Insights rows use the real app model with synthetic inputs.
