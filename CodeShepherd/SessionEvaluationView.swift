@@ -1911,10 +1911,12 @@ struct SessionEvaluationView: View {
                 }
             }
             let message: LocalizedStringKey = scope == .fullSession
-                ? "Selected messages define the task. The evaluator receives evidence from the entire session."
-                : "Selected messages define the task. Previously assigned messages shown above are reference context. The evaluator receives evidence from the entire session."
+                ? "Selected messages define the task. The generator can read assistant replies and command exit results from the selected turns and their preceding turns. The evaluator receives evidence from the entire session."
+                : "Selected messages define the task. The generator receives any listed reference messages, plus assistant replies and command exit results from the selected turns and their preceding turns. The evaluator receives evidence from the entire session."
             Text(message)
                 .font(.caption).foregroundStyle(.secondary)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .font(.callout)
     }

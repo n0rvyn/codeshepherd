@@ -1411,6 +1411,81 @@ final class SessionEvaluationTests: XCTestCase {
     }
 
     @MainActor
+    func testGeneratorReceivesSelectedAndPrecedingExecutionContext() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        let target = EvaluationJudgeTarget(runtime: .api, provider: "fixture",
+                                           endpoint: try XCTUnwrap(URL(string: "http://127.0.0.1:8765/v1/responses")))
+        var requests: [JSONObject] = []
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory),
+            resolveTarget: { _, _ in target }, request: { body, model, _ in
+                let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? JSONObject)
+                let user = try XCTUnwrap(request.objects("input").first { $0.string("role") == "user" }?.string("content"))
+                requests.append(try XCTUnwrap(JSONSerialization.jsonObject(with: Data(user.utf8)) as? JSONObject))
+                return .init(id: UUID().uuidString, model: model,
+                    text: #"{"goal":"Verify the reported failure","requirements":[],"assumptions":[],"criteria":[],"question":"Which check?"}"#,
+                    inputTokens: 1, outputTokens: 1)
+            })
+        workspace.sessionEvaluation = coordinator
+        await workspace.startSessionEvaluation()
+        for role in SessionEvaluationRole.allCases {
+            try await coordinator.saveProfile(.init(role: role, provider: "fixture", model: "fixture"))
+        }
+        let destinations = try await coordinator.destinations()
+        func emit(_ method: String, _ params: JSONObject) {
+            workspace.consume(["method": method, "params": params])
+        }
+        func item(_ session: String, _ turn: String, _ item: JSONObject) {
+            emit("item/completed", ["threadId": session, "turnId": turn, "item": item])
+        }
+        func message(_ session: String, _ turn: String, _ text: String) {
+            item(session, turn, ["type": "userMessage", "id": turn, "content": [["type": "text", "text": text]]])
+        }
+        func finish(_ turn: String) {
+            emit("turn/completed", ["threadId": "root", "turn": ["id": turn, "status": "completed"]])
+        }
+
+        emit("thread/started", ["thread": ["id": "root", "cwd": "/tmp"]])
+        message("root", "issue", "Pick a GitHub issue with gh.")
+        item("root", "issue", ["type": "commandExecution", "id": "gh", "command": "gh issue view 22",
+                               "status": "completed", "exitCode": 0, "aggregatedOutput": "Raw output kept locally"])
+        finish("issue")
+        message("root", "report", "Explain the checks.")
+        item("root", "report", ["type": "agentMessage", "id": "reply", "text": "Follow Live failed. api_key=fixture-secret-value"])
+        finish("report")
+        message("root", "fix", "Fix the remaining failure.")
+        finish("fix")
+        message("root", "later", "Investigate another failure.")
+        item("root", "later", ["type": "agentMessage", "id": "unrelated", "text": "A different check failed."])
+        finish("later")
+
+        let selected = workspace.evaluationSources("root").filter { ["issue", "fix"].contains($0.turn) }
+        try await coordinator.prepare(session: "root", sourceIDs: Set(selected.map(\.id)), approved: destinations)
+        let request = try XCTUnwrap(requests.last)
+        XCTAssertEqual(request.objects("messages").compactMap { $0.string("id") }, selected.map(\.id))
+        let context = request.objects("executionContext")
+        XCTAssertEqual(context.compactMap { $0.string("turn") }, ["issue", "report"])
+        XCTAssertEqual(context.first?.string("command"), "gh issue view 22")
+        XCTAssertEqual(context.first?["exitCode"] as? Int, 0)
+        XCTAssertEqual(context.last?.string("text"), "Follow Live failed. [redacted]")
+        XCTAssertTrue(context.allSatisfy { $0.string("id") != nil })
+        XCTAssertEqual(coordinator.active("root")?.specification?.question, "Which check?")
+
+        try await coordinator.generateAgain("root", clarification: "The Follow Live check.")
+        let followUp = try XCTUnwrap(requests.last)
+        XCTAssertEqual(followUp.objects("executionContext").compactMap { $0.string("turn") }, ["issue", "report"])
+        XCTAssertEqual(followUp.objects("clarifications").first?.string("text"), "The Follow Live check.")
+
+        emit("thread/started", ["thread": ["id": "new", "cwd": "/tmp"]])
+        message("new", "initial", "Fix the failure.")
+        let first = try XCTUnwrap(workspace.evaluationSources("new").first)
+        try await coordinator.prepare(session: "new", sourceIDs: [first.id], approved: destinations)
+        XCTAssertNil(requests.last?["executionContext"])
+        XCTAssertEqual(coordinator.active("new")?.specification?.question, "Which check?")
+    }
+
+    @MainActor
     func testGeneratorReceivesPurposeForExactInvokedSkills() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
