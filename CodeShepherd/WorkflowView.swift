@@ -434,15 +434,27 @@ struct WorkflowView: View {
     @Observable fileprivate final class VerticalConnectorGeometry {
         var viewport: CGRect = .zero
         var viewportTop: CGFloat = 0
-        var scrollPosition = ScrollPosition()
+        @ObservationIgnored var scrollPosition: Binding<ScrollPosition>?
+
+        func scrollTo(y: CGFloat) {
+            scrollPosition?.wrappedValue.scrollTo(y: y)
+        }
+
+        func scrollToBottom() {
+            scrollPosition?.wrappedValue.scrollTo(edge: .bottom)
+        }
     }
 
-    // Keep wheel-driven position changes local to the scroll view.
     private struct VerticalScrollBinding: ViewModifier {
-        @Bindable var geometry: VerticalConnectorGeometry
+        let geometry: VerticalConnectorGeometry
+        @State private var position = ScrollPosition()
 
         func body(content: Content) -> some View {
-            content.scrollPosition($geometry.scrollPosition)
+            // ScrollView writes its position during layout. Keep those writes in local
+            // SwiftUI state so they do not invalidate the observable viewport geometry.
+            content.scrollPosition($position)
+                .onAppear { geometry.scrollPosition = $position }
+                .onDisappear { geometry.scrollPosition = nil }
         }
     }
 
@@ -735,7 +747,7 @@ struct WorkflowView: View {
                             guard let locateY, !viewport.isEmpty else { return }
                             cardToLocate = nil
                             withAnimation(.smooth(duration: 0.28)) {
-                                connectorGeometry.scrollPosition.scrollTo(y: locateY)
+                                connectorGeometry.scrollTo(y: locateY)
                             }
                         }
                         .onChange(of: inspectedCardID) {
@@ -759,7 +771,7 @@ struct WorkflowView: View {
                         }, onSharedScrollOffset: { offset in
                             guard !connectorGeometry.viewport.isEmpty else { return }
                             // The native wheel route must replace the pending SwiftUI scroll target too.
-                            connectorGeometry.scrollPosition.scrollTo(y: offset)
+                            connectorGeometry.scrollTo(y: offset)
                             connectorGeometry.viewport.origin.y = offset
                         }) { delta in
                             guard pinch == nil else { return false }
@@ -788,22 +800,22 @@ struct WorkflowView: View {
                         let grew = new.contentHeight > old.contentHeight && new.offset >= old.offset
                         if following, (grew || old.viewport != new.viewport), old.contentHeight > 0, old.isNearLatest,
                            verticalAtLatest, !new.isNearLatest {
-                            connectorGeometry.scrollPosition.scrollTo(edge: .bottom)
+                            connectorGeometry.scrollToBottom()
                         } else if verticalAtLatest != new.isNearLatest,
                                   old.offset != new.offset || new.isNearLatest {
                             verticalAtLatest = new.isNearLatest
                         }
                     }
                     .onChange(of: latest) {
-                        if following && verticalAtLatest { connectorGeometry.scrollPosition.scrollTo(edge: .bottom) }
+                        if following && verticalAtLatest { connectorGeometry.scrollToBottom() }
                     }
                     .onChange(of: activityCount) {
-                        if following && verticalAtLatest { connectorGeometry.scrollPosition.scrollTo(edge: .bottom) }
+                        if following && verticalAtLatest { connectorGeometry.scrollToBottom() }
                     }
                     .onChange(of: following) {
                         if following {
                             verticalAtLatest = true
-                            connectorGeometry.scrollPosition.scrollTo(edge: .bottom)
+                            connectorGeometry.scrollToBottom()
                         }
                     }
                     .onChange(of: reveal) {
@@ -811,7 +823,7 @@ struct WorkflowView: View {
                         if let id = workspace.selectedActivity ?? workspace.selectedRequest,
                            let bubble = reorderBubbles(bubbles, viewport: connectorGeometry.viewport, length: length)
                             .first(where: { $0.items.contains { $0.id == id } }) {
-                            connectorGeometry.scrollPosition.scrollTo(y: max(0, bubble.top + bubble.height / 2 - viewportLength / 2))
+                            connectorGeometry.scrollTo(y: max(0, bubble.top + bubble.height / 2 - viewportLength / 2))
                         }
                     }
                     .onChange(of: locateTarget) {
@@ -846,7 +858,7 @@ struct WorkflowView: View {
                                     if newerActivity {
                                         setRange(recentRange(in: domain, duration: recentDuration), in: domain, live: now != nil)
                                     }
-                                    connectorGeometry.scrollPosition.scrollTo(edge: .bottom)
+                                    connectorGeometry.scrollToBottom()
                                 }
                             }
                             .controlSize(.small)
