@@ -2632,6 +2632,10 @@ struct Verify {
                 try press(window, fromTopLeft: CGPoint(x: point.x, y: point.y - inset))
             }
         }
+        // A rendered window can produce a bitmap before AppKit will deliver clicks to its disclosures.
+        window.alphaValue = 0
+        window.orderFront(nil)
+        window.setFrameOrigin(CGPoint(x: -window.frame.width - 100, y: -window.frame.height - 100))
         try await pressInspector(.hooks)
         let expanded = await wait(.seconds(2)) { inspectorPoints[.activity(nearbyHookID)] != nil }
         if !expanded { snapshot("Inspector-Hooks-Failure") }
@@ -2700,20 +2704,47 @@ struct Verify {
                     workspace.activities(in: "scout").contains { $0.item == "scan" && $0.isRunning },
                     "The new activity did not arrive or following changed the Inspector selection.")
 
+        let historyScroll = try requireValue(liveScroll(in: host), "The activity list is missing before history arrives.")
+        let historyOffset = historyScroll.contentView.bounds.minY
+        let historyHeight = try requireValue(historyScroll.documentView?.bounds.height, "The activity document is missing.")
         for index in 0..<48 {
             let moment = 73 + Double(index) * 0.31
             let child = index.isMultiple(of: 2) ? "scout" : "tester"
             item("burst-\(index)", "commandExecution", thread: child, at: moment, end: moment + 0.05,
                  fields: ["command": "Resolve export settings", "status": "completed", "exitCode": 0])
         }
-        let historyExpanded = await wait(.seconds(2)) {
-            guard let scroll = liveScroll(in: host), let document = scroll.documentView else { return false }
-            return document.bounds.height > scroll.bounds.height && document.isFlipped
-                && document.bounds.maxY - scroll.contentView.bounds.maxY < 4
+        let historyLaidOut = await wait(.seconds(2)) {
+            guard let height = historyScroll.documentView?.bounds.height else { return false }
+            return abs(height - historyHeight) >= 2
         }
+        try require(historyLaidOut, "The backfill did not change the activity layout.")
+        try require(abs(historyScroll.contentView.bounds.minY - historyOffset) < 2,
+                    "Backfilled activities moved the viewport away from the selected history.")
+        let liveJump = try requireValue(jumpFrame, "The live list did not offer Jump to latest message.")
+        try pressWorkflowControl(CGPoint(x: liveJump.midX, y: liveJump.midY), in: window)
+        func atLatest(_ scroll: NSScrollView) -> Bool {
+            guard let document = scroll.documentView else { return false }
+            return document.isFlipped && document.bounds.maxY - scroll.contentView.bounds.maxY < 2
+        }
+        let caughtUp = await wait(.seconds(2)) { atLatest(historyScroll) }
+        try require(caughtUp, "Jump to latest message did not restore the live position before new activity arrived.")
+        let liveTime = Date.now.timeIntervalSince(start)
+        let latestCardID = root + "/" + root + "-turn/live-update-2"
+        var latestCardVisible = false
+        WorkflowView.verticalCardLayoutTarget = { frames, viewport in
+            latestCardVisible = frames[latestCardID].map { viewport.insetBy(dx: -1, dy: -1).contains($0) } ?? false
+        }
+        for index in 0..<3 {
+            let moment = liveTime + Double(index) / 10
+            item("live-update-\(index)", "agentMessage", thread: root, at: moment, end: moment,
+                 fields: ["phase": "commentary", "text": "Export update \(index + 1)"])
+        }
+        let followedNewActivity = await wait(.seconds(2)) {
+            latestCardVisible && atLatest(historyScroll)
+        }
+        WorkflowView.verticalCardLayoutTarget = nil
         snapshot("Sessions-Dense")
-        let denseViewport = liveScroll(in: host)
-        try require(historyExpanded, "A long activity list did not keep the latest row visible. Document: \(String(describing: denseViewport?.documentView?.bounds)), viewport: \(String(describing: denseViewport?.contentView.bounds)).")
+        try require(followedNewActivity, "Follow Live did not keep the latest row visible after new activity arrived.")
         try setFollowing(false)
         try await Task.sleep(for: .milliseconds(150))
         let pausedList = try requireValue(liveScroll(in: host), "The activity list disappeared while paused.")
@@ -2726,10 +2757,7 @@ struct Verify {
         try require(scrolledUp, "The paused activity list did not allow scrolling to older rows. Offset: \(pausedList.contentView.bounds.minY), jump button: \(String(describing: jumpFrame)).")
         let jump = try requireValue(jumpFrame, "The activity list did not show its latest-message button.")
         try pressWorkflowControl(CGPoint(x: jump.midX, y: jump.midY), in: window)
-        let returnedToLatest = await wait(.seconds(2)) {
-            guard let document = pausedList.documentView else { return false }
-            return document.bounds.maxY - pausedList.contentView.bounds.maxY < 2
-        }
+        let returnedToLatest = await wait(.seconds(2)) { atLatest(pausedList) }
         try require(returnedToLatest, "Jump to latest message did not return to the newest row with the timeline paused.")
         try setFollowing(true)
         print("Verified Live activity stays visible when paused and its own jump control reaches the newest row.")
@@ -3069,6 +3097,8 @@ struct Verify {
         let missingThread = UUID().uuidString.lowercased()
         emit("thread/started", ["thread": ["id": missingThread, "name": "Missing session",
             "cwd": directory.path, "status": ["type": "notLoaded"]]], at: now + 2)
+        try require(workspace.sessions[missingThread] != nil, "The missing-session fixture was not recorded.")
+        try require(workspace.connected, workspace.error ?? "The isolated App Server disconnected before the resume check.")
         await workspace.subscribe(missingThread, quiet: true)
         let resumeIssue = try requireValue(workspace.sessionIssue(for: missingThread),
                                            "The real App Server resume error was not scoped to its session.")
