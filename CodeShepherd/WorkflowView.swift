@@ -5924,7 +5924,7 @@ private struct WorkflowDeliveryCheck: View {
     private var expanded: Bool { expandedTurn == check.originalTurn }
     private var tint: Color {
         switch check.status {
-        case .checking, .inProgress: .secondary
+        case .checking, .planReady, .inProgress: .secondary
         case .delivered: .green
         case .awaitingApproval, .unclear: .orange
         }

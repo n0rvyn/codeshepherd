@@ -39,13 +39,16 @@ function conversationInput(sessionId) {
     let closed = false;
     return {
         get closed() { return closed; },
-        send(messageId, text) {
-            pending.push({ type: 'user', uuid: messageId, session_id: sessionId, parent_tool_use_id: null,
-                           message: { role: 'user', content: text } });
+        send(messageId, text, accepted) {
+            const message = { type: 'user', uuid: messageId, session_id: sessionId, parent_tool_use_id: null,
+                              message: { role: 'user', content: text } };
+            if (accepted) message.priority = 'now';
+            pending.push({ message, accepted });
             wake?.();
         },
         close() {
             closed = true;
+            for (const entry of pending.splice(0)) entry.accepted?.(false);
             wake?.();
         },
         async *messages() {
@@ -53,7 +56,10 @@ function conversationInput(sessionId) {
                 if (!pending.length) await new Promise(resolve => { wake = resolve; });
                 wake = undefined;
                 if (closed) break;
-                yield pending.shift();
+                const entry = pending.shift();
+                if (!entry) continue;
+                entry.accepted?.(true);
+                yield entry.message;
             }
         }
     };
@@ -326,6 +332,14 @@ async function request(method, params) {
         const event = (event, data) => emit({ event, sessionId: id, turnId, ...data });
         const messageId = params.messageId === undefined ? randomUUID() : requireString(params.messageId, 'message ID');
         const turn = { id: turnId, awaitingResult: new Set([messageId]), event };
+        function sendOpeningMessage(session) {
+            if (params.confirmInputHandoff === true) {
+                return new Promise(resolve => session.input.send(messageId, text,
+                    accepted => resolve({ status: accepted ? 'accepted' : 'turnEnded' })));
+            }
+            session.input.send(messageId, text);
+            return {};
+        }
         const existing = sessions.get(id);
         if (existing) {
             if (existing.active || !params.resume || existing.cwd !== cwd) {
@@ -336,28 +350,34 @@ async function request(method, params) {
                 return request(method, params);
             }
             existing.active = turn;
-            existing.input.send(messageId, text);
-            return {};
+            return sendOpeningMessage(existing);
         }
         const session = { id, cwd, active: turn, input: conversationInput(id), requests: new Map(),
                           background: new Set(), taskTurns: new Map(), abort: new AbortController() };
         if (!params.resume) lastForegroundCost.set(id, 0);
-        session.input.send(messageId, text);
+        const response = sendOpeningMessage(session);
         sessions.set(id, session);
         session.finished = run(session, { cwd, resume: params.resume === true, model: params.model, effort: params.effort,
                                           connection: params.connectionEnvironment });
-        return {};
+        return response;
     }
     case 'turn/steer': {
-        const session = activeSession(params);
+        const session = sessions.get(params.sessionId);
+        if (!session || session.active?.id !== params.turnId) {
+            return { status: 'turnEnded' };
+        }
         if (session.input.closed || session.abort.signal.aborted) {
-            throw new Error('The original Claude Code turn is ending. Queue the message or send it after the turn ends.');
+            // Publish the turn's terminal event before the caller tries to resume.
+            await session.finished;
+            return { status: 'turnEnded' };
         }
         const messageId = requireString(params.messageId, 'message ID');
         const text = requireString(params.text, 'prompt');
         session.active.awaitingResult.add(messageId);
-        session.input.send(messageId, text);
-        return {};
+        const accepted = await new Promise(resolve => session.input.send(messageId, text, resolve));
+        if (accepted) return {};
+        await session.finished;
+        return { status: 'turnEnded' };
     }
     case 'turn/stop':
         const session = activeSession(params);

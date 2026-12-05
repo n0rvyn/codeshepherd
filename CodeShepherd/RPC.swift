@@ -1,6 +1,17 @@
+import Darwin
 import Foundation
 
 typealias JSONObject = [String: Any]
+
+extension Pipe {
+    func subprocessWriter() throws -> FileHandle {
+        let writer = fileHandleForWriting
+        if fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        return writer
+    }
+}
 
 enum RPCError: LocalizedError {
     case offline, timedOut(String), rejected(String), launch(String)
@@ -91,6 +102,7 @@ final class RPC {
 
         let child = Process()
         let stdin = Pipe()
+        let writer = try stdin.subprocessWriter()
         let stdout = Pipe()
         let stderr = Pipe()
         child.executableURL = URL(fileURLWithPath: executable)
@@ -120,7 +132,7 @@ final class RPC {
         child.standardOutput = stdout
         child.standardError = stderr
         process = child
-        input = stdin.fileHandleForWriting
+        input = writer
         output = stdout.fileHandleForReading
         diagnostics = stderr.fileHandleForReading
 
@@ -219,7 +231,14 @@ final class RPC {
         if let socket { try socket.send(data); return }
         guard let input else { throw RPCError.offline }
         data.append(10)
-        try input.write(contentsOf: data)
+        do {
+            try input.write(contentsOf: data)
+        } catch {
+            let detail = "Codex connection closed while sending a request. " + error.localizedDescription
+            close()
+            onDisconnect?(detail)
+            throw RPCError.launch(detail)
+        }
     }
 
     private func receive(_ data: Data) {

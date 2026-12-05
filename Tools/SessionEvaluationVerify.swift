@@ -146,9 +146,9 @@ extension Verify {
 
         let samples = [
             (first, """
-            Deliver only a three-step plan for moving a local notes app from one JSON file to SQLite.
-            Cover backing up the JSON, importing while preserving IDs, and verifying the record count.
-            End the reply with 'Plan delivered.' No implementation, tools, or approval required.
+            Create the final text for a Help page with one short Markdown heading and a sentence that tells
+            the reader where to find exported notes. The actual text in your reply is the complete deliverable.
+            Do not write files or use tools.
             """, false),
             (second, "ACCEPTANCE_OFF. Deliver the exact draft wording: Red review. This is the entire deliverable. Do not use tools.", false),
             (third, "ACCEPTANCE_HUMAN. Deliver the exact draft wording: Owner review. Approval of the wording is the owner's separate decision. Do not ask for approval or use tools.", true)
@@ -177,8 +177,8 @@ extension Verify {
                 $0.clientMessageID?.hasPrefix(SessionEvaluation.feedbackPrefix) == true
             }, "Unexpected automatic feedback reservation or turn.")
             if session == first {
-                try require(!verdicts.isEmpty, "Live evaluator did not return results for the plan.")
-                puts("Criterion 3: plan-only delivery confirmed: original=\(turn), check=\(check?.checkTurn ?? ""), generator then evaluator, \(verdicts.map(\.rawValue)).")
+                try require(!verdicts.isEmpty, "Live evaluator did not return results for the finished Help text.")
+                puts("Criterion 3: finished Help text confirmed: original=\(turn), check=\(check?.checkTurn ?? ""), generator then evaluator, \(verdicts.map(\.rawValue)).")
             } else {
                 let result = try requireValue(task.latestAttempt?.results.first, "Missing feedback decision.")
                 try require(result.verdict == (feedback ? .unknown : .fail) && result.hasFeedback != feedback,

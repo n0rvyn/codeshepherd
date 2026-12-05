@@ -43,6 +43,7 @@ final class ClaudeCode {
         }
         let process = Process()
         let inputPipe = Pipe()
+        let writer = try inputPipe.subprocessWriter()
         let outputPipe = Pipe()
         process.executableURL = URL(filePath: node)
         process.arguments = [bridge.path, claude]
@@ -55,7 +56,7 @@ final class ClaudeCode {
             if data.isEmpty { handle.readabilityHandler = nil }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == generation else { return }
-                if data.isEmpty { self.close(); self.onDisconnect?() }
+                if data.isEmpty { self.disconnectBridge() }
                 else { self.receive(data) }
             }
         }
@@ -65,7 +66,7 @@ final class ClaudeCode {
             throw error
         }
         self.process = process
-        input = inputPipe.fileHandleForWriting
+        input = writer
         output = outputPipe.fileHandleForReading
     }
 
@@ -77,8 +78,13 @@ final class ClaudeCode {
             guard let input else { continuation.resume(throwing: RPCError.launch("Claude Code bridge disconnected.")); return }
             pending[id] = continuation
             do { try input.write(contentsOf: message + Data([10])) }
-            catch { pending.removeValue(forKey: id)?.resume(throwing: error) }
+            catch { disconnectBridge() }
         }
+    }
+
+    private func disconnectBridge() {
+        close()
+        onDisconnect?()
     }
 
     func close() {
@@ -91,7 +97,10 @@ final class ClaudeCode {
         bytes.removeAll()
         let abandoned = pending
         pending.removeAll()
-        for continuation in abandoned.values { continuation.resume(throwing: RPCError.launch("Claude Code bridge disconnected.")) }
+        for continuation in abandoned.values {
+            continuation.resume(throwing: RPCError.launch(
+                "Claude Code bridge disconnected. Check Node.js and Claude Code in Settings → Runtime."))
+        }
     }
 
     private func receive(_ data: Data) {

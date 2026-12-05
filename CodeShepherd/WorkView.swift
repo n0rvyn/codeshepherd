@@ -936,15 +936,16 @@ struct WorkView: View {
                 }
             }
         }
-        let sendNow: (() -> Void)? = if action == .queue, let turn = workspace.liveTurns[thread] {
-            { submit(.sendNow(turn)) }
+        let sendNow: (() -> Void)? = if action == .queue {
+            { submit(.sendNow(workspace.liveTurns[thread])) }
         } else { nil }
+        let hasQueuedMessages = workspace.claudeMessageQueues[thread]?.isEmpty == false
         return SessionChatComposer(action: action, draft: draft, sending: chatSending.contains(thread),
                                    shellDirectory: session.cwd,
                                    slashContext: workspace.supports(.slashCompletion, for: thread)
                                        ? .init(workspace: workspace, cwd: session.cwd) : nil,
                                    focusRequest: composerFocus?.thread == thread ? composerFocus?.request : nil,
-                                   sendNow: sendNow) {
+                                   sendNow: sendNow, hasQueuedMessages: hasQueuedMessages, shortcutSession: thread) {
             submit(action)
         }
     }
@@ -1852,13 +1853,38 @@ struct SessionChatComposer: View {
     let slashContext: CodexSlashContext?
     var focusRequest: UUID? = nil
     var sendNow: (() -> Void)? = nil
+    var hasQueuedMessages = false
+    var shortcutSession: String? = nil
     let send: () -> Void
     @FocusState private var editing: Bool
     @State private var editorHeight: CGFloat = ActivityStyle.controlHeight - ActivityStyle.rowSpacing
+    @State private var sendNowPrefix = false
     @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
 
     private var canSend: Bool {
         !sending && limitation == nil && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var canSendNow: Bool {
+        sendNow != nil && !sending && !sendsShellCommand && (canSend || hasQueuedMessages)
+    }
+
+    private func handleSendNowShortcut(_ press: KeyPress) -> KeyPress.Result {
+        guard editing, canSendNow, (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
+            sendNowPrefix = false
+            return .ignored
+        }
+        guard press.phase == .down else {
+            return sendNowPrefix && press.modifiers == .control && press.key == "x" ? .handled : .ignored
+        }
+        let armed = sendNowPrefix
+        sendNowPrefix = press.modifiers == .control && press.key == "x"
+        if sendNowPrefix { return .handled }
+        if armed, press.modifiers == .control, press.key == "s" {
+            sendNow?()
+            return .handled
+        }
+        return .ignored
     }
 
     private var limitation: String? {
@@ -1896,6 +1922,9 @@ struct SessionChatComposer: View {
                         .scrollContentBackground(.hidden)
                         .focused($editing)
                         .accessibilityLabel("Message")
+                        .onKeyPress(phases: [.down, .repeat], action: handleSendNowShortcut)
+                        .onChange(of: editing) { sendNowPrefix = false }
+                        .onChange(of: shortcutSession) { sendNowPrefix = false }
                         .background {
                             ConversationEditorLayout { height in editorHeight = height }
                                 .allowsHitTesting(false)
@@ -1930,9 +1959,9 @@ struct SessionChatComposer: View {
                     Button("Send now", action: sendNow)
                         .font(.caption.weight(.medium))
                         .frame(minHeight: ActivityStyle.controlHeight)
-                        .help("Send to the running Claude Code turn")
+                        .help("Send queued messages and the draft now (Ctrl+X, Ctrl+S)")
                         .sessionControlHover()
-                        .disabled(!canSend)
+                        .disabled(!canSendNow)
                 }
                 Button(action: send) {
                     Label(sendTitle, systemImage: action == .queue && !sendsShellCommand ? "clock" : "arrow.up")
@@ -2556,6 +2585,7 @@ private struct SessionAutomationControl: View {
             Text("After the main agent hands off work, these destinations receive the task and session evidence.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             ForEach(SessionEvaluationRole.allCases) { role in
                 if let target = value.targets[role], let profile = value.profiles.first(where: { $0.role == role }) {
                     VStack(alignment: .leading, spacing: 3) {

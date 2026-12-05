@@ -42,6 +42,12 @@ struct SessionOrigin: Codable, Equatable {
     }
 }
 
+enum ClaudeTurnUnavailable: LocalizedError {
+    case ending
+
+    var errorDescription: String? { "The original Claude Code turn is no longer accepting messages." }
+}
+
 struct SessionLaunchReceipt: Codable, Equatable {
     let model: String?
     let modelProvider: String?
@@ -583,18 +589,24 @@ final class ClaudeSessionAdapter {
     }
 
     func send(_ id: String, turn: String, cwd: String, text: String, resume: Bool,
-              options: SessionLaunchOptions?, runtime: ClaudeRuntime?, messageID: UUID? = nil) async throws {
+              options: SessionLaunchOptions?, runtime: ClaudeRuntime?, messageID: UUID? = nil,
+              confirmInputHandoff: Bool = false) async throws {
         var params: JSONObject = ["sessionId": id, "turnId": turn, "cwd": cwd, "text": text, "resume": resume]
         params["messageId"] = messageID?.uuidString.lowercased()
         if let model = options?.model { params["model"] = model }
         if let effort = options?.effort { params["effort"] = effort }
         params["connectionEnvironment"] = runtime?.environment
-        _ = try await client.call("turn/start", params)
+        if confirmInputHandoff { params["confirmInputHandoff"] = true }
+        let response = try await client.call("turn/start", params)
+        if confirmInputHandoff, (response as? JSONObject)?.string("status") != "accepted" {
+            throw ClaudeTurnUnavailable.ending
+        }
     }
 
     func steer(_ id: String, turn: String, messageID: String, text: String) async throws {
-        _ = try await client.call("turn/steer", ["sessionId": id, "turnId": turn,
-                                               "messageId": messageID, "text": text])
+        let response = try await client.call("turn/steer", ["sessionId": id, "turnId": turn,
+                                                          "messageId": messageID, "text": text])
+        if (response as? JSONObject)?.string("status") == "turnEnded" { throw ClaudeTurnUnavailable.ending }
     }
 
     private func approval(from event: JSONObject, thread: String, turn: String, origin: SessionOrigin) -> HumanRequest? {
