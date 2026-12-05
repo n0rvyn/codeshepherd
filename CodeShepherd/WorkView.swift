@@ -2585,6 +2585,7 @@ private struct SessionAutomationControl: View {
             Text("After the main agent hands off work, these destinations receive the task and session evidence.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             ForEach(SessionEvaluationRole.allCases) { role in
                 if let target = value.targets[role], let profile = value.profiles.first(where: { $0.role == role }) {
                     VStack(alignment: .leading, spacing: 3) {
