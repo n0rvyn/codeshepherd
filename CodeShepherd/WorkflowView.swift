@@ -96,7 +96,7 @@ struct WorkflowView: View {
         if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                liveActivity(colors: WorkflowPalette.colors(from: colorData))
+                liveActivity(colors: WorkflowPalette.colors(from: colorData), includesActivities: false)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -336,7 +336,7 @@ struct WorkflowView: View {
         return VStack(spacing: 0) {
             timelinePlot(layout, size: size, earliest: earliest, latest: latest, history: history,
                          live: live, colors: colors)
-            liveActivity(colors: colors, paired: orientation == .vertical)
+            liveActivity(colors: colors, includesActivities: layout.hasItems, paired: orientation == .vertical)
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 AnyView(ScrollView {
                     Group {
@@ -408,9 +408,9 @@ struct WorkflowView: View {
         return AnyView(horizontalChart(layout, size: size, domain: history, now: nil, colors: colors))
     }
 
-    private func liveActivity(colors: [WorkflowCategory: Color], paired: Bool = false) -> some View {
+    private func liveActivity(colors: [WorkflowCategory: Color], includesActivities: Bool, paired: Bool = false) -> some View {
         WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
-                             composer: composer, openShell: openShell, paired: paired)
+                             composer: composer, openShell: openShell, includesActivities: includesActivities, paired: paired)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
     }
@@ -5895,6 +5895,7 @@ private struct WorkflowLiveActivity: View {
     let colors: [WorkflowCategory: Color]
     let composer: SessionChatComposer?
     let openShell: ((SessionShellCommand) -> Void)?
+    let includesActivities: Bool
     var paired = false
     @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
     @SessionRemembered("workflow.activity.follow") private var followsLatest = true
@@ -5917,10 +5918,13 @@ private struct WorkflowLiveActivity: View {
     }
 
     private var entries: [Entry] {
-        WorkflowView.liveActivityRead?()
         let sessions = workspace.lanes(root).map(\.session)
         let byThread = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
-        let activities = sessions.flatMap { session in
+        // The empty Workflow can receive a history update before its parent replaces it.
+        // Let the parent's layout decide when to mount activity rows.
+        let activitySessions = includesActivities ? sessions : []
+        if includesActivities { WorkflowView.liveActivityRead?() }
+        let activities = activitySessions.flatMap { session in
             let laneTitle = session.titleForLane
             return workspace.workflowActivities(in: session.id).compactMap { item -> Entry? in
                 guard let date = item.finished ?? item.started,

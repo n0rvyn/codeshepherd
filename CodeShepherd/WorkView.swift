@@ -174,7 +174,7 @@ struct WorkView: View {
 
     @ObservedObject var workspace: Workspace
     @Environment(\.openSettings) private var openSettings
-    @State private var workflowLayout = WorkflowView.LayoutCache()
+    @State private var workflowLayouts = NSCache<NSString, WorkflowView.LayoutCache>()
     @State private var sessionInsightProjection = SessionInsightView.ProjectionCache()
     @State private var showingNewSession = false
     @State private var showingLaunchProfiles = false
@@ -749,7 +749,7 @@ struct WorkView: View {
     private func sessionPane(_ session: Session, shell: SessionShellCommand?) -> AnyView {
         switch workspace.pane {
         case .workflow:
-            AnyView(WorkflowView(workspace: workspace, root: session.id, layoutCache: workflowLayout,
+            AnyView(WorkflowView(workspace: workspace, root: session.id, layoutCache: workflowLayout(for: session.id),
                                  composer: composer(for: session), inspectedShellID: shell?.id, openShell: { command in
                 if shell?.id == command.id {
                     inspectedShells.removeValue(forKey: session.id)
@@ -770,6 +770,14 @@ struct WorkView: View {
             AnyView(SessionEvaluationView(coordinator: workspace.sessionEvaluation, workspace: workspace, session: session.id)
                 .id(session.id))
         }
+    }
+
+    private func workflowLayout(for session: String) -> WorkflowView.LayoutCache {
+        let key = session as NSString
+        if let existing = workflowLayouts.object(forKey: key) { return existing }
+        let layout = WorkflowView.LayoutCache()
+        workflowLayouts.setObject(layout, forKey: key)
+        return layout
     }
 
     private func header(_ session: Session) -> some View {

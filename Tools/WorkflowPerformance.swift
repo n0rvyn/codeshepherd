@@ -158,6 +158,8 @@ enum WorkflowPerformance {
         defer {
             WorkView.sessionRowsTarget = nil
             WorkflowView.filterTarget = nil
+            WorkflowView.liveActivityRead = nil
+            WorkflowView.measurement = nil
         }
 
         for trial in 0..<5 {
@@ -199,7 +201,17 @@ enum WorkflowPerformance {
             func historyComplete() -> Bool {
                 ids.reduce(0) { $0 + workspace.activities(in: $1).count } == 3_600
             }
+            var temporaryHistoryReads = 0
+            WorkflowView.liveActivityRead = {
+                if workspace.selectedSession == dense, workspace.hasActivities(in: dense) {
+                    temporaryHistoryReads += 1
+                }
+            }
             try await select(dense, phase: "first-long", details: historyComplete)
+            WorkflowView.liveActivityRead = nil
+            guard temporaryHistoryReads == 0 else {
+                throw Failure.sessionSwitch("Vertical Workflow mounted a temporary activity list during restore")
+            }
             try await select(short, phase: "repeat-short") { workspace.hasActivities(in: short) }
             try await select(dense, phase: "repeat-long", details: historyComplete)
             var toolbar: CGPoint?
@@ -223,6 +235,22 @@ enum WorkflowPerformance {
                 throw Failure.sessionSwitch("inspector did not reopen")
             }
             WorkflowView.filterTarget = nil
+
+            if trial == 4 {
+                try await select(short, phase: "leave-before-history-update") { workspace.hasActivities(in: short) }
+                let thread = ids.last ?? dense
+                let itemID = "background-activity"
+                let turn = "background-turn"
+                let activityID = "\(thread)/\(turn)/\(itemID)"
+                var layoutIDs: [String] = []
+                WorkflowView.measurement = { if case .layout(_, let ids) = $0 { layoutIDs = ids } }
+                workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": turn,
+                    "item": ["id": itemID, "type": "agentMessage", "text": "Received while away."]]])
+                try await select(dense, phase: "return-after-history-update") { workspace.workflowActivity(activityID) != nil }
+                guard layoutIDs.count == 3_601, layoutIDs.contains(activityID) else {
+                    throw Failure.sessionSwitch("returning Workflow did not include background activity")
+                }
+            }
         }
     }
 
