@@ -609,8 +609,25 @@ final class SessionEvaluationCoordinator: ObservableObject {
     }
 
     private func invokedSkills(for value: SessionEvaluation) async -> [SessionEvaluationDecision.GenerationInput.InvokedSkill] {
+        guard value.sources.contains(where: { $0.parts?.contains(where: { $0.type == "skill" }) == true }) else {
+            return []
+        }
+        let current = await catalogInvokedSkills(for: value)
+        let saved = value.invocations.reversed().lazy.filter { $0.role == .generator }.compactMap { invocation in
+            try? JSONDecoder().decode(SessionEvaluationDecision.GenerationInput.RecordedSkills.self,
+                                      from: Data(invocation.input.utf8)).invokedSkills
+        }.first { !$0.isEmpty } ?? []
+        return current + saved.filter { skill in
+            !current.contains { $0.sourceID == skill.sourceID && $0.name == skill.name } &&
+            value.sources.contains { source in
+                source.id == skill.sourceID &&
+                source.parts?.contains { $0.type == "skill" && $0.name == skill.name } == true
+            }
+        }
+    }
+
+    private func catalogInvokedSkills(for value: SessionEvaluation) async -> [SessionEvaluationDecision.GenerationInput.InvokedSkill] {
         guard let workspace, let session = workspace.sessions[value.session], session.platform == .codex,
-              value.sources.contains(where: { $0.parts?.contains(where: { $0.type == "skill" }) == true }),
               let catalog = try? await workspace.codexSlashSkills(cwd: session.cwd) else { return [] }
         return value.sources.flatMap { source in
             var matchedPaths: Set<String> = []

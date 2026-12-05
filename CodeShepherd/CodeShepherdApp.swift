@@ -25,6 +25,7 @@ struct CodeShepherdApp: App {
         }
         .defaultSize(width: 1420, height: 850)
         .commands {
+            WorkspaceFileCommands { openWindow(id: "workspace") }
             CommandMenu("Navigate") {
                 Button("Command Palette…") {
                     showCommandPalette()
@@ -56,6 +57,23 @@ struct CodeShepherdApp: App {
             window.makeKeyAndOrderFront(nil)
         } else {
             openWindow(id: "workspace")
+        }
+    }
+}
+
+private struct WorkspaceFileCommands: Commands {
+    @FocusedValue(\.openNewSession) private var openNewSession
+    let openNewWindow: () -> Void
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Session…") {
+                openNewSession?()
+            }
+            .keyboardShortcut("n", modifiers: .command)
+            .disabled(openNewSession == nil)
+
+            Button("New Window", action: openNewWindow)
         }
     }
 }
