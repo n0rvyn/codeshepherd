@@ -3629,7 +3629,7 @@ final class Workspace: ObservableObject {
     }
 
     enum SessionChatAction: Equatable {
-        case send, steer(String), queue, sendNow(String), unavailable(String)
+        case send, steer(String), queue, sendNow(String?), unavailable(String)
     }
 
     struct QueuedClaudeMessage: Identifiable, Equatable {
@@ -3639,6 +3639,8 @@ final class Workspace: ObservableObject {
         var sending = false
         var error: String?
     }
+
+    private var sendingClaudeQueues = Set<String>()
 
     func loadChatShellCommands(for thread: String) async throws {
         guard !loadedChatShells.contains(thread) else { return }
@@ -3694,7 +3696,7 @@ final class Workspace: ObservableObject {
             return
         }
         if case .sendNow(let turn) = action {
-            try await steerClaudeSession(text, thread: thread, turn: turn)
+            try await sendClaudeQueueNow(text, thread: thread, originalTurn: turn)
             recordSessionVisit(thread)
             return
         }
@@ -3763,7 +3765,8 @@ final class Workspace: ObservableObject {
     }
 
     func sendNextQueuedClaudeMessage(for thread: String) {
-        guard liveTurns[thread] == nil, let message = claudeMessageQueues[thread]?.first, !message.sending else { return }
+        guard !sendingClaudeQueues.contains(thread), liveTurns[thread] == nil,
+              let message = claudeMessageQueues[thread]?.first, !message.sending else { return }
         claudeMessageQueues[thread]?[0].sending = true
         claudeMessageQueues[thread]?[0].error = nil
         Task {
@@ -3780,13 +3783,65 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func steerClaudeSession(_ text: String, thread: String, turn: String) async throws {
+    private func sendClaudeQueueNow(_ text: String, thread: String, originalTurn: String?) async throws {
+        guard sessions[thread]?.claudeManaged == true, ClaudeCode.available,
+              claudeMessageQueues[thread]?.first?.sending != true,
+              sendingClaudeQueues.insert(thread).inserted else {
+            throw RPCError.rejected("This Claude Code session cannot send queued messages now.")
+        }
+        var finished = false
+        defer {
+            sendingClaudeQueues.remove(thread)
+            if finished { sendNextQueuedClaudeMessage(for: thread) }
+        }
+        let ids = claudeMessageQueues[thread]?.map(\.id) ?? []
+        var turn = originalTurn ?? liveTurns[thread]
+        for id in ids {
+            guard let index = claudeMessageQueues[thread]?.firstIndex(where: { $0.id == id }),
+                  let message = claudeMessageQueues[thread]?[index] else { continue }
+            claudeMessageQueues[thread]?[index].sending = true
+            claudeMessageQueues[thread]?[index].error = nil
+            do {
+                turn = try await deliverClaudeMessageNow(message.text, thread: thread, turn: turn, queuedID: id)
+                claudeMessageQueues[thread]?.removeAll { $0.id == id }
+                if claudeMessageQueues[thread]?.isEmpty == true { claudeMessageQueues.removeValue(forKey: thread) }
+            } catch {
+                if let current = claudeMessageQueues[thread]?.firstIndex(where: { $0.id == id }) {
+                    claudeMessageQueues[thread]?[current].sending = false
+                    claudeMessageQueues[thread]?[current].error = error.localizedDescription
+                }
+                throw error
+            }
+        }
+        let draft = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !draft.isEmpty { _ = try await deliverClaudeMessageNow(draft, thread: thread, turn: turn) }
+        finished = true
+    }
+
+    private func deliverClaudeMessageNow(_ text: String, thread: String, turn: String?,
+                                        queuedID: UUID? = nil) async throws -> String {
+        guard let active = liveTurns[thread] else {
+            return try await startClaudeTurn(thread: thread, prompt: text, resume: true, queuedMessageID: queuedID,
+                                             confirmInputHandoff: true)
+        }
+        let turn = turn ?? active
+        do {
+            try await steerClaudeSession(text, thread: thread, turn: turn, messageID: queuedID ?? UUID())
+            return turn
+        } catch ClaudeTurnUnavailable.ending {
+            guard liveTurns[thread] == nil else { throw ClaudeTurnUnavailable.ending }
+            return try await startClaudeTurn(thread: thread, prompt: text, resume: true, queuedMessageID: queuedID,
+                                             confirmInputHandoff: true)
+        }
+    }
+
+    private func steerClaudeSession(_ text: String, thread: String, turn: String, messageID: UUID) async throws {
         guard sessions[thread]?.claudeManaged == true, liveTurns[thread] == turn else {
-            throw RPCError.rejected("The original Claude Code turn is no longer active.")
+            throw ClaudeTurnUnavailable.ending
         }
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        let messageID = UUID().uuidString.lowercased()
+        let messageID = messageID.uuidString.lowercased()
         let origin = sessionManager.origin(for: thread)
         try await sessionManager.claude.steer(origin.nativeID, turn: turn, messageID: messageID, text: text)
         add(["id": messageID, "type": "userMessage", "clientId": Activity.steeredMessagePrefix + messageID,
@@ -4178,7 +4233,8 @@ final class Workspace: ObservableObject {
     }
 
     func startClaudeTurn(thread: String, prompt: String, resume: Bool, queuedMessageID: UUID? = nil,
-                         evaluationID: UUID? = nil, evaluationMaySend: (() -> Bool)? = nil) async throws -> String {
+                         evaluationID: UUID? = nil, confirmInputHandoff: Bool = false,
+                         evaluationMaySend: (() -> Bool)? = nil) async throws -> String {
         guard liveTurns[thread] == nil, let cwd = sessions[thread]?.cwd, !cwd.isEmpty else {
             throw RPCError.rejected("This Claude Code session cannot start another turn.")
         }
@@ -4209,11 +4265,17 @@ final class Workspace: ObservableObject {
         input["clientId"] = queuedMessageID.map { Activity.queuedMessagePrefix + $0.uuidString }
             ?? evaluationID.map { SessionEvaluation.feedbackPrefix + $0.uuidString.lowercased() }
         let submittedAt = Date.now
-        if queuedMessageID == nil { add(input, thread: thread, turn: turn, start: submittedAt, end: submittedAt) }
+        if queuedMessageID == nil && !confirmInputHandoff {
+            add(input, thread: thread, turn: turn, start: submittedAt, end: submittedAt)
+        }
         do {
             try await sessionManager.claude.send(origin.nativeID, turn: turn, cwd: cwd, text: prompt,
-                                                 resume: resume, options: options, runtime: runtime, messageID: evaluationID)
-            if queuedMessageID != nil { add(input, thread: thread, turn: turn, start: submittedAt, end: submittedAt) }
+                                                 resume: resume, options: options, runtime: runtime,
+                                                 messageID: evaluationID ?? queuedMessageID,
+                                                 confirmInputHandoff: confirmInputHandoff)
+            if queuedMessageID != nil || confirmInputHandoff {
+                add(input, thread: thread, turn: turn, start: submittedAt, end: submittedAt)
+            }
             if !claudeConnected { claudeConnected = true }
             return turn
         } catch {
