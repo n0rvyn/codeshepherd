@@ -1613,9 +1613,17 @@ final class SessionEvaluationTests: XCTestCase {
                 is_check = params["clientUserMessageId"].startswith("codeshepherd-delivery-check:")
                 if is_check:
                     checks += 1
-                    assert "Has the requested work been delivered?" in params["input"][0]["text"]
+                    status_prompt = params["input"][0]["text"]
+                    assert "Has the requested work been delivered?" in status_prompt
+                    assert "PLAN_READY" in status_prompt
+                    assert "carry forward unfinished" in status_prompt
                     turn = "check-" + str(checks)
-                    reply = "WAITING\nWaiting for your approval to start implementation." if checks == 1 else "DELIVERED\nWork handed off."
+                    if checks == 1:
+                        reply = "PLAN_READY\nThe requested proposal is ready for review."
+                    elif checks in (2, 3):
+                        reply = "WAITING\nWaiting for your approval to start implementation."
+                    else:
+                        reply = "DELIVERED\nWork handed off."
                 else:
                     assert params["clientUserMessageId"].startswith("codeshepherd-evaluation:")
                     sends += 1
@@ -1720,12 +1728,22 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertEqual(modelRequests, 0)
         XCTAssertNil(coordinator.active("other"))
 
+        start("plan-only")
+        end("plan-only", reply: "Here is the requested proposal.")
+        try await waitUntil { coordinator.deliveryHistory.checks["root"]?["plan-only"]?.status == .planReady }
+        XCTAssertEqual(modelRequests, 0)
+        XCTAssertNil(coordinator.active("root"))
         start("progress")
         end("progress", reply: "The plan is ready. I am waiting for your approval to start.")
         try await waitUntil { coordinator.deliveryHistory.checks["root"]?["progress"]?.status == .awaitingApproval }
         XCTAssertEqual(modelRequests, 0)
         XCTAssertNil(coordinator.active("root"))
-        XCTAssertFalse(workspace.evaluationSources("root").contains { $0.turn == "check-1" })
+        XCTAssertFalse(workspace.evaluationSources("root").contains { ["check-1", "check-2"].contains($0.turn) })
+        start("side-request")
+        end("side-request", reply: "The separate issue has been filed. The implementation plan still awaits approval.")
+        try await waitUntil { coordinator.deliveryHistory.checks["root"]?["side-request"]?.status == .awaitingApproval }
+        XCTAssertEqual(modelRequests, 0)
+        XCTAssertNil(coordinator.active("root"))
         start("initial")
         event("item/completed", ["threadId": "root", "turnId": "initial",
             "item": ["id": "test", "type": "commandExecution", "command": "check-target", "status": "completed", "exitCode": 1]])

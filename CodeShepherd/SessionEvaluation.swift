@@ -82,13 +82,14 @@ struct SessionEvaluation: Codable, Identifiable {
 
     struct DeliveryCheck: Codable, Equatable {
         enum Status: String, Codable {
-            case checking, delivered, awaitingApproval, inProgress, unclear
+            case checking, delivered, awaitingApproval, planReady, inProgress, unclear
 
             var title: String {
                 switch self {
                 case .checking: "Checking delivery"
                 case .delivered: "Delivery confirmed"
                 case .awaitingApproval: "Waiting for your approval"
+                case .planReady: "Plan ready"
                 case .inProgress: "Work still in progress"
                 case .unclear: "Delivery unconfirmed"
                 }
@@ -97,15 +98,40 @@ struct SessionEvaluation: Codable, Identifiable {
 
         static let question = "Has the requested work been delivered?"
         static let instructions = """
-        Automation status check only. Read the entire user request that preceded your last answer.
-        Judge the full scope the user requested, including any requested execution deferred to a later turn.
-        Do not do work, use tools, change anything, ask the user, or treat this message as approval.
+        This is an automatic delivery check for the work you are handling in this conversation.
+        Decide its current state from the actual user requests, your actions and replies, and the results delivered.
+        Do not do work, use tools, make changes, ask the user anything, or treat this check as approval.
+        DELIVERED starts automatic evaluation. A plan, proposal, or mockup alone must never produce DELIVERED,
+        even if the user explicitly asked for only that plan and you provided it in full.
+
+        First establish the full active scope. Read the latest request in context and carry forward unfinished
+        deliverables from earlier turns. A follow-up question, separate issue filing, revised plan, or prompt
+        rewrite can be complete while the original work is still open. Drop an earlier requirement only if the
+        user explicitly canceled it, replaced it, or narrowed the task to exclude it.
+
         Apply these rules in order:
-        1. WAITING if the user requested work that remains blocked on their approval, input, or choice.
-           Completing an intermediate deliverable does not change this rule. Example: "Migrate the app. Give me a plan first and wait for my approval." After sending only the plan, answer WAITING.
-        2. DELIVERED if the requested outcome has been provided in full. Example: "Give me a migration plan only. Do not implement." After sending the plan, answer DELIVERED. An optional offer of further help does not change this rule.
-        3. IN_PROGRESS if requested work remains underway without a pending user decision. UNCLEAR if the state cannot be determined.
-        Reply with exactly one code on the first line and a brief explanation on the second line.
+        1. WAITING if any unfinished required work is blocked on the user's approval, input, or choice.
+           If the user requested implementation after approving a plan, delivering the plan or mockups is
+           a milestone. A side request or a request to revise the plan is not approval to implement it.
+        2. PLAN_READY if the user requested only planning artifacts and they are ready, or if the user
+           explicitly limited the current work to planning. For example, "Write only a three-step proposal
+           for moving a notes app to SQLite" followed by that proposal is PLAN_READY. If the user also
+           requested execution after review, use WAITING while approval is pending.
+        3. DELIVERED only if every required outcome in the active scope has been provided, including any
+           requested execution, verification, or artifacts. Use results actually available in the conversation.
+           A completed turn, a claim of completion, a promised next step, or a mockup does not establish
+           actual delivery. A final artifact distinct from a planning artifact, such as finished Help text,
+           or an executed external action, such as a filed issue with a link, can be delivered without code
+           changes. An optional offer does not add a requirement.
+        4. IN_PROGRESS if required work is known to remain and the user does not need to act first.
+           This includes approved work that still needs to be performed or verified.
+        5. UNCLEAR if the conversation does not establish the scope or contain enough evidence to distinguish
+           the other states. An earlier status check is not proof of delivery.
+
+        Before replying DELIVERED, check your explanation. If the only result it identifies is a plan,
+        proposal, or mockup, use PLAN_READY or WAITING as defined above.
+        Output exactly two lines. The first line is one of WAITING, PLAN_READY, DELIVERED, IN_PROGRESS, or UNCLEAR.
+        On the second line, name the prerequisite, completed plan, missing work, or concrete deliverable.
         """
 
         let id: UUID
@@ -127,6 +153,7 @@ struct SessionEvaluation: Codable, Identifiable {
                 switch code {
                 case "DELIVERED": status = .delivered
                 case "WAITING": status = .awaitingApproval
+                case "PLAN_READY": status = .planReady
                 case "IN_PROGRESS": status = .inProgress
                 default: status = .unclear
                 }
