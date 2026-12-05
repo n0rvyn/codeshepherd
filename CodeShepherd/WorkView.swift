@@ -156,6 +156,10 @@ extension View {
     }
 }
 
+extension FocusedValues {
+    @Entry var openNewSession: (() -> Void)?
+}
+
 struct WorkView: View {
     @MainActor static var sessionRowTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var sessionRowsTarget: ((String, CGPoint) -> Void)?
@@ -278,6 +282,7 @@ struct WorkView: View {
         .background {
             SessionSwitchKeys(workspace: workspace)
         }
+        .focusedSceneValue(\.openNewSession, canOpenNewSession ? openNewSession : nil)
         .sheet(isPresented: $showingNewSession) { NewSessionSheet(workspace: workspace, directory: $directory) }
         .sheet(isPresented: $showingLaunchProfiles) {
             ConfigurationSheet(title: "Launch Profiles") {
@@ -484,14 +489,22 @@ struct WorkView: View {
         }
     }
 
+    private var canOpenNewSession: Bool {
+        !workspace.startingSession && !showingNewSession
+    }
+
+    private func openNewSession() {
+        guard canOpenNewSession else { return }
+        if let selected = workspace.selected, !selected.cwd.isEmpty { directory = selected.cwd }
+        showingNewSession = true
+    }
+
     private var sessionList: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
                 TextField("Find sessions", text: $workspace.query).textFieldStyle(.roundedBorder)
-                Button("New Session", systemImage: "plus") {
-                    if let selected = workspace.selected, !selected.cwd.isEmpty { directory = selected.cwd }
-                    showingNewSession = true
-                }.labelStyle(.iconOnly).help("New Session").sessionControlHover().disabled(workspace.startingSession)
+                Button("New Session", systemImage: "plus", action: openNewSession)
+                    .labelStyle(.iconOnly).help("New Session (⌘N)").sessionControlHover().disabled(!canOpenNewSession)
             }
             LazyVStack(alignment: .leading, spacing: 3) {
                 ForEach(workspace.workbenchTasks, id: \.session.id) { task in
@@ -1339,7 +1352,9 @@ private struct NewSessionForm: View, Equatable {
                     .keyboardShortcut(.cancelAction)
                     .disabled(status.starting)
                 Button("Start", action: start)
-                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .help("Start (⌘↩)")
                     .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                               cwd.isEmpty || status.starting || runtimeID.isEmpty || subscriptionWasRemoved)
             }
