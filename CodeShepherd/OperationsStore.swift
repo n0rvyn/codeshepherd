@@ -1265,6 +1265,32 @@ actor OperationsStore {
         return try rows(open(), "SELECT payload FROM session_evaluations ORDER BY rowid DESC")
     }
 
+    func sessionEvaluationAutomation() throws -> [SessionEvaluation.Automation] {
+        try rows(open(), "SELECT payload FROM session_evaluation_automation")
+    }
+
+    func saveSessionEvaluationAutomation(_ value: SessionEvaluation.Automation) throws {
+        try open().query("""
+            INSERT INTO session_evaluation_automation VALUES (?, ?)
+            ON CONFLICT(session) DO UPDATE SET payload = excluded.payload
+            """, [.text(value.session), try encode(value)])
+    }
+
+    func sessionDeliveryChecks() throws -> [SessionEvaluation.DeliveryCheck] {
+        try rows(open(), "SELECT payload FROM session_delivery_checks")
+    }
+
+    func reserveSessionDeliveryCheck(_ check: SessionEvaluation.DeliveryCheck) throws -> Bool {
+        let db = try open()
+        return try db.query("INSERT OR IGNORE INTO session_delivery_checks VALUES (?, ?, ?)",
+                            [.text(check.session), .text(check.originalTurn), try encode(check)]) == 1
+    }
+
+    func saveSessionDeliveryCheck(_ check: SessionEvaluation.DeliveryCheck) throws {
+        try open().query("UPDATE session_delivery_checks SET payload = ? WHERE session = ? AND turn = ?",
+                         [try encode(check), .text(check.session), .text(check.originalTurn)])
+    }
+
     func viewedSessionEvaluationResults() throws -> Set<UUID> {
         var viewed: Set<UUID> = []
         try open().query("SELECT attempt_id FROM session_evaluation_result_views") { row in
@@ -1450,6 +1476,9 @@ actor OperationsStore {
                 revision INTEGER NOT NULL, payload BLOB NOT NULL);
             CREATE UNIQUE INDEX IF NOT EXISTS session_evaluation_active ON session_evaluations(session) WHERE active = 1;
             CREATE TABLE IF NOT EXISTS session_evaluation_result_views (attempt_id TEXT PRIMARY KEY NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_evaluation_automation (session TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_delivery_checks (
+                session TEXT NOT NULL, turn TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (session, turn));
             CREATE TABLE IF NOT EXISTS evaluation_datasets (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS evaluation_graders (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));
             CREATE TABLE IF NOT EXISTS evaluation_candidates (id TEXT, version INTEGER, payload BLOB NOT NULL, PRIMARY KEY(id, version));

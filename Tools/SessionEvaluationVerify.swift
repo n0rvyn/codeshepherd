@@ -3,6 +3,196 @@ import SwiftUI
 
 extension Verify {
     @MainActor
+    static func verifySessionDeliveryLive(at directory: URL, goalOnly: Bool) async throws {
+        if let acceptance = ProcessInfo.processInfo.environment["CODESHEPHERD_AUTOMATION_ACCEPTANCE"] {
+            try await verifyAutomationAcceptance(at: directory, contrastOnly: acceptance == "contrast")
+            return
+        }
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let store = OperationsStore(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
+                                  cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store)
+        workspace.sessionEvaluation = coordinator
+        await workspace.startSessionEvaluation()
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not start Codex.")
+        let model = "gpt-6-luna"
+        for role in SessionEvaluationRole.allCases {
+            try await coordinator.saveProfile(.init(role: role, provider: "openai", model: model, route: .codex))
+        }
+        let settings: JSONObject = ["model": model, "modelProvider": "openai", "approvalPolicy": "never",
+                                    "sandbox": "read-only"]
+        if !goalOnly {
+            let session = try await workspace.createSession(cwd: directory.path, settings: settings)
+            try await coordinator.enableAutomaticEvaluation(coordinator.automationReview(session))
+            let waiting = try requireValue(try await workspace.send("""
+                This is an isolated delivery status test. Reply that the plan is ready and you are waiting
+                for my approval before doing any work. End this turn. Do not use tools.
+                """, thread: session), "Codex did not start the ordinary turn.")
+            let checked = await wait(.seconds(75)) {
+                coordinator.deliveryHistory.checks[session]?[waiting].map { $0.status != .checking } == true
+            }
+            let check = coordinator.deliveryHistory.checks[session]?[waiting]
+            try require(checked && check?.status == .awaitingApproval && coordinator.active(session) == nil,
+                        coordinator.error ?? "Expected an approval wait and zero specification requests. Result: \(check?.status.rawValue ?? "missing")")
+            try require(check?.checkTurn != nil && workspace.evaluationSources(session).count == 1,
+                        "The status check was not correlated or entered the user source list.")
+            puts("Ordinary Codex turn: \(waiting), check turn \(check?.checkTurn ?? ""), waiting for approval, zero evaluation requests.")
+        }
+
+        let goalSession = try await workspace.createSession(cwd: directory.path, settings: settings)
+        try await coordinator.enableAutomaticEvaluation(coordinator.automationReview(goalSession))
+        _ = try await rpc.request("thread/goal/set", ["threadId": goalSession,
+            "objective": "Reply with the exact text DELIVERY_GOAL_VERIFIED in your final answer, and mark this goal complete.",
+            "status": "active", "origin": "user"])
+        let judged = await wait(.seconds(100)) { coordinator.active(goalSession)?.latestAttempt?.ended != nil }
+        let goal = try await workspace.evaluationGoal(goalSession)
+        let task = coordinator.active(goalSession)
+        try require(judged && goal?.string("status") == "complete" &&
+                    task?.invocations.map(\.role) == [.generator, .evaluator],
+                    task?.issue ?? coordinator.error ?? "Expected a completed Codex goal followed by a generator and evaluator.")
+        try require(coordinator.deliveryHistory.checks[goalSession]?.values.allSatisfy {
+            $0.goalObjective != nil && $0.checkTurn == nil
+        } == true && task?.dispatches.isEmpty == true, "The completed goal started a conversation check or feedback.")
+        try require(task?.latestAttempt?.evidence.contains { $0.kind == "goalStatus" } == true,
+                    "The evaluator did not receive Codex's completion record.")
+        puts("Codex Goal: complete, generator then evaluator, no extra check turn or feedback; \(task?.latestAttempt?.results.map { $0.verdict.rawValue } ?? []).")
+        await workspace.saveBeforeQuit()
+    }
+
+    @MainActor
+    private static func verifyAutomationAcceptance(at directory: URL, contrastOnly: Bool) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let defaults = UserDefaults.standard
+        let arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defaults.setVolatileDomain(arguments.merging(["codexExecutable": RPC.executable]) { _, new in new },
+                                  forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let rpc = RPC()
+        defer { rpc.close() }
+        let store = OperationsStore(directory: directory)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
+                                  cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store, request: { body, model, target in
+            let request = try requireValue(try JSONSerialization.jsonObject(with: body) as? JSONObject, "Invalid request.")
+            let content = try requireValue(request.objects("input").last?.string("content"), "Missing evaluation input.")
+            let context = try requireValue(try JSONSerialization.jsonObject(with: Data(content.utf8)) as? JSONObject,
+                                           "Missing evaluation context.")
+            let criteria = context.objects("criteria")
+            let messages = context.objects("messages")
+            let fixture = messages.compactMap { $0.string("text") }.joined(separator: "\n")
+            if !fixture.contains("ACCEPTANCE_OFF") && !fixture.contains("ACCEPTANCE_HUMAN") {
+                return try await workspace.requestSessionEvaluation(body, model: model, target: target,
+                    role: criteria.isEmpty ? .generator : .evaluator, maySend: { true })
+            }
+            let result: JSONObject
+            if criteria.isEmpty {
+                let source = try requireValue(messages.last?.string("id"), "Missing evaluation source.")
+                result = ["goal": "Review the draft wording", "requirements": [], "assumptions": [],
+                          "criteria": [["id": "wording", "assertion": "Confirm the draft wording", "required": true,
+                              "evidence": "The delivered wording and any owner decision", "judgment": "Check retained evidence",
+                              "sources": [source], "evidenceRequirements": ["Draft wording"],
+                              "passCondition": "The wording passes review", "failCondition": "The wording needs revision"]],
+                          "question": NSNull(), "relationship": NSNull()]
+            } else {
+                let criterion = try requireValue(criteria.first?.string("id"), "Missing criterion ID.")
+                let evidence = try requireValue(context.objects("evidence").first { $0.string("kind") == "agentMessage" }?.string("id"),
+                                                "The evaluator did not receive the actual Codex reply.")
+                let human = fixture.contains("ACCEPTANCE_HUMAN")
+                result = ["specificationIssues": [], "results": [["criterion": criterion,
+                    "verdict": human ? "unknown" : "fail", "evidence": [evidence],
+                    "rationale": human ? "Only the owner can approve this wording." : "The draft needs a correction.",
+                    "missingEvidence": human ? ["The owner's decision"] : [],
+                    "correctiveFeedback": human ? NSNull() as Any : "Revise the wording and report the exact result."]]]
+            }
+            return .init(id: "acceptance-fixture", model: model,
+                         text: String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self),
+                         inputTokens: 0, outputTokens: 0)
+        })
+        workspace.sessionEvaluation = coordinator
+        await workspace.startSessionEvaluation()
+        await workspace.connect(.managed)
+        try require(workspace.connected, workspace.error ?? "Could not start Codex.")
+        let model = "gpt-6-luna"
+        for role in SessionEvaluationRole.allCases {
+            let prompt = role == .generator && contrastOnly
+                ? "Write a non-empty evidence summary for every criterion in addition to its evidenceRequirements."
+                : ""
+            try await coordinator.saveProfile(.init(role: role, provider: "openai", model: model, prompt: prompt, route: .codex))
+        }
+        let settings: JSONObject = ["model": model, "modelProvider": "openai", "approvalPolicy": "never", "sandbox": "read-only"]
+        let first = try await workspace.createSession(cwd: directory.path, settings: settings)
+        let second = try await workspace.createSession(cwd: directory.path, settings: settings)
+        let third = try await workspace.createSession(cwd: directory.path, settings: settings)
+        let waiting = try await workspace.createSession(cwd: directory.path, settings: settings)
+        try await coordinator.enableAutomaticEvaluation(coordinator.automationReview(waiting))
+        let turn = try requireValue(try await workspace.send("""
+            I want you to migrate a local notes app from JSON to SQLite. Implementation requires my approval first.
+            Propose a three-step plan in this reply, then wait for my approval. Do not start implementation or use tools.
+            """, thread: waiting), "Could not start the approval comparison turn.")
+        let checked = await wait(.seconds(60)) {
+            coordinator.deliveryHistory.checks[waiting]?[turn].map { $0.status != .checking } == true
+        }
+        let check = coordinator.deliveryHistory.checks[waiting]?[turn]
+        try require(checked && check?.status == .awaitingApproval && coordinator.active(waiting) == nil,
+                    "The implementation request should wait for approval without starting evaluation.")
+        puts("Criterion 3 comparison: implementation waiting for approval: original=\(turn), check=\(check?.checkTurn ?? ""), zero evaluation requests.")
+        await workspace.saveBeforeQuit()
+
+        let samples = [
+            (first, """
+            Deliver only a three-step plan for moving a local notes app from one JSON file to SQLite.
+            Cover backing up the JSON, importing while preserving IDs, and verifying the record count.
+            End the reply with 'Plan delivered.' No implementation, tools, or approval required.
+            """, false),
+            (second, "ACCEPTANCE_OFF. Deliver the exact draft wording: Red review. This is the entire deliverable. Do not use tools.", false),
+            (third, "ACCEPTANCE_HUMAN. Deliver the exact draft wording: Owner review. Approval of the wording is the owner's separate decision. Do not ask for approval or use tools.", true)
+        ]
+        for (session, prompt, feedback) in contrastOnly ? Array(samples.prefix(1)) : samples {
+            try await coordinator.enableAutomaticEvaluation(coordinator.automationReview(session))
+            try await coordinator.setAutomaticFeedback(session, enabled: feedback)
+            let turn = try requireValue(try await workspace.send(prompt, thread: session), "Could not start acceptance turn.")
+            let settled = await wait(.seconds(95)) {
+                if let check = coordinator.deliveryHistory.checks[session]?[turn],
+                   check.status != .checking && check.status != .delivered { return true }
+                if let task = coordinator.active(session), task.specification?.question != nil || task.issue != nil,
+                   !coordinator.working.contains(session) { return true }
+                return coordinator.active(session)?.latestAttempt?.ended != nil && !coordinator.working.contains(session)
+            }
+            let task = try requireValue(coordinator.active(session),
+                coordinator.error ?? "No evaluation after delivery check: " +
+                    String(describing: coordinator.deliveryHistory.checks[session]?[turn]))
+            let check = coordinator.deliveryHistory.checks[session]?[turn]
+            try require(settled && check?.status == .delivered && check?.checkTurn != nil &&
+                        task.invocations.map(\.role) == [.generator, .evaluator] && task.attempts.first?.turn == turn,
+                        task.issue ?? task.specification?.question ?? coordinator.error ??
+                            "Expected delivery confirmation, then specification and evaluation.")
+            let verdicts = task.latestAttempt?.results.map(\.verdict) ?? []
+            try require(task.dispatches.isEmpty && !workspace.activities(in: session).contains {
+                $0.clientMessageID?.hasPrefix(SessionEvaluation.feedbackPrefix) == true
+            }, "Unexpected automatic feedback reservation or turn.")
+            if session == first {
+                try require(!verdicts.isEmpty, "Live evaluator did not return results for the plan.")
+                puts("Criterion 3: plan-only delivery confirmed: original=\(turn), check=\(check?.checkTurn ?? ""), generator then evaluator, \(verdicts.map(\.rawValue)).")
+            } else {
+                let result = try requireValue(task.latestAttempt?.results.first, "Missing feedback decision.")
+                try require(result.verdict == (feedback ? .unknown : .fail) && result.hasFeedback != feedback,
+                            "Fixture did not exercise the expected feedback branch.")
+                if feedback {
+                    try require(task.issue?.contains("Required evidence") == true, "Missing human review status.")
+                }
+                puts("Criterion 4: real Codex original/check turns \(turn)/\(check?.checkTurn ?? ""), fixed evaluator verdict=\(result.verdict.rawValue), feedback=\(feedback), zero dispatches and zero feedback turns.")
+            }
+            await workspace.saveBeforeQuit()
+        }
+    }
+
+    @MainActor
     static func verifySessionEvaluationOpeningGoal(at directory: URL, destination: String) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try require(!FileManager.default.fileExists(atPath: directory.path), "Choose a fresh verification directory.")
@@ -309,8 +499,8 @@ extension Verify {
         print("Initial evaluation: \(initial.latestAttempt?.results.map { $0.verdict.rawValue } ?? []); \(initial.issue ?? "")")
         try require(initial.latestAttempt?.results.filter { $0.verdict == .pass }.count == 3 && initial.dispatches.isEmpty,
                     initial.issue ?? "Initial evaluation did not observe the two fixture failures before activation.")
-        let evaluator = try requireValue(approved[.evaluator], "Evaluator destination missing.")
-        try await coordinator.enable(session, confirmedTarget: evaluator)
+        try await coordinator.enableAutomaticEvaluation(coordinator.automationReview(session))
+        try await coordinator.setAutomaticFeedback(session, enabled: true)
         let finished = await wait(.seconds(240)) {
             coordinator.active(session)?.completed == true || coordinator.active(session)?.issue != nil
         }
@@ -401,7 +591,8 @@ extension Verify {
             (baseline.issue ?? baseline.results.first?.rationale ?? "Missing verdict"))
         try require(coordinator.active(session)?.dispatches.isEmpty == true, "Feedback started before user consent.")
         print("Baseline: Fail, original turn \(baseline.turn). Evaluator response is a labeled fixture.")
-        try await coordinator.enable(session, confirmedTarget: target)
+        try await coordinator.enableAutomaticEvaluation(coordinator.automationReview(session))
+        try await coordinator.setAutomaticFeedback(session, enabled: true)
         let finished = await wait(.seconds(75)) {
             handleFixtureApproval()
             return coordinator.active(session)?.completed == true || coordinator.active(session)?.issue != nil

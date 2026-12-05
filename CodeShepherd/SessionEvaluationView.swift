@@ -326,8 +326,6 @@ struct SessionEvaluationView: View {
     @State private var preparing = false
     @State private var preparationError: (message: String, opensProfiles: Bool)?
     @State private var destinations: [SessionEvaluationRole: EvaluationJudgeTarget] = [:]
-    @State private var approval = false
-    @State private var reviewedActivation: SessionEvaluation?
     @State private var destinationReview: SessionEvaluationCoordinator.DestinationReview?
     @State private var clarification = ""
     @State private var error: String?
@@ -497,20 +495,6 @@ struct SessionEvaluationView: View {
             }
             .padding(Design.cardInset)
             .frame(width: Design.sheetWidth)
-        }
-        .confirmationDialog("Enable automatic feedback?", isPresented: $approval, titleVisibility: .visible) {
-            Button("Enable automatic feedback") {
-                if let value = reviewedActivation {
-                    perform {
-                        try await coordinator.enable(session, confirmedTarget: value.evaluatorTarget, task: value.id,
-                            profileVersion: value.evaluator.version, specificationVersion: value.reviewedVersion)
-                    }
-                }
-            }
-        } message: {
-            if let value = reviewedActivation {
-                Text("\(value.evaluatorTarget.destination) · \(value.evaluator.model)\n\(value.remainingRequests) of \(value.requestAllowance) model requests and \(value.remainingRepairs) automatic repair rounds remaining. The evaluator receives evidence from the entire session. Feedback continues in this session.")
-            }
         }
         .confirmationDialog("Add five model requests?", isPresented: $confirmingBudget, titleVisibility: .visible) {
             Button("Add five requests") {
@@ -1314,16 +1298,12 @@ struct SessionEvaluationView: View {
 
     @ViewBuilder
     private func reviewControls(_ value: SessionEvaluation) -> some View {
-        if let specification = value.specification, value.reviewedVersion == specification.version,
-           specification.question == nil, !value.completed, !value.automaticStopped, !value.autoFeedback {
-            let controlsAvailable = workspace.sessionControlsAvailable(for: session)
-            Button("Enable automatic feedback") {
-                reviewedActivation = value
-                approval = true
-            }.disabled(busy || value.destinationReviewRequired == true || !controlsAvailable)
-            if !controlsAvailable, let blocker = workspace.evaluationFeedbackBlocker(session, origin: value.origin) {
-                Text(blocker).font(.caption).foregroundStyle(.secondary)
+        if value.needsAttachmentReview == true {
+            Button("Review source attachments") {
+                showSourceReview(scope: .fullSession)
+                selectedSources = Set(value.sources.map(\.id))
             }
+            .disabled(busy)
         } else if value.specification == nil && value.issue != nil {
             if value.invocations.isEmpty {
                 LabeledContent("Specification Generator", value: "\(value.generatorTarget.destination) · \(value.generator.model)")

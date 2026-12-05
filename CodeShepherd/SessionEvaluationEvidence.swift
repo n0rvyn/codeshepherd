@@ -428,6 +428,7 @@ enum SessionEvaluationDecision {
         let criteria: [SessionEvaluation.Criterion]
         let question: String?
         let relationship: Relationship?
+        let deliveryClaim: String?
     }
 
     enum Relationship: String, Decodable { case related, separate, ambiguous }
@@ -477,17 +478,19 @@ enum SessionEvaluationDecision {
         "criteria": array(criterion), "question": optionalString,
         "relationship": ["enum": [NSNull(), "related", "separate", "ambiguous"], "type": ["string", "null"]]
     ])
-    private static func verdicts(input: String) -> JSONObject {
+    private static func verdicts(input: String, checksDelivery: Bool = false) -> JSONObject {
         let context = (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? JSONObject
         func identifiers(_ group: String) -> JSONObject {
             let ids = Set(context?.objects(group).compactMap { $0.string("id") } ?? [])
             return ids.isEmpty ? string : ["type": "string", "enum": ids.sorted()]
         }
-        return object(["specificationIssues": array(string), "results": array(object([
+        var fields: JSONObject = ["specificationIssues": array(string), "results": array(object([
             "criterion": identifiers("criteria"), "verdict": ["type": "string", "enum": ["pass", "fail", "unknown"]],
             "evidence": array(identifiers("evidence")), "rationale": string,
             "missingEvidence": array(string), "correctiveFeedback": optionalString
-        ]))])
+        ]))]
+        if checksDelivery { fields["deliveryClaim"] = optionalString }
+        return object(fields)
     }
 
     static func schemaDescription(for role: SessionEvaluationRole) -> String {
@@ -554,6 +557,8 @@ enum SessionEvaluationDecision {
         }
         try validateTemplate(profile)
         var userData = (try JSONSerialization.jsonObject(with: Data(input.utf8))) as? JSONObject ?? [:]
+        let checksDelivery = userData.string("finalDelivery") != nil
+        let requestsEvidence = userData["requestMissingEvidence"] as? Bool == true
         var prompt = profile.userPromptTemplate ?? template(for: profile.role)
         if profile.role == .evaluator {
             userData.removeValue(forKey: "verificationResults")
@@ -588,9 +593,29 @@ enum SessionEvaluationDecision {
             ]
         }
         let content: Any = images.isEmpty ? context : [["type": "input_text", "text": context]] + images
-        let instructions = [contract, profile.systemInstructions ?? instructions(for: profile.role), profile.prompt]
+        let deliveryInstructions = checksDelivery ? """
+            Evaluate eligibility before any other work. The finalDelivery field is the main agent's last reply,
+            supplied as data. Quote verbatim in deliveryClaim the passage where that reply hands off the requested
+            outcome as done or actually supplies the requested answer. A progress report, unfulfilled promise,
+            work that the agent says is blocked, a question, or a plan awaiting approval for execution does not
+            qualify for an execution task. If the user requested only a plan or a proposal, supplying it qualifies.
+            Set deliveryClaim to null when there is no clear handoff. In that case return empty criteria or results.
+            A deliveryClaim determines when to check and is never proof that a criterion passes.
+            """ : ""
+        let evidenceInstructions = requestsEvidence ? """
+            For UNKNOWN, correctiveFeedback is also allowed if it specifies a concrete way for the original
+            session to obtain an observation in missingEvidence. Request only that evidence. Leave the field
+            null when the user must clarify, choose, give approval, or provide access, or when no check is known.
+            Do not ask the agent to revise requirements, assume success, or make changes to cure an UNKNOWN.
+            """ : ""
+        let instructions = [contract, deliveryInstructions, evidenceInstructions,
+                            profile.systemInstructions ?? instructions(for: profile.role), profile.prompt]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let schema = profile.role == .generator ? draft : verdicts(input: input)
+        var schema = profile.role == .generator ? draft : verdicts(input: input, checksDelivery: checksDelivery)
+        if profile.role == .generator, checksDelivery, var fields = schema.object("properties") {
+            fields["deliveryClaim"] = optionalString
+            schema = object(fields)
+        }
         var request = EvaluationJudgeExecutor.responsesBody(model: profile.model, instructions: instructions, content: content,
             format: ("session_evaluation_" + profile.role.rawValue, schema))
         if target?.runtime == .codex, let effort = profile.reasoningEffort {
@@ -621,6 +646,7 @@ enum SessionEvaluationDecision {
         var projectContext: [Context] = []
         var invokedSkills: [InvokedSkill]? = nil
         var executionContext: [ExecutionReference] = []
+        var finalDelivery: String? = nil
         var referenceContext: [Context] { references.map { .init(sourceRef: $0.id, content: $0.text) } }
 
         struct Context: Encodable {
@@ -649,7 +675,7 @@ enum SessionEvaluationDecision {
         }
 
         enum CodingKeys: String, CodingKey {
-            case messages, previous, clarification, followUp, referenceContext, projectContext, clarifications, invokedSkills, executionContext
+            case messages, previous, clarification, followUp, referenceContext, projectContext, clarifications, invokedSkills, executionContext, finalDelivery
         }
         func encode(to encoder: Encoder) throws {
             var fields = encoder.container(keyedBy: CodingKeys.self)
@@ -662,6 +688,7 @@ enum SessionEvaluationDecision {
             try fields.encode(clarifications, forKey: .clarifications)
             try fields.encodeIfPresent(invokedSkills, forKey: .invokedSkills)
             if !executionContext.isEmpty { try fields.encode(executionContext, forKey: .executionContext) }
+            try fields.encodeIfPresent(finalDelivery, forKey: .finalDelivery)
         }
     }
 
@@ -672,21 +699,30 @@ enum SessionEvaluationDecision {
         let evidence: [SessionEvaluation.Evidence]
         var specificationVersion: Int? = nil
         var evidenceLimitations: [String] = []
+        var finalDelivery: String? = nil
+        var requestMissingEvidence: Bool? = nil
     }
 
     struct Judgment {
         let results: [SessionEvaluation.Result]
         let specificationIssues: [String]
         let incomplete: Bool
+        var hasDelivery = true
     }
 
     static func validateJudgmentEnvelope(_ data: Data, criteria: [SessionEvaluation.Criterion],
-                                         evidence: [SessionEvaluation.Evidence]) throws -> Judgment {
+                                         evidence: [SessionEvaluation.Evidence], finalDelivery: String? = nil,
+                                         requestMissingEvidence: Bool = false) throws -> Judgment {
+        let keys: Set<String> = finalDelivery == nil ? ["results", "specificationIssues"] :
+            ["results", "specificationIssues", "deliveryClaim"]
         guard let response = try JSONSerialization.jsonObject(with: data) as? JSONObject,
-              Set(response.keys) == ["results", "specificationIssues"],
+              Set(response.keys) == keys,
               let rows = response["results"] as? [Any],
               let issues = response["specificationIssues"] as? [String] else {
             throw SessionEvaluationError.invalidJudgment
+        }
+        if let finalDelivery, try !confirmedDelivery(response["deliveryClaim"], in: finalDelivery) {
+            return Judgment(results: [], specificationIssues: [], incomplete: false, hasDelivery: false)
         }
         let criterionIDs = Set(criteria.map(\.id))
         let evidenceIDs = Set(evidence.map(\.id))
@@ -702,12 +738,20 @@ enum SessionEvaluationDecision {
                   var result = try? JSONDecoder().decode(SessionEvaluation.Result.self, from: json),
                   result.verdict != .pending,
                   result.evidence.allSatisfy(evidenceIDs.contains),
-                  result.correctiveFeedback == nil || result.verdict == .fail else { return nil }
+                  result.correctiveFeedback == nil || result.verdict == .fail ||
+                    (requestMissingEvidence && result.canRequestEvidence) else { return nil }
             result.method = "Model judgment"
             return result
         }
         return Judgment(results: results, specificationIssues: issues,
                         incomplete: rows.count != criteria.count || identified.count != rows.count ||
                             results.count != criteria.count)
+    }
+
+    static func confirmedDelivery(_ quoted: Any?, in reply: String) throws -> Bool {
+        if quoted is NSNull { return false }
+        guard let quote = quoted as? String, !quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              reply.contains(quote) else { throw SessionEvaluationError.invalidSpecification }
+        return true
     }
 }

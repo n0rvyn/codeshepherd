@@ -1584,14 +1584,15 @@ final class SessionEvaluationTests: XCTestCase {
     }
 
     @MainActor
-    func testCodexTerminalDrivesTwoSameSessionRepairsAndStopsAfterPass() async throws {
+    func testAutomaticEvaluationWaitsForDeliveryAndResumesFeedbackInTheSameSession() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let executable = try writeAppServerFixture(in: directory, script: #"""
         #!/usr/bin/python3
-        import json, sys
+        import json, pathlib, sys
         sends = 0
+        checks = 0
         def emit(method, params):
             print(json.dumps({"method":method,"params":params}), flush=True)
         for line in sys.stdin:
@@ -1604,15 +1605,30 @@ final class SessionEvaluationTests: XCTestCase {
                 value = {"data": []}
             elif method in ("thread/resume", "thread/read"):
                 value = {"thread":{"id":"root","name":"Fixture","cwd":"/tmp","status":{"type":"idle"},"turns":[]}}
+            elif method == "thread/goal/get":
+                path = pathlib.Path(__file__).with_name("goal.json")
+                value = {"goal": json.loads(path.read_text()) if params["threadId"] == "other" and path.exists() else None}
             elif method == "turn/start":
                 assert params["threadId"] == "root"
-                assert params["clientUserMessageId"].startswith("codeshepherd-evaluation:")
-                sends += 1
-                turn = "repair-" + str(sends)
+                is_check = params["clientUserMessageId"].startswith("codeshepherd-delivery-check:")
+                if is_check:
+                    checks += 1
+                    assert "Has the requested work been delivered?" in params["input"][0]["text"]
+                    turn = "check-" + str(checks)
+                    reply = "WAITING\nWaiting for your approval to start implementation." if checks == 1 else "DELIVERED\nWork handed off."
+                else:
+                    assert params["clientUserMessageId"].startswith("codeshepherd-evaluation:")
+                    sends += 1
+                    if sends == 2:
+                        assert "Collect evidence" in params["input"][0]["text"]
+                    turn = "repair-" + str(sends)
+                    reply = "Follow-up " + str(sends) + " delivered."
                 value = {"turn":{"id":turn,"status":"inProgress"}}
                 emit("turn/started", {"threadId":"root","turn":value["turn"]})
                 emit("item/completed", {"threadId":"root","turnId":turn,"item":{"id":"message","type":"userMessage","clientId":params["clientUserMessageId"],"content":params["input"]}})
-                emit("item/completed", {"threadId":"root","turnId":turn,"item":{"id":"test","type":"commandExecution","command":"check-target","status":"completed","exitCode":0 if sends == 2 else 1}})
+                if not is_check and sends == 2:
+                    emit("item/completed", {"threadId":"root","turnId":turn,"item":{"id":"test","type":"commandExecution","command":"check-target","status":"completed","exitCode":0}})
+                emit("item/completed", {"threadId":"root","turnId":turn,"item":{"id":"reply","type":"agentMessage","phase":"final_answer","text":reply}})
                 emit("turn/completed", {"threadId":"root","turn":{"id":turn,"status":"completed"}})
             print(json.dumps({"id":query["id"],"result":value}), flush=True)
         """#)
@@ -1622,64 +1638,152 @@ final class SessionEvaluationTests: XCTestCase {
         defer { rpc.close(); UserDefaults.standard.set(previous, forKey: "codexExecutable") }
         workspace.executable = executable.path
         let store = OperationsStore(directory: directory)
-        let task = try makeTask()
-        _ = try await store.createSessionEvaluation(task, replacing: nil)
+        let target = try makeTask().evaluatorTarget
+        for role in SessionEvaluationRole.allCases {
+            _ = try await store.saveSessionEvaluationProfile(.init(role: role, provider: "openai", model: "fixture"))
+        }
+        func event(_ method: String, _ params: JSONObject, id: String? = nil) {
+            var message: JSONObject = ["method": method, "params": params]
+            if let id { message["id"] = id }
+            workspace.consume(message)
+        }
+        var modelRequests = 0
         let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store,
-            resolveTarget: { _, _ in task.evaluatorTarget },
-            request: { body, model, _ in try self.evaluatorFixture(body, model: model) })
+            resolveTarget: { _, _ in target },
+            request: { body, model, _ in
+                modelRequests += 1
+                let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? JSONObject)
+                let input = try XCTUnwrap(request.objects("input").last?.string("content"))
+                let context = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(input.utf8)) as? JSONObject)
+                XCTAssertNil(context.string("finalDelivery"))
+                let output: JSONObject
+                if context["criteria"] == nil {
+                    let source = try XCTUnwrap(context.objects("messages").last?.string("id"))
+                    output = ["goal": "A passing check", "requirements": [], "assumptions": [],
+                              "criteria": [["id": "target", "assertion": "Target check passes",
+                                  "required": true, "evidence": "Exit status", "judgment": "Zero passes",
+                                  "sources": [source], "evidenceRequirements": ["Exit status"],
+                                  "passCondition": "Exit zero", "failCondition": "Nonzero exit"]],
+                              "question": NSNull(), "relationship": NSNull()]
+                } else {
+                    var result = try XCTUnwrap(try JSONSerialization.jsonObject(
+                        with: Data(self.evaluatorFixture(body, model: model).text.utf8)) as? JSONObject)
+                    if modelRequests == 3 {
+                        let criterionID = try XCTUnwrap(context.objects("criteria").first?.string("id"))
+                        result["results"] = [["criterion": criterionID, "verdict": "unknown", "evidence": [],
+                            "rationale": "No fresh check output", "missingEvidence": ["Current exit status"],
+                            "correctiveFeedback": "Run check-target and record the exit status."]]
+                    } else if modelRequests == 2 {
+                        // The request arrives just after the evaluated turn. It must delay sending only.
+                        event("item/tool/requestUserInput", ["threadId": "root", "turnId": "initial", "itemId": "choice",
+                            "questions": [["id": "option", "question": "Continue?", "options": [["label": "Yes"]]]]], id: "question")
+                    }
+                    output = result
+                }
+                return .init(id: UUID().uuidString, model: model, text: String(decoding:
+                    try JSONSerialization.data(withJSONObject: output), as: UTF8.self), inputTokens: 6, outputTokens: 5)
+            })
         workspace.sessionEvaluation = coordinator
         await workspace.startSessionEvaluation()
-
-        func expectActivationBlocked(_ message: String) async {
-            do {
-                try await coordinator.enable(task.session, confirmedTarget: task.evaluatorTarget)
-                XCTFail("Automatic feedback was enabled while blocked.")
-            } catch {
-                XCTAssertEqual(error.localizedDescription, message)
-            }
-            XCTAssertEqual(coordinator.active(task.session)?.autoFeedback, false)
-        }
-
-        let threadStarted: JSONObject = ["method":"thread/started", "params":["thread":["id":"root", "name":"Fixture", "cwd":"/tmp"]]]
-        workspace.consume(threadStarted)
-        await expectActivationBlocked("Reconnect to Codex to enable automatic feedback.")
         await workspace.connect(.managed)
         XCTAssertTrue(workspace.connected, workspace.error ?? "")
-        workspace.consume(threadStarted)
-        workspace.consume(["method":"turn/started", "params":["threadId":"root", "turn":["id":"preflight", "status":"inProgress"]]])
-        await expectActivationBlocked("This conversation is still running. Try again when the current turn finishes.")
-        workspace.consume(["id":"question", "method":"item/tool/requestUserInput", "params":[
-            "threadId":"root", "turnId":"preflight", "itemId":"choice",
-            "questions":[["id":"option", "question":"Continue?", "options":[["label":"Yes"]]]]]])
-        await expectActivationBlocked("This conversation needs your input. Check Needs You, then try again.")
-        workspace.consume(["method":"serverRequest/resolved", "params":["threadId":"root", "requestId":"question"]])
-        workspace.consume(["method":"turn/completed", "params":["threadId":"root", "turn":["id":"preflight", "status":"completed"]]])
-        await coordinator.reconcile(task.session)
-        try await coordinator.enable(task.session, confirmedTarget: task.evaluatorTarget)
-        XCTAssertEqual(coordinator.active(task.session)?.autoFeedback, true)
-
-        workspace.consume(["method":"turn/started", "params":["threadId":"root", "turn":["id":"initial", "status":"inProgress"]]])
-        workspace.consume(["method":"item/completed", "params":["threadId":"root", "turnId":"initial",
-            "item":["id":"message", "type":"userMessage", "content":[["type":"text", "text":source.text]]]]])
-        workspace.consume(["method":"item/completed", "params":["threadId":"root", "turnId":"initial",
-            "item":["id":"test", "type":"commandExecution", "command":"check-target", "status":"completed", "exitCode":1]]])
-        let completed: JSONObject = ["method":"turn/completed", "params":["threadId":"root", "turn":["id":"initial","status":"completed"]]]
-        workspace.consume(completed)
-        workspace.consume(completed)
-        for _ in 0..<250 {
-            if workspace.sessionEvaluation.active("root")?.completed == true { break }
-            try await Task.sleep(for: .milliseconds(20))
+        for session in ["root", "other"] {
+            event("thread/started", ["thread": ["id": session, "name": "Fixture", "cwd": "/tmp"]])
         }
-        let actual = try XCTUnwrap(workspace.sessionEvaluation.active("root"))
+        func start(_ turn: String, session: String = "root") {
+            event("turn/started", ["threadId": session, "turn": ["id": turn, "status": "inProgress"]])
+            event("item/completed", ["threadId": session, "turnId": turn,
+                "item": ["id": "message", "type": "userMessage", "content": [["type": "text", "text": source.text]]]])
+        }
+        func end(_ turn: String, session: String = "root", reply: String, status: String = "completed") {
+            event("item/completed", ["threadId": session, "turnId": turn,
+                "item": ["id": "reply", "type": "agentMessage", "phase": "final_answer", "text": reply]])
+            event("turn/completed", ["threadId": session, "turn": ["id": turn, "status": status]])
+        }
+        func waitUntil(_ ready: () -> Bool) async throws {
+            for _ in 0..<250 {
+                if ready() { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTFail("Timed out: \(coordinator.error ?? coordinator.active("root")?.issue ?? "no issue recorded")")
+        }
+        start("interrupted")
+        try await coordinator.enableAutomaticEvaluation(coordinator.automationReview("root"))
+        XCTAssertFalse(coordinator.feedbackEnabled("root"))
+        try await coordinator.setAutomaticFeedback("root", enabled: true)
+        XCTAssertTrue(coordinator.feedbackEnabled("root"))
+        end("interrupted", reply: "The check is done.", status: "interrupted")
+        start("off", session: "other")
+        end("off", session: "other", reply: "The check is done.")
+        await coordinator.reconcile("root")
+        await coordinator.reconcile("other")
+        XCTAssertEqual(modelRequests, 0)
+        XCTAssertNil(coordinator.active("other"))
+
+        start("progress")
+        end("progress", reply: "The plan is ready. I am waiting for your approval to start.")
+        try await waitUntil { coordinator.deliveryHistory.checks["root"]?["progress"]?.status == .awaitingApproval }
+        XCTAssertEqual(modelRequests, 0)
+        XCTAssertNil(coordinator.active("root"))
+        XCTAssertFalse(workspace.evaluationSources("root").contains { $0.turn == "check-1" })
+        start("initial")
+        event("item/completed", ["threadId": "root", "turnId": "initial",
+            "item": ["id": "test", "type": "commandExecution", "command": "check-target", "status": "completed", "exitCode": 1]])
+        end("initial", reply: "The requested check is delivered.")
+        try await waitUntil { coordinator.active("root")?.issue?.contains("needs your input") == true }
+        XCTAssertTrue(coordinator.active("root")?.dispatches.isEmpty == true)
+        XCTAssertTrue(workspace.pending.contains { $0.thread == "root" })
+        event("serverRequest/resolved", ["threadId": "root", "requestId": "question"])
+        event("serverRequest/resolved", ["threadId": "root", "requestId": "question"])
+        try await waitUntil { coordinator.active("root")?.completed == true }
+
+        let actual = try XCTUnwrap(coordinator.active("root"))
         XCTAssertTrue(actual.completed, actual.issue ?? workspace.sessionEvaluation.error ?? actual.status)
-        XCTAssertEqual(actual.attempts.map { $0.results.first?.verdict }, [.fail, .fail, .pass])
+        XCTAssertEqual(actual.attempts.map { $0.results.first?.verdict }, [.fail, .unknown, .pass])
+        XCTAssertEqual(Set(actual.attempts.map(\.version)), [1])
         XCTAssertEqual(actual.dispatches.map(\.turn), ["repair-1", "repair-2"])
         XCTAssertTrue(actual.dispatches.allSatisfy { $0.state == .confirmed && $0.receipt != nil })
-        XCTAssertEqual(actual.invocations.count, 3)
-        XCTAssertEqual(actual.remainingRequests, 2)
+        XCTAssertEqual(actual.invocations.map(\.role), [.generator, .evaluator, .evaluator, .evaluator])
+        XCTAssertEqual(actual.remainingRequests, 1)
+        try await coordinator.enableAutomaticEvaluation(coordinator.automationReview("other"))
+        let now = floor(Date.now.timeIntervalSince1970)
+        let goalURL = directory.appending(path: "goal.json")
+        var goal: JSONObject = ["threadId": "other", "status": "active", "objective": "Finish the target",
+                                "createdAt": now, "updatedAt": now]
+        try JSONSerialization.data(withJSONObject: goal).write(to: goalURL)
+        event("turn/started", ["threadId": "other", "turn": ["id": "goal-progress", "status": "inProgress",
+                              "startedAt": now]])
+        end("goal-progress", session: "other", reply: "The goal is active.")
+        await coordinator.reconcile("other")
+        XCTAssertNil(coordinator.active("other"))
+        XCTAssertEqual(modelRequests, 4)
+        event("turn/started", ["threadId": "other", "turn": ["id": "goal-finish", "status": "inProgress",
+                              "startedAt": now]])
+        end("goal-finish", session: "other", reply: "The goal is complete.")
+        await coordinator.reconcile("other")
+        goal["status"] = "complete"
+        try JSONSerialization.data(withJSONObject: goal).write(to: goalURL)
+        event("thread/goal/updated", ["threadId": "other", "goal": goal, "turnId": "goal-finish"])
+        try await waitUntil { coordinator.active("other")?.latestAttempt?.ended != nil }
+        XCTAssertEqual(modelRequests, 6)
+        XCTAssertEqual(coordinator.deliveryHistory.checks["other"]?["goal-finish"]?.goalObjective, "Finish the target")
+        XCTAssertNil(coordinator.deliveryHistory.checks["other"]?["goal-finish"]?.checkTurn)
+        XCTAssertEqual(coordinator.active("other")?.terminals.map(\.turn), ["goal-progress", "goal-finish"])
+        XCTAssertTrue(coordinator.active("other")?.latestAttempt?.evidence.contains {
+            $0.kind == "goalStatus" && $0.turn == "goal-finish" && $0.detail == "Finish the target"
+        } == true)
+        XCTAssertTrue(coordinator.active("other")?.dispatches.isEmpty == true)
+        try await coordinator.disableAutomaticEvaluation("root")
+        XCTAssertEqual(coordinator.automation("other")?.enabled, true)
+        XCTAssertEqual(coordinator.automation("root")?.enabled, false)
+        let persisted = try await store.sessionEvaluationAutomation()
+        XCTAssertEqual(persisted.first { $0.session == "root" }?.feedback, false)
+        XCTAssertEqual(persisted.first { $0.session == "other" }?.enabled, true)
         let attempt = try XCTUnwrap(actual.latestAttempt)
         try await workspace.sessionEvaluation.humanFeedback("root", task: actual.id, attempt: attempt.id, resolved: false)
         let reopened = try await OperationsStore(directory: directory).sessionEvaluations(session: "root")
+        let checks = try await OperationsStore(directory: directory).sessionDeliveryChecks()
+        XCTAssertEqual(checks.first { $0.originalTurn == "progress" }?.status, .awaitingApproval)
         XCTAssertEqual(reopened.first?.outcomes.last?.resolved, false)
         XCTAssertTrue(reopened.first?.completed == true)
     }
