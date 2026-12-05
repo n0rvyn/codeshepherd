@@ -117,6 +117,13 @@ struct Verify {
             guard args.count == 3 else { exit(2) }
             try await renderCachedConversation(directory: URL(fileURLWithPath: args[1], isDirectory: true),
                                                 output: args[2])
+        case "workflow-delivery-render":
+            guard args.count == 3 else { exit(2) }
+            try await renderCachedConversation(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                output: args[2] + "/before.png", deliveryDirectory: URL(fileURLWithPath: args[2], isDirectory: true))
+        case "session-delivery-live":
+            guard args.count == 2 || (args.count == 3 && args[2] == "goal") else { exit(2) }
+            try await verifySessionDeliveryLive(at: URL(fileURLWithPath: args[1], isDirectory: true), goalOnly: args.count == 3)
         case "session-judge":
             guard args.count == 2 || args.count == 3 else { exit(2) }
             try await verifySessionJudge(path: args[1], chartPath: args.count == 3 ? args[2] : nil)
@@ -407,7 +414,7 @@ struct Verify {
     }
 
     @MainActor
-    private static func renderCachedConversation(directory: URL, output: String) async throws {
+    private static func renderCachedConversation(directory: URL, output: String, deliveryDirectory: URL? = nil) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: directory))
         await workspace.restoreSavedData()
@@ -423,6 +430,39 @@ struct Verify {
         let ready = await wait(.seconds(3)) { activityViewport(in: host) != nil }
         try require(ready && messageEditor(in: host) != nil, "Live activity did not render its feed and composer.")
         capture(window, path: output)
+        if let deliveryDirectory {
+            let original = try requireValue(records.last { $0.messagePhase == "final_answer" },
+                                            "The cached conversation must include a final answer.")
+            let store = OperationsStore(directory: deliveryDirectory)
+            let coordinator = workspace.sessionEvaluation
+            // Attach the verification store before opening the comparison window.
+            // The original window is captured above before any check exists.
+            let fixture = SessionEvaluationCoordinator(workspace: workspace, store: store)
+            let check = SessionEvaluation.DeliveryCheck(id: UUID(), session: thread,
+                origin: workspace.evaluationOrigin(thread), originalTurn: original.turn, enabledSince: .distantPast,
+                status: .awaitingApproval, answer: "Waiting for your approval to start implementation.")
+            if try await !store.reserveSessionDeliveryCheck(check) { try await store.saveSessionDeliveryCheck(check) }
+            workspace.sessionEvaluation = fixture
+            defer { workspace.sessionEvaluation = coordinator }
+            await fixture.start()
+            var frame: CGRect?
+            var expanded = false
+            WorkflowView.deliveryCheckTarget = { value, isExpanded in
+                if !value.isEmpty { frame = value }
+                expanded = isExpanded
+            }
+            defer { WorkflowView.deliveryCheckTarget = nil }
+            let after = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 822), scheme: .dark)
+            defer { after.close() }
+            let visible = await wait(.seconds(3)) { frame != nil }
+            try require(visible, "The Workflow did not render the delivery check.")
+            capture(after, path: deliveryDirectory.appending(path: "collapsed.png").path)
+            let header = try requireValue(frame, "The delivery check has no disclosure control.")
+            try pressWorkflowControl(CGPoint(x: header.midX, y: header.midY), in: after)
+            let opened = await wait(.seconds(3)) { expanded }
+            try require(opened, "The Workflow delivery check did not expand.")
+            capture(after, path: deliveryDirectory.appending(path: "expanded.png").path)
+        }
     }
 
     @MainActor

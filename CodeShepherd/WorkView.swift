@@ -749,7 +749,8 @@ struct WorkView: View {
     private func sessionPane(_ session: Session, shell: SessionShellCommand?) -> AnyView {
         switch workspace.pane {
         case .workflow:
-            AnyView(WorkflowView(workspace: workspace, root: session.id, layoutCache: workflowLayout(for: session.id),
+            AnyView(WorkflowView(workspace: workspace, deliveryHistory: workspace.sessionEvaluation.deliveryHistory,
+                                 root: session.id, layoutCache: workflowLayout(for: session.id),
                                  composer: composer(for: session), inspectedShellID: shell?.id, openShell: { command in
                 if shell?.id == command.id {
                     inspectedShells.removeValue(forKey: session.id)
@@ -857,6 +858,22 @@ struct WorkView: View {
 
     private func sessionActions(_ session: Session, isRunning: Bool) -> some View {
         HStack(spacing: 8) {
+            if session.parent == nil {
+                SessionAutomationControl(coordinator: workspace.sessionEvaluation, workspace: workspace,
+                    session: session.id, openSettings: {
+                        workspace.settingsSection = .evaluationProfiles
+                        openSettings()
+                    })
+                    .id(session.id)
+            }
+            runtimeActions(session, isRunning: isRunning)
+        }
+        .fixedSize()
+        .padding(.top, 2)
+    }
+
+    private func runtimeActions(_ session: Session, isRunning: Bool) -> some View {
+        HStack(spacing: 8) {
             if workspace.liveTurns[session.id] != nil {
                 if workspace.supports(.steer, for: session.id) {
                     Button("Steer", systemImage: "slider.horizontal.3") {
@@ -891,8 +908,6 @@ struct WorkView: View {
                 }
             }
         }
-        .fixedSize()
-        .padding(.top, 2)
         .disabled(!workspace.sessionControlsAvailable(for: session.id))
     }
 
@@ -2442,6 +2457,171 @@ private struct SessionTitleEditBounds: PreferenceKey {
 
     static func reduce(value: inout Edit?, nextValue: () -> Edit?) {
         value = nextValue() ?? value
+    }
+}
+
+private struct SessionAutomationControl: View {
+    @ObservedObject var coordinator: SessionEvaluationCoordinator
+    let workspace: Workspace
+    let session: String
+    let openSettings: () -> Void
+
+    @State private var presented = false
+    @State private var busy = false
+    @State private var review: SessionEvaluation.Automation?
+    @State private var error: String?
+
+    private var evaluationEnabled: Bool { coordinator.automation(session)?.enabled == true }
+    private var feedbackEnabled: Bool { coordinator.feedbackEnabled(session) }
+    private var task: SessionEvaluation? { coordinator.active(session) }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if workspace.pane != .evaluation {
+                AutomationStatus(coordinator: coordinator, sidebarStatus: coordinator.sidebarStatus,
+                    session: session, open: { workspace.pane = .evaluation })
+            }
+            Button {
+                presented.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Label("Automation", systemImage: "checklist")
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(.bordered)
+            .sessionControlHover()
+            .accessibilityIdentifier("session-automation")
+            .popover(isPresented: $presented, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(review == nil ? "Automation" : "Review Evaluation Destinations").font(.headline)
+                    Divider()
+                    if let review {
+                        destinationReview(review)
+                    } else {
+                        options
+                    }
+                    if busy { ProgressView().controlSize(.small) }
+                    if let error { Text(error).font(.caption).foregroundStyle(.red) }
+                }
+                .padding(13)
+                .frame(width: review == nil ? 248 : 320)
+                .background(Color(nsColor: .windowBackgroundColor))
+            }
+            .onChange(of: presented) {
+                if !presented { review = nil; error = nil }
+            }
+        }
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            automationToggle("Auto Evaluation", isOn: Binding(get: { evaluationEnabled }, set: { enabled in
+                perform {
+                    if enabled { review = try await coordinator.automationReview(session) }
+                    else { try await coordinator.disableAutomaticEvaluation(session) }
+                }
+            }))
+            .accessibilityIdentifier("session-auto-evaluation")
+            automationToggle("Auto Feedback", isOn: Binding(get: { feedbackEnabled }, set: { enabled in
+                perform { try await coordinator.setAutomaticFeedback(session, enabled: enabled) }
+            }))
+            .accessibilityIdentifier("session-auto-feedback")
+            .disabled(!evaluationEnabled && !feedbackEnabled)
+            Text("Sends follow-ups to this session").font(.caption).foregroundStyle(.secondary)
+            if coordinator.profiles.count < SessionEvaluationRole.allCases.count {
+                Button("Set up Evaluation Profiles") { presented = false; openSettings() }
+                    .buttonStyle(.link)
+            } else if task?.destinationReviewRequired == true {
+                Button("Review destinations") { perform { review = try await coordinator.automationReview(session) } }
+                    .buttonStyle(.link)
+            }
+        }
+        .disabled(busy)
+    }
+
+    private func automationToggle(_ title: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(title)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+    }
+
+    private func destinationReview(_ value: SessionEvaluation.Automation) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("After the main agent hands off work, these destinations receive the task and session evidence.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            ForEach(SessionEvaluationRole.allCases) { role in
+                if let target = value.targets[role], let profile = value.profiles.first(where: { $0.role == role }) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(role.title).font(.subheadline.weight(.medium))
+                        Text("\(target.destination) · \(profile.model)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            HStack {
+                Button("Cancel") { review = nil }
+                Spacer()
+                Button(evaluationEnabled ? "Approve destinations" : "Turn on Auto Evaluation") {
+                    perform {
+                        try await coordinator.enableAutomaticEvaluation(value)
+                        review = nil
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .disabled(busy)
+    }
+
+    private func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do { try await action() }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+private struct AutomationStatus: View {
+    @ObservedObject var coordinator: SessionEvaluationCoordinator
+    @ObservedObject var sidebarStatus: SessionEvaluationCoordinator.SidebarStatus
+    let session: String
+    let open: () -> Void
+
+    private var title: String? {
+        let task = coordinator.active(session)
+        guard coordinator.automation(session)?.enabled == true || coordinator.feedbackEnabled(session) else { return nil }
+        if sidebarStatus.generatingSpecification.contains(session) { return "Generating criteria" }
+        if sidebarStatus.judging.contains(session) { return "Checking criteria" }
+        if task?.pendingRepair?.state == .reserved { return task?.issue == nil ? "Preparing feedback" : "Feedback waiting" }
+        if task?.pendingRepair?.state == .confirmed || task?.pendingRepair?.state == .accepted { return "Follow-up sent" }
+        if let task, let attempt = task.latestAttempt, task.issue != nil,
+           coordinator.feedbackEnabled(session), task.canRepair(attempt) { return "Feedback waiting" }
+        if task?.issue != nil || task?.needsSpecificationConfirmation == true || task?.specification?.question != nil {
+            return "Needs review"
+        }
+        if task?.paused == true { return "Paused" }
+        if task?.completed != true, task?.latestAttempt?.results.contains(where: { $0.verdict == .fail }) == true {
+            return "Check failed"
+        }
+        return task?.completed == true ? "Passed" : "Waiting for delivery"
+    }
+
+    var body: some View {
+        if let title {
+            Button(title, action: open)
+                .buttonStyle(.link)
+                .font(.caption)
+                .help("Open this session’s Evaluation")
+        }
     }
 }
 

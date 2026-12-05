@@ -13,6 +13,14 @@ final class SessionEvaluationCoordinator: ObservableObject {
 
     @Published private(set) var records: [String: [SessionEvaluation]] = [:]
     @Published private(set) var profiles: [SessionEvaluationProfile] = []
+    @Published private(set) var automationSettings: [String: SessionEvaluation.Automation] = [:]
+    @MainActor
+    final class DeliveryHistory: ObservableObject {
+        @Published fileprivate(set) var checks: [String: [String: SessionEvaluation.DeliveryCheck]] = [:]
+    }
+
+    let deliveryHistory = DeliveryHistory()
+    private var deliveryChecks: [String: [String: SessionEvaluation.DeliveryCheck]] { deliveryHistory.checks }
     @Published private(set) var working: Set<String> = []
     @Published var error: String?
 
@@ -23,6 +31,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
     private let resolveTarget: (SessionEvaluationProfile, Workspace) async throws -> EvaluationJudgeTarget
     private var queuedTerminals: [String: [SessionEvaluation.Terminal]] = [:]
     private var pausing: Set<String> = []
+    private var changingAutomation: Set<String> = []
+    private var reconcileAgain: Set<String> = []
     private var viewedResults: Set<UUID> = []
 
     init(workspace: Workspace, store: OperationsStore,
@@ -37,6 +47,87 @@ final class SessionEvaluationCoordinator: ObservableObject {
 
     func active(_ session: String) -> SessionEvaluation? { records[session]?.first { !$0.archived } }
 
+    var observedSessions: Set<String> { Set(records.keys).union(automationSettings.keys) }
+
+    func automation(_ session: String) -> SessionEvaluation.Automation? {
+        guard let settings = automationSettings[session], workspace?.evaluationOrigin(session) == settings.origin else { return nil }
+        return settings
+    }
+
+    func observes(_ session: String) -> Bool {
+        automation(session)?.enabled == true || active(session) != nil || working.contains(session) ||
+            deliveryChecks[session]?.values.contains(where: { $0.status == .checking }) == true
+    }
+
+    func feedbackEnabled(_ session: String) -> Bool {
+        if let settings = automation(session) { return settings.enabled && settings.feedback }
+        return active(session).map { $0.autoFeedback && !$0.paused && !$0.automaticStopped && !$0.completed } ?? false
+    }
+
+    func automationReview(_ session: String) async throws -> SessionEvaluation.Automation {
+        guard let origin = workspace?.evaluationOrigin(session) else { throw SessionEvaluationError.unavailable }
+        let reviewed = profiles
+        let targets = try await destinations()
+        guard reviewed == profiles, workspace?.evaluationOrigin(session) == origin else { throw SessionEvaluationError.stale }
+        return .init(session: session, origin: origin, profiles: reviewed, targets: targets)
+    }
+
+    func enableAutomaticEvaluation(_ review: SessionEvaluation.Automation) async throws {
+        guard try await automationReview(review.session) == review else { throw SessionEvaluationError.stale }
+        var settings = review
+        let current = automation(review.session)
+        settings.enabledSince = current?.enabledSince ?? .now
+        settings.feedback = current?.enabled == true && current?.feedback == true
+        try await saveAutomation(settings)
+        if let task = active(review.session), task.automated == true, task.destinationReviewRequired == true {
+            try await approveDestinations(.init(id: task.id, profiles: review.profiles, targets: review.targets), session: review.session)
+        }
+    }
+
+    func disableAutomaticEvaluation(_ session: String) async throws {
+        guard var settings = automation(session) else { return }
+        settings.enabledSince = nil
+        settings.feedback = false
+        try await saveAutomation(settings)
+    }
+
+    func setAutomaticFeedback(_ session: String, enabled: Bool) async throws {
+        if var settings = automation(session), settings.enabled {
+            guard !enabled || workspace?.supportsEvaluationFeedback(session, origin: settings.origin) == true else {
+                throw SessionEvaluationError.feedbackBlocked("Open the original writable conversation to enable automatic feedback.")
+            }
+            settings.feedback = enabled
+            try await saveAutomation(settings)
+        } else if !enabled, var value = active(session), value.autoFeedback {
+            guard !working.contains(session) else {
+                try await pause(session, paused: true)
+                return
+            }
+            value.autoFeedback = false
+            value.cancelUnsentRepair()
+            _ = try await save(value)
+        }
+    }
+
+    private func saveAutomation(_ value: SessionEvaluation.Automation) async throws {
+        guard changingAutomation.insert(value.session).inserted else { throw SessionEvaluationError.busy }
+        do {
+            defer { changingAutomation.remove(value.session) }
+            try await store.saveSessionEvaluationAutomation(value)
+            automationSettings[value.session] = value
+        }
+        conversationChanged(value.session)
+    }
+
+    private func automaticWorkAllowed(_ value: SessionEvaluation) -> Bool {
+        !value.paused && !pausing.contains(value.session) && !changingAutomation.contains(value.session) &&
+            (automation(value.session)?.enabled ?? (value.automated != true))
+    }
+
+    private func automaticFeedbackAllowed(_ value: SessionEvaluation) -> Bool {
+        automaticWorkAllowed(value) && (automation(value.session)?.feedback ?? value.autoFeedback)
+    }
+
     func evidenceExport(for task: SessionEvaluation, attemptID: UUID) async throws -> Data {
         let invocations = SessionEvaluationExport.invocations(for: task, attemptID: attemptID)
         var revisions: [Int: SessionEvaluationProfile] = [:]
@@ -49,6 +140,10 @@ final class SessionEvaluationCoordinator: ObservableObject {
     func start() async {
         do {
             profiles = try await store.sessionEvaluationProfiles()
+            automationSettings = Dictionary(uniqueKeysWithValues: try await store.sessionEvaluationAutomation().map { ($0.session, $0) })
+            for check in try await store.sessionDeliveryChecks() {
+                deliveryHistory.checks[check.session, default: [:]][check.originalTurn] = check
+            }
             viewedResults.formUnion(try await store.viewedSessionEvaluationResults())
             let saved = try await store.sessionEvaluations()
             for value in saved.reversed() { publish(value) }
@@ -117,6 +212,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 if value.issue == SessionEvaluationError.destinationChanged.localizedDescription { value.issue = nil }
             }
             _ = try await save(value)
+            if value.automated == true, let settings = automation(session), settings.enabled {
+                var updated = SessionEvaluation.Automation(session: session, origin: settings.origin,
+                    profiles: review.profiles, targets: review.targets)
+                updated.enabledSince = settings.enabledSince
+                updated.feedback = settings.feedback
+                if updated != settings { try await saveAutomation(updated) }
+            }
         }
         if active(session)?.id == review.id { await reconcile(session) }
     }
@@ -243,6 +345,10 @@ final class SessionEvaluationCoordinator: ObservableObject {
             try await reload(session)
             if let turn, let terminal = workspace.evaluationTerminal(session: session, turn: turn) {
                 try await ingest(terminal, session: session)
+                if let current = active(session), current.id == saved.id,
+                   !automaticWorkAllowed(current), current.specification == nil {
+                    try await generate(current, clarification: nil, automatic: false)
+                }
             } else {
                 try await generate(saved, clarification: nil, automatic: false)
             }
@@ -308,30 +414,6 @@ final class SessionEvaluationCoordinator: ObservableObject {
         }
     }
 
-    func enable(_ session: String, confirmedTarget: EvaluationJudgeTarget, task: UUID? = nil,
-                profileVersion: Int? = nil, specificationVersion: Int? = nil) async throws {
-        try await perform(session) {
-            guard var value = active(session), !value.completed, !value.automaticStopped,
-                  confirmedTarget == value.evaluatorTarget, task == nil || task == value.id,
-                  profileVersion == nil || profileVersion == value.evaluator.version,
-                  specificationVersion == nil || specificationVersion == value.specification?.version
-            else { throw SessionEvaluationError.stale }
-            guard let specification = value.specification, specification.question == nil,
-                  value.reviewedVersion == specification.version else {
-                throw SessionEvaluationError.feedbackBlocked("Confirm the success criteria in Evaluation, then enable automatic feedback.")
-            }
-            guard let workspace else { throw SessionEvaluationError.unavailable }
-            if let blocker = workspace.evaluationFeedbackBlocker(session, origin: value.origin) {
-                throw SessionEvaluationError.feedbackBlocked(blocker)
-            }
-            guard try await checkEvaluatorDestination(value) else { return }
-            value.autoFeedback = true
-            value.paused = false
-            value = try await save(value)
-            try await advance(value)
-        }
-    }
-
     func pause(_ session: String, paused: Bool) async throws {
         guard pausing.insert(session).inserted else { throw SessionEvaluationError.busy }
         do {
@@ -393,7 +475,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
     }
 
     func observed(_ terminal: SessionEvaluation.Terminal, session: String) {
-        guard active(session) != nil || working.contains(session),
+        guard observes(session),
               active(session)?.terminals.contains(terminal) != true
         else { return }
         if let index = queuedTerminals[session]?.firstIndex(where: { $0.turn == terminal.turn }) {
@@ -404,8 +486,36 @@ final class SessionEvaluationCoordinator: ObservableObject {
         Task { await reconcile(session) }
     }
 
+    func conversationChanged(_ session: String) {
+        if working.contains(session) { reconcileAgain.insert(session) }
+        else { Task { await reconcile(session) } }
+    }
+
+    func recoverDeliveryChecks(_ session: String) async {
+        guard let workspace, workspace.connected, !working.contains(session) else { return }
+        do {
+            try await perform(session) {
+                for check in (deliveryChecks[session] ?? [:]).values where check.origin == workspace.evaluationOrigin(session) {
+                    if check.status == .checking || (check.status == .unclear && check.checkTurn == nil) {
+                        let turn = try await workspace.refreshOperationTurn(thread: session, turn: check.checkTurn,
+                                                                            clientMessageID: check.messageID)
+                        if let turn, let terminal = workspace.evaluationTerminal(session: session, turn: turn.id) {
+                            try await finishDeliveryCheck(check, terminal: terminal)
+                        } else if turn == nil, check.status == .checking {
+                            var unconfirmed = check
+                            unconfirmed.status = .unclear
+                            try await saveDeliveryCheck(unconfirmed)
+                        }
+                    } else if check.status == .delivered, check.goalObjective == nil {
+                        try await advanceAfterDeliveryCheck(check)
+                    }
+                }
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
     func reconcile(_ session: String) async {
-        guard !working.contains(session), active(session) != nil else { return }
+        guard !working.contains(session), !changingAutomation.contains(session), observes(session) else { return }
         do {
             try await perform(session) {
                 while let terminal = queuedTerminals[session]?.first {
@@ -461,6 +571,14 @@ final class SessionEvaluationCoordinator: ObservableObject {
     }
 
     private func ingest(_ terminal: SessionEvaluation.Terminal, session: String) async throws {
+        if let check = deliveryChecks[session]?.values.first(where: {
+            $0.messageID == terminal.deliveryCheckID || $0.checkTurn == terminal.turn
+        }) {
+            try await finishDeliveryCheck(check, terminal: terminal)
+            return
+        }
+        guard terminal.deliveryCheckID == nil else { return }
+        if try await acceptAutomaticHandoff(terminal, session: session) { return }
         guard var value = active(session), let workspace,
               workspace.evaluationOrigin(session) == value.origin else { return }
         if let index = value.terminals.firstIndex(where: { $0.turn == terminal.turn }) {
@@ -472,6 +590,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
             merged.evidence = evidenceByID.values.sorted {
                 ($0.capturedAt ?? .distantPast, $0.id) < ($1.capturedAt ?? .distantPast, $1.id)
             }
+            merged.finalReply = terminal.finalReply ?? prior.finalReply
             guard merged != prior else { return }
             value.terminals[index] = merged
             if value.watchedTurn == terminal.turn, let attempt = value.latestAttempt, attempt.turn == terminal.turn,
@@ -483,7 +602,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 }
                 value.issue = "New evidence arrived after this turn was checked. Re-evaluate the saved turn."
             }
-            _ = try await save(value)
+            value = try await save(value)
+            try await advance(value)
             return
         }
         let deliveryIndex = value.dispatches.lastIndex { terminal.deliveryIDs.contains($0.id) || $0.turn == terminal.turn }
@@ -501,11 +621,205 @@ final class SessionEvaluationCoordinator: ObservableObject {
         try await advance(value)
     }
 
-    private func advance(_ value: SessionEvaluation) async throws {
-        guard !value.paused, !pausing.contains(value.session), !value.completed, !value.automaticStopped,
+    private func acceptAutomaticHandoff(_ terminal: SessionEvaluation.Terminal, session: String,
+                                        confirmed: Bool = false) async throws -> Bool {
+        guard let settings = automation(session), let enabledSince = settings.enabledSince,
+              !changingAutomation.contains(session), terminal.ended >= enabledSince,
+              terminal.status == "completed",
+              terminal.deliveryIDs.isEmpty, let workspace, workspace.sessions[session]?.parent == nil,
+              !workspace.pending.contains(where: { $0.thread == session }),
+              !((records[session] ?? []).contains { $0.watchedTurn == terminal.turn || $0.terminals.contains { $0.turn == terminal.turn } }),
+              let generator = settings.profiles.first(where: { $0.role == .generator }),
+              let evaluator = settings.profiles.first(where: { $0.role == .evaluator }),
+              let generatorTarget = settings.targets[.generator], let evaluatorTarget = settings.targets[.evaluator]
+        else { return false }
+        let prior = active(session)
+        guard prior?.pendingRepair == nil else { return false }
+        var timeline = workspace.evaluationSources(session)
+        var additions = availableSources(session, scope: .newMessages).filter {
+            $0.turn == terminal.turn || (workspace.turns[$0.turn]?.finished ?? .distantPast) >= enabledSince
+        }
+        let hasFinalReply = terminal.finalReply?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        var confirmed = confirmed
+        var goalObjective: String?
+        var priorTurns = Set(additions.map(\.turn))
+        if settings.origin.platform == .codex && !confirmed {
+            guard deliveryChecks[session]?[terminal.turn] == nil,
+                  workspace.latestEvaluationTurn(session, ignoring: []) == terminal.turn else { return false }
+            if let goal = try await workspace.evaluationGoal(session) {
+                // Previous completed goals remain in the thread. Only the turn that completed a goal owns it.
+                guard goal.string("status") == "complete",
+                      let updated = goal.number("updatedAt"), let created = goal.number("createdAt"),
+                      let objective = goal.string("objective") else { return false }
+                let goalTurn = workspace.evaluationCompletedGoalTurns[session]
+                let completionDuringTurn = updated >= floor((terminal.started ?? terminal.ended).timeIntervalSince1970) &&
+                    updated <= ceil(terminal.ended.timeIntervalSince1970)
+                if goalTurn == terminal.turn || (goalTurn == nil && completionDuringTurn) {
+                    let opening = workspace.sessions[session]?.evaluationOpeningGoal
+                    let sanitized = EvaluationPrivacy.redact(objective)
+                    let openingID = opening.flatMap { opening -> String? in
+                        guard opening.text == sanitized, let turn = opening.turn,
+                              let time = workspace.turns[turn]?.started ?? workspace.turns[turn]?.finished,
+                              time.timeIntervalSince1970 >= created else { return nil }
+                        return opening.source(session: session).id
+                    }
+                    let source = SessionEvaluation.Source(
+                        id: openingID ?? session + "/goal/" + String(created) + "/" + SourceEvidence.hash(Data(objective.utf8)),
+                        turn: terminal.turn, text: sanitized, redacted: sanitized != objective)
+                    if sourceOwners(session)[source.id] == nil {
+                        timeline.removeAll { $0.id == source.id }
+                        timeline.append(source)
+                        additions.removeAll { $0.id == source.id }
+                        additions.append(source)
+                        goalObjective = sanitized
+                        let first = Date(timeIntervalSince1970: created)
+                        let cutoff = created >= floor(enabledSince.timeIntervalSince1970) ? max(first, enabledSince) : first
+                        priorTurns.formUnion(workspace.turns.values.lazy.filter {
+                            $0.thread == session && ($0.finished ?? .distantPast) >= cutoff &&
+                                ($0.started ?? $0.finished ?? .distantPast) >= first
+                        }.map(\.id))
+                        confirmed = true
+                    }
+                }
+            }
+            guard automation(session) == settings, workspace.latestEvaluationTurn(session, ignoring: []) == terminal.turn else {
+                return false
+            }
+            if !confirmed {
+                guard hasFinalReply, timeline.last?.turn == terminal.turn,
+                      additions.contains(where: { $0.turn == terminal.turn }) else { return false }
+                try await beginDeliveryCheck(terminal, settings: settings)
+                return true
+            }
+        }
+        guard confirmed || hasFinalReply, let lastSource = timeline.last, lastSource.turn == terminal.turn,
+              additions.contains(where: { $0.id == lastSource.id }) else { return false }
+        if settings.origin.platform != .codex {
+            additions = additions.filter { $0.turn == terminal.turn }
+            priorTurns = []
+        }
+        priorTurns.remove(terminal.turn)
+        let earlier = priorTurns.compactMap { workspace.evaluationTerminal(session: session, turn: $0) }
+            .filter { $0.deliveryCheckID == nil }
+            .sorted { ($0.ended, $0.turn) < ($1.ended, $1.turn) }
+        let sourceIDs = Set(additions.map(\.id))
+        let attachments = SessionEvaluationAttachment.references(additions, cwd: workspace.sessions[session]?.cwd ?? "")
+        let attachmentIssue = attachments.isEmpty ? nil : "Review source attachments in Evaluation before checking this delivery."
+        var terminal = terminal
+        if let goalObjective {
+            terminal.evidence.append(.init(id: terminal.turn + "/codex-goal-status", turn: terminal.turn,
+                kind: "goalStatus", title: "Codex Goal marked complete", detail: goalObjective,
+                command: nil, exitCode: nil, capturedAt: terminal.ended))
+        }
+        let value: SessionEvaluation
+        if !confirmed, var ongoing = prior, ongoing.automated == true, ongoing.specification == nil, ongoing.issue == nil {
+            ongoing.sources += additions
+            ongoing.watchedTurn = terminal.turn
+            ongoing.terminals.append(terminal)
+            ongoing.generationContextTurns = Self.generationContextTurns(timeline: timeline, selected: Set(ongoing.sources.map(\.id)))
+            ongoing.issue = attachmentIssue
+            ongoing.needsAttachmentReview = attachmentIssue == nil ? nil : true
+            value = try await save(ongoing)
+        } else {
+            let next = SessionEvaluation(id: UUID(), session: session, origin: settings.origin, started: .now,
+                generator: generator, evaluator: evaluator, generatorTarget: generatorTarget, evaluatorTarget: evaluatorTarget,
+                sources: additions, autoFeedback: settings.feedback, issue: attachmentIssue, watchedTurn: terminal.turn,
+                terminals: earlier + [terminal], referenceSources: referenceSources(session, selected: sourceIDs),
+                generationContextTurns: Self.generationContextTurns(timeline: timeline, selected: sourceIDs), automated: true,
+                checkedHandoffTurn: confirmed ? terminal.turn : nil,
+                needsAttachmentReview: attachmentIssue == nil ? nil : true)
+            value = try await store.createSessionEvaluation(next, replacing: prior)
+            try await reload(session)
+        }
+        if let goalObjective {
+            let check = SessionEvaluation.DeliveryCheck(id: UUID(), session: session, origin: settings.origin,
+                originalTurn: terminal.turn, enabledSince: enabledSince, goalObjective: goalObjective,
+                status: .delivered, answer: "Completed")
+            if try await store.reserveSessionDeliveryCheck(check) {
+                deliveryHistory.checks[session, default: [:]][terminal.turn] = check
+            }
+        }
+        try await advance(value)
+        return true
+    }
+
+    private func beginDeliveryCheck(_ terminal: SessionEvaluation.Terminal, settings: SessionEvaluation.Automation) async throws {
+        guard let workspace, let enabledSince = settings.enabledSince,
+              workspace.evaluationFeedbackBlocker(settings.session, origin: settings.origin) == nil else { return }
+        var check = SessionEvaluation.DeliveryCheck(id: UUID(), session: settings.session, origin: settings.origin,
+                                                   originalTurn: terminal.turn, enabledSince: enabledSince)
+        guard try await store.reserveSessionDeliveryCheck(check) else { return }
+        deliveryHistory.checks[check.session, default: [:]][check.originalTurn] = check
+        do {
+            let turn = try await workspace.sendDeliveryCheck(check) {
+                !self.changingAutomation.contains(settings.session) &&
+                    self.automation(settings.session)?.enabledSince == enabledSince &&
+                    workspace.latestEvaluationTurn(settings.session, ignoring: []) == terminal.turn
+            }
+            check.checkTurn = turn
+            if turn == nil { check.status = .unclear }
+        } catch {
+            check.status = .unclear
+        }
+        try await saveDeliveryCheck(check)
+    }
+
+    private func saveDeliveryCheck(_ check: SessionEvaluation.DeliveryCheck) async throws {
+        try await store.saveSessionDeliveryCheck(check)
+        deliveryHistory.checks[check.session, default: [:]][check.originalTurn] = check
+    }
+
+    private func finishDeliveryCheck(_ original: SessionEvaluation.DeliveryCheck,
+                                     terminal: SessionEvaluation.Terminal) async throws {
+        let lateReply = original.status == .unclear && original.answer == nil &&
+            terminal.status == "completed" && terminal.finalReply != nil
+        guard original.status == .checking || lateReply,
+              let workspace, workspace.evaluationOrigin(original.session) == original.origin else { return }
+        var check = original
+        check.receive(terminal)
+        if terminal.evidence.contains(where: { $0.kind != "agentMessage" }) {
+            check.status = .unclear
+        }
+        try await saveDeliveryCheck(check)
+        if check.status == .delivered {
+            try await advanceAfterDeliveryCheck(check)
+        } else if var task = active(check.session), task.automated == true,
+                  task.pendingRepair?.turn == check.originalTurn, task.issue == nil {
+            task.issue = check.answer ?? check.status.title
+            _ = try await save(task)
+        }
+    }
+
+    private func advanceAfterDeliveryCheck(_ check: SessionEvaluation.DeliveryCheck) async throws {
+        let session = check.session
+        guard let workspace, automation(session)?.enabledSince == check.enabledSince,
+              workspace.latestEvaluationTurn(session, ignoring: Set((deliveryChecks[session] ?? [:]).values.compactMap(\.checkTurn))) ==
+                check.originalTurn,
+              let delivery = workspace.evaluationTerminal(session: session, turn: check.originalTurn) else { return }
+        if let task = active(session), task.watchedTurn == delivery.turn, task.automated == true {
+            try await advance(task)
+        } else {
+            _ = try await acceptAutomaticHandoff(delivery, session: session, confirmed: true)
+        }
+    }
+
+    private func advance(_ original: SessionEvaluation) async throws {
+        var value = original
+        guard automaticWorkAllowed(value), !value.completed, !value.automaticStopped,
               value.destinationReviewRequired != true else { return }
-        if value.specification == nil, value.invocations.isEmpty, value.issue == nil {
+        if let settings = automation(value.session), value.autoFeedback != settings.feedback {
+            // Enabling session feedback does not reauthorize a manually pinned destination.
+            if !settings.feedback || Self.matches(settings, task: value) {
+                value.autoFeedback = settings.feedback
+                value = try await save(value)
+            }
+        }
+        if value.specification == nil, value.issue == nil,
+           value.invocations.isEmpty || (value.automated == true && value.checkedHandoffTurn != value.watchedTurn) {
             try await generate(value, clarification: nil, automatic: true)
+            if let prepared = active(value.session), prepared.id == value.id, prepared.specification != nil {
+                try await advance(prepared)
+            }
             return
         }
         guard
@@ -518,6 +832,22 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 return
             }
             guard dispatch.state == .confirmed, dispatch.turn == terminal.turn else { return }
+            if value.automated == true, value.origin.platform == .codex {
+                guard terminal.status == "completed", terminal.finalReply?.isEmpty == false else {
+                    if value.issue == nil {
+                        value.issue = "The follow-up ended without a final delivery. Review the conversation to continue."
+                        _ = try await save(value)
+                    }
+                    return
+                }
+                guard let settings = automation(value.session) else { return }
+                if let check = deliveryChecks[value.session]?[terminal.turn] {
+                    guard check.status == .delivered, check.enabledSince == settings.enabledSince else { return }
+                } else {
+                    try await beginDeliveryCheck(terminal, settings: settings)
+                    return
+                }
+            }
         }
         if let latest = value.latestAttempt, latest.turn == terminal.turn, !latest.automatic { return }
         if let attempt = value.attempts.last(where: { $0.automatic && $0.version == version.version && $0.turn == terminal.turn }) {
@@ -526,6 +856,14 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 try await repair(value, attempt: attempt)
             }
         } else if value.remainingAttempts > 0 && value.issue == nil {
+            if value.automated == true, terminal.status != "completed" {
+                var stopped = value
+                stopped.issue = "The session ended without a final delivery. Review the conversation before continuing."
+                _ = try await save(stopped)
+                return
+            }
+            if value.automated == true, value.checkedHandoffTurn != terminal.turn,
+               terminal.finalReply?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { return }
             if value.requestsAvailable(for: terminal.turn, automatic: true) == 0 {
                 var exhausted = value
                 exhausted.issue = SessionEvaluationError.exhausted.localizedDescription
@@ -534,6 +872,12 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 try await assess(value, terminal: terminal, automatic: true)
             }
         }
+    }
+
+    private static func matches(_ settings: SessionEvaluation.Automation, task: SessionEvaluation) -> Bool {
+        settings.profiles.contains(task.generator) && settings.profiles.contains(task.evaluator) &&
+        settings.targets[.generator].map { $0.matchesApprovedDestination(task.generatorTarget) } == true &&
+        settings.targets[.evaluator].map { $0.matchesApprovedDestination(task.evaluatorTarget) } == true
     }
 
     private func generate(_ original: SessionEvaluation, clarification: String?, automatic: Bool) async throws {
@@ -553,7 +897,9 @@ final class SessionEvaluationCoordinator: ObservableObject {
             let input = try SessionEvaluationDecision.encode(SessionEvaluationDecision.GenerationInput(
                 messages: value.sources, previous: value.specification, clarification: correction,
                 references: value.referenceSources ?? [], clarifications: value.clarifications ?? [],
-                invokedSkills: skills.isEmpty ? nil : skills, executionContext: executionContext))
+                invokedSkills: skills.isEmpty ? nil : skills, executionContext: executionContext,
+                finalDelivery: value.automated == true && automatic && value.origin.platform != .codex
+                    ? value.terminals.last(where: { $0.turn == value.watchedTurn })?.finalReply : nil))
             try await finishGeneration(value, input: input, correction: correction, automatic: automatic)
         }
     }
@@ -648,8 +994,18 @@ final class SessionEvaluationCoordinator: ObservableObject {
             try Task.checkCancellation()
             try await invoke(&value, role: .generator, input: input, automatic: automatic,
                              attachments: attachments) { data, current in
+                let delivery = ((try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? JSONObject)?.string("finalDelivery")
+                if let delivery {
+                    let output = try JSONSerialization.jsonObject(with: data) as? JSONObject
+                    current.checkedHandoffTurn = current.watchedTurn
+                    if try !SessionEvaluationDecision.confirmedDelivery(output?["deliveryClaim"], in: delivery) { return }
+                }
                 let draft = try SessionEvaluationDecision.validateDraft(data)
                 try append(draft, to: &current, correction: correction)
+                if (delivery != nil || (current.automated == true && automatic && current.checkedHandoffTurn != nil)),
+                   draft.question == nil, automaticWorkAllowed(current) {
+                    current.reviewedVersion = current.specification?.version
+                }
             }
             return
         } catch SessionEvaluationError.busy {
@@ -753,17 +1109,24 @@ final class SessionEvaluationCoordinator: ObservableObject {
         }
         attempt.evidenceLimitations = limitations
         attempt.judgmentSchemaVersion = SessionEvaluation.judgmentSchemaVersion
+        let delivery = value.automated == true && value.origin.platform != .codex && attempt.repairDispatchID != nil
+            ? terminal.finalReply : nil
+        let requestMissingEvidence = automatic && value.automated == true
         do {
             let input = try SessionEvaluationDecision.encode(SessionEvaluationDecision.JudgingInput(
                 messages: value.sources + (value.clarifications ?? []), goal: version.goal, criteria: version.criteria,
-                evidence: evidence, specificationVersion: version.version, evidenceLimitations: limitations))
+                evidence: evidence, specificationVersion: version.version, evidenceLimitations: limitations,
+                finalDelivery: delivery, requestMissingEvidence: requestMissingEvidence ? true : nil))
             let judgment = try await invoke(&value, role: .evaluator, input: input, automatic: automatic,
                                             attempt: attempt, attachments: attachments) { data, _ in
-                try SessionEvaluationDecision.validateJudgmentEnvelope(data, criteria: version.criteria, evidence: evidence)
+                try SessionEvaluationDecision.validateJudgmentEnvelope(data, criteria: version.criteria, evidence: evidence,
+                    finalDelivery: delivery, requestMissingEvidence: requestMissingEvidence)
             }
             attempt.results = judgment.results
             attempt.specificationIssues = judgment.specificationIssues
-            if judgment.incomplete {
+            if !judgment.hasDelivery {
+                attempt.issue = "The agent did not hand off a completed follow-up. Review the conversation to continue."
+            } else if judgment.incomplete {
                 attempt.issue = "Evaluation incomplete. The evaluator returned missing, duplicate, or invalid criterion results."
             }
         } catch SessionEvaluationError.busy {
@@ -826,7 +1189,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
 
     private func repair(_ original: SessionEvaluation, attempt: SessionEvaluation.Attempt) async throws {
         var value = original
-        guard value.canRepair(attempt), !pausing.contains(value.session),
+        guard value.canRepair(attempt), automaticFeedbackAllowed(value),
               queuedTerminals[value.session]?.isEmpty != false, let workspace, let version = value.specification else { return }
         guard canRepairCurrentConversation(value, workspace: workspace) else { return }
         if try await recordRepairBlockerIfNeeded(value, workspace: workspace) { return }
@@ -836,17 +1199,20 @@ final class SessionEvaluationCoordinator: ObservableObject {
             return
         }
         guard try await checkEvaluatorDestination(value) else { return }
-        guard !pausing.contains(value.session), active(value.session)?.revision == value.revision else { return }
-        let failures = attempt.results.filter { $0.verdict == .fail && !$0.evidence.isEmpty }
-        let lines = failures.compactMap { result -> String? in
+        guard automaticFeedbackAllowed(value), active(value.session)?.revision == value.revision else { return }
+        let lines = value.feedbackResults(in: attempt).compactMap { result -> String? in
             guard let criterion = version.criteria.first(where: { $0.id == result.criterion }),
                   let guidance = result.correctiveFeedback
             else { return nil }
-            return "- \(criterion.assertion) — \(guidance) [\(result.evidence.joined(separator: ", "))]"
+            if result.verdict == .unknown {
+                let missing = (result.missingEvidence ?? []).joined(separator: ", ")
+                return "- Collect evidence for \(criterion.assertion): \(guidance) Missing observation: \(missing)"
+            }
+            return "- Fix \(criterion.assertion): \(guidance) [\(result.evidence.joined(separator: ", "))]"
         }
         guard !lines.isEmpty else { return }
         var dispatch = SessionEvaluation.Dispatch(attempt: attempt.id, version: version.version,
-            prompt: "Repair the verified failures for this task. Preserve its constraints and re-run the applicable checks.\n" +
+            prompt: "Follow up on this task within the original constraints. Fix verified failures and obtain missing evidence where requested. Ask the user if a step requires their authorization or judgment. Report the outcome and the observations that support it.\n" +
                 "Goal: \(version.goal)\n" + lines.joined(separator: "\n"),
             started: .now)
         dispatch.state = .reserved
@@ -857,7 +1223,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
             try? await reload(value.session)
             throw error
         }
-        if pausing.contains(value.session) || active(value.session)?.paused == true {
+        if !automaticFeedbackAllowed(active(value.session) ?? value) {
             // This round was reserved while Pause was being saved. No send was started.
             while var current = active(value.session), current.id == value.id,
                   current.dispatches.last?.id == dispatch.id, current.dispatches.last?.state == .reserved {
@@ -877,8 +1243,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
     private func sendReservedRepair(_ original: SessionEvaluation, dispatch: SessionEvaluation.Dispatch) async throws {
         var value = original
         guard let workspace, value.pendingRepair?.id == dispatch.id, dispatch.state == .reserved,
-              value.autoFeedback, value.reviewedVersion == dispatch.version, !value.paused,
-              !pausing.contains(value.session), !value.completed, !value.automaticStopped,
+              value.autoFeedback, automaticFeedbackAllowed(value), value.reviewedVersion == dispatch.version,
+              !value.completed, !value.automaticStopped,
               queuedTerminals[value.session]?.isEmpty != false else { return }
         guard let attempt = value.attempts.first(where: { $0.id == dispatch.attempt }),
               attempt.judgmentSchemaVersion == SessionEvaluation.judgmentSchemaVersion,
@@ -894,7 +1260,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
             return
         }
         guard try await checkEvaluatorDestination(value) else { return }
-        guard !pausing.contains(value.session), active(value.session)?.revision == value.revision else { return }
+        guard automaticFeedbackAllowed(value), active(value.session)?.revision == value.revision else { return }
         guard let index = value.dispatches.firstIndex(where: { $0.id == dispatch.id }) else { return }
         value.dispatches[index].state = .sending
         value.dispatches[index].ownerPID = getpid()
@@ -905,7 +1271,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
         let result = await workspace.sendEvaluationFeedback(session: session, origin: origin, dispatch: dispatch) { [weak self] in
             guard let self, let current = active(session) else { return false }
             return current.id == taskID && current.reviewedVersion == dispatch.version &&
-                current.autoFeedback && !current.paused && !pausing.contains(session) &&
+                current.autoFeedback && automaticFeedbackAllowed(current) &&
                 !current.completed && canRepairCurrentConversation(current, workspace: workspace) &&
                 queuedTerminals[session]?.isEmpty != false
         }
@@ -955,7 +1321,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard value.requestsAvailable(for: attempt?.turn, automatic: automatic) > 0 else {
             throw SessionEvaluationError.exhausted
         }
-        guard !automatic || (!value.paused && !pausing.contains(value.session)) else { throw SessionEvaluationError.busy }
+        guard !automatic || automaticWorkAllowed(value) else { throw SessionEvaluationError.busy }
         let profile = role == .generator ? value.generator : value.evaluator
         let target = try await verifyDestination(value, role: role)
         if target.acceptsImages == false && attachments.contains(where: {
@@ -975,7 +1341,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
             if automatic && current.paused { throw SessionEvaluationError.busy }
             throw SessionEvaluationError.stale
         }
-        guard !automatic || !pausing.contains(value.session) else { throw SessionEvaluationError.busy }
+        guard !automatic || automaticWorkAllowed(value) else { throw SessionEvaluationError.busy }
         entry.ownerPID = getpid()
         if let attempt { value.attempts.append(attempt) }
         value.invocations.append(entry)
@@ -983,7 +1349,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
         let session = value.session
         let taskID = value.id
         let maySend = { [self] in
-            !automatic || (!pausing.contains(session) && active(session).map { $0.id == taskID && !$0.paused } == true)
+            !automatic || active(session).map { $0.id == taskID && automaticWorkAllowed($0) } == true
         }
         let response: Result<Data, Error>
         do {
@@ -1070,7 +1436,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard working.insert(session).inserted else { throw SessionEvaluationError.busy }
         defer {
             working.remove(session)
-            if queuedTerminals[session]?.isEmpty == false {
+            let again = reconcileAgain.remove(session) != nil
+            if again || queuedTerminals[session]?.isEmpty == false {
                 Task { await reconcile(session) }
             }
         }

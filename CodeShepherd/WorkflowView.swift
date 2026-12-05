@@ -14,6 +14,7 @@ struct WorkflowView: View {
     @MainActor static var connectorEndpointsTarget: (([(id: String, source: CGPoint, end: CGPoint)]) -> Void)?
     @MainActor static var messageDisclosureTarget: (id: String, locate: (CGRect) -> Void)?
     @MainActor static var expandedMessageTarget: (id: String, locate: (CGRect) -> Void)?
+    @MainActor static var deliveryCheckTarget: ((CGRect, Bool) -> Void)?
     @MainActor static var groupDisclosureTarget: (id: String, locate: (CGRect) -> Void)?
     @MainActor static var cardTarget: (id: String, locate: (CGRect, CGFloat) -> Void)?
     @MainActor static var connectorTarget: (id: String, locate: (CGPoint, CGPoint, CGFloat) -> Void)?
@@ -48,6 +49,7 @@ struct WorkflowView: View {
     @AppStorage("workflow.orientation") private var orientation = Orientation.vertical
     @State private var hover = WorkflowBlockHover()
     @ObservedObject var workspace: Workspace
+    @ObservedObject var deliveryHistory: SessionEvaluationCoordinator.DeliveryHistory
     @Environment(\.sessionViewState) private var sessionViewState
     let root: String
     let layoutCache: LayoutCache
@@ -62,6 +64,7 @@ struct WorkflowView: View {
     @SessionRemembered("workflow.follow") private var followOverride: Bool? = nil
     @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
     @SessionRemembered("workflow.vertical.expandedBubble") private var expandedBubble: String? = nil
+    @SessionRemembered("workflow.expandedDeliveryCheck") private var expandedDeliveryCheck: String? = nil
     @SessionRemembered("workflow.vertical.expandedGroup") private var expandedGroup: String? = nil
     @SessionRemembered("workflow.vertical.atLatest") private var verticalAtLatest = true
     @State private var verticalLaneOffset: CGFloat = 0
@@ -410,7 +413,8 @@ struct WorkflowView: View {
 
     private func liveActivity(colors: [WorkflowCategory: Color], includesActivities: Bool, paired: Bool = false) -> some View {
         WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
-                             composer: composer, openShell: openShell, includesActivities: includesActivities, paired: paired)
+                             composer: composer, openShell: openShell, includesActivities: includesActivities, paired: paired,
+                             checks: deliveryHistory.checks[root] ?? [:], expandedDeliveryCheck: $expandedDeliveryCheck)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
     }
@@ -1227,17 +1231,25 @@ struct WorkflowView: View {
         guard case .block(let block) = entry else {
             return Bubble(entry: entry, anchor: anchor, top: 0, height: 36, headerHeight: 36)
         }
+        let checkHeight = deliveryCheck(for: block.primary.span.item).map {
+            WorkflowDeliveryCheck.height($0, width: width - 24, expanded: expandedDeliveryCheck == $0.originalTurn) + 4
+        } ?? 0
         if expanded == entry.id, let message = messageText(block) {
             let height = layoutCache.expandedBubbleHeight(message: message, width: width) {
                 WorkflowMarkdownMessage.contentHeight(message, width: max(1, width - 20))
             }
-            return Bubble(entry: entry, anchor: anchor, top: 0, height: 24 + height + 8, headerHeight: 24)
+            return Bubble(entry: entry, anchor: anchor, top: 0, height: 24 + height + 8 + checkHeight, headerHeight: 24)
         }
         let title = bubbleTitle(block)
         let header = layoutCache.bubbleHeaderHeight(title: title, width: width) {
             bubbleHeaderHeight(title, width: width)
         }
-        return Bubble(entry: entry, anchor: anchor, top: 0, height: header, headerHeight: header)
+        return Bubble(entry: entry, anchor: anchor, top: 0, height: header + checkHeight, headerHeight: header)
+    }
+
+    private func deliveryCheck(for item: Activity?) -> SessionEvaluation.DeliveryCheck? {
+        guard let item, item.thread == root, item.messagePhase == "final_answer" else { return nil }
+        return deliveryHistory.checks[root]?[item.turn]
     }
 
     private func packBubbles(_ items: [(anchor: CGFloat, bubble: Bubble)], length: CGFloat) -> [Bubble] {
@@ -1876,7 +1888,7 @@ struct WorkflowView: View {
             if span.item?.result == "queued" { expandedBubble = expanded ? nil : id }
             else { inspect() }
         }
-        return VStack(alignment: .leading, spacing: 0) {
+        let card = VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
                     Button(action: showDetails) {
@@ -1949,6 +1961,13 @@ struct WorkflowView: View {
             let border = span.failed || span.waiting ? tint.opacity(0.62) : Color.secondary.opacity(0.22)
             RoundedRectangle(cornerRadius: 6).strokeBorder(focus ? Color.primary.opacity(0.53) : border, lineWidth: focus ? 1.2 : 1)
                 .allowsHitTesting(false)
+        }
+        return VStack(alignment: .leading, spacing: 4) {
+            card
+            if let check = deliveryCheck(for: span.item) {
+                WorkflowDeliveryCheck(check: check, expandedTurn: $expandedDeliveryCheck)
+                    .padding(.horizontal, 12)
+            }
         }
         .contextMenu {
             if let item = span.item, item.result == "queued" {
@@ -2949,11 +2968,16 @@ struct WorkflowView: View {
         var lanes = workspace.lanes(root).map { lane in
             let id = lane.session.id
             let records = workspace.workflowActivityRecords(in: id)
+            let checkTurns = Set(records.lazy.filter { $0.activity.deliveryCheckID != nil }.map { $0.activity.turn })
+            let checkTurnsWithActivity = checkTurns.isEmpty ? [] : Set(records.lazy.filter {
+                checkTurns.contains($0.activity.turn) && $0.activity.kind != "userMessage" && $0.activity.kind != "agentMessage"
+            }.map { $0.activity.turn })
             let isGuardian = WorkflowCategory.isGuardian(lane.session)
             var items: [Entry] = []
             items.reserveCapacity(records.count)
             for record in records {
                 let item = record.activity
+                if checkTurns.contains(item.turn), item.kind == "userMessage" || item.kind == "agentMessage" { continue }
                 if item.kind == "userMessage", id == root {
                     userMessages.append(record)
                 } else {
@@ -2966,7 +2990,7 @@ struct WorkflowView: View {
                 include(start: item.started, finish: item.finished)
             }
             let waits = requests[id] ?? []
-            let laneTurns = turns[id] ?? []
+            let laneTurns = (turns[id] ?? []).filter { !checkTurns.contains($0.id) || checkTurnsWithActivity.contains($0.id) }
             for request in waits { include(start: request.started, finish: request.finished) }
             for turn in laneTurns { include(start: turn.started, finish: turn.finished) }
             let layout = spansForLane(items, waits, lane.session, lane.depth > 0)
@@ -3226,9 +3250,9 @@ struct WorkflowView: View {
             let members = layout.lanes.filter { !$0.isUser }.map {
                 Member(session: $0.session, depth: $0.depth, workspace: workspace)
             }
-            structure = Structure(members: members,
-                                  turns: layout.lanes.lazy.flatMap(\.turns), requests: layout.waits)
             let threads = Set(members.map(\.session.id))
+            structure = Structure(members: members,
+                turns: workspace.turns.values.lazy.filter { threads.contains($0.thread) }, requests: layout.waits)
             spansByLane = spansByLane.filter { threads.contains($0.key) }
             activityRevisions = Dictionary(uniqueKeysWithValues: threads.map { ($0, workspace.workflowActivityRevision(for: $0)) })
             cached = layout
@@ -5889,6 +5913,93 @@ private struct WorkflowMessageFilter: View {
     }
 }
 
+private struct WorkflowDeliveryCheck: View {
+    let check: SessionEvaluation.DeliveryCheck
+    @Binding var expandedTurn: String?
+
+    private static let headerHeight: CGFloat = 27
+    private static let labelWidth: CGFloat = 70
+    private static let padding: CGFloat = 8
+    private static let fontSize: CGFloat = 11
+    private var expanded: Bool { expandedTurn == check.originalTurn }
+    private var tint: Color {
+        switch check.status {
+        case .checking, .inProgress: .secondary
+        case .delivered: .green
+        case .awaitingApproval, .unclear: .orange
+        }
+    }
+
+    private static func details(_ check: SessionEvaluation.DeliveryCheck) -> [(String, String)] {
+        let question = check.goalObjective.map { ("Goal", $0) } ?? ("Automation", SessionEvaluation.DeliveryCheck.question)
+        return [question] + (check.answer.map { [("Codex", $0)] } ?? [])
+    }
+
+    static func height(_ check: SessionEvaluation.DeliveryCheck, width: CGFloat, expanded: Bool) -> CGFloat {
+        guard expanded else { return headerHeight }
+        let font = NSFont.systemFont(ofSize: fontSize)
+        let textWidth = max(1, width - 2 * padding - labelWidth - 4)
+        return headerHeight + 1 + 2 * padding + details(check).reduce(CGFloat(0)) { result, row in
+            result + max(14, ceil((row.1 as NSString).boundingRect(
+                with: CGSize(width: textWidth, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height)) + 4
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                expandedTurn = expanded ? nil : check.originalTurn
+            } label: {
+                HStack(spacing: 7) {
+                    Label("Automation", systemImage: "checklist")
+                    Spacer(minLength: 0)
+                    Text(check.status.title).foregroundStyle(tint)
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .fontWeight(.medium)
+                .padding(.horizontal, Self.padding)
+                .frame(height: Self.headerHeight)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("workflow-delivery-check-" + check.originalTurn)
+            .accessibilityHint(expanded ? "Collapse delivery check" : "Expand delivery check")
+            .onGeometryChange(for: CGRect.self) {
+                WorkflowView.deliveryCheckTarget == nil ? .zero : $0.frame(in: .global)
+            } action: { frame in
+                if !frame.isEmpty { WorkflowView.deliveryCheckTarget?(frame, expanded) }
+            }
+            .onChange(of: expanded) { _, expanded in
+                if expanded { WorkflowView.deliveryCheckTarget?(.zero, true) }
+            }
+            if expanded {
+                Divider().padding(.horizontal, Self.padding)
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Self.details(check), id: \.0) { label, value in
+                        HStack(alignment: .top, spacing: 4) {
+                            Text(label)
+                                .foregroundStyle(.secondary)
+                                .frame(width: Self.labelWidth, alignment: .leading)
+                            Text(value)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding(Self.padding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .font(.system(size: Self.fontSize))
+        .background(.secondary.opacity(0.085), in: RoundedRectangle(cornerRadius: 6))
+        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.secondary.opacity(0.22)).allowsHitTesting(false) }
+    }
+}
+
 private struct WorkflowLiveActivity: View {
     @ObservedObject var workspace: Workspace
     let root: String
@@ -5897,6 +6008,8 @@ private struct WorkflowLiveActivity: View {
     let openShell: ((SessionShellCommand) -> Void)?
     let includesActivities: Bool
     var paired = false
+    let checks: [String: SessionEvaluation.DeliveryCheck]
+    @Binding var expandedDeliveryCheck: String?
     @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
     @SessionRemembered("workflow.activity.follow") private var followsLatest = true
     @State private var activityContentHeight: CGFloat = 0
@@ -5914,6 +6027,7 @@ private struct WorkflowLiveActivity: View {
         var sender: String?
         var suffix: String?
         var queued: Activity?
+        var deliveryCheck: SessionEvaluation.DeliveryCheck?
         let action: () -> Void
     }
 
@@ -5926,7 +6040,10 @@ private struct WorkflowLiveActivity: View {
         if includesActivities { WorkflowView.liveActivityRead?() }
         let activities = activitySessions.flatMap { session in
             let laneTitle = session.titleForLane
-            return workspace.workflowActivities(in: session.id).compactMap { item -> Entry? in
+            let items = workspace.workflowActivities(in: session.id)
+            let checkTurns = Set(items.lazy.filter { $0.deliveryCheckID != nil }.map(\.turn))
+            return items.compactMap { item -> Entry? in
+                if checkTurns.contains(item.turn), item.kind == "userMessage" || item.kind == "agentMessage" { return nil }
                 guard let date = item.finished ?? item.started,
                       item.kind != "hookRun" || item.failed
                         || item.diagnostics?.messages.contains(where: { $0.kind != "context" }) == true else { return nil }
@@ -5973,7 +6090,8 @@ private struct WorkflowLiveActivity: View {
                              message: isMessage ? item.detail : nil,
                              sender: item.claudeMessageQualifier.map { "You · " + $0 } ?? laneTitle,
                              suffix: item.claudeMessageQualifier == nil && item.isSteeredUserMessage ? "Steered" : nil,
-                             queued: item.result == "queued" ? item : nil) {
+                             queued: item.result == "queued" ? item : nil,
+                             deliveryCheck: session.id == root && item.messagePhase == "final_answer" ? checks[item.turn] : nil) {
                     if item.result != "queued" { workspace.select(item) }
                 }
             }
@@ -6029,7 +6147,13 @@ private struct WorkflowLiveActivity: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: rowSpacing) {
                             ForEach(visible) { entry in
-                                activityRow(entry)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    activityRow(entry)
+                                    if let check = entry.deliveryCheck {
+                                        WorkflowDeliveryCheck(check: check, expandedTurn: $expandedDeliveryCheck)
+                                            .padding(.leading, rowHeight + Theme.LiveActivity.columnSpacing)
+                                    }
+                                }
                                     .background {
                                         if WorkflowView.liveActivityTarget?.id == entry.id
                                             || WorkflowView.liveActivityFrameTarget?.id == entry.id {

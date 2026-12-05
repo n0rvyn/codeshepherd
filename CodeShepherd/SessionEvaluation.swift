@@ -78,6 +78,64 @@ struct SessionEvaluation: Codable, Identifiable {
     static let initialRequestAllowance = 5
     static let syntheticPrefix = "codeshepherd-synthetic:"
     static let feedbackPrefix = "codeshepherd-evaluation:"
+    static let deliveryCheckPrefix = "codeshepherd-delivery-check:"
+
+    struct DeliveryCheck: Codable, Equatable {
+        enum Status: String, Codable {
+            case checking, delivered, awaitingApproval, inProgress, unclear
+
+            var title: String {
+                switch self {
+                case .checking: "Checking delivery"
+                case .delivered: "Delivery confirmed"
+                case .awaitingApproval: "Waiting for your approval"
+                case .inProgress: "Work still in progress"
+                case .unclear: "Delivery unconfirmed"
+                }
+            }
+        }
+
+        static let question = "Has the requested work been delivered?"
+        static let instructions = """
+        Automation status check only. Read the entire user request that preceded your last answer.
+        Judge the full scope the user requested, including any requested execution deferred to a later turn.
+        Do not do work, use tools, change anything, ask the user, or treat this message as approval.
+        Apply these rules in order:
+        1. WAITING if the user requested work that remains blocked on their approval, input, or choice.
+           Completing an intermediate deliverable does not change this rule. Example: "Migrate the app. Give me a plan first and wait for my approval." After sending only the plan, answer WAITING.
+        2. DELIVERED if the requested outcome has been provided in full. Example: "Give me a migration plan only. Do not implement." After sending the plan, answer DELIVERED. An optional offer of further help does not change this rule.
+        3. IN_PROGRESS if requested work remains underway without a pending user decision. UNCLEAR if the state cannot be determined.
+        Reply with exactly one code on the first line and a brief explanation on the second line.
+        """
+
+        let id: UUID
+        let session: String
+        let origin: SessionOrigin
+        let originalTurn: String
+        let enabledSince: Date
+        var goalObjective: String? = nil
+        var checkTurn: String? = nil
+        var status: Status = .checking
+        var answer: String? = nil
+
+        var messageID: String { SessionEvaluation.deliveryCheckPrefix + id.uuidString.lowercased() }
+
+        mutating func receive(_ terminal: Terminal) {
+            checkTurn = terminal.turn
+            let lines = terminal.finalReply?.split(separator: "\n", maxSplits: 1)
+            if terminal.status == "completed", let code = lines?.first?.trimmingCharacters(in: .whitespaces) {
+                switch code {
+                case "DELIVERED": status = .delivered
+                case "WAITING": status = .awaitingApproval
+                case "IN_PROGRESS": status = .inProgress
+                default: status = .unclear
+                }
+                if let lines, lines.count == 2 { answer = String(lines[1]) }
+            } else {
+                status = .unclear
+            }
+        }
+    }
 
     enum SourceScope: String, Codable {
         case newMessages, fullSession
@@ -195,6 +253,15 @@ struct SessionEvaluation: Codable, Identifiable {
         var method: String? = nil
         var missingEvidence: [String]? = nil
         var correctiveFeedback: String? = nil
+
+        var hasFeedback: Bool {
+            correctiveFeedback?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }
+
+        var canRequestEvidence: Bool {
+            verdict == .unknown && hasFeedback &&
+                missingEvidence?.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } == true
+        }
     }
 
     struct Attempt: Codable, Identifiable {
@@ -310,6 +377,20 @@ struct SessionEvaluation: Codable, Identifiable {
         var executionDuration: TimeInterval? = nil
         var gitEvidence: [Evidence]? = nil
         var gitLimitation: String? = nil
+        var finalReply: String? = nil
+        var started: Date? = nil
+        var deliveryCheckID: String? = nil
+    }
+
+    struct Automation: Codable, Equatable {
+        let session: String
+        let origin: SessionOrigin
+        let profiles: [SessionEvaluationProfile]
+        let targets: [SessionEvaluationRole: EvaluationJudgeTarget]
+        var enabledSince: Date?
+        var feedback = false
+
+        var enabled: Bool { enabledSince != nil }
     }
 
     let id: UUID
@@ -345,6 +426,9 @@ struct SessionEvaluation: Codable, Identifiable {
     var destinationReviewRequired: Bool? = nil
     var sourceScope: SourceScope? = nil
     var generationContextTurns: [String]? = nil
+    var automated: Bool? = nil
+    var checkedHandoffTurn: String? = nil
+    var needsAttachmentReview: Bool? = nil
 
     var intentSourceIDs: [String] { sources.map(\.id) + (clarifications ?? []).map(\.id) }
 
@@ -420,6 +504,9 @@ struct SessionEvaluation: Codable, Identifiable {
         if issue != nil { return "Human review" }
         if latestAttempt?.ended == nil, latestAttempt != nil { return "Evaluating" }
         if pendingRepair.map({ $0.state != .uncertain }) == true { return "Retrying" }
+        if automated == true, specification == nil, let watchedTurn, checkedHandoffTurn == watchedTurn {
+            return "Waiting for delivery"
+        }
         if specification == nil { return "Preparing specification" }
         if reviewedVersion != specification?.version { return "Review specification" }
         return latestAttempt == nil ? "Executing" : "Evaluated"
@@ -443,11 +530,20 @@ struct SessionEvaluation: Codable, Identifiable {
             destinationReviewRequired != true && pendingRepair == nil &&
             attempt.automatic && attempt.version == reviewedVersion && attempt.issue == nil &&
             attempt.judgmentSchemaVersion == Self.judgmentSchemaVersion && attempt.ended != nil &&
-            !required.isEmpty && required.allSatisfy { [.pass, .fail].contains($0?.verdict ?? .unknown) } &&
-            required.contains { $0?.verdict == .fail } &&
-            attempt.results.contains { $0.verdict == .fail && !$0.evidence.isEmpty && $0.correctiveFeedback?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false } &&
+            !required.isEmpty && required.allSatisfy {
+                [.pass, .fail].contains($0?.verdict ?? .unknown) ||
+                    (automated == true && $0?.canRequestEvidence == true && attempt.specificationIssues?.isEmpty != false)
+            } &&
+            feedbackResults(in: attempt).isEmpty == false &&
             remainingRepairs > 0 && remainingAttempts > 0 &&
             !dispatches.contains { $0.attempt == attempt.id }
+    }
+
+    func feedbackResults(in attempt: Attempt) -> [Result] {
+        requiredResults(in: attempt).compactMap { $0 }.filter {
+            ($0.verdict == .fail && !$0.evidence.isEmpty && $0.hasFeedback) ||
+                (automated == true && $0.canRequestEvidence && attempt.specificationIssues?.isEmpty != false)
+        }
     }
 
 }

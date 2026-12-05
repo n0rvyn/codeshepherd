@@ -284,7 +284,7 @@ final class ClaudeSessionAdapter {
             case activities([(item: JSONObject, editPath: String?, finished: Bool)])
             case toolResults([ToolResult])
             case hook(JSONObject, started: Bool)
-            case result(status: String, diagnostic: String?, usage: JSONObject?, messageIDs: [UUID], cost: Decimal?)
+            case result(status: String, diagnostic: String?, usage: JSONObject?, messageIDs: [UUID], cost: Decimal?, finalReply: String?)
         }
 
         let agentID: String?
@@ -337,9 +337,13 @@ final class ClaudeSessionAdapter {
                 let status = subtype == "success" && message["is_error"] as? Bool != true ? "completed" : "failed"
                 let diagnostic = status == "failed" ? ClaudeSessionAdapter.failureDiagnostic(message) : nil
                 let ids = message["user_message_uuids"] as? [String] ?? message.string("user_message_uuid").map { [$0] } ?? []
+                let reason = message.string("stop_reason")
+                let finalReply = status == "completed" && (reason == nil || reason == "end_turn" || reason == "stop_sequence")
+                    ? message.string("result") : nil
                 content = .result(status: status, diagnostic: diagnostic, usage: message.object("usage"),
                                   messageIDs: ids.compactMap(UUID.init(uuidString:)),
-                                  cost: message.number("codeshepherd_turn_cost_usd").flatMap { $0.isFinite && $0 >= 0 ? Decimal($0) : nil })
+                                  cost: message.number("codeshepherd_turn_cost_usd").flatMap { $0.isFinite && $0 >= 0 ? Decimal($0) : nil },
+                                  finalReply: finalReply)
             default:
                 return nil
             }
