@@ -629,10 +629,14 @@ enum SessionEvaluationDecision {
             let authority = "reference only"
         }
 
-        struct InvokedSkill: Encodable {
+        struct InvokedSkill: Codable {
             let sourceID: String
             let name: String
             let purpose: String
+        }
+
+        struct RecordedSkills: Decodable {
+            let invokedSkills: [InvokedSkill]?
         }
 
         struct ExecutionReference: Encodable {

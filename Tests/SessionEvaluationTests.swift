@@ -1561,6 +1561,26 @@ final class SessionEvaluationTests: XCTestCase {
             }
         }
         XCTAssertEqual(requests.count, 3)
+
+        await workspace.connect(.existing, socketPath: directory.appending(path: "missing.sock").path)
+        XCTAssertFalse(workspace.connected)
+        for id in ["filing", "development", "unresolved"] {
+            try await coordinator.reload(id)
+            try await coordinator.generateAgain(id, clarification: "Cover the editable URL and the model list.")
+            let request = try XCTUnwrap(requests.last)
+            XCTAssertEqual(request.objects("clarifications").count, 1)
+            if id == "filing" {
+                let initial = try XCTUnwrap(requests.first?.objects("invokedSkills").first)
+                let regenerated = request.objects("invokedSkills")
+                XCTAssertEqual(regenerated.count, 1)
+                XCTAssertEqual(regenerated.first?.string("sourceID"), initial.string("sourceID"))
+                XCTAssertEqual(regenerated.first?.string("name"), initial.string("name"))
+                XCTAssertEqual(regenerated.first?.string("purpose"), initial.string("purpose"))
+            } else {
+                XCTAssertNil(request["invokedSkills"])
+            }
+        }
+        XCTAssertEqual(requests.count, 6)
     }
 
     @MainActor
