@@ -26,12 +26,10 @@ run_check() {
   else
     statuses=("${PIPESTATUS[@]}")
   fi
-  # The benchmark reserves exit status 2 for measured budget overruns.
   if [[ "${statuses[0]}" == 2 && "${statuses[1]}" == 0 ]]; then
-    printf 'Performance warning: %s exceeded its budget. See %s\n' "$check" "$evidence/$log"
-  else
-    failed=1
+    printf 'Performance check %s exceeded its budget. See %s\n' "$check" "$evidence/$log" >&2
   fi
+  failed=1
 }
 run_check check "$evidence" cold-render.log
 run_check interactions "$evidence/interactions" interactions.log
@@ -48,7 +46,10 @@ if ! awk -v budget=90 '
       exit 1
     }
     printf "Waterfall scroll worst update p95 %.2f ms (budget %.2f ms)\n", worst, budget
-    if (worst > budget) print "Performance warning: waterfall-scroll exceeded its update budget."
+    if (worst > budget) {
+      print "Waterfall scroll exceeded its update budget."
+      exit 1
+    }
   }
 ' "$evidence/waterfall-scroll.log" | tee "$evidence/waterfall-scroll-budget.log"; then
   failed=1

@@ -33,7 +33,7 @@ The control and optimized windows showed the same activity cards and connector g
 
 At 2×, update p95 fell from 120.8 to 82.3 ms down and from 123.7 to 79.4 ms up. All three paired 2× captures were pixel-identical. The final warm CPU sample still spent most of its update time in AppKit and SwiftUI layout. A stationary Retina bitmap capture took 53.5 ms p95. [Retina control](../.build/waterfall-scroll/retina-control/scroll.csv) · [Retina optimized](../.build/waterfall-scroll/retina-optimized/scroll.csv) · [Final CPU sample](../.build/waterfall-scroll/final-warm-sample/cpu-sample.txt)
 
-The release command records six update p95 values and warns when any exceeds 90 ms. A replay failure or missing trial fails the check. All 3,600 fixture activities remained selectable, and the existing interaction and session tab checks passed. The cold-render check exceeded its 350 ms median budget on both the untouched control (618.9 ms) and the optimized build (614.8 ms). [Release regression reports](../.build/waterfall-scroll/release-regression/)
+The release command records six update p95 values and stops before building the app if any exceeds 90 ms, a replay fails, or a trial is missing. In the original regression runs, all 3,600 fixture activities remained selectable, and the interaction and session tab checks passed. The cold-render check exceeded its 350 ms median budget on both the untouched control (618.9 ms) and the optimized build (614.8 ms). [Release regression reports](../.build/waterfall-scroll/release-regression/)
 
 ## Existing reference workloads
 
