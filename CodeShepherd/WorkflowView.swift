@@ -4596,81 +4596,103 @@ private struct InspectorPages: View {
 
     private var destination: Destination? { entry.destination }
 
+    private func destinationContent() -> AnyView {
+        if case .issue(let thread) = destination, let issue = workspace.sessionIssue(for: thread) {
+            return AnyView(Group {
+                InspectorHeading(issue.title, icon: "exclamationmark.triangle.fill", tint: .orange)
+                Text(issue.message).textSelection(.enabled)
+                if let id = issue.turn, let turn = workspace.turns[id] {
+                    turnLink(turn)
+                }
+            })
+        }
+        if case .request(let id) = destination, let request = workspace.requests[id] {
+            return AnyView(Group {
+                explainButton(for: .request(id))
+                RequestDetails(workspace: workspace, request: request)
+                    .environment(\.sessionViewScope, "request/" + request.id)
+                    .id(request.receipt)
+            })
+        }
+        if case .rule = destination, let hit = workspace.selectedRuleHit {
+            return AnyView(Group {
+                InspectorHeading(hit.rule.name, icon: "bell.badge", tint: .orange)
+                LabeledContent("Rule", value: hit.rule.metric.title)
+                LabeledContent("Observed", value: (hit.lowerBound ? "≥ " : "") + hit.measured.formatted())
+                LabeledContent("Result", value: hit.outcome.title)
+                LabeledContent("Triggered at", value: hit.at.formatted(date: .abbreviated, time: .standard))
+                LabeledContent("Turn", value: hit.turn).textSelection(.enabled)
+                if let status = workspace.turnStatus(hit.turn, thread: hit.thread) {
+                    LabeledContent("Turn status", value: status)
+                }
+                if let detail = hit.detail { Text(detail).foregroundStyle(.secondary) }
+                if workspace.attentionRuleHits.contains(where: { $0.id == hit.id }) {
+                    Button("Dismiss from Needs you") { workspace.dismissRuleAttention(hit.id) }
+                }
+            })
+        }
+        if case .agent(let thread) = destination, let session = workspace.sessions[thread] {
+            return AnyView(Group {
+                if workspace.liveTurns[thread] != nil, workspace.runtimeConnected(for: thread) {
+                    TimelineView(.periodic(from: .now, by: 1)) { clock in
+                        agentDetails(workspace.workflowTiming(for: session, now: clock.date))
+                    }
+                } else {
+                    agentDetails(workspace.workflowTiming(for: session))
+                }
+            })
+        }
+        if case .activity(let id) = destination, let item = workspace.workflowActivity(id) {
+            return AnyView(Group {
+                activityDetails(item)
+            })
+        }
+        if case .turn(let id) = destination, let turn = workspace.turns[id] {
+            return AnyView(Group {
+                let status = workspace.turnStatus(id, thread: turn.thread) ?? turn.status
+                InspectorHeading("Turn", icon: "clock.arrow.circlepath", tint: .indigo,
+                                 subtitle: workspace.sessions[turn.thread].map(workspace.workflowAgentTitle))
+                    .background { target(.heading(id)) }
+                InspectorStatusBadge(status)
+                LabeledContent("Turn ID", value: id).textSelection(.enabled)
+                if turn.started != nil || turn.finished != nil {
+                    let elapsed = turn.started.flatMap { start in
+                        turn.finished.flatMap { $0 >= start ? durationLabel($0.timeIntervalSince(start)) : nil }
+                    }
+                    inspectorSurface {
+                        timingDetails(start: turn.started, end: turn.finished, duration: elapsed,
+                                      format: .dateTime.hour().minute().second())
+                    }
+                }
+                if !path.isEmpty || workspace.focusedWorkflowTurn != id {
+                    let activities = workspace.activities(in: turn.thread).filter { $0.turn == id }
+                    activityList("Tool calls", icon: "terminal", items: activities.filter(\.isToolCall))
+                    activityList("Hooks", icon: WorkflowIcon.anchor, items: activities.filter { $0.kind == "hookRun" })
+                }
+                if let message = turn.errorMessage, !message.isEmpty {
+                    Text(message).font(.callout).textSelection(.enabled)
+                }
+                if let message = turn.retryMessage, !message.isEmpty {
+                    contentSection("Retry reported", value: message)
+                }
+            })
+        }
+        return AnyView(Group {
+            ContentUnavailableView {
+                Label("Inspector", systemImage: "sidebar.right")
+            } description: {
+                Text("Select an activity or request.")
+            }
+        })
+    }
+
     var body: some View {
         let related = workspace.workflowRelatedActivity(to: destination)
         let relatedIDs = Set(related)
         let nearby = workspace.workflowSelection.filter { !relatedIDs.contains($0) }
         ScrollView {
             VStack(alignment: .leading, spacing: Style.pageSpacing) {
-                if case .issue(let thread) = destination, let issue = workspace.sessionIssue(for: thread) {
-                    InspectorHeading(issue.title, icon: "exclamationmark.triangle.fill", tint: .orange)
-                    Text(issue.message).textSelection(.enabled)
-                    if let id = issue.turn, let turn = workspace.turns[id] {
-                        turnLink(turn)
-                    }
-                } else if case .request(let id) = destination, let request = workspace.requests[id] {
-                    explainButton(for: .request(id))
-                    RequestDetails(workspace: workspace, request: request)
-                        .environment(\.sessionViewScope, "request/" + request.id)
-                        .id(request.receipt)
-                } else if case .rule = destination, let hit = workspace.selectedRuleHit {
-                    InspectorHeading(hit.rule.name, icon: "bell.badge", tint: .orange)
-                    LabeledContent("Rule", value: hit.rule.metric.title)
-                    LabeledContent("Observed", value: (hit.lowerBound ? "≥ " : "") + hit.measured.formatted())
-                    LabeledContent("Result", value: hit.outcome.title)
-                    LabeledContent("Triggered at", value: hit.at.formatted(date: .abbreviated, time: .standard))
-                    LabeledContent("Turn", value: hit.turn).textSelection(.enabled)
-                    if let status = workspace.turnStatus(hit.turn, thread: hit.thread) {
-                        LabeledContent("Turn status", value: status)
-                    }
-                    if let detail = hit.detail { Text(detail).foregroundStyle(.secondary) }
-                    if workspace.attentionRuleHits.contains(where: { $0.id == hit.id }) {
-                        Button("Dismiss from Needs you") { workspace.dismissRuleAttention(hit.id) }
-                    }
-                } else if case .agent(let thread) = destination, let session = workspace.sessions[thread] {
-                    if workspace.liveTurns[thread] != nil, workspace.runtimeConnected(for: thread) {
-                        TimelineView(.periodic(from: .now, by: 1)) { clock in
-                            agentDetails(workspace.workflowTiming(for: session, now: clock.date))
-                        }
-                    } else {
-                        agentDetails(workspace.workflowTiming(for: session))
-                    }
-                } else if case .activity(let id) = destination, let item = workspace.workflowActivity(id) {
-                    activityDetails(item)
-                } else if case .turn(let id) = destination, let turn = workspace.turns[id] {
-                    let status = workspace.turnStatus(id, thread: turn.thread) ?? turn.status
-                    InspectorHeading("Turn", icon: "clock.arrow.circlepath", tint: .indigo,
-                                     subtitle: workspace.sessions[turn.thread].map(workspace.workflowAgentTitle))
-                        .background { target(.heading(id)) }
-                    InspectorStatusBadge(status)
-                    LabeledContent("Turn ID", value: id).textSelection(.enabled)
-                    if turn.started != nil || turn.finished != nil {
-                        let elapsed = turn.started.flatMap { start in
-                            turn.finished.flatMap { $0 >= start ? durationLabel($0.timeIntervalSince(start)) : nil }
-                        }
-                        inspectorSurface {
-                            timingDetails(start: turn.started, end: turn.finished, duration: elapsed,
-                                          format: .dateTime.hour().minute().second())
-                        }
-                    }
-                    if !path.isEmpty || workspace.focusedWorkflowTurn != id {
-                        let activities = workspace.activities(in: turn.thread).filter { $0.turn == id }
-                        activityList("Tool calls", icon: "terminal", items: activities.filter(\.isToolCall))
-                        activityList("Hooks", icon: WorkflowIcon.anchor, items: activities.filter { $0.kind == "hookRun" })
-                    }
-                    if let message = turn.errorMessage, !message.isEmpty {
-                        Text(message).font(.callout).textSelection(.enabled)
-                    }
-                    if let message = turn.retryMessage, !message.isEmpty {
-                        contentSection("Retry reported", value: message)
-                    }
-                } else {
-                    ContentUnavailableView {
-                        Label("Inspector", systemImage: "sidebar.right")
-                    } description: {
-                        Text("Select an activity or request.")
-                    }
-                }
+                destinationContent()
                 if !related.isEmpty {
                     relatedActivity(related)
                 }
