@@ -550,9 +550,12 @@ struct WorkflowView: View {
             var proposed = clip.bounds
             proposed.origin.y = y
             let target = clip.constrainBoundsRect(proposed).origin
-            guard abs(clip.bounds.minY - target.y) > 1 else { return }
-            clip.scroll(to: target)
-            scroll.reflectScrolledClipView(clip)
+            if abs(clip.bounds.minY - target.y) > 1 {
+                clip.scroll(to: target)
+                scroll.reflectScrolledClipView(clip)
+            }
+            // Programmatic scrolling has already moved the native clip view.
+            updateViewport(clip.bounds)
         }
 
         var hasNativeViewport: Bool {
@@ -4376,7 +4379,8 @@ struct WorkflowPanSurface: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.viewportReadScheduled = false
-                guard let clip = self.observedClip, !clip.bounds.isEmpty, self.publishedViewport != clip.bounds else { return }
+                // A jump can publish an intermediate offset before a wheel event returns to the last reported one.
+                guard let clip = self.observedClip, !clip.bounds.isEmpty else { return }
                 self.publishedViewport = clip.bounds
                 self.onNativeViewportChange?(clip.bounds)
             }
