@@ -113,6 +113,10 @@ struct Verify {
         case "session-chat":
             guard args.count == 2 else { exit(2) }
             try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "subprocess-disconnect":
+            guard args.count == 3 else { exit(2) }
+            try await verifySubprocessDisconnect(directory: URL(fileURLWithPath: args[1], isDirectory: true),
+                                                 fixture: URL(fileURLWithPath: args[2]).standardizedFileURL)
         case "conversation-cache-render":
             guard args.count == 3 else { exit(2) }
             try await renderCachedConversation(directory: URL(fileURLWithPath: args[1], isDirectory: true),
@@ -663,6 +667,108 @@ struct Verify {
         let opened = await wait(.seconds(3)) { openedShell?.id == command.id && openedShell?.result?.output == expected }
         try require(opened, "The command card did not open its output in Inspector.")
         capture(window, path: directory.appending(path: "Workflow-Shell-Inspector.png").path)
+    }
+
+    @MainActor
+    static func verifySubprocessDisconnect(directory: URL, fixture: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try require(FileManager.default.isExecutableFile(atPath: fixture.path), "The subprocess fixture must be executable.")
+        let manager = FileManager.default
+        try require(!manager.fileExists(atPath: directory.path), "Choose a new subprocess fixture directory.")
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        setenv("AGENTTRACTER_CODEX", fixture.path, 1)
+        setenv("AGENTTRACTER_CLAUDE_NODE", fixture.path, 1)
+        setenv("AGENTTRACTER_CLAUDE_BRIDGE", fixture.path, 1)
+        setenv("AGENTTRACTER_CLAUDE", fixture.path, 1)
+        UserDefaults.standard.setVolatileDomain(["workflow.orientation": "horizontal", "codexExecutable": fixture.path],
+                                                forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let prompt = "Verify a manual retry after the subprocess disconnects"
+
+        for isClaude in [true, false] {
+            let runtime = isClaude ? "Claude Code" : "managed Codex"
+            let root = directory.appending(path: isClaude ? "claude" : "codex")
+            try manager.createDirectory(at: root, withIntermediateDirectories: true)
+            setenv("CODESHEPHERD_DISCONNECT_FIXTURE", root.path, 1)
+            let exitOnLaunch = root.appending(path: "exit-on-launch")
+            let breakPipe = root.appending(path: "break-pipe")
+            let closedReader = root.appending(path: "closed-reader")
+            let accepted = root.appending(path: "accepted")
+            let rpc = RPC()
+            let cache = SessionCache(directory: root.appending(path: "cache"))
+            var session = Session(id: isClaude ? "claude:pipe-fixture" : "pipe-fixture", title: "Pipe fixture", cwd: root.path)
+            if isClaude {
+                session.claudeManaged = true
+                session.claudeLaunchOptions = .init(claudeRuntimeID: ClaudeRuntime.subscriptionID)
+            }
+            try await cache.save(index: .init(sessions: [session], selected: nil, lastRefreshed: nil), histories: [:], removing: [])
+            let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+            await workspace.restoreSavedData()
+            defer { rpc.close() }
+            try Data().write(to: exitOnLaunch)
+            if isClaude {
+                let startup = ClaudeCode()
+                let disconnected: Bool
+                do {
+                    _ = try await startup.call("fixture/startup")
+                    disconnected = false
+                } catch {
+                    disconnected = true
+                }
+                startup.close()
+                try require(disconnected && !manager.fileExists(atPath: exitOnLaunch.path),
+                            "The immediate Claude exit did not return a disconnect error.")
+            } else {
+                await workspace.connect(.managed)
+                try require(!workspace.connected && !manager.fileExists(atPath: exitOnLaunch.path),
+                            "The immediate Codex exit did not leave the transport disconnected.")
+                await workspace.connect(.managed)
+                try require(workspace.connected, "The healthy Codex replacement did not connect.")
+            }
+
+            if isClaude {
+                workspace.selectedSession = session.id
+            } else {
+                await workspace.select(session.id)
+            }
+            let draft = SessionChatDraft.saved(in: workspace, thread: session.id)
+            func send(waitingFor condition: () -> Bool) async throws -> Bool {
+                let window = makeRenderWindow(WorkView(workspace: workspace))
+                defer { window.close() }
+                let editor = try requireValue(window.contentView.flatMap(messageEditor), "The \(runtime) composer was missing.")
+                try require(window.makeFirstResponder(editor), "Could not focus the \(runtime) composer.")
+                let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+                    "Could not construct the send shortcut.")
+                if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+                return await wait(.seconds(5), for: condition)
+            }
+            draft.edit(prompt)
+            let healthy = try await send { draft.text.isEmpty && workspace.liveTurns[session.id] == nil }
+            try require(healthy, draft.error ?? "\(runtime) did not accept the healthy control.")
+            let received = try String(contentsOf: accepted, encoding: .utf8)
+            try require(received == prompt, "The healthy runtime received the wrong text.")
+            try manager.removeItem(at: accepted)
+            try Data().write(to: breakPipe)
+            let readerClosed = await wait(.seconds(3)) { manager.fileExists(atPath: closedReader.path) }
+            try require(readerClosed, "The \(runtime) fixture did not close its reader.")
+            let pidText = try String(contentsOf: closedReader, encoding: .utf8)
+            let pid = try requireValue(Int32(pidText), "The fixture did not record its PID.")
+            try require(kill(pid, 0) == 0, "The fixture must still be alive when the send starts.")
+            draft.edit(prompt)
+            let failed = try await send { draft.error != nil }
+            try require(failed && draft.text == prompt && !manager.fileExists(atPath: accepted.path),
+                        "The \(runtime) pipe failure did not preserve the unsent draft. Error: \(draft.error ?? "none"); draft: \(draft.text)")
+            let exited = await wait(.seconds(3)) { kill(pid, 0) == -1 && errno == ESRCH }
+            try require(exited, "\(runtime) still owns a running subprocess after its input pipe closed (PID \(pid)).")
+            if !isClaude { await workspace.connect(.managed) }
+            let retried = try await send { draft.text.isEmpty && workspace.liveTurns[session.id] == nil }
+            try require(retried, draft.error ?? "The \(runtime) manual retry did not finish.")
+            let retriedText = try String(contentsOf: accepted, encoding: .utf8)
+            try require(retriedText == prompt, "The replacement runtime received the wrong draft.")
+            print("\(runtime): immediate exit, healthy send, live child cleanup, draft preservation and manual retry passed.")
+        }
     }
 
     @MainActor

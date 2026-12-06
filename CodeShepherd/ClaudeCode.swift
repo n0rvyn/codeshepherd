@@ -83,7 +83,11 @@ final class ClaudeCode {
     }
 
     private func disconnectBridge() {
+        let disconnected = process
         close()
+        if let disconnected, disconnected.isRunning {
+            disconnected.terminate()
+        }
         onDisconnect?()
     }
 
