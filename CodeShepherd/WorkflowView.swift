@@ -4208,10 +4208,15 @@ enum WorkflowZoom {
     static func magnify(_ current: DateInterval, within domain: DateInterval, by magnification: CGFloat,
                         anchor position: CGFloat) -> DateInterval {
         guard magnification.isFinite, magnification > 0 else { return current }
-        let anchor = Double(min(1, max(0, position)))
         // The App Server history reports item timestamps in milliseconds.
         let duration = min(domain.duration, max(0.001, current.duration / Double(magnification)))
         guard duration < domain.duration else { return domain }
+        // Recentering an unchanged range can round its end down and exclude the last activity.
+        if magnification == 1, duration == current.duration,
+           current.start >= domain.start, current.end <= domain.end {
+            return current
+        }
+        let anchor = Double(min(1, max(0, position)))
         let focus = current.start.addingTimeInterval(current.duration * anchor)
         return clamped(start: focus.addingTimeInterval(-duration * anchor), duration: duration, within: domain)
     }

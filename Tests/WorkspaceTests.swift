@@ -2076,6 +2076,16 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(WorkflowZoom.magnify(zoomed, within: domain, by: 0.25, anchor: 0.75), domain)
     }
 
+    func testUnitMagnificationKeepsActivityAtTheExactRangeEnd() {
+        let end = Date(timeIntervalSinceReferenceDate: 818_477_700.0000365)
+        let domain = DateInterval(start: end.addingTimeInterval(-500), end: end)
+        let current = DateInterval(start: end.addingTimeInterval(-238.00017395), end: end)
+        let visible = WorkflowZoom.magnify(current, within: domain, by: 1, anchor: 0.5)
+
+        XCTAssertEqual(visible, current)
+        XCTAssertTrue(visible.contains(end))
+    }
+
     func testWorkflowClockRequiresLiveWorkOnTheConnectedThread() {
         let start = Date(timeIntervalSince1970: 100)
         let running = TurnSpan(id: "run", thread: "thread", started: start, finished: nil, status: "inProgress")
