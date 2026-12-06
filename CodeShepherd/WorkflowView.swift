@@ -74,7 +74,7 @@ struct WorkflowView: View {
     @SessionRemembered("workflow.vertical.atLatest") private var verticalAtLatest = true
     @State private var verticalLaneOffset: CGFloat = 0
     @State private var connectorGeometry = VerticalConnectorGeometry()
-    @State private var navigationState = NavigationState()
+    @State private var verticalNavigation = VerticalNavigation()
     @State private var verticalJump: VerticalJump?
     @State private var terminalScroll: UUID?
     @State private var verticalRevealRange: DateInterval?
@@ -84,13 +84,7 @@ struct WorkflowView: View {
     @State private var pinnedCard: VerticalCardSelection?
     @State private var returningCard: VerticalCardReturn?
     @SessionRemembered("workflow.subagentsExpanded") private var subagentsExpanded = false
-    @SessionRemembered("workflow.frozen") private var frozenRange = FrozenRange()
-
-    private var frozen: DateInterval? {
-        get { frozenRange.current }
-        nonmutating set { frozenRange.current = newValue }
-    }
-
+    @SessionRemembered("workflow.frozen") private var frozen: DateInterval? = nil
     @State private var related: Set<String> = []
     @State private var rangeBrush = WorkflowRangeBrush()
     @SessionRemembered("workflow.inspectedRange") private var inspectedRange: DateInterval? = nil
@@ -143,9 +137,7 @@ struct WorkflowView: View {
             VStack(spacing: 0) {
                 HStack {
                     if orientation == .vertical || full.duration > viewport.duration || zoom != nil || (live && !following) {
-                        NavigationReader(state: navigationState) {
-                            navigation(full, viewport: viewport, live: live, visibility: $0)
-                        }
+                        navigation(full, viewport: viewport, live: live)
                     }
                     Spacer()
                     ViewThatFits(in: .horizontal) {
@@ -196,8 +188,7 @@ struct WorkflowView: View {
                         terminalScroll = UUID()
                     }
                 } else if frozen == nil, zoom == nil {
-                    // The chart already displays this default. Remember it without invalidating the chart.
-                    frozenRange.seed(defaultRange(in: full))
+                    frozen = defaultRange(in: full)
                 }
             }
             .onChange(of: bounds.latest) { previous, latest in
@@ -214,7 +205,7 @@ struct WorkflowView: View {
                 trackedSubmission = nil
                 followAfterJump = false
                 liveFollowHeld = false
-                navigationState.update(VerticalNavigation())
+                verticalNavigation = VerticalNavigation()
                 zoom = nil
                 frozen = defaultRange(in: full)
                 followOverride = nil
@@ -299,13 +290,12 @@ struct WorkflowView: View {
         .font(.caption).foregroundStyle(.secondary)
     }
 
-    private func navigation(_ full: DateInterval, viewport: DateInterval, live: Bool,
-                            visibility: VerticalNavigation) -> some View {
+    private func navigation(_ full: DateInterval, viewport: DateInterval, live: Bool) -> some View {
         let measuresLatest = Self.latestActivityTarget != nil
         let measuresJump = Self.jumpToLatestTarget != nil
-        let jumpEnabled = visibility.hasMessage && !visibility.messageVisible
+        let jumpEnabled = verticalNavigation.hasMessage && !verticalNavigation.messageVisible
         let latestDisabled = orientation == .vertical
-            ? !visibility.hasActivity || (visibility.activityVisible && (!live || following) && zoom == nil)
+            ? !verticalNavigation.hasActivity || (verticalNavigation.activityVisible && (!live || following) && zoom == nil)
             : viewport.end >= full.end && zoom == nil && (!live || following)
         return HStack(spacing: 8) {
             Button {
@@ -616,41 +606,7 @@ struct WorkflowView: View {
         let viewport: CGRect
     }
 
-    @Observable fileprivate final class FrozenRange {
-        @ObservationIgnored private var range: DateInterval?
-
-        var current: DateInterval? {
-            get {
-                access(keyPath: \.current)
-                return range
-            }
-            set {
-                guard range != newValue else { return }
-                withMutation(keyPath: \.current) { range = newValue }
-            }
-        }
-
-        func seed(_ value: DateInterval) {
-            if range == nil { range = value }
-        }
-    }
-
-    @Observable fileprivate final class NavigationState {
-        private(set) var visibility = VerticalNavigation()
-
-        func update(_ visibility: VerticalNavigation) {
-            if self.visibility != visibility { self.visibility = visibility }
-        }
-    }
-
-    private struct NavigationReader<Content: View>: View {
-        let state: NavigationState
-        @ViewBuilder let content: (VerticalNavigation) -> Content
-
-        var body: some View { content(state.visibility) }
-    }
-
-    fileprivate struct VerticalNavigation: Equatable {
+    private struct VerticalNavigation: Equatable {
         var hasActivity = false
         var activityVisible = false
         var hasMessage = false
@@ -991,7 +947,7 @@ struct WorkflowView: View {
                             if let probe { Self.verticalCardLayoutTarget?(probe.frames, probe.viewport) }
                         }
                         .onChange(of: navigation, initial: true) {
-                            navigationState.update(navigation)
+                            if verticalNavigation != navigation { verticalNavigation = navigation }
                         }
                         .task(id: shouldResumeFollowing) {
                             guard shouldResumeFollowing else { return }
