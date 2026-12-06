@@ -717,6 +717,7 @@ struct WorkView: View {
                     tabs(session)
                     Divider()
                     sessionPane(session, shell: shell)
+                        .id(session.id)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 if showsInspector {
@@ -734,11 +735,11 @@ struct WorkView: View {
                     .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
                            idealWidth: WorkbenchSidebarLayout.inspectorPreferred,
                            maxWidth: WorkbenchSidebarLayout.inspectorPreferred)
+                    .id(session.id)
                 }
             }
             .onPreferenceChange(WorkflowView.OffscreenCard.self) { offscreenWorkflowCard = $0 }
             .environment(\.sessionViewState, workspace.sessionViewState(for: session.id))
-            .id(session.id)
         } else {
             ContentUnavailableView {
                 Label(workspace.sessions.isEmpty ? "No sessions yet" : "Choose a session",
