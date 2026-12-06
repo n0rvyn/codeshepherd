@@ -116,7 +116,7 @@ The first run of the release command stopped before app compilation when trial f
 
 ## Release check
 
-Run `bash Tools/Release.sh` from the repository. The script compiles the benchmark with the Xcode Release optimization settings, runs five fresh render processes, verifies native interactions, layout and Sessions tab clicks, and verifies storage. Measured budget overruns warn and remain in the release evidence. A failed render, missing reading, or incomplete readback aborts the release before Xcode builds the app. Keep the logs, render readings and PNGs next to the release bundle under `.build/releases/`. Build and test development iterations separately.
+Run `bash Tools/Release.sh` from the repository. The script compiles the benchmark with the Xcode Release optimization settings, runs five fresh render processes, and verifies native interactions, layout, waterfall scrolling, Sessions tab clicks, and storage. A budget overrun, failed check, missing reading, or incomplete readback stops the release before Xcode builds the app. Keep the logs, render readings, and PNGs in the release directory under `.build/releases/`. Build and test development iterations separately.
 
 Set `AGENTTRACTER_RELEASE_DERIVED_DATA` to an absolute path under `.build/` to reuse a dedicated Xcode cache. Xcode still builds the current source. The script keeps a copy of the measured executable and the verified app in the new release directory.
 
