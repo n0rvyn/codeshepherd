@@ -413,7 +413,10 @@ struct WorkflowView: View {
                                  earliest: Date?, latest: Date, live: Bool,
                                  colors: [WorkflowCategory: Color]) -> some View {
         let history = domain(earliest, end: latest)
-        return VStack(spacing: 0) {
+        let stack = orientation == .vertical
+            ? AnyLayout(VerticalWorkflowLayout())
+            : AnyLayout(VStackLayout(spacing: 0))
+        return stack {
             timelinePlot(layout, size: size, earliest: earliest, latest: latest, history: history,
                          live: live, colors: colors)
             liveActivity(colors: colors, includesActivities: layout.hasItems, paired: orientation == .vertical)
@@ -488,12 +491,12 @@ struct WorkflowView: View {
         return AnyView(horizontalChart(layout, size: size, domain: history, now: nil, colors: colors))
     }
 
-    private func liveActivity(colors: [WorkflowCategory: Color], includesActivities: Bool, paired: Bool = false) -> some View {
-        WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
+    private func liveActivity(colors: [WorkflowCategory: Color], includesActivities: Bool, paired: Bool = false) -> AnyView {
+        AnyView(WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
                              composer: composer, openShell: openShell, includesActivities: includesActivities, paired: paired,
                              checks: deliveryHistory.checks[root] ?? [:], expandedDeliveryCheck: $expandedDeliveryCheck)
             .padding(.horizontal, 12)
-            .padding(.bottom, 8)
+            .padding(.bottom, 8))
     }
 
     private enum VerticalDimensions {
@@ -6609,6 +6612,54 @@ private func queuedClaudeMessageActions(_ workspace: Workspace, item: Activity) 
         }
         Button("Remove queued message", systemImage: "xmark") {
             workspace.removeQueuedClaudeMessage(id, from: item.thread)
+        }
+    }
+}
+
+private struct VerticalWorkflowLayout: Layout {
+    private let stack = AnyLayout(VStackLayout(spacing: 0))
+
+    static var layoutProperties: LayoutProperties {
+        var properties = LayoutProperties()
+        properties.stackOrientation = .vertical
+        return properties
+    }
+
+    func makeCache(subviews: Subviews) -> AnyLayout.Cache {
+        stack.makeCache(subviews: subviews)
+    }
+
+    func updateCache(_ cache: inout AnyLayout.Cache, subviews: Subviews) {
+        stack.updateCache(&cache, subviews: subviews)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) -> CGSize {
+        if let width = proposal.width, let height = proposal.height,
+           width.isFinite, height.isFinite, width > 0, height > 0 {
+            return CGSize(width: width, height: height)
+        }
+        return stack.sizeThatFits(proposal: proposal, subviews: subviews, cache: &cache)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) {
+        guard let chart = subviews.first else { return }
+        let controls = subviews.dropFirst()
+        let width = ProposedViewSize(width: bounds.width, height: nil)
+        let heights = controls.map { $0.sizeThatFits(width).height }
+        let chartHeight = bounds.height - heights.reduce(0, +)
+        guard chartHeight > 0 else {
+            stack.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
+            return
+        }
+        // Only the chart expands. Give it the final size after measuring the
+        // composer and navigator, so their layout never sizes the chart provisionally.
+        chart.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top,
+                    proposal: ProposedViewSize(width: bounds.width, height: chartHeight))
+        var y = bounds.minY + chartHeight
+        for (control, height) in zip(controls, heights) {
+            control.place(at: CGPoint(x: bounds.midX, y: y), anchor: .top,
+                          proposal: ProposedViewSize(width: bounds.width, height: height))
+            y += height
         }
     }
 }

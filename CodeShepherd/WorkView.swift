@@ -251,7 +251,7 @@ struct WorkView: View {
             sidebar: .leading(Self.moduleSidebarWidth),
             minimumFillPaneWidth: workspace.page == .work ? Self.inspectorSplitPreferredWidth : nil
         ) {
-            sidebar
+            AnyView(sidebar)
             Divider()
             Group {
                 if workspace.page == .work {
@@ -285,11 +285,13 @@ struct WorkView: View {
             SessionSwitchKeys(workspace: workspace)
         }
         .focusedSceneValue(\.openNewSession, canOpenNewSession ? openNewSession : nil)
-        .sheet(isPresented: $showingNewSession) { NewSessionSheet(workspace: workspace, directory: $directory) }
+        .sheet(isPresented: $showingNewSession) {
+            AnyView(NewSessionSheet(workspace: workspace, directory: $directory))
+        }
         .sheet(isPresented: $showingLaunchProfiles) {
-            ConfigurationSheet(title: "Launch Profiles") {
+            AnyView(ConfigurationSheet(title: "Launch Profiles") {
                 AgentLaunchProfilesView(operations: workspace.operations, workspace: workspace)
-            }
+            })
         }
         .onChange(of: inspectorSelection) { _, selection in
             if !selection.isEmpty, let thread = workspace.selectedSession {
@@ -324,18 +326,18 @@ struct WorkView: View {
             }.padding(16).frame(width: 510, height: 380))
         }
         .sheet(isPresented: Binding(get: { evidenceThreads != nil }, set: { if !$0 { evidenceThreads = nil } })) {
-            SourceEvidenceView(operations: workspace.operations, workspace: workspace,
-                               sessionThreads: evidenceThreads, library: EvidenceLibrary())
+            AnyView(SourceEvidenceView(operations: workspace.operations, workspace: workspace,
+                                       sessionThreads: evidenceThreads, library: EvidenceLibrary()))
         }
         .sheet(isPresented: $workspace.showingCommandPalette, onDismiss: {
             guard launchProfilesAfterPalette else { return }
             launchProfilesAfterPalette = false
             showingLaunchProfiles = true
         }) {
-            CommandPalette(workspace: workspace, openLaunchProfiles: { launchProfilesAfterPalette = true })
+            AnyView(CommandPalette(workspace: workspace, openLaunchProfiles: { launchProfilesAfterPalette = true }))
         }
         .sheet(item: $eventExplanation) { request in
-            WorkflowEventExplanationSheet(workspace: workspace, request: request) { selection in
+            AnyView(WorkflowEventExplanationSheet(workspace: workspace, request: request) { selection in
                 eventExplanation = nil
                 switch selection {
                 case .activity(let id):
@@ -343,7 +345,7 @@ struct WorkView: View {
                 case .request(let id):
                     if let request = workspace.requests[id] { workspace.revealWorkflowRequest(request) }
                 }
-            }
+            })
         }
         .confirmationDialog("Stop this turn?", isPresented: $confirmStop) {
             if let id = workspace.selectedSession {
@@ -673,7 +675,7 @@ struct WorkView: View {
     }
 
     private var work: AnyView {
-        AnyView(WorkbenchStatusLayout() {
+        AnyView(WorkbenchStatusLayout(fillsWorkflow: workspace.pane == .workflow && workspace.selectedSession != nil) {
             HStack {
                 if !workspace.connected {
                     Label(workspace.connecting && workspace.lastRefreshed == nil ? "Connecting to Codex"
@@ -2896,6 +2898,8 @@ private struct WorkbenchSidebarLayout: Layout {
 }
 
 private struct WorkbenchStatusLayout: Layout {
+    let fillsWorkflow: Bool
+
     static var layoutProperties: LayoutProperties {
         var properties = LayoutProperties()
         properties.stackOrientation = .vertical
@@ -2905,6 +2909,12 @@ private struct WorkbenchStatusLayout: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
         let height = proposal.height.flatMap { $0.isFinite ? $0 : nil }
+        // The Workflow consumes the remaining finite pane. Defer measuring its
+        // view tree until placement supplies the exact area below the status row.
+        if fillsWorkflow, let width, let height, height > 0,
+           width >= WorkbenchSidebarLayout.inspectorPreferred * 2 {
+            return CGSize(width: width, height: height)
+        }
         let top = ProposedViewSize(width: width, height: nil)
         let status = subviews[0].sizeThatFits(top)
         let divider = subviews[1].sizeThatFits(top).height
