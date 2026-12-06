@@ -1372,37 +1372,47 @@ struct WorkflowView: View {
         let selectedThread = inspectedAgentThread
         let revealsLane = selectedThread.map { $0 != root } ?? false
         let reveal = workspace.workflowReveal
+        let lanesOverflow = rows.total + VerticalDimensions.ruler > chartWidth
+        let plot = AnyView(verticalPlot(tracks, blocks: chartBlocks, rows: rows, length: length,
+                                        domain: domain, range: range, now: now, colors: colors, recovery: recovery))
         return AnyView(VStack(alignment: .leading, spacing: 1) {
-            ScrollViewReader { laneScroll in
-                ScrollView(.horizontal) {
-                    verticalPlot(tracks, blocks: chartBlocks, rows: rows, length: length,
-                                 domain: domain, range: range, now: now, colors: colors, recovery: recovery)
-                        .overlay(alignment: .topLeading) {
-                            HStack(spacing: 0) {
-                                Color.clear.frame(width: rows.origin(2) + VerticalDimensions.ruler).id(root)
-                                if rows.expanded {
-                                    Color.clear.frame(width: Rows.subagentHeading)
-                                    ForEach(layout.agentLanes) { lane in
-                                        Color.clear.frame(width: rows.height(for: lane.id)).id(lane.id)
+            Group {
+                if lanesOverflow {
+                    ScrollViewReader { laneScroll in
+                        ScrollView(.horizontal) {
+                            plot
+                                .overlay(alignment: .topLeading) {
+                                    HStack(spacing: 0) {
+                                        Color.clear.frame(width: rows.origin(2) + VerticalDimensions.ruler).id(root)
+                                        if rows.expanded {
+                                            Color.clear.frame(width: Rows.subagentHeading)
+                                            ForEach(layout.agentLanes) { lane in
+                                                Color.clear.frame(width: rows.height(for: lane.id)).id(lane.id)
+                                            }
+                                        }
                                     }
+                                    .frame(height: 1)
+                                    .allowsHitTesting(false)
                                 }
-                            }
-                            .frame(height: 1)
-                            .allowsHitTesting(false)
                         }
-                }
-                .onScrollGeometryChange(for: CGFloat.self) {
-                    max(0, $0.contentOffset.x + $0.contentInsets.leading)
-                } action: { _, offset in verticalLaneOffset = offset }
-                .scrollIndicators(rows.total + VerticalDimensions.ruler > chartWidth ? .automatic : .hidden)
-                .onChange(of: reveal) {
-                    if let selectedThread, !revealsLane || rows.expanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
-                }
-                .onChange(of: subagentsExpanded) {
-                    if let selectedThread, subagentsExpanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                        .onScrollGeometryChange(for: CGFloat.self) {
+                            max(0, $0.contentOffset.x + $0.contentInsets.leading)
+                        } action: { _, offset in verticalLaneOffset = offset }
+                        .onChange(of: reveal) {
+                            if let selectedThread, !revealsLane || rows.expanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                        }
+                        .onChange(of: subagentsExpanded, initial: true) {
+                            if let selectedThread, subagentsExpanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                        }
+                    }
+                } else {
+                    plot
                 }
             }
-            .frame(width: chartWidth, height: length + 20)
+            .frame(width: chartWidth, height: length + 20, alignment: .topLeading)
+            .onChange(of: lanesOverflow) {
+                if !lanesOverflow, verticalLaneOffset != 0 { verticalLaneOffset = 0 }
+            }
             .overlay(alignment: .topLeading) {
                 verticalRuler(length: length, domain: domain, range: range, now: now)
             }
@@ -3986,7 +3996,8 @@ private struct WorkflowFilters: NSViewRepresentable {
 
         func update(colors: [WorkflowCategory: Color], hidden: Set<WorkflowCategory>) {
             for (category, button) in zip(Self.categories, buttons) {
-                button.state = hidden.contains(category) ? .off : .on
+                let state: NSControl.StateValue = hidden.contains(category) ? .off : .on
+                if button.state != state { button.state = state }
                 let color = colors[category, default: category.defaultColor]
                 if previousColors[category] != color {
                     (button.cell as? FilterCell)?.icon = Self.icon(for: category, color: color)
@@ -4018,9 +4029,10 @@ private struct WorkflowFilters: NSViewRepresentable {
             let columns = Self.columns(for: bounds.width)
             let width = max(0, (bounds.width - 40 + 8) / CGFloat(columns) - 8)
             for (index, button) in buttons.enumerated() {
-                button.frame = CGRect(x: 20 + CGFloat(index % columns) * (width + 8),
-                                      y: 10 + CGFloat(index / columns) * 21,
-                                      width: width, height: 14)
+                let frame = CGRect(x: 20 + CGFloat(index % columns) * (width + 8),
+                                   y: 10 + CGFloat(index / columns) * 21,
+                                   width: width, height: 14)
+                if button.frame != frame { button.frame = frame }
             }
         }
 
