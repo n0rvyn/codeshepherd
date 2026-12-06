@@ -184,6 +184,8 @@ struct WorkView: View {
     @State private var workflowCardToLocate: String?
     @State private var composerFocus: (thread: String, request: UUID)?
     @State private var chatSending: Set<String> = []
+    @State private var workflowMessage: [String: UUID] = [:]
+    @AppStorage(WorkflowView.orientationKey) private var workflowOrientation = WorkflowView.Orientation.vertical
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var confirmStop = false
     @State private var showReviewSheet = false
@@ -758,7 +760,7 @@ struct WorkView: View {
                 }
                 workspace.clearInspectorSelection()
                 inspectedShells[session.id] = command.id
-            }, explain: explainEvent, cardToLocate: $workflowCardToLocate))
+            }, explain: explainEvent, cardToLocate: $workflowCardToLocate, submittedMessage: workflowMessage[session.id]))
         case .changes: AnyView(changes(session.id))
         case .review: AnyView(review(session.id))
         case .insight:
@@ -925,13 +927,22 @@ struct WorkView: View {
             let commands = draft.slashSelections
             let screenshots = draft.droppedScreenshots
             draft.error = nil
+            let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pending = workflowOrientation == .vertical && !text.isEmpty && !input.hasPrefix("!")
+                ? workspace.beginWorkflowMessage(text, thread: thread) : nil
+            if let pending { workflowMessage[thread] = pending }
             Task {
                 defer { chatSending.remove(thread) }
                 do {
                     let submission = try await TemporaryScreenshot.submission(input, copies: screenshots)
-                    try await workspace.sendSessionChat(submission, thread: thread, action: action, slashSelections: commands)
+                    try await workspace.sendSessionChat(submission, thread: thread, action: action,
+                                                        slashSelections: commands, workflowMessage: pending)
                     if draft.text == input { draft.edit("") }
                 } catch {
+                    if let pending {
+                        workspace.clearWorkflowMessage(pending, thread: thread)
+                        if workflowMessage[thread] == pending { workflowMessage[thread] = nil }
+                    }
                     draft.error = error.localizedDescription
                 }
             }

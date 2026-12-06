@@ -313,6 +313,14 @@ struct Activity: Identifiable {
     fileprivate static let steeredMessagePrefix = "codeshepherd-steer:"
     fileprivate static let queuedMessagePrefix = "codeshepherd-queue:"
 
+    var workflowMessageID: UUID? {
+        guard let clientMessageID else { return nil }
+        if isSteeredUserMessage {
+            return UUID(uuidString: String(clientMessageID.dropFirst(Self.steeredMessagePrefix.count)))
+        }
+        return queuedMessageID ?? UUID(uuidString: clientMessageID)
+    }
+
     var queuedMessageID: UUID? {
         guard let clientMessageID, clientMessageID.hasPrefix(Self.queuedMessagePrefix) else { return nil }
         return UUID(uuidString: String(clientMessageID.dropFirst(Self.queuedMessagePrefix.count)))
@@ -334,7 +342,7 @@ struct Activity: Identifiable {
         self.item = item
         self.kind = kind
         messagePhase = kind == "agentMessage" ? value.string("phase") : nil
-        clientMessageID = kind == "userMessage" ? value.string("clientId") : nil
+        clientMessageID = kind == "userMessage" ? (value.string("clientId") ?? previous?.clientMessageID) : nil
         evaluationSynthetic = value["evaluationSynthetic"] as? Bool ?? previous?.evaluationSynthetic
         evaluationSourceParts = kind == "userMessage" ? value.objects("content").compactMap(SessionEvaluation.Source.Part.init) : nil
         self.started = started
@@ -923,6 +931,7 @@ final class Workspace: ObservableObject {
             }
         }
     }
+    @Published private var workflowPendingMessages: [String: [UUID: ActivityRecord]] = [:]
     private var claudeFileEdits: [String: String] = [:]
     private struct ClaudeTaskRun {
         let id: String?
@@ -3633,11 +3642,35 @@ final class Workspace: ObservableObject {
     }
 
     struct QueuedClaudeMessage: Identifiable, Equatable {
-        let id = UUID()
+        let id: UUID
         let text: String
         let queuedAt = Date.now
         var sending = false
         var error: String?
+
+        init(id: UUID = UUID(), text: String) {
+            self.id = id
+            self.text = text
+        }
+    }
+
+    func beginWorkflowMessage(_ text: String, thread: String) -> UUID {
+        let id = UUID()
+        let timestamp = Date.now
+        let item = Activity(item: ["id": id.uuidString, "type": "userMessage", "status": "pending",
+                                   "clientId": id.uuidString, "content": [["type": "text", "text": text]]],
+                            thread: thread, turn: id.uuidString, started: timestamp, finished: timestamp)
+        if let item {
+            activityRevisionsByThread[thread, default: 0] &+= 1
+            workflowPendingMessages[thread, default: [:]][id] = ActivityRecord(item)
+        }
+        return id
+    }
+
+    func clearWorkflowMessage(_ id: UUID, thread: String) {
+        guard var pending = workflowPendingMessages[thread], pending.removeValue(forKey: id) != nil else { return }
+        activityRevisionsByThread[thread, default: 0] &+= 1
+        workflowPendingMessages[thread] = pending.isEmpty ? nil : pending
     }
 
     private var sendingClaudeQueues = Set<String>()
@@ -3689,14 +3722,14 @@ final class Workspace: ObservableObject {
     }
 
     func sendSessionChat(_ text: String, thread: String, action: SessionChatAction,
-                         slashSelections: [CodexSlashCommand] = []) async throws {
+                         slashSelections: [CodexSlashCommand] = [], workflowMessage: UUID? = nil) async throws {
         if text.hasPrefix("!") {
             try await runChatShellCommand(String(text.dropFirst()), thread: thread, directory: sessions[thread]?.cwd ?? "")
             recordSessionVisit(thread)
             return
         }
         if case .sendNow(let turn) = action {
-            try await sendClaudeQueueNow(text, thread: thread, originalTurn: turn)
+            try await sendClaudeQueueNow(text, thread: thread, originalTurn: turn, workflowMessage: workflowMessage)
             recordSessionVisit(thread)
             return
         }
@@ -3704,7 +3737,9 @@ final class Workspace: ObservableObject {
             let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
             let wasEmpty = claudeMessageQueues[thread]?.isEmpty != false
-            claudeMessageQueues[thread, default: []].append(QueuedClaudeMessage(text: text))
+            let message = QueuedClaudeMessage(id: workflowMessage ?? UUID(), text: text)
+            claudeMessageQueues[thread, default: []].append(message)
+            clearWorkflowMessage(message.id, thread: thread)
             if wasEmpty, liveTurns[thread] == nil { sendNextQueuedClaudeMessage(for: thread) }
             recordSessionVisit(thread)
             return
@@ -3723,15 +3758,17 @@ final class Workspace: ObservableObject {
         }
         if command == .goal {
             try await startCodexGoal(argument, thread: thread)
+            if let workflowMessage { clearWorkflowMessage(workflowMessage, thread: thread) }
             recordSessionVisit(thread)
             return
         }
         switch action {
         case .send:
-            try await send(argument, thread: thread, requiresIdle: true, skills: skills)
+            try await send(argument, thread: thread, clientMessageID: workflowMessage?.uuidString,
+                           requiresIdle: true, skills: skills)
         case .steer(let turn):
             try await send(argument, thread: thread, active: turn,
-                           clientMessageID: Activity.steeredMessagePrefix + UUID().uuidString,
+                           clientMessageID: Activity.steeredMessagePrefix + (workflowMessage ?? UUID()).uuidString,
                            requiresCurrentTurn: true, skills: skills)
         case .unavailable(let reason):
             throw RPCError.rejected(reason)
@@ -3752,7 +3789,8 @@ final class Workspace: ObservableObject {
     }
 
     func workflowActivityRecords(in thread: String) -> [ActivityRecord] {
-        let sent = activityIDsByThread[thread]?.compactMap { activities.record(for: $0) } ?? []
+        var sent = activityIDsByThread[thread]?.compactMap { activities.record(for: $0) } ?? []
+        if let pending = workflowPendingMessages[thread] { sent.append(contentsOf: pending.values) }
         guard let queue = claudeMessageQueues[thread], !queue.isEmpty else { return sent }
         let pendingIDs = Set(queue.map(\.id))
         return sent.filter { $0.activity.queuedMessageID.map { !pendingIDs.contains($0) } != false } + queue.compactMap { message in
@@ -3783,7 +3821,8 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func sendClaudeQueueNow(_ text: String, thread: String, originalTurn: String?) async throws {
+    private func sendClaudeQueueNow(_ text: String, thread: String, originalTurn: String?,
+                                   workflowMessage: UUID? = nil) async throws {
         guard sessions[thread]?.claudeManaged == true, ClaudeCode.available,
               claudeMessageQueues[thread]?.first?.sending != true,
               sendingClaudeQueues.insert(thread).inserted else {
@@ -3814,24 +3853,26 @@ final class Workspace: ObservableObject {
             }
         }
         let draft = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !draft.isEmpty { _ = try await deliverClaudeMessageNow(draft, thread: thread, turn: turn) }
+        if !draft.isEmpty {
+            _ = try await deliverClaudeMessageNow(draft, thread: thread, turn: turn, workflowMessage: workflowMessage)
+        }
         finished = true
     }
 
     private func deliverClaudeMessageNow(_ text: String, thread: String, turn: String?,
-                                        queuedID: UUID? = nil) async throws -> String {
+                                        queuedID: UUID? = nil, workflowMessage: UUID? = nil) async throws -> String {
         guard let active = liveTurns[thread] else {
             return try await startClaudeTurn(thread: thread, prompt: text, resume: true, queuedMessageID: queuedID,
-                                             confirmInputHandoff: true)
+                                             confirmInputHandoff: true, clientMessageID: workflowMessage?.uuidString)
         }
         let turn = turn ?? active
         do {
-            try await steerClaudeSession(text, thread: thread, turn: turn, messageID: queuedID ?? UUID())
+            try await steerClaudeSession(text, thread: thread, turn: turn, messageID: queuedID ?? workflowMessage ?? UUID())
             return turn
         } catch ClaudeTurnUnavailable.ending {
             guard liveTurns[thread] == nil else { throw ClaudeTurnUnavailable.ending }
             return try await startClaudeTurn(thread: thread, prompt: text, resume: true, queuedMessageID: queuedID,
-                                             confirmInputHandoff: true)
+                                             confirmInputHandoff: true, clientMessageID: workflowMessage?.uuidString)
         }
     }
 
@@ -4234,7 +4275,7 @@ final class Workspace: ObservableObject {
 
     func startClaudeTurn(thread: String, prompt: String, resume: Bool, queuedMessageID: UUID? = nil,
                          evaluationID: UUID? = nil, confirmInputHandoff: Bool = false,
-                         evaluationMaySend: (() -> Bool)? = nil) async throws -> String {
+                         evaluationMaySend: (() -> Bool)? = nil, clientMessageID: String? = nil) async throws -> String {
         guard liveTurns[thread] == nil, let cwd = sessions[thread]?.cwd, !cwd.isEmpty else {
             throw RPCError.rejected("This Claude Code session cannot start another turn.")
         }
@@ -4264,6 +4305,7 @@ final class Workspace: ObservableObject {
         var input: JSONObject = ["id": turn + "-prompt", "type": "userMessage", "content": [["type": "text", "text": prompt]]]
         input["clientId"] = queuedMessageID.map { Activity.queuedMessagePrefix + $0.uuidString }
             ?? evaluationID.map { SessionEvaluation.feedbackPrefix + $0.uuidString.lowercased() }
+            ?? clientMessageID
         let submittedAt = Date.now
         if queuedMessageID == nil && !confirmInputHandoff {
             add(input, thread: thread, turn: turn, start: submittedAt, end: submittedAt)
@@ -5170,6 +5212,7 @@ final class Workspace: ObservableObject {
         let previous = activities[activity.id]
         activityRevisionsByThread[activity.thread, default: 0] &+= 1
         let insightChanged = recordActivity(activity)
+        if let id = activity.workflowMessageID { clearWorkflowMessage(id, thread: activity.thread) }
         if save { scheduleCacheWrite(history: activity.thread, checkpoint: false) }
         let summaryChanged = page == .work && (
             activity.changes.count != (previous?.changes.count ?? 0) ||

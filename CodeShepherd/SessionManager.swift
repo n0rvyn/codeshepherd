@@ -151,7 +151,9 @@ final class SessionManager {
                   !requiresCurrentTurn, workflowContext == nil else {
                 throw RPCError.rejected("Claude Code does not support this Codex turn action.")
             }
-            return try await workspace.startClaudeTurn(thread: id, prompt: text, resume: true)
+            return try await workspace.startClaudeTurn(thread: id, prompt: text, resume: true,
+                                                      confirmInputHandoff: clientMessageID != nil,
+                                                      clientMessageID: clientMessageID)
         }
     }
 

@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-import json, sys, time, os
+import json, sys, time, os, uuid
 
 def emit(obj):
     print(json.dumps(obj), flush=True)
+
+def valid_uuid(value):
+    try:
+        uuid.UUID(value)
+        return True
+    except (TypeError, ValueError):
+        return False
 
 root = "chat-fixture"
 session = {"id":root,"name":"Verify export settings","cwd":os.getcwd(),"status":{"type":"idle"}}
@@ -46,9 +53,15 @@ for line in sys.stdin:
                 "content":[{"type":"text","text":text}]}}})
             emit({"id":i,"result":{"turn":{"id":turn_id,"status":"inProgress"}} if method == "turn/start" else {"turnId":turn_id}})
             continue
+        if text == "Verify the pending waterfall message":
+            time.sleep(1.5)
+        if text == "Reject this waterfall message":
+            emit({"id": i, "error": {"code": -32602, "message": "Fixture rejected the pending message"}})
+            continue
         expected = "Start the isolated verification" if method == "turn/start" else "Keep the verification scoped"
-        expected_id = client_id is None if method == "turn/start" else (client_id or "").startswith("codeshepherd-steer:")
+        expected_id = (client_id is None or valid_uuid(client_id)) if method == "turn/start" else (client_id or "").startswith("codeshepherd-steer:")
         accepted_text = text == expected or (method == "turn/steer" and text == "Keep --oneline in this message")
+        accepted_text = accepted_text or text == "Verify the pending waterfall message"
         if not expected_id or not accepted_text or params.get("threadId") != root or params.get("expectedTurnId") != (None if method=="turn/start" else "chat-live"):
             emit({"id":i,"error":{"code":-32602,"message":"Unexpected chat payload"}})
             continue

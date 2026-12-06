@@ -24,6 +24,7 @@ xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherd \
 
 - `CodeShepherd/RPC.swift` and `UnixWebSocket.swift` handle the managed stdio connection and the existing daemon’s Unix socket. `Workspace.swift` projects App Server events into sessions, activity, and pending requests. Verify protocol changes against the installed server schema and update [docs/signals.md](docs/signals.md).
 - `WorkView.swift` and `WorkflowView.swift` show sessions, timeline activity, and the request inspector. Match replies to the original request and clear pending state when Codex resolves it.
+- Use the [Vertical Waterfall interaction rules](docs/vertical-waterfall.md) for changes to its card viewport, jump controls, composer, or Inspector behavior.
 - `Telemetry.swift` normalizes and stores telemetry for `InsightsView.swift`. Managed sessions use an authenticated loopback receiver. Respect the exporter configuration of an existing daemon. Preserve the telemetry field allowlist and distinguish missing data from measured zero.
 - For performance changes, compare the same workload before and after using [docs/performance.md](docs/performance.md). Preserve complete, selectable history and keep historical timeline layout out of periodic clock updates.
 
