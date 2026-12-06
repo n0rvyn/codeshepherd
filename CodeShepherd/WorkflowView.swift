@@ -554,6 +554,14 @@ struct WorkflowView: View {
             clip.scroll(to: target)
             scroll.reflectScrolledClipView(clip)
         }
+
+        var hasNativeViewport: Bool {
+            nativeScrollView?.window != nil && nativeScrollView?.contentView.isFlipped == true
+        }
+
+        func updateViewport(_ rect: CGRect) {
+            if viewport != rect { viewport = rect }
+        }
     }
 
     private struct VerticalScrollBinding: ViewModifier {
@@ -602,8 +610,8 @@ struct WorkflowView: View {
         var messageVisible = false
     }
 
-    private struct VerticalScrollMetrics: Equatable {
-        let viewport: ActivityScrollMetrics
+    private struct VerticalScrollSnapshot: Equatable {
+        let geometry: ScrollGeometry
         let latestCard: String?
     }
 
@@ -1030,16 +1038,18 @@ struct WorkflowView: View {
                             trackedSubmission = nil
                             followAfterJump = false
                             pinnedCard = nil
+                            verticalAtLatest = false
                             if now != nil && following {
                                 setRange(range, in: domain, live: true)
                             }
                         }, onSharedScrollOffset: { offset in
                             guard !connectorGeometry.viewport.isEmpty else { return }
-                            // The native wheel route must replace the pending SwiftUI scroll target too.
+                            // Replace the pending SwiftUI target after the native wheel has moved the document.
                             connectorGeometry.scrollTo(y: offset)
-                            connectorGeometry.viewport.origin.y = offset
                         }, onScrollView: { scroll in
                             connectorGeometry.nativeScrollView = scroll
+                        }, onNativeViewportChange: { rect in
+                            connectorGeometry.updateViewport(rect)
                         }) { delta in
                             guard pinch == nil else { return false }
                             guard let next = adjacentActivityRange(layout, shell: commands, range: range,
@@ -1063,14 +1073,15 @@ struct WorkflowView: View {
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: {
                         connectorGeometry.viewportTop = $0
                     }
-                    .onScrollGeometryChange(for: CGRect.self, of: { $0.visibleRect }) { _, rect in
-                        connectorGeometry.viewport = rect
-                    }
-                    .onScrollGeometryChange(for: VerticalScrollMetrics.self) {
-                        VerticalScrollMetrics(viewport: ActivityScrollMetrics($0), latestCard: latestActivity?.card)
+                    .onScrollGeometryChange(for: VerticalScrollSnapshot.self) { scroll in
+                        VerticalScrollSnapshot(geometry: scroll, latestCard: latestActivity?.card)
                     } action: { previous, current in
-                        let old = previous.viewport
-                        let new = current.viewport
+                        if !connectorGeometry.hasNativeViewport {
+                            connectorGeometry.updateViewport(current.geometry.visibleRect)
+                        }
+                        let old = ActivityScrollMetrics(previous.geometry)
+                        let new = ActivityScrollMetrics(current.geometry)
+                        guard old != new || previous.latestCard != current.latestCard else { return }
                         if connectorGeometry.contentHeight != new.contentHeight {
                             connectorGeometry.contentHeight = new.contentHeight
                         }
@@ -4291,6 +4302,7 @@ struct WorkflowPanSurface: NSViewRepresentable {
     var onScrollTowardHistory: (() -> Void)? = nil
     var onSharedScrollOffset: ((CGFloat) -> Void)? = nil
     var onScrollView: ((NSScrollView) -> Void)? = nil
+    var onNativeViewportChange: ((CGRect) -> Void)? = nil
     let onPan: (CGFloat) -> Bool
 
     func makeNSView(context: Context) -> PlotView { PlotView() }
@@ -4301,7 +4313,8 @@ struct WorkflowPanSurface: NSViewRepresentable {
         view.onScrollTowardHistory = onScrollTowardHistory
         view.onSharedScrollOffset = onSharedScrollOffset
         view.onScrollView = onScrollView
-        if let scroll = view.enclosingScrollView { onScrollView?(scroll) }
+        view.onNativeViewportChange = onNativeViewportChange
+        view.bindScrollView()
     }
 
     final class PlotView: NSView {
@@ -4309,19 +4322,73 @@ struct WorkflowPanSurface: NSViewRepresentable {
         var onScrollTowardHistory: (() -> Void)?
         var onSharedScrollOffset: ((CGFloat) -> Void)?
         var onScrollView: ((NSScrollView) -> Void)?
+        var onNativeViewportChange: ((CGRect) -> Void)?
         var mode: Mode = .verticalTime
         private var monitor: Any?
+        private weak var observedClip: NSClipView?
+        private var publishedViewport: CGRect?
+        private var viewportReadScheduled = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             stopMonitoring()
             guard window != nil else { return }
-            if let scroll = enclosingScrollView { onScrollView?(scroll) }
+            bindScrollView()
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self, let window = self.window, window === event.window else { return event }
                 let point = self.convert(event.locationInWindow, from: nil)
                 return self.route(event, at: point) ? nil : event
             }
+        }
+
+        func bindScrollView() {
+            guard window != nil, let scroll = enclosingScrollView else {
+                stopObservingViewport()
+                return
+            }
+            onScrollView?(scroll)
+            let clip = scroll.contentView
+            guard onNativeViewportChange != nil, clip.isFlipped else {
+                stopObservingViewport()
+                return
+            }
+            if observedClip !== clip {
+                stopObservingViewport()
+                observedClip = clip
+                clip.postsBoundsChangedNotifications = true
+                clip.postsFrameChangedNotifications = true
+                NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged(_:)),
+                                                       name: NSView.boundsDidChangeNotification, object: clip)
+                NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged(_:)),
+                                                       name: NSView.frameDidChangeNotification, object: clip)
+            }
+            if publishedViewport != clip.bounds { scheduleViewportRead() }
+        }
+
+        @objc private func viewportChanged(_ notification: Notification) {
+            scheduleViewportRead()
+        }
+
+        private func scheduleViewportRead() {
+            guard !viewportReadScheduled else { return }
+            viewportReadScheduled = true
+            // Read after AppKit installs the update. Other layout callbacks can still carry the previous offset.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.viewportReadScheduled = false
+                guard let clip = self.observedClip, !clip.bounds.isEmpty, self.publishedViewport != clip.bounds else { return }
+                self.publishedViewport = clip.bounds
+                self.onNativeViewportChange?(clip.bounds)
+            }
+        }
+
+        private func stopObservingViewport() {
+            if let observedClip {
+                NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: observedClip)
+                NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: observedClip)
+            }
+            observedClip = nil
+            publishedViewport = nil
         }
 
         func route(_ event: NSEvent, at point: CGPoint) -> Bool {
@@ -4360,6 +4427,7 @@ struct WorkflowPanSurface: NSViewRepresentable {
         func stopMonitoring() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
+            stopObservingViewport()
         }
     }
 

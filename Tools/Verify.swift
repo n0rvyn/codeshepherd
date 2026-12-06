@@ -565,23 +565,36 @@ struct Verify {
         var followButton: CGPoint?
         var inspectorButton: CGRect?
         var frames: [String: CGRect] = [:]
+        var renderedCards: [String: CGRect] = [:]
         var viewport = CGRect.zero
         WorkflowView.latestActivityTarget = { activityButton = $0.isEmpty ? nil : $0 }
         WorkflowView.jumpToLatestTarget = { messageButton = $0.isEmpty ? nil : $0 }
         WorkflowView.followTarget = { followButton = $0 }
         WorkflowView.cardTarget = (inspectorID, { frame, _ in inspectorButton = frame })
         WorkflowView.verticalCardLayoutTarget = { frames = $0; viewport = $1 }
+        let recordRenderedCard: (String, CGRect) -> Void = { renderedCards[$0] = $1 }
+        let fixedTargets: Set<String> = [messageID, hookID]
+        WorkflowView.verticalRenderedCardTarget = (fixedTargets, recordRenderedCard)
         defer {
             WorkflowView.latestActivityTarget = nil
             WorkflowView.jumpToLatestTarget = nil
             WorkflowView.followTarget = nil
             WorkflowView.cardTarget = nil
             WorkflowView.verticalCardLayoutTarget = nil
+            WorkflowView.verticalRenderedCardTarget = nil
         }
         let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 850), scheme: .dark)
         defer { window.close() }
         func fullyVisible(_ id: String) -> Bool {
             frames[id].map { viewport.insetBy(dx: -1, dy: -1).contains($0) } == true
+        }
+        func renderedInClip(_ id: String) -> Bool {
+            guard let card = renderedCards[id], !card.isEmpty,
+                  let clip = window.contentView.flatMap(verticalWorkflowViewport)?.contentView else { return false }
+            let visible = clip.convert(clip.bounds, to: nil)
+            let screen = CGRect(x: visible.minX, y: window.frame.height - visible.maxY,
+                                width: visible.width, height: visible.height)
+            return screen.insetBy(dx: -1, dy: -1).contains(card)
         }
         func snapshot(_ name: String) { capture(window, path: directory.appending(path: name + ".png").path) }
         func click(_ rectangle: CGRect?) throws {
@@ -589,11 +602,32 @@ struct Verify {
             try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window)
         }
         func goUp() async throws {
-            if viewport.minY > 1 { try wheelTowardHistory(Int32(viewport.minY.rounded(.up))) }
-            let reached = await wait(.seconds(2)) {
-                !fullyVisible(messageID) && !fullyVisible(hookID) && activityButton != nil
+            func nativeViewport() -> CGRect? {
+                window.contentView.flatMap(verticalWorkflowViewport)?.contentView.bounds
             }
-            try require(reached, "The fixture needs both jump targets offscreen before clicking.")
+            func settledViewport() -> CGRect? {
+                guard let bounds = nativeViewport(), !bounds.isEmpty,
+                      abs(bounds.width - viewport.width) <= 1, abs(bounds.height - viewport.height) <= 1,
+                      abs(bounds.minY - viewport.minY) <= 1 else { return nil }
+                return bounds
+            }
+            let settled = await wait(.seconds(2)) { settledViewport() != nil }
+            if !settled { snapshot("Failed-To-Settle-Before-Wheel") }
+            let bounds = try requireValue(settledViewport(),
+                "The native viewport did not settle before wheel input. Reported \(viewport), native \(String(describing: nativeViewport())).")
+            if bounds.minY > 1 {
+                try wheelTowardHistory(Int32(bounds.minY.rounded(.up)))
+            }
+            let reached = await wait(.seconds(2)) {
+                guard settledViewport() != nil else { return false }
+                return !fullyVisible(messageID) && !fullyVisible(hookID) && activityButton != nil && messageButton != nil
+            }
+            guard reached else {
+                snapshot("Failed-To-Reach-Older-Cards")
+                throw RPCError.rejected("The waterfall scroll position and jump controls did not agree while reading older cards. "
+                    + "Started at \(bounds), reported \(viewport), native \(String(describing: nativeViewport())), "
+                    + "Latest available \(activityButton != nil), Jump to latest message available \(messageButton != nil).")
+            }
         }
         func send() throws {
             let editor = try requireValue(window.contentView.flatMap(messageEditor), "The composer editor was missing.")
@@ -622,6 +656,7 @@ struct Verify {
         func verifyCompletion(in liveTurn: String) async throws {
             let finalItem = "completed-tail"
             let finalID = "\(thread)/\(liveTurn)/\(finalItem)"
+            WorkflowView.verticalRenderedCardTarget = (fixedTargets.union([finalID]), recordRenderedCard)
             let ending = Date.now
             item(finalItem, "agentMessage", at: ending.timeIntervalSince(base),
                  ["phase": "final_answer", "text": String(repeating: "The final card must fit above the composer. ", count: 26)],
@@ -630,12 +665,13 @@ struct Verify {
                 "turn": ["id": liveTurn, "status": "completed"]]], received: ending)
             workspace.consume(["method": "thread/status/changed", "params": ["threadId": thread,
                 "status": ["type": "idle"]]], received: ending)
-            let finalArrived = await wait(.seconds(3)) { fullyVisible(finalID) }
+            let finalArrived = await wait(.seconds(3)) { fullyVisible(finalID) && renderedInClip(finalID) }
             snapshot(finalArrived ? "Completed-Tail-Visible" : "Completed-Tail-Clipped")
             try require(finalArrived && workspace.activity?.id == inspectorID,
                         "Ending a followed turn clipped its final message or changed the Inspector. Card \(String(describing: frames[finalID])), viewport \(viewport).")
             try await Task.sleep(for: .milliseconds(160))
-            try require(fullyVisible(finalID), "The final card became clipped after the window finished laying out.")
+            try require(fullyVisible(finalID) && renderedInClip(finalID),
+                        "The final card became clipped after the window finished laying out.")
             let finalFrame = try requireValue(frames[finalID], "Missing the final message frame.")
             let clippedTop = max(0, finalFrame.midY - viewport.height)
             try wheelTowardHistory(Int32((viewport.minY - clippedTop).rounded()))
@@ -645,7 +681,7 @@ struct Verify {
             try require(partiallyVisible, "Latest was unavailable with the final card partly below the composer edge.")
             snapshot("Completed-Tail-Partial-Latest-Available")
             try click(activityButton)
-            let latestArrived = await wait(.seconds(3)) { fullyVisible(finalID) }
+            let latestArrived = await wait(.seconds(3)) { fullyVisible(finalID) && renderedInClip(finalID) }
             try require(latestArrived && workspace.activity?.id == inspectorID,
                         "Latest did not recover the clipped final card with the Inspector open.")
             snapshot("Latest-Recovered-Completed-Tail")
@@ -714,8 +750,6 @@ struct Verify {
         }
         if !composerOnly {
             try await goUp()
-            let toolbar = await wait(.seconds(2)) { activityButton != nil && messageButton != nil }
-            try require(toolbar, "The two waterfall navigation buttons did not render.")
             let latest = try requireValue(activityButton, "Missing Latest.")
             let jump = try requireValue(messageButton, "Missing Jump to latest message.")
             try require(jump.minX > latest.maxX && abs(jump.midY - latest.midY) <= 1, "The buttons are not adjacent in the toolbar.")
@@ -727,18 +761,19 @@ struct Verify {
             try require(opened, "Clicking the reference card did not open its Inspector.")
             try await goUp()
             try click(messageButton)
-            let messageArrived = await wait(.seconds(3)) { fullyVisible(messageID) }
+            let messageArrived = await wait(.seconds(3)) { fullyVisible(messageID) && renderedInClip(messageID) }
             if !messageArrived { snapshot("Jump-to-Message-Failure") }
             try require(messageArrived && workspace.activity?.id == inspectorID,
                         "Jump did not reveal the exact message or it changed the Inspector. Message \(String(describing: frames[messageID])), viewport \(viewport), selected \(workspace.activity?.id ?? "none").")
             try await Task.sleep(for: .milliseconds(160))
-            try require(fullyVisible(messageID), "The message was clipped after the Inspector finished laying out.")
+            try require(fullyVisible(messageID) && renderedInClip(messageID),
+                        "The message was clipped after the Inspector finished laying out.")
             snapshot("Jump-to-Message")
             print("Jump to latest message reached \(messageID); the newer Hook is \(hookID).")
 
             try await goUp()
             try click(activityButton)
-            let hookArrived = await wait(.seconds(3)) { fullyVisible(hookID) }
+            let hookArrived = await wait(.seconds(3)) { fullyVisible(hookID) && renderedInClip(hookID) }
             try require(hookArrived && workspace.activity?.id == inspectorID,
                         "Latest did not reveal the whole tail Hook or it changed the Inspector. Hook \(String(describing: frames[hookID])), viewport \(viewport).")
             snapshot("Latest-Whole-Hook")
@@ -4897,14 +4932,17 @@ struct Verify {
         snapshot("Stopped")
         try require(workspace.activities(in: thread).contains { $0.id == commandID },
                     "The command was removed from the workspace when the session stopped.")
-        // Reinstall the row hook and remount the same session to measure the idle view independently.
-        WorkflowView.liveActivityTarget = (commandID, { activityPoint = $0 })
+        window.close()
+        window.contentView = nil
+        activityPoint = nil
         let idleWindow = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1600, height: 850), scheme: .dark)
         defer { idleWindow.close() }
+        let recordedHook = try requireValue(workspace.activities(in: thread).first { $0.item == hook },
+                                            "The reference hook is missing from the stopped session.")
+        workspace.revealWorkflowActivity(recordedHook)
         let idleActivityVisible = await wait(.seconds(2)) { activityPoint != nil }
         try require(idleActivityVisible, "The stopped session retained the command but hid the activity list.")
         let idleActivityPoint = try requireValue(activityPoint, "The stopped activity row was not clickable.")
-        workspace.selectWorkflowBlock(.activity("\(thread)/\(turn)/\(hook)"), nearby: [])
         try pressSessionRow(idleActivityPoint, in: idleWindow)
         let idleCommandOpened = await wait(.seconds(2)) { workspace.activity?.id == commandID }
         try require(idleCommandOpened, "The stopped session's activity row did not open the recorded command.")
