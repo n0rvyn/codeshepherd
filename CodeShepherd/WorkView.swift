@@ -799,15 +799,9 @@ struct WorkView: View {
                     catch { workspace.error = error.localizedDescription }
                 }
                 .id(session.id)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        badge
-                        sessionMetadata(session, count: count)
-                    }.fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 6) {
-                        badge
-                        sessionMetadata(session, count: count)
-                    }
+                SessionMetadataLayout {
+                    badge
+                    sessionMetadata(session, count: count)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2893,6 +2887,44 @@ private struct WorkbenchSidebarLayout: Layout {
             subview.place(at: CGPoint(x: x, y: bounds.minY), anchor: .topLeading,
                           proposal: ProposedViewSize(width: width, height: bounds.height))
             x += width
+        }
+    }
+}
+
+private struct SessionMetadataLayout: Layout {
+    struct Cache {
+        var row: AnyLayout.Cache
+        var column: AnyLayout.Cache
+    }
+
+    private let row = AnyLayout(HStackLayout(spacing: 10))
+    private let column = AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(row: row.makeCache(subviews: subviews), column: column.makeCache(subviews: subviews))
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        row.updateCache(&cache.row, subviews: subviews)
+        column.updateCache(&cache.column, subviews: subviews)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let ideal = row.sizeThatFits(proposal: ProposedViewSize(width: nil, height: proposal.height),
+                                     subviews: subviews, cache: &cache.row)
+        if proposal.width.map({ $0 < ideal.width }) == true {
+            return column.sizeThatFits(proposal: proposal, subviews: subviews, cache: &cache.column)
+        }
+        return ideal
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let fixed = ProposedViewSize(width: nil, height: proposal.height)
+        let ideal = row.sizeThatFits(proposal: fixed, subviews: subviews, cache: &cache.row)
+        if proposal.width.map({ $0 < ideal.width }) == true {
+            column.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache.column)
+        } else {
+            row.placeSubviews(in: bounds, proposal: fixed, subviews: subviews, cache: &cache.row)
         }
     }
 }
