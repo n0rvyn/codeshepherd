@@ -1,27 +1,27 @@
 # CodeShepherd
 
-CodeShepherd is a native SwiftUI macOS app for following Codex and Claude Code sessions, handling pending requests, and looking up run telemetry.
+**Codex and Claude Code in one native macOS app.**
 
-CodeShepherd's original source is available under the [MIT License](LICENSE). The generated OpenTelemetry bindings retain the [upstream license](CodeShepherd/OTLPBindings/OpenTelemetry-LICENSE.txt). External runtimes and dependencies are subject to their own terms.
+Start new sessions, reopen saved ones, and handle pending requests from the same window. Follow agent activity in **Workflow**, inspect timing and token usage in **Insights**, and check outputs against saved criteria in **Evaluation**.
 
-Report bugs through [GitHub Issues](https://github.com/n0rvyn/codeshepherd/issues). Remove credentials, session contents and local paths from reports you make public.
+## Install
 
-This project was previously named AgentTracter. The App keeps its existing bundle identifier and Application Support paths so it can reopen saved sessions, telemetry and preferences. Existing `AGENTTRACTER_*` overrides and telemetry field names continue to work.
+CodeShepherd runs on macOS 15 or later on Apple silicon and Intel.
 
-## Install with Homebrew
+### Direct download
 
-CodeShepherd supports macOS 15 or later on Apple silicon and Intel.
+[Download the latest release](https://github.com/n0rvyn/codeshepherd/releases/latest), unzip it, and move `CodeShepherd.app` to Applications. The app is signed and notarized.
+
+### Homebrew
 
 ```sh
 brew tap n0rvyn/codeshepherd https://github.com/n0rvyn/codeshepherd.git
 brew install n0rvyn/codeshepherd/codeshepherd
 ```
 
-Install the agent runtimes you plan to use. The signed and notarized app is also available on [GitHub Releases](https://github.com/n0rvyn/codeshepherd/releases).
+## Get started
 
-## Run
-
-Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app requires macOS 15 or later. Codex uses the local Codex executable. If the executable is in a nonstandard location, set its path in Settings → Runtime → Codex.
+Install and sign in to the agent CLI you plan to use. In CodeShepherd, use **New Session** to select a runtime and project. If the Codex executable is in a nonstandard location, set its path in **Settings → Runtime → Codex**.
 
 - **Sessions** opens by default and reconnects to the local Codex App Server in the background. The session list keeps saved history and puts tasks waiting on you and recent failures first. Use **New Session** to start a task. Select a session to see its Workflow, Changes, Review, and available usage. **Session evidence** opens traces or source excerpts scoped to that session and its subagents. Live activity from external sessions requires a reachable control socket.
 - A blue dot marks a session whose turn finished while you were away. Opening the session clears the dot. Switching sessions preserves each session’s selected tab, inspector, timeline controls, open sections, and reading position. Running sessions start with **Follow Live** enabled. Change the default in **Settings → Workflow**.
@@ -61,6 +61,8 @@ The run confirmation shows the selected provider and the test content. A local e
 
 
 ## Build
+
+Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme.
 
 ```sh
 xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherd \
@@ -201,3 +203,13 @@ In **Evaluation → Graders**, save a **Model Judge** with the exact provider, m
 ## Performance
 
 See [Performance baseline](docs/performance.md) for release budgets and the benchmark command. Build, profile, and personal Xcode state files are ignored by Git.
+
+## Upgrading from AgentTracter
+
+This project was previously named AgentTracter. The App keeps its existing bundle identifier and Application Support paths so it can reopen saved sessions, telemetry and preferences. Existing `AGENTTRACTER_*` overrides and telemetry field names continue to work.
+
+## Issues and license
+
+Report bugs through [GitHub Issues](https://github.com/n0rvyn/codeshepherd/issues). Remove credentials, session contents and local paths from reports you make public.
+
+CodeShepherd's original source is available under the [MIT License](LICENSE). The generated OpenTelemetry bindings retain the [upstream license](CodeShepherd/OTLPBindings/OpenTelemetry-LICENSE.txt). External runtimes and dependencies are subject to their own terms.
