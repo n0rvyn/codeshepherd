@@ -4,7 +4,7 @@ CodeShepherd is a native SwiftUI macOS app for following Codex and Claude Code s
 
 CodeShepherd's original source is available under the [MIT License](LICENSE). The generated OpenTelemetry bindings retain the [upstream license](CodeShepherd/OTLPBindings/OpenTelemetry-LICENSE.txt). External runtimes and dependencies are subject to their own terms.
 
-Report bugs through [GitHub Issues](https://github.com/n0rvyn/codeshepherd-public/issues). Remove credentials, session contents and local paths from reports you make public.
+Report bugs through [GitHub Issues](https://github.com/n0rvyn/codeshepherd/issues). Remove credentials, session contents and local paths from reports you make public.
 
 This project was previously named AgentTracter. The App keeps its existing bundle identifier and Application Support paths so it can reopen saved sessions, telemetry and preferences. Existing `AGENTTRACTER_*` overrides and telemetry field names continue to work.
 
@@ -13,10 +13,11 @@ This project was previously named AgentTracter. The App keeps its existing bundl
 CodeShepherd supports macOS 15 or later on Apple silicon and Intel.
 
 ```sh
-brew install --cask n0rvyn/codeshepherd/codeshepherd
+brew tap n0rvyn/codeshepherd https://github.com/n0rvyn/codeshepherd.git
+brew install n0rvyn/codeshepherd/codeshepherd
 ```
 
-Install the agent runtimes you plan to use. The signed and notarized app is also available on [GitHub Releases](https://github.com/n0rvyn/codeshepherd-public/releases).
+Install the agent runtimes you plan to use. The signed and notarized app is also available on [GitHub Releases](https://github.com/n0rvyn/codeshepherd/releases).
 
 ## Run
 
