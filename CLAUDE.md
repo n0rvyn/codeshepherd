@@ -1,6 +1,6 @@
 # CodeShepherd
 
-**新会话第一件事：读 [最新交接](docs/06-plans/HANDOFF-2026-11-26-2110.md)。**
+**新会话第一件事：读 [最新交接](docs/06-plans/HANDOFF-2026-12-07-1937.md)。**
 
 项目规则见 [AGENTS.md](AGENTS.md)。
 
