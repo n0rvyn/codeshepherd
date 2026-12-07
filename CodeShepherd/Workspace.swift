@@ -261,6 +261,7 @@ struct Activity: Identifiable {
     let clientMessageID: String?
     let evaluationSynthetic: Bool?
     let evaluationSourceParts: [SessionEvaluation.Source.Part]?
+    let mixedMessageText: String?
     let title: String
     let detail: String?
     let command: String?
@@ -344,7 +345,11 @@ struct Activity: Identifiable {
         messagePhase = kind == "agentMessage" ? value.string("phase") : nil
         clientMessageID = kind == "userMessage" ? (value.string("clientId") ?? previous?.clientMessageID) : nil
         evaluationSynthetic = value["evaluationSynthetic"] as? Bool ?? previous?.evaluationSynthetic
-        evaluationSourceParts = kind == "userMessage" ? value.objects("content").compactMap(SessionEvaluation.Source.Part.init) : nil
+        let messageContent = kind == "userMessage" ? value.objects("content") : []
+        evaluationSourceParts = kind == "userMessage" ? messageContent.compactMap(SessionEvaluation.Source.Part.init) : nil
+        mixedMessageText = messageContent.contains { $0.string("type") != "text" }
+            ? messageContent.filter { $0.string("type") == "text" }.compactMap { $0.string("text") }.joined(separator: "\n\n")
+            : nil
         self.started = started
         self.finished = finished
         finishedWithTurn = nil
@@ -420,7 +425,7 @@ struct Activity: Identifiable {
             detail = value.string("sourcePath")
         case "userMessage":
             title = "Your message"
-            detail = value.objects("content").compactMap { content in
+            detail = messageContent.compactMap { content in
                 if content.string("type") == "text" { return content.string("text") }
                 return content.string("name") ?? "Attachment"
             }.joined(separator: "\n\n")
@@ -1170,19 +1175,22 @@ final class Workspace: ObservableObject {
         }?.id
     }
 
-    func evaluationSources(_ session: String) -> [SessionEvaluation.Source] {
-        let messages = activities(in: session).filter { activity in
-            guard activity.kind == "userMessage", let message = activity.detail, !message.isEmpty,
-                  activity.evaluationSynthetic != true, activity.result != "queued",
-                  activity.deliveryCheckID == nil,
-                  !message.hasPrefix(SessionEvaluation.feedbackPrefix),
-                  activity.clientMessageID?.hasPrefix(SessionEvaluation.syntheticPrefix) != true,
-                  activity.clientMessageID?.hasPrefix(SessionEvaluation.feedbackPrefix) != true
-            else { return false }
-            return true
+    func sentMessageHistory(in thread: String) -> [String] {
+        activities(in: thread).filter {
+            $0.isUserAuthoredMessage && $0.result != "pending" && !reviewTurns.contains($0.turn)
+        }.sorted {
+            activityHistoryOrder($0) > activityHistoryOrder($1)
+        }.compactMap { activity in
+            guard let text = activity.recallableMessageText,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return text
         }
+    }
+
+    func evaluationSources(_ session: String) -> [SessionEvaluation.Source] {
+        let messages = activities(in: session).filter(\.isUserAuthoredMessage)
         let sources: [SessionEvaluation.Source] = messages.sorted {
-            evaluationActivityOrder($0) < evaluationActivityOrder($1)
+            activityHistoryOrder($0) < activityHistoryOrder($1)
         }.compactMap { activity in
             guard let message = activity.detail else { return nil }
             let text = EvaluationPrivacy.redact(message)
@@ -1214,7 +1222,7 @@ final class Workspace: ObservableObject {
         scheduleCacheWrite()
     }
 
-    private func evaluationActivityOrder(_ activity: Activity) -> (Date, String) {
+    private func activityHistoryOrder(_ activity: Activity) -> (Date, String) {
         (activity.started ?? activity.finished ?? turns[activity.turn]?.started ?? turns[activity.turn]?.finished ?? .distantPast,
          activity.id)
     }
@@ -1235,7 +1243,7 @@ final class Workspace: ObservableObject {
               evaluationOrigin(session).platform != .claudeCode || span.claudeForegroundResult == true
         else { return nil }
         let items = activities(in: session, turn: turn).filter { $0.finished != nil && $0.finishedWithTurn != true }
-            .sorted { evaluationActivityOrder($0) < evaluationActivityOrder($1) }
+            .sorted { activityHistoryOrder($0) < activityHistoryOrder($1) }
         let evidence: [SessionEvaluation.Evidence] = items.flatMap { activity -> [SessionEvaluation.Evidence] in
             let redact = EvaluationPrivacy.redact
             if activity.kind == "fileChange" {
@@ -5308,6 +5316,23 @@ final class Workspace: ObservableObject {
 extension Activity {
     var timelineDate: Date { started ?? finished ?? .distantPast }
 
+    fileprivate var isUserAuthoredMessage: Bool {
+        guard kind == "userMessage", let detail, !detail.isEmpty else { return false }
+        return evaluationSynthetic != true && result != "queued" && deliveryCheckID == nil &&
+            !detail.hasPrefix(SessionEvaluation.feedbackPrefix) &&
+            clientMessageID?.hasPrefix(SessionEvaluation.syntheticPrefix) != true &&
+            clientMessageID?.hasPrefix(SessionEvaluation.feedbackPrefix) != true
+    }
+
+    fileprivate var recallableMessageText: String? {
+        if let mixedMessageText { return mixedMessageText }
+        // Older cache entries keep their text and attachment parts separately.
+        if let parts = evaluationSourceParts, parts.contains(where: { $0.type != "text" }) {
+            return parts.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n\n")
+        }
+        return detail
+    }
+
     fileprivate init(cached: SessionCache.History.Item) throws {
         id = cached.id
         thread = cached.thread
@@ -5318,6 +5343,7 @@ extension Activity {
         clientMessageID = cached.clientMessageID
         evaluationSynthetic = cached.evaluationSynthetic
         evaluationSourceParts = cached.evaluationSourceParts
+        mixedMessageText = cached.mixedMessageText
         title = cached.title
         detail = cached.detail
         command = cached.command

@@ -23,6 +23,7 @@ actor SessionCache {
             let clientMessageID: String?
             let evaluationSynthetic: Bool?
             let evaluationSourceParts: [SessionEvaluation.Source.Part]?
+            let mixedMessageText: String?
             let title: String
             let detail: String?
             let command: String?
@@ -51,6 +52,7 @@ actor SessionCache {
                 clientMessageID = activity.clientMessageID
                 evaluationSynthetic = activity.evaluationSynthetic
                 evaluationSourceParts = activity.evaluationSourceParts
+                mixedMessageText = activity.mixedMessageText
                 title = activity.title
                 detail = activity.detail
                 command = activity.command

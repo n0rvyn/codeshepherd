@@ -957,7 +957,8 @@ struct WorkView: View {
                                    slashContext: workspace.supports(.slashCompletion, for: thread)
                                        ? .init(workspace: workspace, cwd: session.cwd) : nil,
                                    focusRequest: composerFocus?.thread == thread ? composerFocus?.request : nil,
-                                   sendNow: sendNow, hasQueuedMessages: hasQueuedMessages, shortcutSession: thread) {
+                                   sendNow: sendNow, hasQueuedMessages: hasQueuedMessages, shortcutSession: thread,
+                                   messageHistory: { workspace.sentMessageHistory(in: thread) }) {
             submit(action)
         }
     }
@@ -1683,6 +1684,8 @@ final class SessionChatDraft: ObservableObject {
     @Published fileprivate(set) var isSending = false
     var slashSelections: [CodexSlashCommand] = []
     var droppedScreenshots: [String: URL] = [:]
+    private var recalledMessages: [String] = []
+    private var recalledIndex: Int?
 
     init(_ text: String = "") {
         self.text = text
@@ -1693,6 +1696,37 @@ final class SessionChatDraft: ObservableObject {
     }
 
     func edit(_ value: String) {
+        if value != text { clearRecall() }
+        replaceText(value)
+    }
+
+    func recallMessage(older: Bool, history: () -> [String]) -> Bool {
+        guard !isSending else { return false }
+        if let index = recalledIndex {
+            if older, index == recalledMessages.count - 1 { return true }
+            if !older, index == 0 {
+                clearRecall()
+                replaceText("")
+                return true
+            }
+            recalledIndex = index + (older ? 1 : -1)
+        } else {
+            guard older, text.isEmpty else { return false }
+            let messages = history()
+            guard !messages.isEmpty else { return false }
+            recalledMessages = messages
+            recalledIndex = 0
+        }
+        if let recalledIndex { replaceText(recalledMessages[recalledIndex]) }
+        return true
+    }
+
+    private func clearRecall() {
+        recalledMessages = []
+        recalledIndex = nil
+    }
+
+    private func replaceText(_ value: String) {
         slashSelections.removeAll { $0.ranges(in: value).isEmpty }
         if !droppedScreenshots.isEmpty {
             droppedScreenshots = droppedScreenshots.filter { value.contains($0.key) }
@@ -1867,6 +1901,7 @@ struct SessionChatComposer: View {
     var sendNow: (() -> Void)? = nil
     var hasQueuedMessages = false
     var shortcutSession: String? = nil
+    var messageHistory: (() -> [String])? = nil
     let send: () -> Void
     @FocusState private var editing: Bool
     @State private var editorHeight: CGFloat = ActivityStyle.controlHeight - ActivityStyle.rowSpacing
@@ -1897,6 +1932,12 @@ struct SessionChatComposer: View {
             return .handled
         }
         return .ignored
+    }
+
+    private func handleHistoryKey(_ key: Int, editor: NSTextView) -> Bool {
+        guard let messageHistory, key == kVK_UpArrow || key == kVK_DownArrow,
+              editor.selectedRange().length == 0 else { return false }
+        return draft.recallMessage(older: key == kVK_UpArrow, history: messageHistory)
     }
 
     private var limitation: String? {
@@ -1951,7 +1992,8 @@ struct SessionChatComposer: View {
                         }
                         .modifier(CodexSlashCompletion(text: Binding(get: { draft.text }, set: draft.edit),
                             selections: Binding(get: { draft.slashSelections }, set: { draft.slashSelections = $0 }),
-                            context: sendsShellCommand ? nil : slashContext, focused: editing && limitation == nil, above: true))
+                            context: sendsShellCommand ? nil : slashContext, focused: editing && limitation == nil,
+                            above: true, historyKey: messageHistory == nil ? nil : handleHistoryKey))
                     if draft.text.isEmpty {
                         Text("Message this session")
                             .font(.caption)
@@ -2122,6 +2164,7 @@ private struct CodexSlashCompletion: ViewModifier {
     let focused: Bool
     var goalOnly = false
     let above: Bool
+    var historyKey: ((Int, NSTextView) -> Bool)? = nil
     @State private var inventory: [CodexSlashCommand] = []
     @State private var loadedCatalog: CatalogKey?
     @State private var dismissedMention: CodexSlashCommand.Mention?
@@ -2161,10 +2204,13 @@ private struct CodexSlashCompletion: ViewModifier {
                 if !ranges.isEmpty {
                     SlashCommandTextStyle(ranges: ranges, text: text)
                 }
-                if focused && context != nil {
-                    SlashCompletionKeys(onSelection: { offset in
+                if (focused && context != nil) || historyKey != nil {
+                    MessageEditorKeys(onSelection: { offset in
                         if insertionOffset != offset { insertionOffset = offset }
-                    }, handle: handleKey)
+                    }, handle: { code, editor in
+                        (focused && context != nil && handleKey(code, editor: editor)) ||
+                            historyKey?(Int(code), editor) == true
+                    })
                 }
             }
             .overlay(alignment: .topLeading) {
@@ -2366,7 +2412,7 @@ private struct SlashCommandTextStyle: NSViewRepresentable {
     }
 }
 
-private struct SlashCompletionKeys: NSViewRepresentable {
+private struct MessageEditorKeys: NSViewRepresentable {
     let onSelection: (Int?) -> Void
     let handle: (UInt16, NSTextView) -> Bool
 
@@ -2379,8 +2425,9 @@ private struct SlashCompletionKeys: NSViewRepresentable {
             NotificationCenter.default.addObserver(self, selector: #selector(selectionChanged(_:)),
                 name: NSTextView.didChangeSelectionNotification, object: nil)
             token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let window = self.window, window === NSApp.keyWindow,
+                guard let self, let window = self.window, event.window === window, window.isKeyWindow,
                       let editor = window.firstResponder as? NSTextView, !editor.hasMarkedText(),
+                      self.contains(editor),
                       event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty else {
                     return event
                 }
@@ -2401,11 +2448,14 @@ private struct SlashCompletionKeys: NSViewRepresentable {
         }
 
         private func reportSelection(_ editor: NSTextView) {
-            guard let window, editor === window.firstResponder,
-                  editor.convert(editor.visibleRect, to: nil).intersects(convert(bounds, to: nil)) else { return }
+            guard editor === window?.firstResponder, contains(editor) else { return }
             let selection = editor.selectedRange()
             guard editor.string.contains("/") else { onSelection?(nil); return }
             onSelection?(selection.length == 0 && selection.location != NSNotFound ? selection.location : -1)
+        }
+
+        private func contains(_ editor: NSTextView) -> Bool {
+            editor.convert(editor.visibleRect, to: nil).intersects(convert(bounds, to: nil))
         }
 
         func remove() {

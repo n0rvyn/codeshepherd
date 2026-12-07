@@ -116,6 +116,9 @@ struct Verify {
         case "session-chat":
             guard args.count == 2 else { exit(2) }
             try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "composer-history":
+            guard args.count == 2 else { exit(2) }
+            try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true), historyOnly: true)
         case "subprocess-disconnect":
             guard args.count == 3 else { exit(2) }
             try await verifySubprocessDisconnect(directory: URL(fileURLWithPath: args[1], isDirectory: true),
@@ -1190,19 +1193,39 @@ struct Verify {
     }
 
     @MainActor
-    static func verifySessionChat(directory: URL) async throws {
+    static func verifySessionChat(directory: URL, historyOnly: Bool = false) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // The standalone Live Activity feed is available in the horizontal Workflow layout.
-        UserDefaults.standard.setVolatileDomain(["workflow.orientation": "horizontal"], forName: UserDefaults.argumentDomain)
+        let executable = try requireValue(ProcessInfo.processInfo.environment["AGENTTRACTER_CODEX"],
+                                          "The isolated chat test requires the fixture executable.")
+        UserDefaults.standard.setVolatileDomain(["workflow.orientation": "horizontal", "codexExecutable": executable],
+                                                forName: UserDefaults.argumentDomain)
         defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
         let rpc = RPC()
         let cache = SessionCache(directory: directory.appending(path: "cache"))
         let claude = Session(id: "claude:chat-shell", title: "Claude Code shell fixture", cwd: directory.path)
-        try await cache.save(index: .init(sessions: [claude], selected: nil, lastRefreshed: nil), histories: [:], removing: [])
+        let claudeOlder = "Review the Claude export settings."
+        let claudeNewer = "Verify those settings after reopening."
+        var histories: [String: SessionCache.History] = [:]
+        if historyOnly {
+            let messages = try [claudeOlder, claudeNewer].enumerated().map { index, text in
+                let sent = Date.now.addingTimeInterval(Double(index) - 10)
+                var content: [JSONObject] = [["type": "text", "text": text]]
+                if index == 1 { content.append(["type": "image", "name": "export-settings.png"]) }
+                let item: JSONObject = ["id": "claude-prompt-\(index)", "type": "userMessage", "content": content]
+                let activity = try requireValue(Activity(item: item, thread: claude.id, turn: "history",
+                                                         started: sent, finished: sent), "Invalid Claude fixture message.")
+                return try SessionCache.History.Item(activity)
+            }
+            histories[claude.id] = .init(activities: messages, turns: [], requests: [], diffs: [:], usage: nil,
+                                         reviewTurns: [], version: nil, complete: true, includesPrompts: true)
+        }
+        try await cache.save(index: .init(sessions: [claude], selected: nil, lastRefreshed: nil),
+                             histories: histories, removing: [])
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
         await workspace.restoreSavedData()
-        guard workspace.executable == ProcessInfo.processInfo.environment["AGENTTRACTER_CODEX"] else {
+        guard workspace.executable == executable else {
             throw RPCError.rejected("The isolated chat test requires the fixture executable.")
         }
         defer { rpc.close() }
@@ -1215,6 +1238,10 @@ struct Verify {
         }
         let draft = "Start the isolated verification"
         func sendFromWorkflow(_ text: String) async throws {
+            if historyOnly {
+                try await workspace.sendSessionChat(text, thread: thread, action: workspace.sessionChatAction(for: thread))
+                return
+            }
             let draft = workspace.sessionViewState(for: thread)
                 .value("workflow.draft", initial: SessionChatDraft()).current
             draft.edit(text)
@@ -1243,6 +1270,12 @@ struct Verify {
         let prompts = workspace.activities(in: thread).filter { $0.detail == draft || $0.detail == followup }
         try require(prompts.count == 2 && prompts.allSatisfy { $0.isSteeredUserMessage == ($0.detail == followup) },
                     "Only the server-correlated steer message should receive the badge.")
+        if historyOnly {
+            try await verifyComposerHistory(workspace, codex: thread, claude: claude.id,
+                                            codexMessages: (draft, followup), claudeMessages: (claudeOlder, claudeNewer),
+                                            directory: directory)
+            return
+        }
         try await verifyChatComposer(workspace: workspace, thread: thread, directory: directory)
         var scrollFailure: (any Error)?
         do { try await verifyChatScrolling(directory: directory) }
@@ -1392,6 +1425,99 @@ struct Verify {
         if let scrollFailure { throw scrollFailure }
         puts("Verified async question placement, exact turn/steer, and turn/start after the original turn finished.")
         print("Session chat transport verified turn/start, exact turn/steer and stale-turn rejection.")
+    }
+
+    @MainActor
+    private static func verifyComposerHistory(_ workspace: Workspace, codex: String, claude: String,
+                                              codexMessages: (older: String, newer: String),
+                                              claudeMessages: (older: String, newer: String), directory: URL) async throws {
+        func addUnsent(_ status: String) {
+            let content: [JSONObject] = [["type": "text", "text": "Not yet sent: \(status)"]]
+            workspace.consume(["method": "item/completed", "params": ["threadId": codex, "turnId": "recall-fixture",
+                "item": ["id": status, "type": "userMessage", "status": status, "content": content]]])
+        }
+        addUnsent("pending")
+        addUnsent("queued")
+
+        for (thread, messages) in [(codex, codexMessages), (claude, claudeMessages)] {
+            await workspace.select(thread)
+            let (older, newer) = messages
+            try require(workspace.sentMessageHistory(in: thread).prefix(2).elementsEqual([newer, older]),
+                        "The history fixture did not load the expected sent messages for \(thread).")
+            let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 780), scheme: .dark)
+            defer { window.close() }
+            window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
+            window.orderBack(nil)
+            // SwiftUI installs the editor's AppKit monitor after the offscreen window mounts.
+            try await Task.sleep(for: .milliseconds(250))
+            let draft = SessionChatDraft.saved(in: workspace, thread: thread)
+            let originalCount = workspace.activities(in: thread).count
+            let originalTurn = workspace.liveTurns[thread]
+            let editor = try requireValue(window.contentView.flatMap(messageEditor), "Missing history composer editor.")
+            try require(window.makeFirstResponder(editor), "The history composer did not take focus.")
+            try require(window.windowNumber > 0, "The history composer window is not registered with AppKit.")
+            func press(_ character: String, code: UInt16) throws {
+                let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: code),
+                    "Could not construct a history key event.")
+                NSApp.sendEvent(event)
+            }
+            func arrow(_ up: Bool, expects text: String) async throws {
+                try press(up ? "\u{F700}" : "\u{F701}", code: up ? 126 : 125)
+                let updated = await wait(.seconds(2)) { draft.text == text && editor.string == text }
+                try require(updated, "Expected \(text.debugDescription) after \(up ? "Up" : "Down"); found \(editor.string.debugDescription).")
+            }
+            try await arrow(false, expects: "")
+            if thread == codex { capture(window, path: directory.appending(path: "Message-Empty.png").path) }
+            try await arrow(true, expects: newer)
+            try await arrow(true, expects: older)
+            if thread == codex { capture(window, path: directory.appending(path: "Message-Up.png").path) }
+            if thread == claude { try await arrow(true, expects: older) }
+            try await arrow(false, expects: newer)
+            if thread == codex { capture(window, path: directory.appending(path: "Message-Down.png").path) }
+            try await arrow(false, expects: "")
+            if thread == claude { capture(window, path: directory.appending(path: "Message-Down-To-Empty.png").path) }
+            try await arrow(true, expects: newer)
+            let edited = "First line\nEdited second line"
+            editor.insertText(edited, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            let editedInDraft = await wait(.seconds(2)) { draft.text == edited }
+            try require(editedInDraft, "The recalled message could not be edited.")
+            let caret = editor.selectedRange().location
+            do {
+                // The app is inactive. Route keys that pass the production monitor back to this window.
+                let forward = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                    guard event.window === window else { return event }
+                    window.sendEvent(event)
+                    return nil
+                }
+                defer { if let forward { NSEvent.removeMonitor(forward) } }
+                try await arrow(true, expects: edited)
+                try require(editor.selectedRange().location < caret, "Up did not move the native caret after editing.")
+                try await arrow(false, expects: edited)
+                try require(editor.selectedRange().location == caret, "Down did not move the native caret after editing.")
+            }
+
+            if thread == codex {
+                let skills = try await workspace.codexSlashSkills(cwd: workspace.sessions[thread]?.cwd ?? "")
+                try require(skills.map(\.name) == ["verify-export"], "The slash menu probe needs both Goal and a skill.")
+                editor.insertText("/", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                let slash = await wait(.seconds(2)) { draft.text == "/" }
+                try require(slash, "The slash command did not reach the draft.")
+                for up in [true, false] {
+                    try await arrow(up, expects: "/")
+                    try press("\t", code: 48)
+                    let completed = await wait(.seconds(2)) { draft.text == "/verify-export " }
+                    try require(completed, "An arrow key did not move the selection in the slash menu.")
+                    editor.insertText("/", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                    await Task.yield()
+                }
+            }
+            try require(!draft.isSending && draft.error == nil && workspace.liveTurns[thread] == originalTurn &&
+                        workspace.activities(in: thread).count == originalCount,
+                        "Recall triggered a send or changed the session history.")
+            puts("\(thread): native Up/Down, editable recall, caret movement and zero sends passed.")
+        }
     }
 
     @MainActor
