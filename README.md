@@ -132,11 +132,13 @@ Build the **CodeShepherd** scheme in that generated project. The preparation scr
 
 Anthropic documents the conditions for running its unmodified CLI in a product and for users signing in through Claude Code. The TypeScript Agent SDK bundled by the optional build has its own license. See [Claude Code terms](https://code.claude.com/docs/en/legal-and-compliance#can-customers-offer-claude-code-in-their-products) and the [SDK license](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/LICENSE.md).
 
-## Release build
+## Release
 
-Run `bash Tools/BumpVersion.sh <major.minor.patch>` to set the next app version, increment the build number, and regenerate the Xcode project. Commit the updated `project.yml` and generated project together.
+1. Run `bash Tools/BumpVersion.sh <major.minor.patch>` to set the next app version, increment the build number, and regenerate the Xcode project. Commit `project.yml` and the generated project together on `main`, and push the version commit to `n0rvyn/codeshepherd`.
+2. On the reference Mac, start from that clean commit with `gh` authenticated for this repo. Set `CODESHEPHERD_SIGNING_IDENTITY` to the existing Developer ID Application identity and `CODESHEPHERD_NOTARY_PROFILE` to the Notary Keychain profile. For an existing App Store Connect API key, use `CODESHEPHERD_NOTARY_KEY` for its absolute path, `CODESHEPHERD_NOTARY_KEY_ID` for its ID, and `CODESHEPHERD_NOTARY_ISSUER` for the issuer ID of a team key.
+3. Run `bash Tools/PublishRelease.sh <release-notes.md>` with the release notes stored outside the checkout. The command runs `Tools/Release.sh` and the [Workflow performance gate](docs/performance.md), signs and notarizes the universal app, and verifies the ZIP before publishing it and its checksum to GitHub. It compares the public download with the local archive before updating `Casks/codeshepherd.rb` on `main`.
 
-Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`.
+The build-only command remains `bash Tools/Release.sh`. Its benchmark logs and renders are under `.build/releases/`. The publishing command keeps the signed package, matching debug symbols, and notarization evidence under `.build/distribution/v<version>/`. If publishing is interrupted after preparation, rerun from the same version commit with those files in place. After the cask update, run `git pull --ff-only` to pick up the cask commit.
 
 For the acceptance probes, compile the native views and client into the offscreen verification tool.
 
