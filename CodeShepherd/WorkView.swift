@@ -183,7 +183,8 @@ struct WorkView: View {
     @State private var offscreenWorkflowCard: String?
     @State private var workflowCardToLocate: String?
     @State private var composerFocus: (thread: String, request: UUID)?
-    @State private var chatSending: Set<String> = []
+    @State private var workflowMessage: [String: UUID] = [:]
+    @AppStorage(WorkflowView.orientationKey) private var workflowOrientation = WorkflowView.Orientation.vertical
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var confirmStop = false
     @State private var showReviewSheet = false
@@ -249,7 +250,7 @@ struct WorkView: View {
             sidebar: .leading(Self.moduleSidebarWidth),
             minimumFillPaneWidth: workspace.page == .work ? Self.inspectorSplitPreferredWidth : nil
         ) {
-            sidebar
+            AnyView(sidebar)
             Divider()
             Group {
                 if workspace.page == .work {
@@ -283,11 +284,13 @@ struct WorkView: View {
             SessionSwitchKeys(workspace: workspace)
         }
         .focusedSceneValue(\.openNewSession, canOpenNewSession ? openNewSession : nil)
-        .sheet(isPresented: $showingNewSession) { NewSessionSheet(workspace: workspace, directory: $directory) }
+        .sheet(isPresented: $showingNewSession) {
+            AnyView(NewSessionSheet(workspace: workspace, directory: $directory))
+        }
         .sheet(isPresented: $showingLaunchProfiles) {
-            ConfigurationSheet(title: "Launch Profiles") {
+            AnyView(ConfigurationSheet(title: "Launch Profiles") {
                 AgentLaunchProfilesView(operations: workspace.operations, workspace: workspace)
-            }
+            })
         }
         .onChange(of: inspectorSelection) { _, selection in
             if !selection.isEmpty, let thread = workspace.selectedSession {
@@ -322,18 +325,18 @@ struct WorkView: View {
             }.padding(16).frame(width: 510, height: 380))
         }
         .sheet(isPresented: Binding(get: { evidenceThreads != nil }, set: { if !$0 { evidenceThreads = nil } })) {
-            SourceEvidenceView(operations: workspace.operations, workspace: workspace,
-                               sessionThreads: evidenceThreads, library: EvidenceLibrary())
+            AnyView(SourceEvidenceView(operations: workspace.operations, workspace: workspace,
+                                       sessionThreads: evidenceThreads, library: EvidenceLibrary()))
         }
         .sheet(isPresented: $workspace.showingCommandPalette, onDismiss: {
             guard launchProfilesAfterPalette else { return }
             launchProfilesAfterPalette = false
             showingLaunchProfiles = true
         }) {
-            CommandPalette(workspace: workspace, openLaunchProfiles: { launchProfilesAfterPalette = true })
+            AnyView(CommandPalette(workspace: workspace, openLaunchProfiles: { launchProfilesAfterPalette = true }))
         }
         .sheet(item: $eventExplanation) { request in
-            WorkflowEventExplanationSheet(workspace: workspace, request: request) { selection in
+            AnyView(WorkflowEventExplanationSheet(workspace: workspace, request: request) { selection in
                 eventExplanation = nil
                 switch selection {
                 case .activity(let id):
@@ -341,7 +344,7 @@ struct WorkView: View {
                 case .request(let id):
                     if let request = workspace.requests[id] { workspace.revealWorkflowRequest(request) }
                 }
-            }
+            })
         }
         .confirmationDialog("Stop this turn?", isPresented: $confirmStop) {
             if let id = workspace.selectedSession {
@@ -671,7 +674,7 @@ struct WorkView: View {
     }
 
     private var work: AnyView {
-        AnyView(WorkbenchStatusLayout() {
+        AnyView(WorkbenchStatusLayout(fillsWorkflow: workspace.pane == .workflow && workspace.selectedSession != nil) {
             HStack {
                 if !workspace.connected {
                     Label(workspace.connecting && workspace.lastRefreshed == nil ? "Connecting to Codex"
@@ -708,11 +711,12 @@ struct WorkView: View {
                 minimumFillPaneWidth: WorkbenchSidebarLayout.inspectorPreferred))
                 : AnyLayout(HStackLayout(spacing: 0))
             detailLayout {
-                VStack(alignment: .leading, spacing: 0) {
+                WorkbenchSessionLayout(fillsWorkflow: workspace.pane == .workflow) {
                     header(session)
                     tabs(session)
                     Divider()
                     sessionPane(session, shell: shell)
+                        .id(session.id)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 if showsInspector {
@@ -730,11 +734,11 @@ struct WorkView: View {
                     .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
                            idealWidth: WorkbenchSidebarLayout.inspectorPreferred,
                            maxWidth: WorkbenchSidebarLayout.inspectorPreferred)
+                    .id(session.id)
                 }
             }
             .onPreferenceChange(WorkflowView.OffscreenCard.self) { offscreenWorkflowCard = $0 }
             .environment(\.sessionViewState, workspace.sessionViewState(for: session.id))
-            .id(session.id)
         } else {
             ContentUnavailableView {
                 Label(workspace.sessions.isEmpty ? "No sessions yet" : "Choose a session",
@@ -758,7 +762,7 @@ struct WorkView: View {
                 }
                 workspace.clearInspectorSelection()
                 inspectedShells[session.id] = command.id
-            }, explain: explainEvent, cardToLocate: $workflowCardToLocate))
+            }, explain: explainEvent, cardToLocate: $workflowCardToLocate, submittedMessage: workflowMessage[session.id]))
         case .changes: AnyView(changes(session.id))
         case .review: AnyView(review(session.id))
         case .insight:
@@ -795,15 +799,9 @@ struct WorkView: View {
                     catch { workspace.error = error.localizedDescription }
                 }
                 .id(session.id)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        badge
-                        sessionMetadata(session, count: count)
-                    }.fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 6) {
-                        badge
-                        sessionMetadata(session, count: count)
-                    }
+                SessionMetadataLayout {
+                    badge
+                    sessionMetadata(session, count: count)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -920,18 +918,32 @@ struct WorkView: View {
         let draft = SessionChatDraft.saved(in: workspace, thread: thread)
         let action = workspace.sessionChatAction(for: thread)
         func submit(_ action: Workspace.SessionChatAction) {
-            guard chatSending.insert(thread).inserted else { return }
+            guard !draft.isSending else { return }
+            draft.isSending = true
             let input = draft.text
             let commands = draft.slashSelections
             let screenshots = draft.droppedScreenshots
-            draft.error = nil
+            draft.edit("")
+            let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pending = workflowOrientation == .vertical && !text.isEmpty && !input.hasPrefix("!")
+                ? workspace.beginWorkflowMessage(text, thread: thread) : nil
+            if let pending { workflowMessage[thread] = pending }
             Task {
-                defer { chatSending.remove(thread) }
+                defer { draft.isSending = false }
                 do {
                     let submission = try await TemporaryScreenshot.submission(input, copies: screenshots)
-                    try await workspace.sendSessionChat(submission, thread: thread, action: action, slashSelections: commands)
-                    if draft.text == input { draft.edit("") }
+                    try await workspace.sendSessionChat(submission, thread: thread, action: action,
+                                                        slashSelections: commands, workflowMessage: pending)
                 } catch {
+                    if let pending {
+                        workspace.clearWorkflowMessage(pending, thread: thread)
+                        if workflowMessage[thread] == pending { workflowMessage[thread] = nil }
+                    }
+                    if draft.text.isEmpty && !input.isEmpty {
+                        draft.edit(input)
+                        draft.slashSelections = commands
+                        draft.droppedScreenshots = screenshots
+                    }
                     draft.error = error.localizedDescription
                 }
             }
@@ -940,7 +952,7 @@ struct WorkView: View {
             { submit(.sendNow(workspace.liveTurns[thread])) }
         } else { nil }
         let hasQueuedMessages = workspace.claudeMessageQueues[thread]?.isEmpty == false
-        return SessionChatComposer(action: action, draft: draft, sending: chatSending.contains(thread),
+        return SessionChatComposer(action: action, draft: draft,
                                    shellDirectory: session.cwd,
                                    slashContext: workspace.supports(.slashCompletion, for: thread)
                                        ? .init(workspace: workspace, cwd: session.cwd) : nil,
@@ -1668,6 +1680,7 @@ private struct NewSessionConfiguration: View {
 final class SessionChatDraft: ObservableObject {
     @Published var text: String
     @Published var error: String?
+    @Published fileprivate(set) var isSending = false
     var slashSelections: [CodexSlashCommand] = []
     var droppedScreenshots: [String: URL] = [:]
 
@@ -1848,7 +1861,6 @@ struct SessionChatComposer: View {
 
     let action: Workspace.SessionChatAction
     @ObservedObject var draft: SessionChatDraft
-    let sending: Bool
     let shellDirectory: String?
     let slashContext: CodexSlashContext?
     var focusRequest: UUID? = nil
@@ -1862,11 +1874,11 @@ struct SessionChatComposer: View {
     @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
 
     private var canSend: Bool {
-        !sending && limitation == nil && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !draft.isSending && limitation == nil && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var canSendNow: Bool {
-        sendNow != nil && !sending && !sendsShellCommand && (canSend || hasQueuedMessages)
+        sendNow != nil && !draft.isSending && !sendsShellCommand && (canSend || hasQueuedMessages)
     }
 
     private func handleSendNowShortcut(_ press: KeyPress) -> KeyPress.Result {
@@ -1950,7 +1962,7 @@ struct SessionChatComposer: View {
                 }
                 .frame(height: max(ActivityStyle.controlHeight - ActivityStyle.rowSpacing, editorHeight))
                 .padding(.top, ActivityStyle.rowSpacing)
-                if sending {
+                if draft.isSending {
                     ProgressView().controlSize(.small)
                         .frame(height: ActivityStyle.controlHeight)
                         .accessibilityLabel("Sending")
@@ -2884,7 +2896,98 @@ private struct WorkbenchSidebarLayout: Layout {
     }
 }
 
+private struct SessionMetadataLayout: Layout {
+    struct Cache {
+        var row: AnyLayout.Cache
+        var column: AnyLayout.Cache
+    }
+
+    private let row = AnyLayout(HStackLayout(spacing: 10))
+    private let column = AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(row: row.makeCache(subviews: subviews), column: column.makeCache(subviews: subviews))
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        row.updateCache(&cache.row, subviews: subviews)
+        column.updateCache(&cache.column, subviews: subviews)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let ideal = row.sizeThatFits(proposal: ProposedViewSize(width: nil, height: proposal.height),
+                                     subviews: subviews, cache: &cache.row)
+        if proposal.width.map({ $0 < ideal.width }) == true {
+            return column.sizeThatFits(proposal: proposal, subviews: subviews, cache: &cache.column)
+        }
+        return ideal
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let fixed = ProposedViewSize(width: nil, height: proposal.height)
+        let ideal = row.sizeThatFits(proposal: fixed, subviews: subviews, cache: &cache.row)
+        if proposal.width.map({ $0 < ideal.width }) == true {
+            column.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache.column)
+        } else {
+            row.placeSubviews(in: bounds, proposal: fixed, subviews: subviews, cache: &cache.row)
+        }
+    }
+}
+
+private struct WorkbenchSessionLayout: Layout {
+    let fillsWorkflow: Bool
+    private let stack = AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+
+    static var layoutProperties: LayoutProperties {
+        var properties = LayoutProperties()
+        properties.stackOrientation = .vertical
+        return properties
+    }
+
+    func makeCache(subviews: Subviews) -> AnyLayout.Cache {
+        stack.makeCache(subviews: subviews)
+    }
+
+    func updateCache(_ cache: inout AnyLayout.Cache, subviews: Subviews) {
+        stack.updateCache(&cache, subviews: subviews)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) -> CGSize {
+        if fillsWorkflow, let width = proposal.width, let height = proposal.height,
+           width.isFinite, height.isFinite, width > 0, height > 0 {
+            return CGSize(width: width, height: height)
+        }
+        return stack.sizeThatFits(proposal: proposal, subviews: subviews, cache: &cache)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) {
+        guard fillsWorkflow, let pane = subviews.last else {
+            stack.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
+            return
+        }
+        let chrome = subviews.dropLast()
+        let width = ProposedViewSize(width: bounds.width, height: nil)
+        let heights = chrome.map { $0.sizeThatFits(width).height }
+        let remaining = bounds.height - heights.reduce(0, +)
+        guard remaining > 0 else {
+            stack.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
+            return
+        }
+        // The headers use their intrinsic heights. Workflow fills the rest.
+        var y = bounds.minY
+        for (view, height) in zip(chrome, heights) {
+            view.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
+                       proposal: ProposedViewSize(width: bounds.width, height: height))
+            y += height
+        }
+        pane.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
+                   proposal: ProposedViewSize(width: bounds.width, height: remaining))
+    }
+}
+
 private struct WorkbenchStatusLayout: Layout {
+    let fillsWorkflow: Bool
+
     static var layoutProperties: LayoutProperties {
         var properties = LayoutProperties()
         properties.stackOrientation = .vertical
@@ -2894,6 +2997,12 @@ private struct WorkbenchStatusLayout: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
         let height = proposal.height.flatMap { $0.isFinite ? $0 : nil }
+        // The Workflow consumes the remaining finite pane. Defer measuring its
+        // view tree until placement supplies the exact area below the status row.
+        if fillsWorkflow, let width, let height, height > 0,
+           width >= WorkbenchSidebarLayout.inspectorPreferred * 2 {
+            return CGSize(width: width, height: height)
+        }
         let top = ProposedViewSize(width: width, height: nil)
         let status = subviews[0].sizeThatFits(top)
         let divider = subviews[1].sizeThatFits(top).height

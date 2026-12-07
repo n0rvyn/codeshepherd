@@ -9,6 +9,7 @@ struct WorkflowView: View {
     @MainActor static var followTarget: ((CGPoint) -> Void)?
     @MainActor static var interactionTarget: (item: String, locate: (CGPoint) -> Void)?
     @MainActor static var verticalCardLayoutTarget: (([String: CGRect], CGRect) -> Void)?
+    @MainActor static var verticalRenderedCardTarget: (ids: Set<String>, locate: (String, CGRect) -> Void)?
     @MainActor static var verticalCardReturnFinished: ((String) -> Void)?
     @MainActor static var connectorMotionTarget: ((CGFloat?) -> Void)?
     @MainActor static var connectorEndpointsTarget: (([(id: String, source: CGPoint, end: CGPoint)]) -> Void)?
@@ -25,6 +26,7 @@ struct WorkflowView: View {
     @MainActor static var questionTarget: ((String, CGRect) -> Void)?
     @MainActor static var messageFilterTarget: ((CGRect) -> Void)?
     @MainActor static var jumpToLatestTarget: ((CGRect) -> Void)?
+    @MainActor static var latestActivityTarget: ((CGRect) -> Void)?
     @MainActor static var liveActivityRead: (() -> Void)?
     @MainActor static var liveActivityTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var liveActivityFrameTarget: (id: String, locate: (CGRect) -> Void)?
@@ -39,14 +41,16 @@ struct WorkflowView: View {
         case rangeDetail
     }
 
-    private enum Orientation: String, CaseIterable {
+    static let orientationKey = "workflow.orientation"
+
+    enum Orientation: String, CaseIterable {
         case horizontal
         case vertical
 
         var title: LocalizedStringKey { self == .horizontal ? "Horizontal" : "Vertical" }
     }
 
-    @AppStorage("workflow.orientation") private var orientation = Orientation.vertical
+    @AppStorage(WorkflowView.orientationKey) private var orientation = Orientation.vertical
     @State private var hover = WorkflowBlockHover()
     @ObservedObject var workspace: Workspace
     @ObservedObject var deliveryHistory: SessionEvaluationCoordinator.DeliveryHistory
@@ -58,6 +62,7 @@ struct WorkflowView: View {
     var openShell: ((SessionShellCommand) -> Void)?
     var explain: ((Workspace.WorkflowSelection) -> Void)?
     @Binding var cardToLocate: String?
+    var submittedMessage: UUID? = nil
     @SessionRemembered("workflow.zoom") private var zoom: DateInterval? = nil
     @SessionRemembered("workflow.hiddenCategories") private var hidden: Set<WorkflowCategory> = []
     @SessionRemembered("workflow.filtersOpen") private var showingFilters = false
@@ -69,18 +74,30 @@ struct WorkflowView: View {
     @SessionRemembered("workflow.vertical.atLatest") private var verticalAtLatest = true
     @State private var verticalLaneOffset: CGFloat = 0
     @State private var connectorGeometry = VerticalConnectorGeometry()
+    @State private var navigationState = VerticalNavigationState()
+    @State private var verticalJump: VerticalJump?
+    @State private var terminalScroll: UUID?
+    @State private var verticalRevealRange: DateInterval?
+    @State private var trackedSubmission: UUID?
+    @State private var followAfterJump = false
+    @State private var liveFollowHeld = false
     @State private var pinnedCard: VerticalCardSelection?
     @State private var returningCard: VerticalCardReturn?
     @SessionRemembered("workflow.subagentsExpanded") private var subagentsExpanded = false
-    @SessionRemembered("workflow.frozen") private var frozen: DateInterval? = nil
+    @SessionRemembered("workflow.frozen") private var frozenRange = FrozenWorkflowRange()
     @State private var related: Set<String> = []
     @State private var rangeBrush = WorkflowRangeBrush()
     @SessionRemembered("workflow.inspectedRange") private var inspectedRange: DateInterval? = nil
     @SessionRemembered("workflow.lastReveal") private var lastReveal: UUID? = nil
     @AppStorage(WorkflowPalette.key) private var colorData = Data()
     @AppStorage(WorkflowSettingsView.followLiveKey) private var followLiveByDefault = true
-    @GestureState private var pinch: MagnifyGesture.Value?
+    @State private var pinch: MagnifyGesture.Value?
     private let recentDuration: TimeInterval = 240
+
+    private var frozen: DateInterval? {
+        get { frozenRange.current }
+        nonmutating set { frozenRange.current = newValue }
+    }
 
     private var following: Bool {
         followOverride ?? followLiveByDefault
@@ -88,10 +105,22 @@ struct WorkflowView: View {
 
     private func setFollowing(_ value: Bool) {
         followOverride = value
+        if value { liveFollowHeld = false }
     }
 
     var body: some View {
         layoutCache.content(for: self)
+            .onChange(of: submittedMessage) {
+                terminalScroll = nil
+                guard orientation == .vertical else { return }
+                trackedSubmission = showsMyMessages && !hidden.contains(.messages) ? submittedMessage : nil
+                if let trackedSubmission {
+                    liveFollowHeld = true
+                    verticalJump = VerticalJump(.submitted(trackedSubmission))
+                } else if case .submitted = verticalJump?.destination {
+                    verticalJump = nil
+                }
+            }
     }
 
     @ViewBuilder
@@ -112,8 +141,10 @@ struct WorkflowView: View {
             let viewport = visibleRange(full, live: live)
             VStack(spacing: 0) {
                 HStack {
-                    if full.duration > viewport.duration || zoom != nil || (live && !following) {
-                        navigation(full, viewport: viewport, live: live)
+                    if orientation == .vertical || full.duration > viewport.duration || zoom != nil || (live && !following) {
+                        VerticalNavigationReader(state: navigationState) { visibility in
+                            navigation(full, viewport: viewport, live: live, visibility: visibility)
+                        }
                     }
                     Spacer()
                     ViewThatFits(in: .horizontal) {
@@ -153,11 +184,20 @@ struct WorkflowView: View {
                 Divider()
                 timeline(layout, colors: colors)
             }
-            .onChange(of: live && following, initial: true) { _, followsClock in
+            .onChange(of: live && following, initial: true) { wasFollowing, followsClock in
                 if followsClock {
                     frozen = nil
+                } else if orientation == .vertical, wasFollowing, !live, following {
+                    // Completion can arrive in the same update as the last message.
+                    setRange(recentRange(in: full, duration: zoom?.duration ?? recentDuration), in: full, live: false)
+                    if verticalJump == nil || verticalJump?.destination == .follow {
+                        verticalJump = nil
+                        terminalScroll = UUID()
+                    }
                 } else if frozen == nil, zoom == nil {
-                    frozen = defaultRange(in: full)
+                    // The plotted range already uses this default. Remember it
+                    // without invalidating the first layout.
+                    frozenRange.seed(defaultRange(in: full))
                 }
             }
             .onChange(of: bounds.latest) { previous, latest in
@@ -168,6 +208,13 @@ struct WorkflowView: View {
                 self.frozen = recentRange(in: full, duration: recentDuration)
             }
             .onChange(of: root) {
+                verticalJump = nil
+                terminalScroll = nil
+                verticalRevealRange = nil
+                trackedSubmission = nil
+                followAfterJump = false
+                liveFollowHeld = false
+                navigationState.update(VerticalNavigation())
                 zoom = nil
                 frozen = defaultRange(in: full)
                 followOverride = nil
@@ -252,8 +299,15 @@ struct WorkflowView: View {
         .font(.caption).foregroundStyle(.secondary)
     }
 
-    private func navigation(_ full: DateInterval, viewport: DateInterval, live: Bool) -> some View {
-        HStack(spacing: 8) {
+    private func navigation(_ full: DateInterval, viewport: DateInterval, live: Bool,
+                            visibility: VerticalNavigation) -> some View {
+        let measuresLatest = Self.latestActivityTarget != nil
+        let measuresJump = Self.jumpToLatestTarget != nil
+        let jumpEnabled = visibility.hasMessage && !visibility.messageVisible
+        let latestDisabled = orientation == .vertical
+            ? !visibility.hasActivity || (visibility.activityVisible && (!live || following) && zoom == nil)
+            : viewport.end >= full.end && zoom == nil && (!live || following)
+        return HStack(spacing: 8) {
             Button {
                 let start = max(full.start, viewport.start.addingTimeInterval(-viewport.duration))
                 setRange(DateInterval(start: start, duration: viewport.duration), in: full, live: live)
@@ -262,6 +316,18 @@ struct WorkflowView: View {
             }
             .disabled(viewport.start <= full.start)
             Button("Latest") {
+                if orientation == .vertical {
+                    verticalRevealRange = nil
+                    trackedSubmission = nil
+                    if live {
+                        verticalJump = VerticalJump(.activity)
+                    } else {
+                        verticalJump = nil
+                        connectorGeometry.scrollToBottom()
+                        connectorGeometry.correctScrollToBottom()
+                        if viewport != recentRange(in: full, duration: recentDuration) { terminalScroll = UUID() }
+                    }
+                }
                 if live {
                     zoom = nil
                     frozen = nil
@@ -270,8 +336,29 @@ struct WorkflowView: View {
                     setRange(recentRange(in: full, duration: recentDuration), in: full, live: live)
                 }
             }
-            .disabled(viewport.end >= full.end && zoom == nil && (!live || following))
+            .disabled(latestDisabled)
+            .onGeometryChange(for: CGRect.self) { proxy in
+                measuresLatest && !latestDisabled ? proxy.frame(in: .global) : .zero
+            } action: { frame in
+                if measuresLatest { Self.latestActivityTarget?(frame) }
+            }
+            if orientation == .vertical {
+                Button("Jump to latest message", systemImage: "arrow.down") {
+                    terminalScroll = nil
+                    trackedSubmission = nil
+                    liveFollowHeld = true
+                    verticalJump = VerticalJump(.message)
+                }
+                .fixedSize()
+                .disabled(!jumpEnabled)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    measuresJump && jumpEnabled ? proxy.frame(in: .global) : .zero
+                } action: { frame in
+                    if measuresJump { Self.jumpToLatestTarget?(frame) }
+                }
+            }
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var layoutPicker: some View {
@@ -336,7 +423,10 @@ struct WorkflowView: View {
                                  earliest: Date?, latest: Date, live: Bool,
                                  colors: [WorkflowCategory: Color]) -> some View {
         let history = domain(earliest, end: latest)
-        return VStack(spacing: 0) {
+        let stack = orientation == .vertical
+            ? AnyLayout(VerticalWorkflowLayout())
+            : AnyLayout(VStackLayout(spacing: 0))
+        return stack {
             timelinePlot(layout, size: size, earliest: earliest, latest: latest, history: history,
                          live: live, colors: colors)
             liveActivity(colors: colors, includesActivities: layout.hasItems, paired: orientation == .vertical)
@@ -411,12 +501,12 @@ struct WorkflowView: View {
         return AnyView(horizontalChart(layout, size: size, domain: history, now: nil, colors: colors))
     }
 
-    private func liveActivity(colors: [WorkflowCategory: Color], includesActivities: Bool, paired: Bool = false) -> some View {
-        WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
+    private func liveActivity(colors: [WorkflowCategory: Color], includesActivities: Bool, paired: Bool = false) -> AnyView {
+        AnyView(WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
                              composer: composer, openShell: openShell, includesActivities: includesActivities, paired: paired,
                              checks: deliveryHistory.checks[root] ?? [:], expandedDeliveryCheck: $expandedDeliveryCheck)
             .padding(.horizontal, 12)
-            .padding(.bottom, 8)
+            .padding(.bottom, 8))
     }
 
     private enum VerticalDimensions {
@@ -438,7 +528,18 @@ struct WorkflowView: View {
     @Observable fileprivate final class VerticalConnectorGeometry {
         var viewport: CGRect = .zero
         var viewportTop: CGFloat = 0
+        var contentHeight: CGFloat = 0
         @ObservationIgnored var scrollPosition: Binding<ScrollPosition>?
+        @ObservationIgnored weak var nativeScrollView: NSScrollView?
+        @ObservationIgnored private var jumpResolution: VerticalJumpResolution?
+
+        func recordJumpResolution(_ resolution: VerticalJumpResolution?) {
+            jumpResolution = resolution
+        }
+
+        func stillResolving(_ resolution: VerticalJumpResolution) -> Bool {
+            jumpResolution == resolution
+        }
 
         func scrollTo(y: CGFloat) {
             scrollPosition?.wrappedValue.scrollTo(y: y)
@@ -446,6 +547,33 @@ struct WorkflowView: View {
 
         func scrollToBottom() {
             scrollPosition?.wrappedValue.scrollTo(edge: .bottom)
+        }
+
+        func correctScrollToBottom() {
+            guard let scroll = nativeScrollView, let document = scroll.documentView else { return }
+            correctScrollOffset(to: document.bounds.maxY - scroll.contentView.bounds.height)
+        }
+
+        func correctScrollOffset(to y: CGFloat) {
+            guard let scroll = nativeScrollView, scroll.contentView.isFlipped else { return }
+            let clip = scroll.contentView
+            var proposed = clip.bounds
+            proposed.origin.y = y
+            let target = clip.constrainBoundsRect(proposed).origin
+            if abs(clip.bounds.minY - target.y) > 1 {
+                clip.scroll(to: target)
+                scroll.reflectScrolledClipView(clip)
+            }
+            // Programmatic scrolling has already moved the native clip view.
+            updateViewport(clip.bounds)
+        }
+
+        var hasNativeViewport: Bool {
+            nativeScrollView?.window != nil && nativeScrollView?.contentView.isFlipped == true
+        }
+
+        func updateViewport(_ rect: CGRect) {
+            if viewport != rect { viewport = rect }
         }
     }
 
@@ -464,7 +592,7 @@ struct WorkflowView: View {
 
     private struct VerticalCardSelection {
         let card: Bubble
-        let windowY: CGFloat
+        var windowY: CGFloat?
         let latestActivity: Date
     }
 
@@ -486,6 +614,76 @@ struct WorkflowView: View {
     private struct VerticalCardFrames: Equatable {
         let frames: [String: CGRect]
         let viewport: CGRect
+    }
+
+    fileprivate struct VerticalNavigation: Equatable {
+        var hasActivity = false
+        var activityVisible = false
+        var hasMessage = false
+        var messageVisible = false
+    }
+
+    @Observable fileprivate final class VerticalNavigationState {
+        private(set) var visibility = VerticalNavigation()
+
+        func update(_ visibility: VerticalNavigation) {
+            if self.visibility != visibility { self.visibility = visibility }
+        }
+    }
+
+    private struct VerticalNavigationReader<Content: View>: View {
+        let state: VerticalNavigationState
+        @ViewBuilder let content: (VerticalNavigation) -> Content
+
+        var body: some View { content(state.visibility) }
+    }
+
+    @MainActor @Observable fileprivate final class FrozenWorkflowRange {
+        @ObservationIgnored private var range: DateInterval?
+
+        var current: DateInterval? {
+            get {
+                access(keyPath: \.current)
+                return range
+            }
+            set {
+                withMutation(keyPath: \.current) { range = newValue }
+            }
+        }
+
+        func seed(_ value: DateInterval) {
+            if range == nil { range = value }
+        }
+    }
+
+    private struct VerticalScrollSnapshot: Equatable {
+        let geometry: ScrollGeometry
+        let latestCard: String?
+    }
+
+    private struct VerticalJump: Equatable {
+        enum Destination: Equatable { case activity, follow, message, submitted(UUID) }
+
+        let destination: Destination
+        let id = UUID()
+
+        init(_ destination: Destination) { self.destination = destination }
+    }
+
+    fileprivate struct VerticalJumpResolution: Equatable {
+        enum Action: Equatable { case expand(String), scroll(CGFloat, contentHeight: CGFloat), finish }
+
+        let id: UUID
+        let action: Action
+        let revealedRange: DateInterval?
+    }
+
+    private struct VerticalDestination: Equatable {
+        let card: String
+        let date: Date
+
+        init(card: String, date: Date) { self.card = card; self.date = date }
+        init(_ span: Span) { self.init(card: span.id, date: span.start) }
     }
 
     private var inspectedCardID: String? {
@@ -630,7 +828,28 @@ struct WorkflowView: View {
         let cardWidth = max(1, size.width - chartWidth - connector - 18 - VerticalDimensions.scrollbarGutter)
         let untimed = layout.untimed.filter { !hidden.contains($0.category) }
         let viewportLength = max(1, size.height - (untimed.isEmpty ? 75 : 95))
-        let range = visibleRange(domain, live: now != nil, plotWidth: viewportLength + 20)
+        let commands = workspace.chatShellCommands[root, default: []]
+        let latestMessage = layout.latestChatMessages.filter(verticalEligible)
+            .max { ($0.start, $0.id) < ($1.start, $1.id) }.map(VerticalDestination.init)
+        let activities = layout.latestCards.filter(verticalEligible).map(VerticalDestination.init)
+        let latestShell = hidden.contains(.tools) ? nil : commands.max { $0.started < $1.started }
+        let latestActivity = (activities + (latestShell.map {
+            [VerticalDestination(card: $0.id.uuidString, date: $0.started)]
+        } ?? [])).max { ($0.date, $0.card) < ($1.date, $1.card) }
+        let submittedCard = trackedSubmission.flatMap { id in layout.messages.last { $0.item?.workflowMessageID == id } }
+        let jumpDestination: VerticalDestination? = switch verticalJump?.destination {
+        case .activity, .follow: latestActivity
+        case .message: latestMessage
+        case .submitted: submittedCard.map(VerticalDestination.init)
+        case nil: nil
+        }
+        let base = visibleRange(domain, live: now != nil, plotWidth: viewportLength + 20)
+        let revealedRange = jumpDestination.flatMap { target -> DateInterval? in
+            guard !base.contains(target.date) else { return nil }
+            let point = DateInterval(start: target.date, duration: 0)
+            return WorkflowZoom.reveal(point, in: base, within: domain)
+        }
+        let range = revealedRange ?? base
         let nominalTracks = projections(layout, rows: baseRows, range: range, width: viewportLength, now: now)
         let placements = nominalTracks.map { blocks(for: $0, rows: baseRows, width: viewportLength) }
         let extraTracks = placements.map { $0.overflow }
@@ -640,7 +859,6 @@ struct WorkflowView: View {
         let nominalBlocks: [[PlotBlock]] = placements.enumerated().map { plot, placement in
             placement.blocks.map { $0.offsetBy(dy: rows.trackOrigin(plot)) }
         }
-        let commands = workspace.chatShellCommands[root, default: []]
         let shell = commands.filter { range.contains($0.started) && !hidden.contains(.tools) }
         let recovery = workspace.activity.flatMap(workspace.workflowCommandRecovery)
         let orderedNominalBlocks = orderedBlocks(nominalBlocks)
@@ -658,17 +876,11 @@ struct WorkflowView: View {
                                                                      length: length, width: cardWidth)
         let bottom = max(length + 20, bubbles.last.map { $0.top + $0.height + 4 } ?? 0)
         let maximumHeight = viewportLength + (untimed.isEmpty ? 75 : 95)
-        let latest = bubbles.last?.items.last?.id
-        let newerActivity = latestRecorded > range.end
-        let activityCount = bubbles.reduce(0) { $0 + $1.items.count }
-        let followsLatest = now != nil && following && verticalAtLatest
-        let latestMessage = followsLatest ? latestChatCard(layout, in: bubbles, width: cardWidth) : nil
         let locateTarget = cardToLocate == inspectedCardID ? cardToLocate : nil
         let mainTurnID = workspace.selectedTurn
         let destination = workspace.workflowInspectorDestination
         let reveal = workspace.workflowReveal
         let revealsLane = inspectedAgentThread.map { $0 != root } ?? false
-        let measuresJump = Self.jumpToLatestTarget != nil
         if let report = Self.plotBlockFrames {
             report(Dictionary(allBlocks.compactMap { block in
                 block.primary.span.item.map { ($0.item, verticalRect(block.rect)) }
@@ -696,9 +908,43 @@ struct WorkflowView: View {
                 ScrollView(.vertical) {
                     VerticalConnectorReader(geometry: connectorGeometry) { viewport in
                         let natural = cardRows(reorderBubbles(bubbles, viewport: viewport, length: length))
-                        let arranged = arrangeVerticalCards(natural, viewport: viewport, documentHeight: bottom,
-                                                           width: cardWidth, followsLatest: followsLatest,
-                                                           latestMessage: latestMessage, latestActivity: latestRecorded)
+                        let arranged = arrangeVerticalCards(natural, viewport: viewport, width: cardWidth,
+                                                           latestActivity: latestRecorded)
+                        let height = max(bottom, (arranged.last.map { $0.top + $0.height } ?? 0) + 4)
+                        let activityRow = latestActivity.flatMap { cardRow($0.card, in: arranged) }
+                        let latestRow = now == nil && activityRow != nil ? arranged.last : activityRow
+                        let navigation = VerticalNavigation(
+                            hasActivity: latestActivity != nil,
+                            activityVisible: latestRow.map { verticalRowVisible($0, viewport: viewport) } ?? false,
+                            hasMessage: latestMessage != nil,
+                            messageVisible: verticalDestinationVisible(latestMessage, in: arranged, viewport: viewport,
+                                                                       exactCard: true))
+                        let latestIsTail = latestRow.map { $0.id == arranged.last?.id } ?? false
+                        let shouldResumeFollowing = now != nil && following && !liveFollowHeld
+                            && (verticalJump == nil || (verticalJump?.destination == .follow && latestIsTail))
+                            && navigation.hasActivity && !navigation.activityVisible
+                        let resolution = verticalJump.flatMap { jump -> VerticalJumpResolution? in
+                            guard let target = jumpDestination, !viewport.isEmpty else { return nil }
+                            let exactCard = jump.destination != .activity && jump.destination != .follow
+                            let destinationRow = exactCard ? cardRow(target.card, in: arranged) : latestRow
+                            guard let row = destinationRow else { return nil }
+                            if exactCard, case .group(let group, _, _, false) = row.entry {
+                                return VerticalJumpResolution(id: jump.id, action: .expand(group), revealedRange: revealedRange)
+                            }
+                            let centersMessage = jump.destination == .message && row.height < viewport.height
+                            let trailing = row.id == arranged.last?.id ? height + 5 : row.top + row.height + 4
+                            let offset = centersMessage
+                                ? min(row.top + (row.height - viewport.height) / 2, height + 5 - viewport.height)
+                                : min(row.top, trailing - viewport.height)
+                            let y = max(0, offset)
+                            if (!exactCard || row.id == target.card) && verticalRowVisible(row, viewport: viewport),
+                               !centersMessage || abs(viewport.minY - y) <= 1 {
+                                return VerticalJumpResolution(id: jump.id, action: .finish, revealedRange: revealedRange)
+                            }
+                            // Reapply the position if the document resizes before it reaches the requested card.
+                            return VerticalJumpResolution(id: jump.id, action: .scroll(y, contentHeight: connectorGeometry.contentHeight),
+                                                          revealedRange: revealedRange)
+                        }
                         let inspected = inspectedCardID.flatMap { cardRow($0, in: arranged) }
                         let offscreen = !viewport.isEmpty && inspectedCardID != nil && !(inspected.map {
                             $0.id == inspectedCardID && $0.top < viewport.maxY && $0.top + $0.height > viewport.minY
@@ -723,7 +969,7 @@ struct WorkflowView: View {
                                         Text("No activity in this time range").font(.caption).foregroundStyle(.secondary)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                     } else {
-                                        verticalBubbleList(visible, width: cardWidth, height: bottom,
+                                        verticalBubbleList(visible, width: cardWidth, height: height,
                                                            colors: colors, recovery: recovery) { card in
                                             inspectVerticalCard(card, natural: natural, viewport: viewport,
                                                                 arranged: arranged, latestActivity: latestRecorded)
@@ -743,21 +989,85 @@ struct WorkflowView: View {
                         .onChange(of: probe, initial: true) {
                             if let probe { Self.verticalCardLayoutTarget?(probe.frames, probe.viewport) }
                         }
+                        .onChange(of: navigation, initial: true) {
+                            navigationState.update(navigation)
+                        }
+                        .task(id: shouldResumeFollowing) {
+                            guard shouldResumeFollowing else { return }
+                            // The live clock and layout can move a card after its first appearance.
+                            await Task.yield()
+                            guard !Task.isCancelled, following, !liveFollowHeld,
+                                  verticalJump == nil || verticalJump?.destination == .follow else { return }
+                            if latestIsTail { connectorGeometry.correctScrollToBottom() }
+                            if verticalJump == nil { followVerticalActivity() }
+                        }
+                        .onChange(of: resolution, initial: true) {
+                            connectorGeometry.recordJumpResolution(resolution)
+                            guard let resolution, verticalJump?.id == resolution.id else { return }
+                            // A deliberate jump releases the position held during the Inspector resize.
+                            if verticalJump?.destination != .follow { pinnedCard?.windowY = nil }
+                            if let target = resolution.revealedRange {
+                                if now != nil && following { verticalRevealRange = target }
+                                else { setRange(target, in: domain, live: false) }
+                            }
+                            switch resolution.action {
+                            case .expand(let id): expandedGroup = id
+                            case .scroll(let y, _):
+                                connectorGeometry.scrollTo(y: y)
+                                if verticalJump?.destination != .follow {
+                                    connectorGeometry.correctScrollOffset(to: y)
+                                }
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(30))
+                                    guard verticalJump?.id == resolution.id,
+                                          connectorGeometry.stillResolving(resolution),
+                                          verticalJump?.destination != .follow || following else { return }
+                                    if verticalJump?.destination == .follow, latestIsTail {
+                                        connectorGeometry.correctScrollToBottom()
+                                    } else {
+                                        connectorGeometry.correctScrollOffset(to: y)
+                                    }
+                                }
+                            case .finish:
+                                if verticalJump?.destination == .follow {
+                                    verticalJump = nil
+                                } else {
+                                    Task { @MainActor in
+                                        // Keep the deliberate jump active through the scroll view's layout update.
+                                        try? await Task.sleep(for: .milliseconds(50))
+                                        guard verticalJump?.id == resolution.id,
+                                              connectorGeometry.stillResolving(resolution) else { return }
+                                        if case .submitted = verticalJump?.destination, submittedCard?.item?.result != "pending" {
+                                            trackedSubmission = nil
+                                        }
+                                        verticalJump = nil
+                                    }
+                                }
+                            }
+                        }
                         .preference(key: OffscreenCard.self, value: offscreen ? inspectedCardID : nil)
                         .onChange(of: locateGroup) {
                             if let locateGroup { expandedGroup = locateGroup }
                         }
                         .onChange(of: locateY) {
-                            guard let locateY, !viewport.isEmpty else { return }
-                            cardToLocate = nil
+                            guard let locateY, let locateTarget, cardToLocate == locateTarget, !viewport.isEmpty else { return }
                             withAnimation(.smooth(duration: 0.28)) {
                                 connectorGeometry.scrollTo(y: locateY)
                             }
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(300))
+                                if cardToLocate == locateTarget {
+                                    connectorGeometry.correctScrollOffset(to: locateY)
+                                }
+                            }
+                        }
+                        .onChange(of: offscreen) {
+                            if !offscreen, cardToLocate == inspectedCardID { cardToLocate = nil }
                         }
                         .onChange(of: inspectedCardID) {
                             if let pending = cardToLocate, pending != inspectedCardID { cardToLocate = nil }
                             if let pin = pinnedCard, pin.card.id != inspectedCardID {
-                                if let shown = cardRow(pin.card.id, in: arranged), latestMessage?.id != pin.card.id {
+                                if let shown = cardRow(pin.card.id, in: arranged) {
                                     returnVerticalCard(shown, natural: natural, viewport: viewport)
                                 }
                                 pinnedCard = nil
@@ -769,14 +1079,23 @@ struct WorkflowView: View {
                     .background {
                         WorkflowPanSurface(mode: .sharedVertical(chartWidth: chartWidth),
                                            onScrollTowardHistory: {
+                            verticalJump = nil
+                            terminalScroll = nil
+                            trackedSubmission = nil
+                            followAfterJump = false
+                            pinnedCard = nil
+                            if verticalAtLatest { verticalAtLatest = false }
                             if now != nil && following {
                                 setRange(range, in: domain, live: true)
                             }
                         }, onSharedScrollOffset: { offset in
                             guard !connectorGeometry.viewport.isEmpty else { return }
-                            // The native wheel route must replace the pending SwiftUI scroll target too.
+                            // Replace the pending SwiftUI target after the native wheel has moved the document.
                             connectorGeometry.scrollTo(y: offset)
-                            connectorGeometry.viewport.origin.y = offset
+                        }, onScrollView: { scroll in
+                            connectorGeometry.nativeScrollView = scroll
+                        }, onNativeViewportChange: { rect in
+                            connectorGeometry.updateViewport(rect)
                         }) { delta in
                             guard pinch == nil else { return false }
                             guard let next = adjacentActivityRange(layout, shell: commands, range: range,
@@ -788,39 +1107,71 @@ struct WorkflowView: View {
                         }
                         .allowsHitTesting(false)
                     }
-                    .rememberSessionScroll("workflow-vertical", when: !verticalAtLatest)
+                    .modifier(VerticalHistoryScrollMemory(atLatest: { verticalAtLatest }))
                 }
                 .frame(height: viewportLength + (untimed.isEmpty ? 20 : 40))
+                    .scrollIndicators((now != nil && following) || verticalJump != nil || terminalScroll != nil
+                                      ? .hidden : .automatic,
+                                      axes: .vertical)
                     .modifier(VerticalScrollBinding(geometry: connectorGeometry))
                     .accessibilityIdentifier("workflow-activity-scroll")
-                    .modifier(ActivityInitialAnchor(followsLatest: verticalAtLatest))
+                    .modifier(VerticalHistoryInitialAnchor(atLatest: { verticalAtLatest }))
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: {
                         connectorGeometry.viewportTop = $0
                     }
-                    .onScrollGeometryChange(for: CGRect.self, of: { $0.visibleRect }) { _, rect in
-                        connectorGeometry.viewport = rect
-                    }
-                    .onScrollGeometryChange(for: ActivityScrollMetrics.self, of: ActivityScrollMetrics.init) { old, new in
-                        let grew = new.contentHeight > old.contentHeight && new.offset >= old.offset
-                        if following, (grew || old.viewport != new.viewport), old.contentHeight > 0, old.isNearLatest,
-                           verticalAtLatest, !new.isNearLatest {
+                    .onScrollGeometryChange(for: VerticalScrollSnapshot.self) { scroll in
+                        VerticalScrollSnapshot(geometry: scroll, latestCard: latestActivity?.card)
+                    } action: { previous, current in
+                        if !connectorGeometry.hasNativeViewport {
+                            connectorGeometry.updateViewport(current.geometry.visibleRect)
+                        }
+                        let old = ActivityScrollMetrics(previous.geometry)
+                        let new = ActivityScrollMetrics(current.geometry)
+                        guard old != new || previous.latestCard != current.latestCard else { return }
+                        if connectorGeometry.contentHeight != new.contentHeight {
+                            connectorGeometry.contentHeight = new.contentHeight
+                        }
+                        if verticalJump == nil, terminalScroll == nil, cardToLocate == nil, now == nil || !following,
+                           previous.latestCard == current.latestCard,
+                           old.viewport == new.viewport, new.contentHeight != old.contentHeight,
+                           abs(new.offset - old.offset) > 1 {
+                            // Relaying out older cards must not move the current reading position.
+                            connectorGeometry.scrollTo(y: max(0, old.offset))
+                        } else if now != nil, following, verticalJump == nil, old.viewport != new.viewport,
+                                  old.isAtBottom, !new.isAtBottom {
                             connectorGeometry.scrollToBottom()
-                        } else if verticalAtLatest != new.isNearLatest,
-                                  old.offset != new.offset || new.isNearLatest {
-                            verticalAtLatest = new.isNearLatest
+                        } else if verticalAtLatest != new.isAtBottom {
+                            verticalAtLatest = new.isAtBottom
                         }
                     }
-                    .onChange(of: latest) {
-                        if following && verticalAtLatest { connectorGeometry.scrollToBottom() }
+                    .task(id: terminalScroll) {
+                        guard now == nil, let request = terminalScroll else { return }
+                        connectorGeometry.scrollToBottom()
+                        // Allow the completed chart to install its new scroll document before correcting the offset.
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !Task.isCancelled, terminalScroll == request else { return }
+                        connectorGeometry.correctScrollToBottom()
+                        terminalScroll = nil
                     }
-                    .onChange(of: activityCount) {
-                        if following && verticalAtLatest { connectorGeometry.scrollToBottom() }
+                    .task(id: latestActivity) {
+                        guard now != nil, latestActivity != nil else { return }
+                        // Let the preceding card's arrival finish before issuing the next scroll.
+                        await Task.yield()
+                        if !Task.isCancelled, following { followVerticalActivity() }
                     }
-                    .onChange(of: following) {
-                        if following {
-                            verticalAtLatest = true
-                            connectorGeometry.scrollToBottom()
+                    .onChange(of: submittedCard?.id) {
+                        if let id = trackedSubmission, let submittedCard, submittedCard.item?.result != "pending" {
+                            verticalJump = VerticalJump(.submitted(id))
                         }
+                    }
+                    .onChange(of: now != nil && following) { _, tracksActivity in
+                        if tracksActivity, latestActivity != nil { followVerticalActivity() }
+                        else { followAfterJump = false }
+                    }
+                    .onChange(of: verticalJump?.id) {
+                        guard verticalJump == nil, followAfterJump else { return }
+                        followAfterJump = false
+                        if now != nil, following, latestActivity != nil { followVerticalActivity() }
                     }
                     .onChange(of: reveal) {
                         if revealsLane && !rows.expanded { subagentsExpanded = true }
@@ -852,25 +1203,6 @@ struct WorkflowView: View {
                         if let date, !range.contains(date) {
                             setRange(WorkflowZoom.reveal(DateInterval(start: date, duration: 0), in: range, within: domain),
                                      in: domain, live: now != nil)
-                        }
-                    }
-                    .overlay(alignment: .bottomTrailing) {
-                        if !verticalAtLatest || newerActivity {
-                            Button("Jump to latest message", systemImage: "arrow.down") {
-                                verticalAtLatest = true
-                                withAnimation(.smooth(duration: 0.28)) {
-                                    if newerActivity {
-                                        setRange(recentRange(in: domain, duration: recentDuration), in: domain, live: now != nil)
-                                    }
-                                    connectorGeometry.scrollToBottom()
-                                }
-                            }
-                            .controlSize(.small)
-                            .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
-                            .onGeometryChange(for: CGRect.self) { measuresJump ? $0.frame(in: .global) : .zero } action: {
-                                if !$0.isEmpty { Self.jumpToLatestTarget?($0) }
-                            }
-                            .padding(4)
                         }
                     }
                     .task(id: returningCard?.id) { await animateVerticalReturn() }
@@ -907,53 +1239,60 @@ struct WorkflowView: View {
         rows.first { $0.id == id } ?? rows.first { $0.items.contains { $0.id == id } }
     }
 
-    private func arrangeVerticalCards(_ natural: [Bubble], viewport: CGRect, documentHeight: CGFloat,
-                                      width: CGFloat, followsLatest: Bool, latestMessage: Bubble?,
+    private func verticalEligible(_ span: Span) -> Bool {
+        !hidden.contains(span.category) && (showsMyMessages || span.item?.kind != "userMessage")
+    }
+
+    private func followVerticalActivity() {
+        liveFollowHeld = false
+        if let verticalJump, verticalJump.destination != .activity, verticalJump.destination != .follow {
+            followAfterJump = true
+        } else {
+            followAfterJump = false
+            verticalRevealRange = nil
+            verticalJump = VerticalJump(.follow)
+        }
+    }
+
+    private func verticalDestinationVisible(_ destination: VerticalDestination?, in rows: [Bubble], viewport: CGRect,
+                                            exactCard: Bool = false) -> Bool {
+        guard let destination, let row = cardRow(destination.card, in: rows), !viewport.isEmpty else { return false }
+        if exactCard && row.id != destination.card { return false }
+        return verticalRowVisible(row, viewport: viewport)
+    }
+
+    private func verticalRowVisible(_ row: Bubble, viewport: CGRect) -> Bool {
+        guard !viewport.isEmpty else { return false }
+        let end = min(row.top + row.height, row.top + viewport.height)
+        return row.top >= viewport.minY - 1 && end <= viewport.maxY + 1
+    }
+
+    private func arrangeVerticalCards(_ natural: [Bubble], viewport: CGRect, width: CGFloat,
                                       latestActivity: Date) -> [Bubble] {
         var rows = natural
-        guard followsLatest else { return rows }
-        let magneticTop = latestMessage.map { documentHeight - $0.height - 4 }
-        if let returning = returningCard, returning.card.id != latestMessage?.id {
+        if let returning = returningCard {
             let card = natural.first { $0.id == returning.card.id }
                 ?? measuredBubble(returning.card.entry, anchor: returning.card.anchor, width: width)
             if !rows.contains(where: { $0.id == card.id }) { extractCard(card.id, from: &rows) }
-            rows = placeVerticalCard(card.placed(at: returning.step), among: rows, latestEdge: nil)
+            rows = placeVerticalCard(card.placed(at: returning.step), among: rows)
         }
-        if let latestMessage, let magneticTop {
-            extractCard(latestMessage.id, from: &rows)
-            rows = placeVerticalCard(latestMessage.placed(at: magneticTop), among: rows, latestEdge: magneticTop)
-        }
-        if let pin = pinnedCard, pin.card.id != latestMessage?.id, !viewport.isEmpty {
+        if let pin = pinnedCard, !viewport.isEmpty {
             let row = cardRow(pin.card.id, in: rows)
-            // Sidebar layout can change when a card is clicked. Start following its natural row at the next activity.
-            let top = pin.latestActivity == latestActivity
-                ? max(viewport.minY, viewport.minY + pin.windowY - connectorGeometry.viewportTop)
-                : max(viewport.minY, row?.top ?? viewport.minY)
+            let naturalTop = max(viewport.minY, row?.top ?? viewport.minY)
+            var top = naturalTop
+            if let windowY = pin.windowY {
+                let heldTop = max(viewport.minY, viewport.minY + windowY - connectorGeometry.viewportTop)
+                // Keep the position through the resize and let incoming activity move it toward the top.
+                top = pin.latestActivity == latestActivity && verticalJump == nil ? heldTop : min(heldTop, naturalTop)
+            }
             if row?.top != top {
                 let card = rows.first { $0.id == pin.card.id }
                     ?? measuredBubble(pin.card.entry, anchor: pin.card.anchor, width: width)
                 extractCard(card.id, from: &rows)
-                if let latestMessage { extractCard(latestMessage.id, from: &rows) }
-                let edge = magneticTop.map { $0 - 5 } ?? viewport.maxY
-                let position = max(viewport.minY, min(top, edge - card.height))
-                rows = placeVerticalCard(card.placed(at: position), among: rows, latestEdge: edge)
-                if let latestMessage, let magneticTop {
-                    rows = placeVerticalCard(latestMessage.placed(at: magneticTop), among: rows, latestEdge: magneticTop)
-                }
+                rows = placeVerticalCard(card.placed(at: top), among: rows, pinsToTop: top == viewport.minY)
             }
         }
         return rows
-    }
-
-    private func latestChatCard(_ layout: Layout, in rows: [Bubble], width: CGFloat) -> Bubble? {
-        guard let span = layout.latestChatMessages
-            .filter({ !hidden.contains($0.category) && (showsMyMessages || $0.item?.kind != "userMessage") })
-            .max(by: { ($0.start, $0.id) < ($1.start, $1.id) }) else { return nil }
-        if let card = rows.lazy.flatMap(\.items).first(where: { $0.id == span.id }) { return card }
-        // The active time window can move past the last message before another message arrives.
-        let mark = PositionedSpan(span: span, leading: 0, trailing: 0, elapsed: nil)
-        let block = PlotBlock(marks: [mark], nearby: [span], rect: .zero, message: true, primary: mark)
-        return measuredBubble(.block(block), anchor: 0, width: width)
     }
 
     private func extractCard(_ cardID: String, from rows: inout [Bubble]) {
@@ -974,23 +1313,16 @@ struct WorkflowView: View {
         }
     }
 
-    private func placeVerticalCard(_ fixed: Bubble, among input: [Bubble], latestEdge: CGFloat?) -> [Bubble] {
+    private func placeVerticalCard(_ fixed: Bubble, among input: [Bubble], pinsToTop: Bool = false) -> [Bubble] {
         let gap: CGFloat = 5
         var rows = input
         let origin = rows.firstIndex { $0.id == fixed.id }.map { rows.remove(at: $0) }
         let middle = fixed.top + fixed.height / 2
-        var split = rows.firstIndex { $0.top + $0.height / 2 >= middle } ?? rows.endIndex
-        if let edge = latestEdge {
-            let floor = fixed.top + fixed.height + gap
-            var room = edge - floor
-            // Keep the newest visible cards inside the viewport when the fixed card is near the bottom.
-            var fits = rows.endIndex
-            while fits > split, room >= rows[fits - 1].height {
-                fits -= 1
-                room -= rows[fits].height + gap
-            }
-            split = fits
-        }
+        // A card scrolling under the top pin must disappear above it. Moving
+        // those cards downward changes the tail every time the viewport moves.
+        let split = rows.firstIndex {
+            pinsToTop ? $0.top >= fixed.top + fixed.height + gap : $0.top + $0.height / 2 >= middle
+        } ?? rows.endIndex
         var above = fixed.top - gap
         for index in (0..<split).reversed() {
             let row = rows[index]
@@ -1006,15 +1338,6 @@ struct WorkflowView: View {
             let top = max(row.top + fill, below)
             rows[index] = row.placed(at: top)
             below = top + row.height + gap
-        }
-        if let edge = latestEdge {
-            var cursor = edge
-            for index in (split..<rows.endIndex).reversed() {
-                let row = rows[index]
-                let top = min(row.top, cursor - row.height)
-                rows[index] = row.placed(at: top)
-                cursor = top - gap
-            }
         }
         rows.insert(fixed, at: split)
         return rows
@@ -1106,37 +1429,47 @@ struct WorkflowView: View {
         let selectedThread = inspectedAgentThread
         let revealsLane = selectedThread.map { $0 != root } ?? false
         let reveal = workspace.workflowReveal
+        let lanesOverflow = rows.total + VerticalDimensions.ruler > chartWidth
+        let plot = AnyView(verticalPlot(tracks, blocks: chartBlocks, rows: rows, length: length,
+                                        domain: domain, range: range, now: now, colors: colors, recovery: recovery))
         return AnyView(VStack(alignment: .leading, spacing: 1) {
-            ScrollViewReader { laneScroll in
-                ScrollView(.horizontal) {
-                    verticalPlot(tracks, blocks: chartBlocks, rows: rows, length: length,
-                                 domain: domain, range: range, now: now, colors: colors, recovery: recovery)
-                        .overlay(alignment: .topLeading) {
-                            HStack(spacing: 0) {
-                                Color.clear.frame(width: rows.origin(2) + VerticalDimensions.ruler).id(root)
-                                if rows.expanded {
-                                    Color.clear.frame(width: Rows.subagentHeading)
-                                    ForEach(layout.agentLanes) { lane in
-                                        Color.clear.frame(width: rows.height(for: lane.id)).id(lane.id)
+            Group {
+                if lanesOverflow {
+                    ScrollViewReader { laneScroll in
+                        ScrollView(.horizontal) {
+                            plot
+                                .overlay(alignment: .topLeading) {
+                                    HStack(spacing: 0) {
+                                        Color.clear.frame(width: rows.origin(2) + VerticalDimensions.ruler).id(root)
+                                        if rows.expanded {
+                                            Color.clear.frame(width: Rows.subagentHeading)
+                                            ForEach(layout.agentLanes) { lane in
+                                                Color.clear.frame(width: rows.height(for: lane.id)).id(lane.id)
+                                            }
+                                        }
                                     }
+                                    .frame(height: 1)
+                                    .allowsHitTesting(false)
                                 }
-                            }
-                            .frame(height: 1)
-                            .allowsHitTesting(false)
                         }
-                }
-                .onScrollGeometryChange(for: CGFloat.self) {
-                    max(0, $0.contentOffset.x + $0.contentInsets.leading)
-                } action: { _, offset in verticalLaneOffset = offset }
-                .scrollIndicators(rows.total + VerticalDimensions.ruler > chartWidth ? .automatic : .hidden)
-                .onChange(of: reveal) {
-                    if let selectedThread, !revealsLane || rows.expanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
-                }
-                .onChange(of: subagentsExpanded) {
-                    if let selectedThread, subagentsExpanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                        .onScrollGeometryChange(for: CGFloat.self) {
+                            max(0, $0.contentOffset.x + $0.contentInsets.leading)
+                        } action: { _, offset in verticalLaneOffset = offset }
+                        .onChange(of: reveal) {
+                            if let selectedThread, !revealsLane || rows.expanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                        }
+                        .onChange(of: subagentsExpanded, initial: true) {
+                            if let selectedThread, subagentsExpanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                        }
+                    }
+                } else {
+                    plot
                 }
             }
-            .frame(width: chartWidth, height: length + 20)
+            .frame(width: chartWidth, height: length + 20, alignment: .topLeading)
+            .onChange(of: lanesOverflow) {
+                if !lanesOverflow, verticalLaneOffset != 0 { verticalLaneOffset = 0 }
+            }
             .overlay(alignment: .topLeading) {
                 verticalRuler(length: length, domain: domain, range: range, now: now)
             }
@@ -1441,7 +1774,7 @@ struct WorkflowView: View {
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
         .contentShape(Rectangle())
-        .simultaneousGesture(plotMagnification(domain: domain, live: now != nil, length: length, axis: \.y))
+        .modifier(plotMagnification(domain: domain, live: now != nil, length: length, axis: \.y))
         .contextMenu { plotRangeMenu(range: range, domain: domain, live: now != nil) }
 
     }
@@ -1696,8 +2029,18 @@ struct WorkflowView: View {
                                     inspect: @escaping (Bubble) -> Void) -> some View {
         ZStack(alignment: .topLeading) {
             ForEach(bubbles) { bubble in
+                let measureCard = Self.verticalRenderedCardTarget?.ids.contains(bubble.id) == true
                 verticalCard(bubble, width: width, colors: colors, recovery: recovery) { inspect(bubble) }
                     .frame(width: width, height: bubble.height, alignment: .topLeading)
+                    .background {
+                        if measureCard {
+                            Color.clear.onGeometryChange(for: CGRect.self) {
+                                $0.frame(in: .global)
+                            } action: { frame in
+                                Self.verticalRenderedCardTarget?.locate(bubble.id, frame)
+                            }
+                        }
+                    }
                     .offset(y: bubble.top)
                     .zIndex(pinnedCard?.card.id == bubble.id ? 1 : 0)
             }
@@ -1885,7 +2228,7 @@ struct WorkflowView: View {
         let measuresDisclosure = Self.messageDisclosureTarget?.id == id
         let measuresExpanded = Self.expandedMessageTarget?.id == id
         let showDetails = {
-            if span.item?.result == "queued" { expandedBubble = expanded ? nil : id }
+            if span.item?.result == "queued" || span.item?.result == "pending" { expandedBubble = expanded ? nil : id }
             else { inspect() }
         }
         let card = VStack(alignment: .leading, spacing: 0) {
@@ -2147,7 +2490,7 @@ struct WorkflowView: View {
                                                              width: width, in: viewport) else { return }
                     inspect(selection, viewport: viewport, in: domain, live: now != nil)
                 })
-            .simultaneousGesture(plotMagnification(domain: domain, live: now != nil, length: width, axis: \.x))
+            .modifier(plotMagnification(domain: domain, live: now != nil, length: width, axis: \.x))
             .contextMenu { plotRangeMenu(range: range, domain: domain, live: now != nil) }
             .onChange(of: geometry.size) { _, _ in locateInteractionTarget(activityBlocks, geometry: geometry) }
             .onChange(of: range) { locateInteractionTarget(activityBlocks, geometry: geometry) }
@@ -2156,16 +2499,67 @@ struct WorkflowView: View {
     }
 
     private func plotMagnification(domain: DateInterval, live: Bool, length: CGFloat,
-                                   axis: KeyPath<UnitPoint, CGFloat>) -> some Gesture {
-        MagnifyGesture()
-            .updating($pinch) { value, state, _ in state = value }
-            .onEnded { value in
-                let base = baseRange(domain, live: live)
-                let anchor = timeAnchor(value.startAnchor[keyPath: axis], plotWidth: length + 20)
-                let next = WorkflowZoom.magnify(base, within: domain, by: value.magnification, anchor: anchor)
-                setRange(next, in: domain, live: live)
-                Self.measurement?(.zoom(zoom))
+                                   axis: KeyPath<UnitPoint, CGFloat>) -> WorkflowMagnification {
+        WorkflowMagnification(preview: updatePinch) { value in
+            let base = baseRange(domain, live: live)
+            let anchor = timeAnchor(value.startAnchor[keyPath: axis], plotWidth: length + 20)
+            let next = WorkflowZoom.magnify(base, within: domain, by: value.magnification, anchor: anchor)
+            updatePinch(nil)
+            setRange(next, in: domain, live: live)
+            Self.measurement?(.zoom(zoom))
+        }
+    }
+
+    private func updatePinch(_ value: MagnifyGesture.Value?) {
+        if value != nil || pinch != nil { pinch = value }
+    }
+
+    private struct WorkflowMagnification: ViewModifier {
+        let preview: (MagnifyGesture.Value?) -> Void
+        let commit: (MagnifyGesture.Value) -> Void
+        @GestureState private var tracking = false
+        @State private var pending = PendingPreview()
+
+        func body(content: Content) -> some View {
+            content.simultaneousGesture(
+                MagnifyGesture()
+                    .updating($tracking) { _, active, _ in active = true }
+                    .onChanged { pending.update($0, deliver: preview) }
+                    .onEnded { value in
+                        pending.clear()
+                        commit(value)
+                    }
+            )
+            .onChange(of: tracking) { _, active in
+                if !active { cancelPreview() }
             }
+            .onDisappear(perform: cancelPreview)
+        }
+
+        private func cancelPreview() {
+            pending.clear()
+            preview(nil)
+        }
+
+        @MainActor private final class PendingPreview {
+            private var value: MagnifyGesture.Value?
+            private var scheduled = false
+
+            func update(_ next: MagnifyGesture.Value, deliver: @escaping (MagnifyGesture.Value?) -> Void) {
+                value = next
+                guard !scheduled else { return }
+                scheduled = true
+                // Rebuild only for the latest preview still awaiting presentation.
+                Task { @MainActor in
+                    scheduled = false
+                    guard let value else { return }
+                    self.value = nil
+                    deliver(value)
+                }
+            }
+
+            func clear() { value = nil }
+        }
     }
 
     @ViewBuilder
@@ -2595,7 +2989,10 @@ struct WorkflowView: View {
     }
 
     private func baseRange(_ full: DateInterval, live: Bool) -> DateInterval {
-        if following && live { return recentRange(in: full, duration: zoom?.duration ?? recentDuration) }
+        if following && live {
+            if orientation == .vertical, let verticalRevealRange { return verticalRevealRange }
+            return recentRange(in: full, duration: zoom?.duration ?? recentDuration)
+        }
         return zoom ?? frozen ?? defaultRange(in: full)
     }
 
@@ -2632,7 +3029,10 @@ struct WorkflowView: View {
     private func setRange(_ range: DateInterval, in domain: DateInterval, live: Bool) {
         zoom = range == defaultRange(in: domain) ? nil : range
         frozen = zoom == nil ? range : nil
-        if live { setFollowing(false) }
+        if live {
+            verticalRevealRange = nil
+            setFollowing(false)
+        }
     }
 
     private struct Rows {
@@ -3012,7 +3412,14 @@ struct WorkflowView: View {
     @MainActor private final class Layout {
         lazy var agentTitles = WorkflowAgentTiming.agentTitles(lanes.filter { !$0.isUser }.map(\.session))
         lazy var longestMainTurn = WorkflowLongestTurn.longest(in: lanes.first { !$0.isUser && $0.depth == 0 }?.turns ?? [])
-        lazy var latestChatMessages: [Span] = {
+        lazy var latestCards: [Span] = latestSpans { $0.item != nil || $0.request != nil }
+        lazy var latestChatMessages: [Span] = latestSpans { span in
+            guard let item = span.item, item.kind == "userMessage" || item.kind == "agentMessage",
+                  !span.isReviewInput, let text = item.detail else { return false }
+            return !text.isEmpty
+        }
+
+        private func latestSpans(where isCandidate: (Span) -> Bool) -> [Span] {
             struct Source: Hashable {
                 let category: WorkflowCategory
                 let isUser: Bool
@@ -3020,15 +3427,14 @@ struct WorkflowView: View {
             var latest: [Source: Span] = [:]
             for lane in lanes {
                 for span in lane.spans {
-                    guard let item = span.item, item.kind == "userMessage" || item.kind == "agentMessage",
-                          !span.isReviewInput, let text = item.detail, !text.isEmpty else { continue }
-                    let source = Source(category: span.category, isUser: item.kind == "userMessage")
+                    guard span.start != .distantPast, isCandidate(span) else { continue }
+                    let source = Source(category: span.category, isUser: span.item?.kind == "userMessage")
                     if let previous = latest[source], (previous.start, previous.id) >= (span.start, span.id) { continue }
                     latest[source] = span
                 }
             }
             return Array(latest.values)
-        }()
+        }
         let lanes: [Lane]
         let waits: [HumanRequest]
         let earliest: Date?
@@ -3442,7 +3848,11 @@ struct WorkflowView: View {
                  category: .requests, source: source)
         }
         var tracks = WorkflowTracks()
-        return Self.orderByTime(work + waits, date: \.start, by: <).map { value in
+        let ordered = Self.orderByTime(work + waits, date: \.start, by: <, breakingTies: { left, right in
+            // A point at the same start time can reuse a track before a longer span takes it.
+            (left.finish ?? .distantFuture, left.id) < (right.finish ?? .distantFuture, right.id)
+        })
+        return ordered.map { value in
             // Open spans continue to occupy their slot until another event supplies an end.
             value.track = tracks.assign(start: value.start, finish: value.finish ?? .distantFuture)
             return value
@@ -3450,10 +3860,16 @@ struct WorkflowView: View {
     }
 
     private static func orderByTime<Element>(_ items: [Element], date: (Element) -> Date,
-                                             by areInOrder: (Date, Date) -> Bool) -> [Element] {
+                                             by areInOrder: (Date, Date) -> Bool,
+                                             breakingTies: ((Element, Element) -> Bool)? = nil) -> [Element] {
         // Keep large records stationary until their stable chronological order is known.
         let dates = items.map(date)
-        return dates.indices.sorted { areInOrder(dates[$0], dates[$1]) }.map { items[$0] }
+        return dates.indices.sorted { left, right in
+            if let breakingTies, dates[left] == dates[right] {
+                return breakingTies(items[left], items[right])
+            }
+            return areInOrder(dates[left], dates[right])
+        }.map { items[$0] }
     }
 
 
@@ -3698,7 +4114,8 @@ private struct WorkflowFilters: NSViewRepresentable {
 
         func update(colors: [WorkflowCategory: Color], hidden: Set<WorkflowCategory>) {
             for (category, button) in zip(Self.categories, buttons) {
-                button.state = hidden.contains(category) ? .off : .on
+                let state: NSControl.StateValue = hidden.contains(category) ? .off : .on
+                if button.state != state { button.state = state }
                 let color = colors[category, default: category.defaultColor]
                 if previousColors[category] != color {
                     (button.cell as? FilterCell)?.icon = Self.icon(for: category, color: color)
@@ -3730,9 +4147,10 @@ private struct WorkflowFilters: NSViewRepresentable {
             let columns = Self.columns(for: bounds.width)
             let width = max(0, (bounds.width - 40 + 8) / CGFloat(columns) - 8)
             for (index, button) in buttons.enumerated() {
-                button.frame = CGRect(x: 20 + CGFloat(index % columns) * (width + 8),
-                                      y: 10 + CGFloat(index / columns) * 21,
-                                      width: width, height: 14)
+                let frame = CGRect(x: 20 + CGFloat(index % columns) * (width + 8),
+                                   y: 10 + CGFloat(index / columns) * 21,
+                                   width: width, height: 14)
+                if button.frame != frame { button.frame = frame }
             }
         }
 
@@ -3894,10 +4312,15 @@ enum WorkflowZoom {
     static func magnify(_ current: DateInterval, within domain: DateInterval, by magnification: CGFloat,
                         anchor position: CGFloat) -> DateInterval {
         guard magnification.isFinite, magnification > 0 else { return current }
-        let anchor = Double(min(1, max(0, position)))
         // The App Server history reports item timestamps in milliseconds.
         let duration = min(domain.duration, max(0.001, current.duration / Double(magnification)))
         guard duration < domain.duration else { return domain }
+        // Recentering an unchanged range can round its end down and exclude the last activity.
+        if magnification == 1, duration == current.duration,
+           current.start >= domain.start, current.end <= domain.end {
+            return current
+        }
+        let anchor = Double(min(1, max(0, position)))
         let focus = current.start.addingTimeInterval(current.duration * anchor)
         return clamped(start: focus.addingTimeInterval(-duration * anchor), duration: duration, within: domain)
     }
@@ -3990,6 +4413,8 @@ struct WorkflowPanSurface: NSViewRepresentable {
     var mode: Mode = .verticalTime
     var onScrollTowardHistory: (() -> Void)? = nil
     var onSharedScrollOffset: ((CGFloat) -> Void)? = nil
+    var onScrollView: ((NSScrollView) -> Void)? = nil
+    var onNativeViewportChange: ((CGRect) -> Void)? = nil
     let onPan: (CGFloat) -> Bool
 
     func makeNSView(context: Context) -> PlotView { PlotView() }
@@ -3999,24 +4424,84 @@ struct WorkflowPanSurface: NSViewRepresentable {
         view.mode = mode
         view.onScrollTowardHistory = onScrollTowardHistory
         view.onSharedScrollOffset = onSharedScrollOffset
+        view.onScrollView = onScrollView
+        view.onNativeViewportChange = onNativeViewportChange
+        view.bindScrollView()
     }
 
     final class PlotView: NSView {
         var onPan: ((CGFloat) -> Bool)?
         var onScrollTowardHistory: (() -> Void)?
         var onSharedScrollOffset: ((CGFloat) -> Void)?
+        var onScrollView: ((NSScrollView) -> Void)?
+        var onNativeViewportChange: ((CGRect) -> Void)?
         var mode: Mode = .verticalTime
         private var monitor: Any?
+        private weak var observedClip: NSClipView?
+        private var publishedViewport: CGRect?
+        private var viewportReadScheduled = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             stopMonitoring()
             guard window != nil else { return }
+            bindScrollView()
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self, let window = self.window, window === event.window else { return event }
                 let point = self.convert(event.locationInWindow, from: nil)
                 return self.route(event, at: point) ? nil : event
             }
+        }
+
+        func bindScrollView() {
+            guard window != nil, let scroll = enclosingScrollView else {
+                stopObservingViewport()
+                return
+            }
+            onScrollView?(scroll)
+            let clip = scroll.contentView
+            guard onNativeViewportChange != nil, clip.isFlipped else {
+                stopObservingViewport()
+                return
+            }
+            if observedClip !== clip {
+                stopObservingViewport()
+                observedClip = clip
+                clip.postsBoundsChangedNotifications = true
+                clip.postsFrameChangedNotifications = true
+                NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged(_:)),
+                                                       name: NSView.boundsDidChangeNotification, object: clip)
+                NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged(_:)),
+                                                       name: NSView.frameDidChangeNotification, object: clip)
+            }
+            if publishedViewport != clip.bounds { scheduleViewportRead() }
+        }
+
+        @objc private func viewportChanged(_ notification: Notification) {
+            scheduleViewportRead()
+        }
+
+        private func scheduleViewportRead() {
+            guard !viewportReadScheduled else { return }
+            viewportReadScheduled = true
+            // Read after AppKit installs the update. Other layout callbacks can still carry the previous offset.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.viewportReadScheduled = false
+                // A jump can publish an intermediate offset before a wheel event returns to the last reported one.
+                guard let clip = self.observedClip, !clip.bounds.isEmpty else { return }
+                self.publishedViewport = clip.bounds
+                self.onNativeViewportChange?(clip.bounds)
+            }
+        }
+
+        private func stopObservingViewport() {
+            if let observedClip {
+                NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: observedClip)
+                NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: observedClip)
+            }
+            observedClip = nil
+            publishedViewport = nil
         }
 
         func route(_ event: NSEvent, at point: CGPoint) -> Bool {
@@ -4055,6 +4540,7 @@ struct WorkflowPanSurface: NSViewRepresentable {
         func stopMonitoring() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
+            stopObservingViewport()
         }
     }
 
@@ -4214,81 +4700,103 @@ private struct InspectorPages: View {
 
     private var destination: Destination? { entry.destination }
 
+    private func destinationContent() -> AnyView {
+        if case .issue(let thread) = destination, let issue = workspace.sessionIssue(for: thread) {
+            return AnyView(Group {
+                InspectorHeading(issue.title, icon: "exclamationmark.triangle.fill", tint: .orange)
+                Text(issue.message).textSelection(.enabled)
+                if let id = issue.turn, let turn = workspace.turns[id] {
+                    turnLink(turn)
+                }
+            })
+        }
+        if case .request(let id) = destination, let request = workspace.requests[id] {
+            return AnyView(Group {
+                explainButton(for: .request(id))
+                RequestDetails(workspace: workspace, request: request)
+                    .environment(\.sessionViewScope, "request/" + request.id)
+                    .id(request.receipt)
+            })
+        }
+        if case .rule = destination, let hit = workspace.selectedRuleHit {
+            return AnyView(Group {
+                InspectorHeading(hit.rule.name, icon: "bell.badge", tint: .orange)
+                LabeledContent("Rule", value: hit.rule.metric.title)
+                LabeledContent("Observed", value: (hit.lowerBound ? "≥ " : "") + hit.measured.formatted())
+                LabeledContent("Result", value: hit.outcome.title)
+                LabeledContent("Triggered at", value: hit.at.formatted(date: .abbreviated, time: .standard))
+                LabeledContent("Turn", value: hit.turn).textSelection(.enabled)
+                if let status = workspace.turnStatus(hit.turn, thread: hit.thread) {
+                    LabeledContent("Turn status", value: status)
+                }
+                if let detail = hit.detail { Text(detail).foregroundStyle(.secondary) }
+                if workspace.attentionRuleHits.contains(where: { $0.id == hit.id }) {
+                    Button("Dismiss from Needs you") { workspace.dismissRuleAttention(hit.id) }
+                }
+            })
+        }
+        if case .agent(let thread) = destination, let session = workspace.sessions[thread] {
+            return AnyView(Group {
+                if workspace.liveTurns[thread] != nil, workspace.runtimeConnected(for: thread) {
+                    TimelineView(.periodic(from: .now, by: 1)) { clock in
+                        agentDetails(workspace.workflowTiming(for: session, now: clock.date))
+                    }
+                } else {
+                    agentDetails(workspace.workflowTiming(for: session))
+                }
+            })
+        }
+        if case .activity(let id) = destination, let item = workspace.workflowActivity(id) {
+            return AnyView(Group {
+                activityDetails(item)
+            })
+        }
+        if case .turn(let id) = destination, let turn = workspace.turns[id] {
+            return AnyView(Group {
+                let status = workspace.turnStatus(id, thread: turn.thread) ?? turn.status
+                InspectorHeading("Turn", icon: "clock.arrow.circlepath", tint: .indigo,
+                                 subtitle: workspace.sessions[turn.thread].map(workspace.workflowAgentTitle))
+                    .background { target(.heading(id)) }
+                InspectorStatusBadge(status)
+                LabeledContent("Turn ID", value: id).textSelection(.enabled)
+                if turn.started != nil || turn.finished != nil {
+                    let elapsed = turn.started.flatMap { start in
+                        turn.finished.flatMap { $0 >= start ? durationLabel($0.timeIntervalSince(start)) : nil }
+                    }
+                    inspectorSurface {
+                        timingDetails(start: turn.started, end: turn.finished, duration: elapsed,
+                                      format: .dateTime.hour().minute().second())
+                    }
+                }
+                if !path.isEmpty || workspace.focusedWorkflowTurn != id {
+                    let activities = workspace.activities(in: turn.thread).filter { $0.turn == id }
+                    activityList("Tool calls", icon: "terminal", items: activities.filter(\.isToolCall))
+                    activityList("Hooks", icon: WorkflowIcon.anchor, items: activities.filter { $0.kind == "hookRun" })
+                }
+                if let message = turn.errorMessage, !message.isEmpty {
+                    Text(message).font(.callout).textSelection(.enabled)
+                }
+                if let message = turn.retryMessage, !message.isEmpty {
+                    contentSection("Retry reported", value: message)
+                }
+            })
+        }
+        return AnyView(Group {
+            ContentUnavailableView {
+                Label("Inspector", systemImage: "sidebar.right")
+            } description: {
+                Text("Select an activity or request.")
+            }
+        })
+    }
+
     var body: some View {
         let related = workspace.workflowRelatedActivity(to: destination)
         let relatedIDs = Set(related)
         let nearby = workspace.workflowSelection.filter { !relatedIDs.contains($0) }
         ScrollView {
             VStack(alignment: .leading, spacing: Style.pageSpacing) {
-                if case .issue(let thread) = destination, let issue = workspace.sessionIssue(for: thread) {
-                    InspectorHeading(issue.title, icon: "exclamationmark.triangle.fill", tint: .orange)
-                    Text(issue.message).textSelection(.enabled)
-                    if let id = issue.turn, let turn = workspace.turns[id] {
-                        turnLink(turn)
-                    }
-                } else if case .request(let id) = destination, let request = workspace.requests[id] {
-                    explainButton(for: .request(id))
-                    RequestDetails(workspace: workspace, request: request)
-                        .environment(\.sessionViewScope, "request/" + request.id)
-                        .id(request.receipt)
-                } else if case .rule = destination, let hit = workspace.selectedRuleHit {
-                    InspectorHeading(hit.rule.name, icon: "bell.badge", tint: .orange)
-                    LabeledContent("Rule", value: hit.rule.metric.title)
-                    LabeledContent("Observed", value: (hit.lowerBound ? "≥ " : "") + hit.measured.formatted())
-                    LabeledContent("Result", value: hit.outcome.title)
-                    LabeledContent("Triggered at", value: hit.at.formatted(date: .abbreviated, time: .standard))
-                    LabeledContent("Turn", value: hit.turn).textSelection(.enabled)
-                    if let status = workspace.turnStatus(hit.turn, thread: hit.thread) {
-                        LabeledContent("Turn status", value: status)
-                    }
-                    if let detail = hit.detail { Text(detail).foregroundStyle(.secondary) }
-                    if workspace.attentionRuleHits.contains(where: { $0.id == hit.id }) {
-                        Button("Dismiss from Needs you") { workspace.dismissRuleAttention(hit.id) }
-                    }
-                } else if case .agent(let thread) = destination, let session = workspace.sessions[thread] {
-                    if workspace.liveTurns[thread] != nil, workspace.runtimeConnected(for: thread) {
-                        TimelineView(.periodic(from: .now, by: 1)) { clock in
-                            agentDetails(workspace.workflowTiming(for: session, now: clock.date))
-                        }
-                    } else {
-                        agentDetails(workspace.workflowTiming(for: session))
-                    }
-                } else if case .activity(let id) = destination, let item = workspace.workflowActivity(id) {
-                    activityDetails(item)
-                } else if case .turn(let id) = destination, let turn = workspace.turns[id] {
-                    let status = workspace.turnStatus(id, thread: turn.thread) ?? turn.status
-                    InspectorHeading("Turn", icon: "clock.arrow.circlepath", tint: .indigo,
-                                     subtitle: workspace.sessions[turn.thread].map(workspace.workflowAgentTitle))
-                        .background { target(.heading(id)) }
-                    InspectorStatusBadge(status)
-                    LabeledContent("Turn ID", value: id).textSelection(.enabled)
-                    if turn.started != nil || turn.finished != nil {
-                        let elapsed = turn.started.flatMap { start in
-                            turn.finished.flatMap { $0 >= start ? durationLabel($0.timeIntervalSince(start)) : nil }
-                        }
-                        inspectorSurface {
-                            timingDetails(start: turn.started, end: turn.finished, duration: elapsed,
-                                          format: .dateTime.hour().minute().second())
-                        }
-                    }
-                    if !path.isEmpty || workspace.focusedWorkflowTurn != id {
-                        let activities = workspace.activities(in: turn.thread).filter { $0.turn == id }
-                        activityList("Tool calls", icon: "terminal", items: activities.filter(\.isToolCall))
-                        activityList("Hooks", icon: WorkflowIcon.anchor, items: activities.filter { $0.kind == "hookRun" })
-                    }
-                    if let message = turn.errorMessage, !message.isEmpty {
-                        Text(message).font(.callout).textSelection(.enabled)
-                    }
-                    if let message = turn.retryMessage, !message.isEmpty {
-                        contentSection("Retry reported", value: message)
-                    }
-                } else {
-                    ContentUnavailableView {
-                        Label("Inspector", systemImage: "sidebar.right")
-                    } description: {
-                        Text("Select an activity or request.")
-                    }
-                }
+                destinationContent()
                 if !related.isEmpty {
                     relatedActivity(related)
                 }
@@ -6320,6 +6828,72 @@ private func queuedClaudeMessageActions(_ workspace: Workspace, item: Activity) 
         Button("Remove queued message", systemImage: "xmark") {
             workspace.removeQueuedClaudeMessage(id, from: item.thread)
         }
+    }
+}
+
+private struct VerticalWorkflowLayout: Layout {
+    private let stack = AnyLayout(VStackLayout(spacing: 0))
+
+    static var layoutProperties: LayoutProperties {
+        var properties = LayoutProperties()
+        properties.stackOrientation = .vertical
+        return properties
+    }
+
+    func makeCache(subviews: Subviews) -> AnyLayout.Cache {
+        stack.makeCache(subviews: subviews)
+    }
+
+    func updateCache(_ cache: inout AnyLayout.Cache, subviews: Subviews) {
+        stack.updateCache(&cache, subviews: subviews)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) -> CGSize {
+        if let width = proposal.width, let height = proposal.height,
+           width.isFinite, height.isFinite, width > 0, height > 0 {
+            return CGSize(width: width, height: height)
+        }
+        return stack.sizeThatFits(proposal: proposal, subviews: subviews, cache: &cache)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) {
+        guard let chart = subviews.first else { return }
+        let controls = subviews.dropFirst()
+        let width = ProposedViewSize(width: bounds.width, height: nil)
+        let heights = controls.map { $0.sizeThatFits(width).height }
+        let chartHeight = bounds.height - heights.reduce(0, +)
+        guard chartHeight > 0 else {
+            stack.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
+            return
+        }
+        // Only the chart expands. Give it the final size after measuring the
+        // composer and navigator, so their layout never sizes the chart provisionally.
+        chart.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top,
+                    proposal: ProposedViewSize(width: bounds.width, height: chartHeight))
+        var y = bounds.minY + chartHeight
+        for (control, height) in zip(controls, heights) {
+            control.place(at: CGPoint(x: bounds.midX, y: y), anchor: .top,
+                          proposal: ProposedViewSize(width: bounds.width, height: height))
+            y += height
+        }
+    }
+}
+
+// Defer the position read until the modifier body. Constructing a Binding
+// would read it during chart creation and subscribe the chart to scroll changes.
+private struct VerticalHistoryScrollMemory: ViewModifier {
+    let atLatest: () -> Bool
+
+    func body(content: Content) -> some View {
+        content.rememberSessionScroll("workflow-vertical", when: !atLatest())
+    }
+}
+
+private struct VerticalHistoryInitialAnchor: ViewModifier {
+    let atLatest: () -> Bool
+
+    func body(content: Content) -> some View {
+        content.modifier(ActivityInitialAnchor(followsLatest: atLatest()))
     }
 }
 
