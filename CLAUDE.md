@@ -8,5 +8,6 @@
 - 来源：01a21761-a9db-7b43-b624-e56799ce88c5 第 16 轮用户原话「no, all files, include the picture, just show the path as before.」
 - 保留菜单栏的 Settings 入口，指向与 App 内相同的设置中心。新增的设置界面尺寸和间距使用共享的 `Theme` token。
 - 来源：2026-11-29 用户原话「do not remove the menu bar setting entry!」「use fucking token design instead of fucking magic number!」「mainatance a app-wide design system, do not fucking 随意画UI again!」
+- Message 输入框须支持用 ↑ 和 ↓ 浏览当前会话的已发送消息。来源：#71 方案确认时用户原话「不止上，还有下， ok? get it done.」
 
 历史交接见 `docs/06-plans/HANDOFF-*.md`。

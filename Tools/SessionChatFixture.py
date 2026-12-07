@@ -32,6 +32,10 @@ for line in sys.stdin:
         reply["result"] = {"thread":session}
     elif method == "thread/items/list":
         reply["result"] = {"data":history}
+    elif method == "skills/list":
+        reply["result"] = {"data":[{"cwd":cwd,"skills":[
+            {"name":"verify-export","path":os.path.join(cwd,"verify-export","SKILL.md"),"enabled":True}
+        ]} for cwd in params.get("cwds",[])]}
     elif method in ("thread/loaded/list","thread/turns/list"):
         reply["result"] = {"data":[]}
     elif method in ("turn/start","turn/steer"):
