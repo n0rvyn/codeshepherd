@@ -183,7 +183,6 @@ struct WorkView: View {
     @State private var offscreenWorkflowCard: String?
     @State private var workflowCardToLocate: String?
     @State private var composerFocus: (thread: String, request: UUID)?
-    @State private var chatSending: Set<String> = []
     @State private var workflowMessage: [String: UUID] = [:]
     @AppStorage(WorkflowView.orientationKey) private var workflowOrientation = WorkflowView.Orientation.vertical
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
@@ -919,26 +918,31 @@ struct WorkView: View {
         let draft = SessionChatDraft.saved(in: workspace, thread: thread)
         let action = workspace.sessionChatAction(for: thread)
         func submit(_ action: Workspace.SessionChatAction) {
-            guard chatSending.insert(thread).inserted else { return }
+            guard !draft.isSending else { return }
+            draft.isSending = true
             let input = draft.text
             let commands = draft.slashSelections
             let screenshots = draft.droppedScreenshots
-            draft.error = nil
+            draft.edit("")
             let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
             let pending = workflowOrientation == .vertical && !text.isEmpty && !input.hasPrefix("!")
                 ? workspace.beginWorkflowMessage(text, thread: thread) : nil
             if let pending { workflowMessage[thread] = pending }
             Task {
-                defer { chatSending.remove(thread) }
+                defer { draft.isSending = false }
                 do {
                     let submission = try await TemporaryScreenshot.submission(input, copies: screenshots)
                     try await workspace.sendSessionChat(submission, thread: thread, action: action,
                                                         slashSelections: commands, workflowMessage: pending)
-                    if draft.text == input { draft.edit("") }
                 } catch {
                     if let pending {
                         workspace.clearWorkflowMessage(pending, thread: thread)
                         if workflowMessage[thread] == pending { workflowMessage[thread] = nil }
+                    }
+                    if draft.text.isEmpty && !input.isEmpty {
+                        draft.edit(input)
+                        draft.slashSelections = commands
+                        draft.droppedScreenshots = screenshots
                     }
                     draft.error = error.localizedDescription
                 }
@@ -948,7 +952,7 @@ struct WorkView: View {
             { submit(.sendNow(workspace.liveTurns[thread])) }
         } else { nil }
         let hasQueuedMessages = workspace.claudeMessageQueues[thread]?.isEmpty == false
-        return SessionChatComposer(action: action, draft: draft, sending: chatSending.contains(thread),
+        return SessionChatComposer(action: action, draft: draft,
                                    shellDirectory: session.cwd,
                                    slashContext: workspace.supports(.slashCompletion, for: thread)
                                        ? .init(workspace: workspace, cwd: session.cwd) : nil,
@@ -1676,6 +1680,7 @@ private struct NewSessionConfiguration: View {
 final class SessionChatDraft: ObservableObject {
     @Published var text: String
     @Published var error: String?
+    @Published fileprivate(set) var isSending = false
     var slashSelections: [CodexSlashCommand] = []
     var droppedScreenshots: [String: URL] = [:]
 
@@ -1856,7 +1861,6 @@ struct SessionChatComposer: View {
 
     let action: Workspace.SessionChatAction
     @ObservedObject var draft: SessionChatDraft
-    let sending: Bool
     let shellDirectory: String?
     let slashContext: CodexSlashContext?
     var focusRequest: UUID? = nil
@@ -1870,11 +1874,11 @@ struct SessionChatComposer: View {
     @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
 
     private var canSend: Bool {
-        !sending && limitation == nil && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !draft.isSending && limitation == nil && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var canSendNow: Bool {
-        sendNow != nil && !sending && !sendsShellCommand && (canSend || hasQueuedMessages)
+        sendNow != nil && !draft.isSending && !sendsShellCommand && (canSend || hasQueuedMessages)
     }
 
     private func handleSendNowShortcut(_ press: KeyPress) -> KeyPress.Result {
@@ -1958,7 +1962,7 @@ struct SessionChatComposer: View {
                 }
                 .frame(height: max(ActivityStyle.controlHeight - ActivityStyle.rowSpacing, editorHeight))
                 .padding(.top, ActivityStyle.rowSpacing)
-                if sending {
+                if draft.isSending {
                     ProgressView().controlSize(.small)
                         .frame(height: ActivityStyle.controlHeight)
                         .accessibilityLabel("Sending")

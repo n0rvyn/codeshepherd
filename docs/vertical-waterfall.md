@@ -21,8 +21,8 @@ This is the source of truth for the card viewport in **Sessions → Workflow →
 
 ## Composer and Inspector
 
-- Typing keeps the viewport in place and echoes keys promptly. When the user presses Return to submit a message, show its local pending card and jump to it in the first rendered update, without waiting for the runtime response. If the visibility settings hide that card, leave the viewport in place.
-- Reconcile the pending card with its confirmed activity so the message appears once. On failure, keep the input available for retry. Sending preserves the selected Follow Live state.
+- Typing keeps the viewport in place and echoes keys promptly. When the user presses Return to submit a message, clear the composer immediately. Show its local pending card and jump to it in the first rendered update. If the visibility settings hide that card, leave the viewport in place.
+- Reconcile the pending card with its confirmed activity so the message appears once. On failure, restore the unsent draft if the composer is empty. Keep any newer input in the composer. Sending preserves the selected Follow Live state.
 - An open **Inspector** stays on its selected card during a jump or incoming activity. The selected card moves upward with the content and pins to the top when it reaches that edge. The pinned card and the jump destination must both remain usable.
 - If manual scrolling takes the selected card out of view, **Locate in timeline** brings it back into view. The control hides once the selected card is visible.
 
@@ -31,5 +31,5 @@ This is the source of truth for the card viewport in **Sessions → Workflow →
 - In a populated waterfall, place a Hook after the latest message and start with both offscreen. Click each toolbar control and verify the exact destination by card identity and rendered bounds. Repeat with the Inspector open and check its selected card and pin position.
 - With a completed session and a composer tall enough to reproduce the reported clipping, verify that **Latest** reveals the complete final Hook card. Keep a path to the tail of a card taller than the viewport.
 - Deliver a final message and turn completion together while following with the Inspector open. Verify that the final card stays fully visible. Scroll until the card is partially visible and verify that **Latest** restores it.
-- Submit from an older scroll position while the runtime response is delayed. Verify the local card and jump appear before confirmation, confirmation leaves one card, failure retains the draft, and typing alone leaves the viewport in place. Check both Follow Live settings.
+- Submit from an older scroll position while the runtime response is delayed. Verify the empty composer, local card, and jump before confirmation. Confirm that one card remains after acknowledgement, a rejected send restores the draft to an empty composer, and typing alone leaves the viewport in place. Check both Follow Live settings.
 - In a long waterfall, verify that a burst of mixed activity stays visible with Follow Live on and leaves the reading position alone while paused. Check that loading older records preserves the reading position. Verify using the card viewport, with the same window size, appearance, filters, and fixture in before and after captures.

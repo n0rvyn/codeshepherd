@@ -528,6 +528,7 @@ struct Verify {
         try require(workspace.connected && workspace.sessions[thread] != nil, "The chat fixture did not connect.")
         defer { rpc.close() }
         await workspace.select(thread)
+        if composerOnly { await workspace.subscribe(thread) }
 
         let turn = "waterfall-history"
         let base = Date.now.addingTimeInterval(-500)
@@ -629,14 +630,15 @@ struct Verify {
                     + "Latest available \(activityButton != nil), Jump to latest message available \(messageButton != nil).")
             }
         }
-        func send() throws {
-            let editor = try requireValue(window.contentView.flatMap(messageEditor), "The composer editor was missing.")
-            try require(window.makeFirstResponder(editor), "The composer did not take focus.")
+        func send(in target: NSWindow? = nil) throws {
+            let target = target ?? window
+            let editor = try requireValue(target.contentView.flatMap(messageEditor), "The composer editor was missing.")
+            try require(target.makeFirstResponder(editor), "The composer did not take focus.")
             let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
                 characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
                 "Could not construct a Return key event.")
-            if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+            if !target.performKeyEquivalent(with: event) { target.sendEvent(event) }
         }
 
         func wheelTowardHistory(_ pixels: Int32) throws {
@@ -782,6 +784,15 @@ struct Verify {
 
         try await goUp()
         let accepted = "Verify the pending waterfall message"
+        var submissions = 0
+        if composerOnly {
+            rpc.onRequest = { method, params in
+                if ["turn/start", "turn/steer"].contains(method),
+                   params.objects("input").first?.string("text") == accepted {
+                    submissions += 1
+                }
+            }
+        }
         let editor = try requireValue(window.contentView.flatMap(messageEditor), "The composer editor was missing.")
         let originalPosition = viewport.minY
         let followState = workspace.sessionViewState(for: thread).value("/workflow.follow", initial: Optional<Bool>.none)
@@ -801,8 +812,11 @@ struct Verify {
         try require(typed && !wasFollowing && abs(viewport.minY - originalPosition) < 2,
                     "Native typing did not preserve the paused reading position.")
         print("Native typing echoed \(accepted.count) characters in \(typingStarted.duration(to: .now)) without moving the viewport.")
+        if composerOnly { snapshot("Draft-Before-Return") }
         let started = ContinuousClock.now
         try send()
+        try require(draft.text.isEmpty, "Return did not clear the draft in the submission action.")
+        if composerOnly { try send() }
         func visiblePending() -> Bool {
             workspace.workflowActivities(in: thread).contains { $0.detail == accepted && $0.result == "pending" && fullyVisible($0.id) }
         }
@@ -810,30 +824,68 @@ struct Verify {
         while !visiblePending(), ContinuousClock.now < renderingDeadline {
             try await Task.sleep(for: .milliseconds(16))
         }
-        try require(visiblePending() && !workspace.activities(in: thread).contains { $0.detail == accepted },
-                    "Return did not show and reveal the pending message before the runtime acknowledgement. Error: \(draft.error ?? "none").")
+        try require(visiblePending() && editor.string.isEmpty && !workspace.activities(in: thread).contains { $0.detail == accepted },
+                    "Before acknowledgement, the pending message must be visible and the native editor must be empty. Error: \(draft.error ?? "none").")
         try require((followState.current ?? false) == wasFollowing, "Return changed Follow Live.")
         print("Return to visible pending card: \(started.duration(to: .now)); Follow Live before and after: \(wasFollowing).")
         snapshot("Return-Before-Acknowledgement")
+        if composerOnly {
+            let dispatched = await wait(.seconds(1)) { submissions > 0 }
+            try require(dispatched && submissions == 1 && draft.text.isEmpty,
+                        "The same-window Return pair did not leave exactly one submission in flight: \(submissions). \(draft.error ?? "")")
+            let secondWindow = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 850),
+                                                scheme: .dark)
+            defer { secondWindow.close() }
+            let emptyEditor = await wait(.seconds(1)) {
+                secondWindow.contentView.flatMap(messageEditor)?.string.isEmpty == true
+            }
+            try require(emptyEditor, "The second workspace window did not clear the shared draft.")
+            try send(in: secondWindow)
+            _ = await wait(.milliseconds(450)) { submissions > 1 }
+            snapshot(submissions > 1 ? "Duplicate-Submission" : "After-Second-Window-Return")
+            print("Before acknowledgement, Return in two windows sent \(submissions) requests for the same draft.")
+            try require(submissions == 1, "A second workspace window resubmitted the in-flight draft.")
+        }
         let confirmed = await wait(.seconds(3)) {
             draft.text.isEmpty && workspace.activities(in: thread).contains { $0.detail == accepted }
                 && workspace.workflowActivities(in: thread).filter { $0.detail == accepted }.count == 1
         }
+        if !confirmed { snapshot("Acknowledgement-Failure") }
         try require(confirmed, "The runtime acknowledgement did not replace the pending card exactly once.")
         snapshot("Acknowledged-Once")
         if composerOnly {
-            print("Verified native typing, preserved reading position, and immediate Return before acknowledgement.")
-            return
+            try send()
+            try await Task.sleep(for: .milliseconds(100))
+            let cards = workspace.workflowActivities(in: thread).filter { $0.detail == accepted }.count
+            print("Repeated Return: \(submissions) outbound submissions, \(cards) cards, editor empty: \(editor.string.isEmpty).")
+            try require(submissions == 1 && cards == 1 && editor.string.isEmpty,
+                        "Repeated Return must submit the draft once and clear the native editor.")
         }
 
 
         let rejected = "Reject this waterfall message"
         draft.edit(rejected)
         try send()
+        try require(draft.text.isEmpty, "A draft must clear immediately even if the runtime will reject it.")
         let failure = await wait(.seconds(3)) {
             draft.error != nil && draft.text == rejected && !workspace.workflowActivities(in: thread).contains { $0.detail == rejected }
         }
         try require(failure, "Rejecting the message did not preserve the original draft and remove the pending card.")
+        if composerOnly {
+            snapshot("Rejected-Draft-Retained")
+            draft.edit(accepted)
+            try send()
+            try require(draft.text.isEmpty, "The newly submitted identical draft did not clear immediately.")
+            let nextDraft = "Write another message while the previous one is sending"
+            draft.edit(nextDraft)
+            let resent = await wait(.seconds(3)) {
+                workspace.activities(in: thread).filter { $0.detail == accepted }.count == 2
+            }
+            try require(resent && submissions == 2 && draft.text == nextDraft && editor.string == nextDraft,
+                        "A new submission must send once and its acknowledgement must preserve the next draft.")
+            print("Return cleared the editor before acknowledgement, rejection restored the draft, and a new draft survived acknowledgement.")
+            return
+        }
         let follow = try requireValue(followButton, "Follow Live did not render.")
         let host = try requireValue(window.contentView, "Missing native host.")
         let inset = window.frame.height - host.bounds.height
@@ -1092,23 +1144,27 @@ struct Verify {
                 await workspace.select(session.id)
             }
             let draft = SessionChatDraft.saved(in: workspace, thread: session.id)
-            func send(waitingFor condition: () -> Bool) async throws -> Bool {
+            func send(presses: Int = 1, waitingFor condition: () -> Bool) async throws -> Bool {
                 let window = makeRenderWindow(WorkView(workspace: workspace))
                 defer { window.close() }
                 let editor = try requireValue(window.contentView.flatMap(messageEditor), "The \(runtime) composer was missing.")
                 try require(window.makeFirstResponder(editor), "Could not focus the \(runtime) composer.")
-                let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-                    characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
-                    "Could not construct the send shortcut.")
-                if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+                for _ in 0..<presses {
+                    let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                        characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+                        "Could not construct the send shortcut.")
+                    if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+                }
                 return await wait(.seconds(5), for: condition)
             }
             draft.edit(prompt)
-            let healthy = try await send { draft.text.isEmpty && workspace.liveTurns[session.id] == nil }
+            let healthy = try await send(presses: 2) {
+                !draft.isSending && draft.text.isEmpty && workspace.liveTurns[session.id] == nil
+            }
             try require(healthy, draft.error ?? "\(runtime) did not accept the healthy control.")
             let received = try String(contentsOf: accepted, encoding: .utf8)
-            try require(received == prompt, "The healthy runtime received the wrong text.")
+            try require(received == prompt, "The healthy runtime must receive the exact draft once after two send shortcuts.")
             try manager.removeItem(at: accepted)
             try Data().write(to: breakPipe)
             let readerClosed = await wait(.seconds(3)) { manager.fileExists(atPath: closedReader.path) }
@@ -1123,7 +1179,9 @@ struct Verify {
             let exited = await wait(.seconds(3)) { kill(pid, 0) == -1 && errno == ESRCH }
             try require(exited, "\(runtime) still owns a running subprocess after its input pipe closed (PID \(pid)).")
             if !isClaude { await workspace.connect(.managed) }
-            let retried = try await send { draft.text.isEmpty && workspace.liveTurns[session.id] == nil }
+            let retried = try await send {
+                !draft.isSending && draft.text.isEmpty && workspace.liveTurns[session.id] == nil
+            }
             try require(retried, draft.error ?? "The \(runtime) manual retry did not finish.")
             let retriedText = try String(contentsOf: accepted, encoding: .utf8)
             try require(retriedText == prompt, "The replacement runtime received the wrong draft.")
@@ -1804,7 +1862,7 @@ struct Verify {
             defaults.set(enterSends, forKey: key)
             let draft = SessionChatDraft("Draft")
             var sends = 0
-            let panel = SessionChatComposer(action: .steer("chat-live"), draft: draft, sending: false,
+            let panel = SessionChatComposer(action: .steer("chat-live"), draft: draft,
                                             shellDirectory: workspace.sessions[thread]?.cwd, slashContext: nil,
                                             focusRequest: UUID(), send: { sends += 1 })
                 .defaultAppStorage(defaults)
