@@ -711,7 +711,7 @@ struct WorkView: View {
                 minimumFillPaneWidth: WorkbenchSidebarLayout.inspectorPreferred))
                 : AnyLayout(HStackLayout(spacing: 0))
             detailLayout {
-                VStack(alignment: .leading, spacing: 0) {
+                WorkbenchSessionLayout(fillsWorkflow: workspace.pane == .workflow) {
                     header(session)
                     tabs(session)
                     Divider()
@@ -2931,6 +2931,57 @@ private struct SessionMetadataLayout: Layout {
         } else {
             row.placeSubviews(in: bounds, proposal: fixed, subviews: subviews, cache: &cache.row)
         }
+    }
+}
+
+private struct WorkbenchSessionLayout: Layout {
+    let fillsWorkflow: Bool
+    private let stack = AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+
+    static var layoutProperties: LayoutProperties {
+        var properties = LayoutProperties()
+        properties.stackOrientation = .vertical
+        return properties
+    }
+
+    func makeCache(subviews: Subviews) -> AnyLayout.Cache {
+        stack.makeCache(subviews: subviews)
+    }
+
+    func updateCache(_ cache: inout AnyLayout.Cache, subviews: Subviews) {
+        stack.updateCache(&cache, subviews: subviews)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) -> CGSize {
+        if fillsWorkflow, let width = proposal.width, let height = proposal.height,
+           width.isFinite, height.isFinite, width > 0, height > 0 {
+            return CGSize(width: width, height: height)
+        }
+        return stack.sizeThatFits(proposal: proposal, subviews: subviews, cache: &cache)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) {
+        guard fillsWorkflow, let pane = subviews.last else {
+            stack.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
+            return
+        }
+        let chrome = subviews.dropLast()
+        let width = ProposedViewSize(width: bounds.width, height: nil)
+        let heights = chrome.map { $0.sizeThatFits(width).height }
+        let remaining = bounds.height - heights.reduce(0, +)
+        guard remaining > 0 else {
+            stack.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
+            return
+        }
+        // The headers use their intrinsic heights. Workflow fills the rest.
+        var y = bounds.minY
+        for (view, height) in zip(chrome, heights) {
+            view.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
+                       proposal: ProposedViewSize(width: bounds.width, height: height))
+            y += height
+        }
+        pane.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
+                   proposal: ProposedViewSize(width: bounds.width, height: remaining))
     }
 }
 

@@ -74,7 +74,7 @@ struct WorkflowView: View {
     @SessionRemembered("workflow.vertical.atLatest") private var verticalAtLatest = true
     @State private var verticalLaneOffset: CGFloat = 0
     @State private var connectorGeometry = VerticalConnectorGeometry()
-    @State private var verticalNavigation = VerticalNavigation()
+    @State private var navigationState = VerticalNavigationState()
     @State private var verticalJump: VerticalJump?
     @State private var terminalScroll: UUID?
     @State private var verticalRevealRange: DateInterval?
@@ -84,15 +84,20 @@ struct WorkflowView: View {
     @State private var pinnedCard: VerticalCardSelection?
     @State private var returningCard: VerticalCardReturn?
     @SessionRemembered("workflow.subagentsExpanded") private var subagentsExpanded = false
-    @SessionRemembered("workflow.frozen") private var frozen: DateInterval? = nil
+    @SessionRemembered("workflow.frozen") private var frozenRange = FrozenWorkflowRange()
     @State private var related: Set<String> = []
     @State private var rangeBrush = WorkflowRangeBrush()
     @SessionRemembered("workflow.inspectedRange") private var inspectedRange: DateInterval? = nil
     @SessionRemembered("workflow.lastReveal") private var lastReveal: UUID? = nil
     @AppStorage(WorkflowPalette.key) private var colorData = Data()
     @AppStorage(WorkflowSettingsView.followLiveKey) private var followLiveByDefault = true
-    @GestureState private var pinch: MagnifyGesture.Value?
+    @State private var pinch: MagnifyGesture.Value?
     private let recentDuration: TimeInterval = 240
+
+    private var frozen: DateInterval? {
+        get { frozenRange.current }
+        nonmutating set { frozenRange.current = newValue }
+    }
 
     private var following: Bool {
         followOverride ?? followLiveByDefault
@@ -137,7 +142,9 @@ struct WorkflowView: View {
             VStack(spacing: 0) {
                 HStack {
                     if orientation == .vertical || full.duration > viewport.duration || zoom != nil || (live && !following) {
-                        navigation(full, viewport: viewport, live: live)
+                        VerticalNavigationReader(state: navigationState) { visibility in
+                            navigation(full, viewport: viewport, live: live, visibility: visibility)
+                        }
                     }
                     Spacer()
                     ViewThatFits(in: .horizontal) {
@@ -188,7 +195,9 @@ struct WorkflowView: View {
                         terminalScroll = UUID()
                     }
                 } else if frozen == nil, zoom == nil {
-                    frozen = defaultRange(in: full)
+                    // The plotted range already uses this default. Remember it
+                    // without invalidating the first layout.
+                    frozenRange.seed(defaultRange(in: full))
                 }
             }
             .onChange(of: bounds.latest) { previous, latest in
@@ -205,7 +214,7 @@ struct WorkflowView: View {
                 trackedSubmission = nil
                 followAfterJump = false
                 liveFollowHeld = false
-                verticalNavigation = VerticalNavigation()
+                navigationState.update(VerticalNavigation())
                 zoom = nil
                 frozen = defaultRange(in: full)
                 followOverride = nil
@@ -290,12 +299,13 @@ struct WorkflowView: View {
         .font(.caption).foregroundStyle(.secondary)
     }
 
-    private func navigation(_ full: DateInterval, viewport: DateInterval, live: Bool) -> some View {
+    private func navigation(_ full: DateInterval, viewport: DateInterval, live: Bool,
+                            visibility: VerticalNavigation) -> some View {
         let measuresLatest = Self.latestActivityTarget != nil
         let measuresJump = Self.jumpToLatestTarget != nil
-        let jumpEnabled = verticalNavigation.hasMessage && !verticalNavigation.messageVisible
+        let jumpEnabled = visibility.hasMessage && !visibility.messageVisible
         let latestDisabled = orientation == .vertical
-            ? !verticalNavigation.hasActivity || (verticalNavigation.activityVisible && (!live || following) && zoom == nil)
+            ? !visibility.hasActivity || (visibility.activityVisible && (!live || following) && zoom == nil)
             : viewport.end >= full.end && zoom == nil && (!live || following)
         return HStack(spacing: 8) {
             Button {
@@ -606,11 +616,44 @@ struct WorkflowView: View {
         let viewport: CGRect
     }
 
-    private struct VerticalNavigation: Equatable {
+    fileprivate struct VerticalNavigation: Equatable {
         var hasActivity = false
         var activityVisible = false
         var hasMessage = false
         var messageVisible = false
+    }
+
+    @Observable fileprivate final class VerticalNavigationState {
+        private(set) var visibility = VerticalNavigation()
+
+        func update(_ visibility: VerticalNavigation) {
+            if self.visibility != visibility { self.visibility = visibility }
+        }
+    }
+
+    private struct VerticalNavigationReader<Content: View>: View {
+        let state: VerticalNavigationState
+        @ViewBuilder let content: (VerticalNavigation) -> Content
+
+        var body: some View { content(state.visibility) }
+    }
+
+    @MainActor @Observable fileprivate final class FrozenWorkflowRange {
+        @ObservationIgnored private var range: DateInterval?
+
+        var current: DateInterval? {
+            get {
+                access(keyPath: \.current)
+                return range
+            }
+            set {
+                withMutation(keyPath: \.current) { range = newValue }
+            }
+        }
+
+        func seed(_ value: DateInterval) {
+            if range == nil { range = value }
+        }
     }
 
     private struct VerticalScrollSnapshot: Equatable {
@@ -947,7 +990,7 @@ struct WorkflowView: View {
                             if let probe { Self.verticalCardLayoutTarget?(probe.frames, probe.viewport) }
                         }
                         .onChange(of: navigation, initial: true) {
-                            if verticalNavigation != navigation { verticalNavigation = navigation }
+                            navigationState.update(navigation)
                         }
                         .task(id: shouldResumeFollowing) {
                             guard shouldResumeFollowing else { return }
@@ -1041,7 +1084,7 @@ struct WorkflowView: View {
                             trackedSubmission = nil
                             followAfterJump = false
                             pinnedCard = nil
-                            verticalAtLatest = false
+                            if verticalAtLatest { verticalAtLatest = false }
                             if now != nil && following {
                                 setRange(range, in: domain, live: true)
                             }
@@ -1064,7 +1107,7 @@ struct WorkflowView: View {
                         }
                         .allowsHitTesting(false)
                     }
-                    .rememberSessionScroll("workflow-vertical", when: !verticalAtLatest)
+                    .modifier(VerticalHistoryScrollMemory(atLatest: { verticalAtLatest }))
                 }
                 .frame(height: viewportLength + (untimed.isEmpty ? 20 : 40))
                     .scrollIndicators((now != nil && following) || verticalJump != nil || terminalScroll != nil
@@ -1072,7 +1115,7 @@ struct WorkflowView: View {
                                       axes: .vertical)
                     .modifier(VerticalScrollBinding(geometry: connectorGeometry))
                     .accessibilityIdentifier("workflow-activity-scroll")
-                    .modifier(ActivityInitialAnchor(followsLatest: verticalAtLatest))
+                    .modifier(VerticalHistoryInitialAnchor(atLatest: { verticalAtLatest }))
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: {
                         connectorGeometry.viewportTop = $0
                     }
@@ -1731,7 +1774,7 @@ struct WorkflowView: View {
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
         .contentShape(Rectangle())
-        .simultaneousGesture(plotMagnification(domain: domain, live: now != nil, length: length, axis: \.y))
+        .modifier(plotMagnification(domain: domain, live: now != nil, length: length, axis: \.y))
         .contextMenu { plotRangeMenu(range: range, domain: domain, live: now != nil) }
 
     }
@@ -2447,7 +2490,7 @@ struct WorkflowView: View {
                                                              width: width, in: viewport) else { return }
                     inspect(selection, viewport: viewport, in: domain, live: now != nil)
                 })
-            .simultaneousGesture(plotMagnification(domain: domain, live: now != nil, length: width, axis: \.x))
+            .modifier(plotMagnification(domain: domain, live: now != nil, length: width, axis: \.x))
             .contextMenu { plotRangeMenu(range: range, domain: domain, live: now != nil) }
             .onChange(of: geometry.size) { _, _ in locateInteractionTarget(activityBlocks, geometry: geometry) }
             .onChange(of: range) { locateInteractionTarget(activityBlocks, geometry: geometry) }
@@ -2456,16 +2499,67 @@ struct WorkflowView: View {
     }
 
     private func plotMagnification(domain: DateInterval, live: Bool, length: CGFloat,
-                                   axis: KeyPath<UnitPoint, CGFloat>) -> some Gesture {
-        MagnifyGesture()
-            .updating($pinch) { value, state, _ in state = value }
-            .onEnded { value in
-                let base = baseRange(domain, live: live)
-                let anchor = timeAnchor(value.startAnchor[keyPath: axis], plotWidth: length + 20)
-                let next = WorkflowZoom.magnify(base, within: domain, by: value.magnification, anchor: anchor)
-                setRange(next, in: domain, live: live)
-                Self.measurement?(.zoom(zoom))
+                                   axis: KeyPath<UnitPoint, CGFloat>) -> WorkflowMagnification {
+        WorkflowMagnification(preview: updatePinch) { value in
+            let base = baseRange(domain, live: live)
+            let anchor = timeAnchor(value.startAnchor[keyPath: axis], plotWidth: length + 20)
+            let next = WorkflowZoom.magnify(base, within: domain, by: value.magnification, anchor: anchor)
+            updatePinch(nil)
+            setRange(next, in: domain, live: live)
+            Self.measurement?(.zoom(zoom))
+        }
+    }
+
+    private func updatePinch(_ value: MagnifyGesture.Value?) {
+        if value != nil || pinch != nil { pinch = value }
+    }
+
+    private struct WorkflowMagnification: ViewModifier {
+        let preview: (MagnifyGesture.Value?) -> Void
+        let commit: (MagnifyGesture.Value) -> Void
+        @GestureState private var tracking = false
+        @State private var pending = PendingPreview()
+
+        func body(content: Content) -> some View {
+            content.simultaneousGesture(
+                MagnifyGesture()
+                    .updating($tracking) { _, active, _ in active = true }
+                    .onChanged { pending.update($0, deliver: preview) }
+                    .onEnded { value in
+                        pending.clear()
+                        commit(value)
+                    }
+            )
+            .onChange(of: tracking) { _, active in
+                if !active { cancelPreview() }
             }
+            .onDisappear(perform: cancelPreview)
+        }
+
+        private func cancelPreview() {
+            pending.clear()
+            preview(nil)
+        }
+
+        @MainActor private final class PendingPreview {
+            private var value: MagnifyGesture.Value?
+            private var scheduled = false
+
+            func update(_ next: MagnifyGesture.Value, deliver: @escaping (MagnifyGesture.Value?) -> Void) {
+                value = next
+                guard !scheduled else { return }
+                scheduled = true
+                // Rebuild only for the latest preview still awaiting presentation.
+                Task { @MainActor in
+                    scheduled = false
+                    guard let value else { return }
+                    self.value = nil
+                    deliver(value)
+                }
+            }
+
+            func clear() { value = nil }
+        }
     }
 
     @ViewBuilder
@@ -3754,7 +3848,11 @@ struct WorkflowView: View {
                  category: .requests, source: source)
         }
         var tracks = WorkflowTracks()
-        return Self.orderByTime(work + waits, date: \.start, by: <).map { value in
+        let ordered = Self.orderByTime(work + waits, date: \.start, by: <, breakingTies: { left, right in
+            // A point at the same start time can reuse a track before a longer span takes it.
+            (left.finish ?? .distantFuture, left.id) < (right.finish ?? .distantFuture, right.id)
+        })
+        return ordered.map { value in
             // Open spans continue to occupy their slot until another event supplies an end.
             value.track = tracks.assign(start: value.start, finish: value.finish ?? .distantFuture)
             return value
@@ -3762,10 +3860,16 @@ struct WorkflowView: View {
     }
 
     private static func orderByTime<Element>(_ items: [Element], date: (Element) -> Date,
-                                             by areInOrder: (Date, Date) -> Bool) -> [Element] {
+                                             by areInOrder: (Date, Date) -> Bool,
+                                             breakingTies: ((Element, Element) -> Bool)? = nil) -> [Element] {
         // Keep large records stationary until their stable chronological order is known.
         let dates = items.map(date)
-        return dates.indices.sorted { areInOrder(dates[$0], dates[$1]) }.map { items[$0] }
+        return dates.indices.sorted { left, right in
+            if let breakingTies, dates[left] == dates[right] {
+                return breakingTies(items[left], items[right])
+            }
+            return areInOrder(dates[left], dates[right])
+        }.map { items[$0] }
     }
 
 
@@ -6772,6 +6876,24 @@ private struct VerticalWorkflowLayout: Layout {
                           proposal: ProposedViewSize(width: bounds.width, height: height))
             y += height
         }
+    }
+}
+
+// Defer the position read until the modifier body. Constructing a Binding
+// would read it during chart creation and subscribe the chart to scroll changes.
+private struct VerticalHistoryScrollMemory: ViewModifier {
+    let atLatest: () -> Bool
+
+    func body(content: Content) -> some View {
+        content.rememberSessionScroll("workflow-vertical", when: !atLatest())
+    }
+}
+
+private struct VerticalHistoryInitialAnchor: ViewModifier {
+    let atLatest: () -> Bool
+
+    func body(content: Content) -> some View {
+        content.modifier(ActivityInitialAnchor(followsLatest: atLatest()))
     }
 }
 
