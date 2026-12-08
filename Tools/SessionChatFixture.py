@@ -36,6 +36,16 @@ for line in sys.stdin:
         reply["result"] = {"data":[{"cwd":cwd,"skills":[
             {"name":"verify-export","path":os.path.join(cwd,"verify-export","SKILL.md"),"enabled":True}
         ]} for cwd in params.get("cwds",[])]}
+    elif method == "thread/turns/list" and params.get("sortDirection") == "asc":
+        if params.get("itemsView") != "full" or params.get("limit") != 1:
+            emit({"id":i,"error":{"code":-32602,"message":"Expected one full opening turn"}})
+            continue
+        if params.get("cursor") == "later-turn":
+            reply["result"] = {"data":[{"id":"later","items":[{"id":"follow-up","type":"userMessage",
+                "content":[{"type":"text","text":"This is a follow-up."}]}]}]}
+        else:
+            reply["result"] = {"data":[{"id":"history","items":[row["item"] for row in history[:3]]}],
+                               "nextCursor":"later-turn"}
     elif method in ("thread/loaded/list","thread/turns/list"):
         reply["result"] = {"data":[]}
     elif method in ("turn/start","turn/steer"):

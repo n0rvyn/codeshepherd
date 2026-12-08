@@ -316,8 +316,8 @@ async function request(method, params) {
         const [saved, terminalStatuses] = await Promise.all([
             listSessions(params.cwd ? { dir: params.cwd } : {}), terminalSessionStatuses()
         ]);
-        return saved.map(({ sessionId, summary, customTitle, lastModified, cwd }) => ({
-            sessionId, summary, customTitle, lastModified, cwd,
+        return saved.map(({ sessionId, summary, customTitle, createdAt, lastModified, cwd }) => ({
+            sessionId, summary, customTitle, createdAt, lastModified, cwd,
             terminalStatus: terminalStatuses.get(sessionId.toLowerCase())
         }));
     }

@@ -504,18 +504,7 @@ final class ClaudeSessionAdapter {
                         }
                     }
                 }
-                var prompt: [JSONObject] = []
-                if let text = message.string("content"), !text.isEmpty {
-                    prompt.append(["type": "text", "text": EvaluationPrivacy.redact(text)])
-                } else {
-                    prompt = message.objects("content").compactMap { block in
-                        guard let kind = block.string("type"), kind != "tool_result" else { return nil }
-                        if kind == "text", let text = block.string("text") {
-                            return ["type": kind, "text": EvaluationPrivacy.redact(text)]
-                        }
-                        return ["type": kind]
-                    }
-                }
+                let prompt = Self.savedPromptContent(message)
                 guard !prompt.isEmpty else { continue }
                 finishTurn()
                 let newTurn = "claude-history:" + uuid
@@ -588,6 +577,33 @@ final class ClaudeSessionAdapter {
         var params: JSONObject = ["sessionId": id]
         if let cwd, !cwd.isEmpty { params["cwd"] = cwd }
         return try await client.call("sessions/read", params) as? [JSONObject]
+    }
+
+    func openingPrompt(_ id: String, cwd: String?) async throws -> String? {
+        guard let rows = try await history(id, cwd: cwd) else { return nil }
+        for row in rows where row.string("type") == "user" &&
+            row.string("parent_tool_use_id") == nil && row.string("parent_agent_id") == nil {
+            guard let message = row.object("message"), let uuid = row.string("uuid") else { continue }
+            let prompt = Self.savedPromptContent(message)
+            guard !prompt.isEmpty else { continue }
+            let activity = Activity(item: ["id": uuid, "type": "userMessage", "content": prompt],
+                                    thread: ClaudeCode.prefix + id, turn: uuid, started: nil, finished: nil)
+            if let activity, activity.isUserAuthoredMessage { return activity.nonemptyRecallText }
+        }
+        return nil
+    }
+
+    private static func savedPromptContent(_ message: JSONObject) -> [JSONObject] {
+        if let text = message.string("content"), !text.isEmpty {
+            return [["type": "text", "text": EvaluationPrivacy.redact(text)]]
+        }
+        return message.objects("content").compactMap { block in
+            guard let kind = block.string("type"), kind != "tool_result" else { return nil }
+            if kind == "text", let text = block.string("text") {
+                return ["type": kind, "text": EvaluationPrivacy.redact(text)]
+            }
+            return ["type": kind]
+        }
     }
 
     func send(_ id: String, turn: String, cwd: String, text: String, resume: Bool,

@@ -1249,7 +1249,7 @@ private struct ProjectsView: View {
     }
 }
 
-private struct NewSessionSheet: View {
+struct NewSessionSheet: View {
     @ObservedObject var workspace: Workspace
     @Binding var directory: String
     private var projects = SavedProjectFolders()
@@ -1303,6 +1303,10 @@ private struct NewSessionForm: View, Equatable {
     let savedProjects: [String]
     let status: Status
     @State private var prompt = ""
+    @State private var recalledPrompts: [String] = []
+    @State private var recallIndex: Int?
+    @State private var remainingRecallSessions: ArraySlice<Session>?
+    @State private var recallTask: Task<Void, Never>?
     @State private var slashSelections: [CodexSlashCommand] = []
     @State private var input: Workspace.SessionInput = .task
     @State private var runtimeID = AgentPlatform.codex.rawValue
@@ -1359,14 +1363,14 @@ private struct NewSessionForm: View, Equatable {
             }
 
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $prompt)
+                TextEditor(text: editablePrompt)
                     .font(.body)
                     .scrollContentBackground(.hidden)
                     .focused($editingPrompt)
                     .accessibilityLabel(!platform.supports(.goals) ? "Message" : input.rawValue)
-                    .modifier(CodexSlashCompletion(text: $prompt, selections: $slashSelections,
+                    .modifier(CodexSlashCompletion(text: editablePrompt, selections: $slashSelections,
                         context: platform.supports(.slashCompletion) ? .init(workspace: workspace, cwd: cwd) : nil, focused: editingPrompt,
-                        goalOnly: input == .goal, above: false))
+                        goalOnly: input == .goal, above: false, historyKey: recallOpeningPrompt))
                 if prompt.isEmpty {
                     Text(placeholder)
                         .foregroundStyle(.secondary)
@@ -1415,6 +1419,66 @@ private struct NewSessionForm: View, Equatable {
             do { availableEvidence = try await workspace.operations.evidenceSnapshots().filter(\.excerptIsIntact) }
             catch { availableEvidence = [] }
         }
+        .onDisappear { recallTask?.cancel() }
+        .onChange(of: editingPrompt) { _, focused in
+            if !focused { cancelPromptLookup() }
+        }
+    }
+
+    private var editablePrompt: Binding<String> {
+        Binding(get: { prompt }, set: { text in
+            if prompt != text {
+                cancelPromptLookup()
+                recallIndex = nil
+                recalledPrompts = []
+                remainingRecallSessions = nil
+                prompt = text
+            }
+        })
+    }
+
+    private func cancelPromptLookup() {
+        recallTask?.cancel()
+        recallTask = nil
+    }
+
+    private func recallOpeningPrompt(_ key: Int, editor: NSTextView) -> Bool {
+        guard editingPrompt, !status.starting, editor.selectedRange().length == 0,
+              key == kVK_UpArrow || key == kVK_DownArrow else { return false }
+        if key == kVK_DownArrow {
+            guard recallIndex != nil || recallTask != nil else { return false }
+            cancelPromptLookup()
+            if let index = recallIndex { showRecalledPrompt(at: index == 0 ? nil : index - 1) }
+            return true
+        }
+        guard recallIndex != nil || prompt.isEmpty else { return false }
+        let next = recallIndex.map { $0 + 1 } ?? 0
+        if next < recalledPrompts.count {
+            showRecalledPrompt(at: next)
+        } else if recallTask == nil {
+            let sessions = remainingRecallSessions ?? workspace.sessionsForOpeningPromptRecall()[...]
+            guard !sessions.isEmpty else { return recallIndex != nil }
+            recallTask = Task { @MainActor in
+                for session in sessions {
+                    let text = await workspace.openingPrompt(for: session)
+                    guard !Task.isCancelled else { return }
+                    remainingRecallSessions = (remainingRecallSessions ?? sessions).dropFirst()
+                    if let text {
+                        recalledPrompts.append(text)
+                        showRecalledPrompt(at: next)
+                        break
+                    }
+                }
+                recallTask = nil
+            }
+        }
+        return true
+    }
+
+    private func showRecalledPrompt(at index: Int?) {
+        recallIndex = index
+        slashSelections = []
+        prompt = index.map { recalledPrompts[$0] } ?? ""
     }
 
     private var evidenceMenu: some View {
