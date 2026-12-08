@@ -135,6 +135,7 @@ struct Session: Identifiable, Codable, Equatable {
     var alias: String?
     var status: String
     var flags: [String]
+    var created: Date?
     var updated: Date?
     var conversationID: String?
     var origin: SessionOrigin?
@@ -166,6 +167,7 @@ struct Session: Identifiable, Codable, Equatable {
         }
         status = data.object("status")?.string("type") ?? "notLoaded"
         flags = data.object("status")?["activeFlags"] as? [String] ?? []
+        created = data.number("createdAt").map { Date(timeIntervalSince1970: $0) }
         updated = data.number("updatedAt").map { Date(timeIntervalSince1970: $0) }
         conversationID = data.string("sessionId")
         launchReceipt = SessionLaunchReceipt(codexThread: data)
@@ -1180,10 +1182,103 @@ final class Workspace: ObservableObject {
             $0.isUserAuthoredMessage && $0.result != "pending" && !reviewTurns.contains($0.turn)
         }.sorted {
             activityHistoryOrder($0) > activityHistoryOrder($1)
-        }.compactMap { activity in
-            guard let text = activity.recallableMessageText,
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return text
+        }.compactMap(\.nonemptyRecallText)
+    }
+
+    func sessionsForOpeningPromptRecall() -> [Session] {
+        sessions.values.filter { $0.parent == nil && !$0.isGuardianReview }.sorted {
+            ($0.created ?? $0.updated ?? .distantPast, $0.id) >
+                ($1.created ?? $1.updated ?? .distantPast, $1.id)
+        }
+    }
+
+    func openingPrompt(for session: Session) async -> String? {
+        let id = session.id
+        if let goal = session.evaluationOpeningGoal { return goal.text }
+        if (cachedComplete.contains(id) && cachedPrompts.contains(id)) || loadedClaudeHistory.contains(id),
+           let opening = firstAuthoredMessage(in: activities(in: id), excluding: reviewTurns) {
+            return await openingText(opening, session: session)
+        }
+        if let cache, let history = try? await cache.histories([id])[id],
+           history.complete && (history.includesPrompts == true || session.platform == .claudeCode),
+           let opening = firstAuthoredMessage(in: history.activities.compactMap { try? Activity(cached: $0) },
+                                              excluding: history.reviewTurns, savedTurns: history.turns) {
+            return await openingText(opening, session: session, savedTurns: history.turns)
+        }
+        guard !Task.isCancelled else { return nil }
+        let origin = sessionManager.origin(for: id)
+        if origin.platform == .claudeCode {
+            return try? await sessionManager.claude.openingPrompt(origin.nativeID, cwd: session.cwd)
+        }
+        guard connected, sessionManager.owns(origin) else { return nil }
+        let connection = connectionRevision
+        var cursor: String?
+        do {
+            repeat {
+                var query: JSONObject = ["threadId": origin.nativeID, "sortDirection": "asc",
+                                         "itemsView": "full", "limit": 1]
+                query["cursor"] = cursor
+                let response = try await sessionManager.codex.turns(query)
+                guard connection == connectionRevision, !Task.isCancelled else { return nil }
+                for turn in response.objects("data") {
+                    let items = turn.objects("items")
+                    if let first = openingMessage(in: items, thread: id, turn: turn.string("id") ?? "") {
+                        return first.nonemptyRecallText
+                    }
+                    if cursor == nil {
+                        await restoreEvaluationOpeningGoal(id)
+                        if let goal = sessions[id]?.evaluationOpeningGoal { return goal.text }
+                    }
+                }
+                cursor = response.string("nextCursor")
+            } while cursor != nil
+        } catch {
+            guard connection == connectionRevision, !Task.isCancelled,
+                  let response = try? await sessionManager.codex.read(origin.nativeID, includeTurns: true),
+                  connection == connectionRevision else { return nil }
+            await restoreEvaluationOpeningGoal(id)
+            if let goal = sessions[id]?.evaluationOpeningGoal { return goal.text }
+            for turn in response.object("thread")?.objects("turns") ?? [] {
+                if let first = openingMessage(in: turn.objects("items"), thread: id, turn: turn.string("id") ?? "") {
+                    return first.nonemptyRecallText
+                }
+            }
+        }
+        return nil
+    }
+
+    private func openingText(_ message: Activity, session: Session, savedTurns: [TurnSpan] = []) async -> String? {
+        if session.platform == .codex {
+            let firstTurn = (savedTurns.isEmpty ? turns.values.filter { $0.thread == session.id } : savedTurns)
+                .min { ($0.started ?? $0.finished ?? .distantFuture) < ($1.started ?? $1.finished ?? .distantFuture) }
+            if let firstTurn, firstTurn.id != message.turn {
+                await restoreEvaluationOpeningGoal(session.id)
+                if let goal = sessions[session.id]?.evaluationOpeningGoal { return goal.text }
+            }
+        }
+        return message.nonemptyRecallText
+    }
+
+    private func firstAuthoredMessage(in activities: [Activity], excluding reviews: Set<String>,
+                                      savedTurns: [TurnSpan] = []) -> Activity? {
+        let byID = Dictionary(savedTurns.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func order(_ item: Activity) -> (Date, String) {
+            let turn = byID[item.turn] ?? turns[item.turn]
+            return (item.started ?? item.finished ?? turn?.started ?? turn?.finished ?? .distantPast, item.id)
+        }
+        return activities.lazy.filter {
+            $0.isUserAuthoredMessage && $0.result != "pending" && !reviews.contains($0.turn)
+        }.min { order($0) < order($1) }
+    }
+
+    private func openingMessage(in items: [JSONObject], thread: String, turn: String) -> Activity? {
+        guard !reviewTurns.contains(turn), !items.contains(where: { $0.string("type") == "enteredReviewMode" })
+        else { return nil }
+        return items.lazy.filter { $0.string("type") == "userMessage" }.compactMap {
+            Activity(item: $0, thread: thread, turn: turn, started: nil, finished: nil)
+        }.first {
+            $0.isUserAuthoredMessage && $0.result != "pending" &&
+                HumanRequest.asyncAnswers(in: $0.detail ?? "").isEmpty
         }
     }
 
@@ -4199,6 +4294,7 @@ final class Workspace: ObservableObject {
             var session = existing ?? Session(id: id, title: "Untitled Claude Code session", cwd: "")
             session.title = record.string("customTitle") ?? record.string("summary") ?? session.title
             session.cwd = record.string("cwd") ?? session.cwd
+            session.created = session.created ?? dateFromMilliseconds(record.number("createdAt"))
             if session.claudeManaged != true {
                 switch record.string("terminalStatus") {
                 case "busy": session.status = "active"
@@ -4264,6 +4360,7 @@ final class Workspace: ObservableObject {
         let thread = ClaudeCode.prefix + UUID().uuidString.lowercased()
         let title = prompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Claude Code"
         sessions[thread] = Session(id: thread, title: title, cwd: cwd)
+        sessions[thread]?.created = .now
         sessions[thread]?.claudeManaged = true
         sessions[thread]?.claudeLaunchOptions = options
         do {
@@ -4730,6 +4827,7 @@ final class Workspace: ObservableObject {
         if let previous = sessions[session.id] {
             if session.title == "Untitled session" { session.title = previous.title }
             if session.cwd.isEmpty { session.cwd = previous.cwd }
+            session.created = session.created ?? previous.created
             session.launchReceipt = session.launchReceipt?.fillingMissing(from: previous.launchReceipt)
                 ?? previous.launchReceipt
             session.evaluationOpeningGoal = previous.evaluationOpeningGoal
@@ -5316,7 +5414,7 @@ final class Workspace: ObservableObject {
 extension Activity {
     var timelineDate: Date { started ?? finished ?? .distantPast }
 
-    fileprivate var isUserAuthoredMessage: Bool {
+    var isUserAuthoredMessage: Bool {
         guard kind == "userMessage", let detail, !detail.isEmpty else { return false }
         return evaluationSynthetic != true && result != "queued" && deliveryCheckID == nil &&
             !detail.hasPrefix(SessionEvaluation.feedbackPrefix) &&
@@ -5331,6 +5429,12 @@ extension Activity {
             return parts.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n\n")
         }
         return detail
+    }
+
+    var nonemptyRecallText: String? {
+        guard let text = recallableMessageText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return text
     }
 
     fileprivate init(cached: SessionCache.History.Item) throws {

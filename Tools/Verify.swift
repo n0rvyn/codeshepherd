@@ -116,6 +116,9 @@ struct Verify {
         case "session-chat":
             guard args.count == 2 else { exit(2) }
             try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "new-session-recall":
+            guard args.count == 2 else { exit(2) }
+            try await verifyNewSessionRecall(directory: URL(fileURLWithPath: args[1], isDirectory: true))
         case "composer-history":
             guard args.count == 2 else { exit(2) }
             try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true), historyOnly: true)
@@ -1517,6 +1520,101 @@ struct Verify {
                         workspace.activities(in: thread).count == originalCount,
                         "Recall triggered a send or changed the session history.")
             puts("\(thread): native Up/Down, editable recall, caret movement and zero sends passed.")
+        }
+    }
+
+    @MainActor
+    private static func verifyNewSessionRecall(directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let cache = SessionCache(directory: directory.appending(path: "cache"))
+        let date = Date.now
+        let newerPrompt = "Newest opening.\nKeep the whole second line."
+        let olderPrompt = "Older opening.\nKeep its second line too."
+        var newer = Session(id: "newer", title: "Renamed", cwd: directory.path)
+        newer.created = date.addingTimeInterval(-40)
+        newer.updated = newer.created
+        var older = Session(id: "claude:older", title: "Another title", cwd: directory.path)
+        older.created = date.addingTimeInterval(-90)
+        older.updated = date
+        let child = Session(id: "child", title: "Child", cwd: directory.path, parent: newer.id)
+        func history(_ session: Session, opening: String) throws -> SessionCache.History {
+            let items = try [opening, "Follow-up that must never be recalled"].enumerated().map { index, text in
+                let sent = date.addingTimeInterval(Double(index))
+                let item: JSONObject = ["id": "message-\(index)", "type": "userMessage",
+                                        "content": [["type": "text", "text": text]]]
+                let activity = try requireValue(Activity(item: item, thread: session.id, turn: "turn-\(index)",
+                                                         started: sent, finished: sent), "Invalid fixture message.")
+                return try SessionCache.History.Item(activity)
+            }
+            return .init(activities: items, turns: [], requests: [], diffs: [:], usage: nil, reviewTurns: [],
+                         version: nil, complete: true, includesPrompts: true)
+        }
+        try await cache.save(index: .init(sessions: [older, newer, child], selected: nil, lastRefreshed: nil),
+                             histories: [newer.id: try history(newer, opening: newerPrompt),
+                                         older.id: try history(older, opening: olderPrompt),
+                                         child.id: try history(child, opening: "Child prompt")], removing: [])
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        try require(workspace.sessionsForOpeningPromptRecall().map(\.id) == [newer.id, older.id],
+                    "The fixture did not sort root sessions by creation.")
+        let savedOpening = await workspace.openingPrompt(for: newer)
+        try require(savedOpening == newerPrompt, "The saved history did not supply the opening prompt.")
+        let window = makeRenderWindow(NewSessionSheet(workspace: workspace, directory: .constant(directory.path)),
+                                      size: CGSize(width: 720, height: 520))
+        defer { window.close() }
+        window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
+        window.orderBack(nil)
+        let focused = await wait(.seconds(2)) { window.firstResponder is NSTextView }
+        try require(focused, "New Session did not focus its prompt.")
+        try await Task.sleep(for: .milliseconds(250))
+        let editor = try requireValue(window.firstResponder as? NSTextView, "Missing New Session editor.")
+        try require(window.windowNumber > 0 && window.makeFirstResponder(editor), "The prompt window could not receive keyboard events.")
+        capture(window, path: directory.appending(path: "New-Session-Empty.png").path)
+        func arrow(_ up: Bool, expects text: String) async throws {
+            let key = up ? "\u{F700}" : "\u{F701}"
+            let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: up ? 126 : 125),
+                "Could not make an arrow event.")
+            NSApp.sendEvent(event)
+            let updated = await wait(.seconds(3)) { editor.string == text }
+            try require(updated, "Expected \(text.debugDescription); found \(editor.string.debugDescription).")
+        }
+        try await arrow(true, expects: newerPrompt)
+        capture(window, path: directory.appending(path: "New-Session-Recalled.png").path)
+        try await arrow(true, expects: olderPrompt)
+        try await arrow(true, expects: olderPrompt)
+        try await arrow(false, expects: newerPrompt)
+        try await arrow(false, expects: "")
+        try await arrow(true, expects: newerPrompt)
+        let edited = "Opening line\nMy edit"
+        editor.insertText(edited, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        let caret = editor.selectedRange().location
+        let forward = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window === window else { return event }
+            window.sendEvent(event)
+            return nil
+        }
+        defer { if let forward { NSEvent.removeMonitor(forward) } }
+        try await arrow(true, expects: edited)
+        try require(editor.selectedRange().location < caret, "Up did not move the native caret after editing.")
+        try await arrow(false, expects: edited)
+        try require(editor.selectedRange().location == caret, "Down did not move the native caret after editing.")
+        try require(workspace.selectedSession == nil && !workspace.startingSession && workspace.liveTurns.isEmpty,
+                    "Recall started a session or turn.")
+        print("Verified native New Session arrows, full opening prompts from Codex and Claude cache, editing and zero submissions.")
+        if let executable = ProcessInfo.processInfo.environment["AGENTTRACTER_CODEX"] {
+            UserDefaults.standard.setVolatileDomain(["codexExecutable": executable], forName: UserDefaults.argumentDomain)
+            defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+            let rpc = RPC()
+            defer { rpc.close() }
+            let connected = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: nil)
+            await connected.connect(.managed)
+            let remote = try requireValue(connected.sessions["chat-fixture"], "The App Server fixture did not connect.")
+            let prompt = await connected.openingPrompt(for: remote)
+            try require(prompt == "Check that export settings are preserved." && connected.activities(in: remote.id).isEmpty,
+                        "Opening recall from App Server loaded timeline history or returned the wrong prompt.")
+            print("Verified an unopened Codex session through its oldest App Server turn.")
         }
     }
 
