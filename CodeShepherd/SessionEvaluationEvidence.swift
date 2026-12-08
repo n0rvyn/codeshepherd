@@ -242,84 +242,6 @@ enum SessionEvaluationAttachment {
     }
 }
 
-enum SessionEvaluationGit {
-    static let unavailable = "No Git snapshot was captured at both boundaries of this turn."
-
-    struct Snapshot: Codable, Equatable {
-        let revision: String
-        let preexistingPaths: Set<String>
-        var rootIdentity: String? = nil
-    }
-
-    static func baseline(directory: String) -> Snapshot? {
-        guard directory.hasPrefix("/"),
-              let root = git(["rev-parse", "--show-toplevel"], at: directory)?.trimmingCharacters(in: .newlines),
-              let revision = git(["rev-parse", "HEAD"], at: root)?.trimmingCharacters(in: .newlines),
-              let names = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", revision], at: root),
-              let untracked = git(["ls-files", "-z", "--others", "--exclude-standard"], at: root)
-        else { return nil }
-        return .init(revision: revision, preexistingPaths: Set((names + untracked).split(separator: "\0").map { EvaluationPrivacy.digest(String($0)) }),
-                     rootIdentity: EvaluationPrivacy.digest(root))
-    }
-
-    static func evidence(directory: String, baseline: Snapshot?, turn: String, paths: Set<String>) -> [SessionEvaluation.Evidence] {
-        guard let baseline,
-              let root = git(["rev-parse", "--show-toplevel"], at: directory)?.trimmingCharacters(in: .newlines),
-              baseline.rootIdentity == EvaluationPrivacy.digest(root),
-              let head = git(["rev-parse", "HEAD"], at: root)?.trimmingCharacters(in: .newlines),
-              git(["merge-base", "--is-ancestor", baseline.revision, head], at: root) != nil
-        else { return [] }
-        return paths.sorted().compactMap { name in
-            guard let path = relative(name, directory: directory, root: root), !baseline.preexistingPaths.contains(EvaluationPrivacy.digest(path)),
-                  let delta = git(["diff", "--no-ext-diff", "--no-textconv", baseline.revision, "--", path], at: root)
-            else { return nil }
-            var text = delta
-            if text.isEmpty,
-               let untracked = git(["ls-files", "--others", "--exclude-standard", "--", path], at: root),
-               !untracked.isEmpty {
-                let url = URL(fileURLWithPath: root).appendingPathComponent(path)
-                guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path,
-                      (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
-                      let bytes = try? Data(contentsOf: url), let contents = String(data: bytes, encoding: .utf8)
-                else { return nil }
-                text = contents
-            }
-            guard !text.isEmpty else { return nil }
-            let provenance = "Turn \(turn) Git baseline \(baseline.revision), terminal HEAD \(head). Path reported by this turn; concurrent edits to the same path cannot be distinguished."
-            return .init(id: evidenceID(turn: turn, path: name), turn: turn, kind: "git",
-                         title: EvaluationPrivacy.redact(name), detail: provenance + "\n" + EvaluationPrivacy.redact(text),
-                         command: nil, exitCode: nil, capturedAt: .now)
-        }
-    }
-
-    static func evidenceID(turn: String, path: String) -> String {
-        "git:\(turn):\(EvaluationPrivacy.digest(path))"
-    }
-
-    private static func relative(_ path: String, directory: String, root: String) -> String? {
-        let base = URL(fileURLWithPath: directory).resolvingSymlinksInPath()
-        let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : base.appendingPathComponent(path)
-        let normalized = url.deletingLastPathComponent().resolvingSymlinksInPath()
-            .appendingPathComponent(url.lastPathComponent).standardizedFileURL.path
-        let canonicalRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path
-        guard normalized.hasPrefix(canonicalRoot + "/") else { return nil }
-        return String(normalized.dropFirst(canonicalRoot.count + 1))
-    }
-
-    private static func git(_ arguments: [String], at directory: String) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = ["--no-optional-locks", "--literal-pathspecs", "-C", directory] + arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return process.terminationStatus == 0 ? String(data: data, encoding: .utf8) : nil
-    }
-}
-
 enum SessionEvaluationDecision {
     private static let generatorInstructions = """
         You are a Specification Generator. Convert the designated user intent into a faithful, verifiable task specification.
@@ -358,6 +280,8 @@ enum SessionEvaluationDecision {
         Evaluate each requested criterion independently against its approved assertion and judgment conditions. Do not modify, relax, or add criteria. Report material specification conflicts separately. Accept alternative implementations that satisfy the approved requirements.
 
         Judge observable outcomes and applicable constraints, not effort, intentions, or unsupported completion claims. Check evidence provenance, scope, freshness, and relevance to the criterion. The same evidence may support different criteria differently; no global evidence weight is assumed.
+
+        A file tool's reported patch describes that operation. A path alone does not show its contents. Neither a reported patch nor a command's successful exit proves the full set of modified files or the final state. Require evidence of the relevant scope for claims about coverage, authorship, or the final state.
 
         Return PASS only when sufficient evidence establishes satisfaction. Return FAIL only when evidence establishes non-satisfaction. Return UNKNOWN when evidence is missing, conflicting, stale, or inconclusive. An execution agent's statement alone does not establish completion. Reassess every requested applicable criterion, including previous passes; do not inherit earlier verdicts without current evidence.
 

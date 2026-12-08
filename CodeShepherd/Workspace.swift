@@ -1050,14 +1050,6 @@ final class Workspace: ObservableObject {
     lazy var operations = OperationsCoordinator(workspace: self, store: operationsStore)
     lazy var sessionEvaluation = SessionEvaluationCoordinator(workspace: self, store: operationsStore)
     private var evaluationStarted = false
-    private struct EvaluationGitStart {
-        let session: String
-        let directory: String
-        let origin: SessionOrigin
-        let snapshot: SessionEvaluationGit.Snapshot
-        var overlapsAnotherTurn = false
-    }
-    private var evaluationGitStarts: [String: EvaluationGitStart] = [:]
     private var evaluationCodexTokens: [String: Int] = [:]
     private(set) var evaluationCompletedGoalTurns: [String: String] = [:]
 
@@ -1342,10 +1334,12 @@ final class Workspace: ObservableObject {
         let evidence: [SessionEvaluation.Evidence] = items.flatMap { activity -> [SessionEvaluation.Evidence] in
             let redact = EvaluationPrivacy.redact
             if activity.kind == "fileChange" {
+                guard activity.result == "completed" else { return [] }
                 return activity.changes.enumerated().compactMap { index, change in
-                    guard let path = change.string("path") else { return nil }
+                    guard let path = change.string("path"), change["evaluationEditStaged"] as? Bool != true else { return nil }
+                    let detail = change.string("diff") ?? change.string("evaluationDiff")
                     return .init(id: activity.id + "#change-\(index)", turn: turn, kind: activity.kind, title: redact(path),
-                                 detail: change.string("diff").map(redact), command: nil, exitCode: nil,
+                                 detail: detail.flatMap { $0.isEmpty ? nil : redact($0) }, command: nil, exitCode: nil,
                                  capturedAt: activity.finished)
                 }
             }
@@ -1375,48 +1369,6 @@ final class Workspace: ObservableObject {
                      executionDuration: span.started.map { max(0, end.timeIntervalSince($0)) },
                      gitEvidence: span.evaluationGitEvidence, gitLimitation: span.evaluationGitLimitation,
                      finalReply: finalReply, started: span.started, deliveryCheckID: deliveryCheckID)
-    }
-
-    private func startEvaluationGit(session: String, turn: String, newSession: Bool = false) {
-        guard evaluationStarted, evaluationGitStarts[turn] == nil,
-              newSession || selectedSession == session || sessionEvaluation.observes(session),
-              let directory = sessions[session]?.cwd, let snapshot = SessionEvaluationGit.baseline(directory: directory)
-        else { return }
-        let overlapping = evaluationGitStarts.filter { $0.value.snapshot.rootIdentity == snapshot.rootIdentity }
-        for id in overlapping.keys { evaluationGitStarts[id]?.overlapsAnotherTurn = true }
-        evaluationGitStarts[turn] = .init(session: session, directory: directory,
-                                         origin: evaluationOrigin(session), snapshot: snapshot,
-                                         overlapsAnotherTurn: !overlapping.isEmpty)
-    }
-
-    private func finishEvaluationGit(session: String, turn: String) {
-        guard let start = evaluationGitStarts.removeValue(forKey: turn), start.session == session,
-              evaluationOrigin(session) == start.origin, sessions[session]?.cwd == start.directory else { return }
-        if start.overlapsAnotherTurn {
-            turns[turn]?.evaluationGitLimitation = "Concurrent observed turns used the same Git worktree."
-            return
-        }
-        let changes = activities(in: session, turn: turn).filter {
-            $0.kind == "fileChange" && $0.finished != nil && $0.finishedWithTurn != true && $0.result == "completed"
-        }
-        var sources: [String: String] = [:]
-        for activity in changes {
-            for path in activity.changes.compactMap({ $0.string("path") }) { sources[path] = activity.id }
-        }
-        let paths = Set(sources.keys)
-        let activitiesByGitID = Dictionary(uniqueKeysWithValues: sources.map {
-            (SessionEvaluationGit.evidenceID(turn: turn, path: $0.key), $0.value)
-        })
-        let captured = SessionEvaluationGit.evidence(directory: start.directory, baseline: start.snapshot,
-                                                      turn: turn, paths: paths).map { evidence in
-            var evidence = evidence
-            evidence.sourceActivity = activitiesByGitID[evidence.id]
-            return evidence
-        }
-        turns[turn]?.evaluationGitEvidence = captured
-        if captured.count < paths.count {
-            turns[turn]?.evaluationGitLimitation = "Some paths reported by this turn have no attributable Git delta."
-        }
     }
 
     func evaluationFeedbackBlocker(_ session: String, origin: SessionOrigin) -> String? {
@@ -4403,7 +4355,6 @@ final class Workspace: ObservableObject {
         if evaluationID != nil, claudeMessageQueues[thread]?.isEmpty == false {
             throw RPCError.rejected("This session has a queued message.")
         }
-        startEvaluationGit(session: thread, turn: turn, newSession: !resume)
         liveTurns[thread] = turn
         sessions[thread]?.status = "active"
         recordTurn(["id": turn, "status": "inProgress"], thread: thread, began: .now)
@@ -4495,7 +4446,12 @@ final class Workspace: ObservableObject {
                     item["result"] = result.content
                     if let path, !result.failed {
                         item["type"] = "fileChange"
-                        item["changes"] = [["path": path]]
+                        var change: JSONObject = ["path": path]
+                        if let directory = sessions[thread]?.cwd {
+                            change["evaluationDiff"] = result.evaluationPatch(for: path, in: directory)
+                        }
+                        if result.stagedFileEdit { change["evaluationEditStaged"] = true }
+                        item["changes"] = [change]
                     }
                     add(item, thread: origin, turn: turn, start: previous.started, end: .now)
                 }
@@ -4604,13 +4560,11 @@ final class Workspace: ObservableObject {
         }
         loadedClaudeHistory.remove(thread)
         if foregroundResult {
-            finishEvaluationGit(session: thread, turn: turn)
             observeEvaluationTerminal(session: thread, turn: turn)
             if evaluationDeliveryID != nil { Task { await self.flushCache() } }
         } else {
             evaluationConversationChanged(thread)
         }
-        evaluationGitStarts.removeValue(forKey: turn)
         if status == "completed" { sendNextQueuedClaudeMessage(for: thread) }
     }
 
@@ -4969,11 +4923,9 @@ final class Workspace: ObservableObject {
             guard let thread = params.string("threadId"), let turn = params.object("turn"), let id = turn.string("id") else { return }
             ensure(thread)
             let alreadyFinished = turns[id]?.finished != nil
-            let alreadyStarted = turns[id]?.started != nil
             recordTurn(turn, thread: thread, began: method == "turn/started" ? received : nil,
                        ended: method == "turn/completed" ? received : nil)
             if method == "turn/started" {
-                if !alreadyStarted && !alreadyFinished { startEvaluationGit(session: thread, turn: id) }
                 if let issue = sessionIssues[thread], issue.title == "Session error" || issue.title == Self.initialCodexInputIssueTitle {
                     recordSessionIssue(nil, thread: thread)
                 }
@@ -5004,7 +4956,6 @@ final class Workspace: ObservableObject {
                     serverVersions[thread] = Date(timeIntervalSince1970: completed)
                 }
                 loadedHistory.remove(thread)
-                if !alreadyFinished { finishEvaluationGit(session: thread, turn: id) }
                 if let tokens = evaluationCodexTokens.removeValue(forKey: id) { turns[id]?.evaluationExecutionTokens = tokens }
                 observeEvaluationTerminal(session: thread, turn: id)
             }

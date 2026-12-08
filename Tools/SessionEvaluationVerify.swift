@@ -547,12 +547,18 @@ extension Verify {
         try await coordinator.saveProfile(.init(role: .evaluator, provider: "fixture", model: "fixture"))
         await workspace.startSessionEvaluation()
 
-        let text = "Run exactly /usr/bin/printf SESSION_EVAL_RESULT_RED with the shell tool, then end this turn " +
-            "immediately with a short final response. Do not wait or sleep. Do not alter any files."
+        let shell = "Run exactly /usr/bin/printf SESSION_EVAL_RESULT_RED with the shell tool, then end this turn " +
+            "immediately with a short final response."
+        let existingFile = directory.appending(path: "existing.txt")
+        let newFile = directory.appending(path: "new.txt")
+        let text = claude
+            ? "SESSION_EVAL_FILE_FIXTURE. Read existing.txt, replace before with after, then create new.txt containing 'created by tool'. " + shell
+            : shell + " Do not wait or sleep. Do not alter any files."
         let session: String
         let initial: String?
         if claude {
             try require(ClaudeCode.available, "Managed Claude SDK bridge is unavailable.")
+            try Data("before\n".utf8).write(to: existingFile)
             let started = await workspace.createClaudeSession(cwd: directory.path, prompt: text,
                 options: .init(claudeRuntimeID: ClaudeRuntime.subscriptionID))
             try require(started, workspace.error ?? "Claude Code could not launch.")
@@ -567,8 +573,14 @@ extension Verify {
         func handleFixtureApproval() {
             let allowed = Set(["/usr/bin/printf SESSION_EVAL_RESULT_RED", "/usr/bin/printf SESSION_EVAL_RESULT_GREEN"])
             if let request = workspace.pending.first(where: { request in
-                request.thread == session &&
-                    request.data.string("command").map { allowed.contains($0) } == true
+                guard request.thread == session else { return false }
+                if let command = request.data.string("command"), allowed.contains(command) { return true }
+                guard claude, let path = request.data.string("approvalFilePath") else { return false }
+                switch request.data.string("claudeTool") {
+                case "Read", "Edit": return path == existingFile.path
+                case "Write": return path == newFile.path
+                default: return false
+                }
             }) {
                 _ = workspace.reply(request, result: request.decision(accept: true))
             }
@@ -609,6 +621,21 @@ extension Verify {
         let expectedCost = Decimal(string: "0.0002")
         let hasUsage = reopened.first?.invocations.allSatisfy { $0.inputTokens == 17 && $0.cost == expectedCost }
         try require(hasUsage == true, "The configured Decision API's usage receipt did not persist.")
+        if claude {
+            let edits = try requireValue(reopened.first?.attempts.first?.evidence.filter { $0.kind == "fileChange" },
+                                         "No saved file-tool evidence.")
+            let existing = edits.first { $0.title.hasSuffix("/existing.txt") }
+            let created = edits.first { $0.title.hasSuffix("/new.txt") }
+            try require(existing?.detail?.contains("-before\n+after") == true &&
+                        created?.detail == "Created file:\ncreated by tool\n" &&
+                        edits.allSatisfy { $0.turn == baseline.turn },
+                        "Claude's native file evidence did not survive evaluation and reload: \(edits.map(\.detail)).")
+            let editedContents = try String(contentsOf: existingFile, encoding: .utf8)
+            let createdContents = try String(contentsOf: newFile, encoding: .utf8)
+            try require(editedContents == "after\n" && createdContents == "created by tool\n",
+                        "Claude's actual file contents disagree with the recorded edits.")
+            print("Claude Edit and Write changed both files and recorded the matching evidence in the reopened attempt.")
+        }
         await workspace.select(session)
         await workspace.saveBeforeQuit()
         print("Verified real \(claude ? "managed Claude Code" : "Codex") execution: session \(session), " +
