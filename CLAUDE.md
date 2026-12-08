@@ -4,6 +4,9 @@
 
 项目规则见 [AGENTS.md](AGENTS.md)。
 
+- 日常开发在 `dev` 或从 `dev` 分出的功能分支上进行。发布时把已验证的开发改动合入 `main`，并在 `main` 更新版本和分发配置。来源：2026-12-08 用户原话「do not code with main daily, the main is just used to merge from dev when release a version i think (correct me if i am wrong)」。
+- 本地 `dev` 仍基于公开仓库重写前的历史时，先按交接记录把改动迁到新版 `dev`，再合入 `main`。
+
 - ⛔ 不动：Conversation 消息输入框的文件拖入行为。所有文件（含图片）沿用原生路径插入（2026-11-26 revert，解除需用户明确说可以改）
 - 来源：01a21761-a9db-7b43-b624-e56799ce88c5 第 16 轮用户原话「no, all files, include the picture, just show the path as before.」
 - 保留菜单栏的 Settings 入口，指向与 App 内相同的设置中心。新增的设置界面尺寸和间距使用共享的 `Theme` token。
