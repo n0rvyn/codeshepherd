@@ -1103,7 +1103,14 @@ final class SessionEvaluationCoordinator: ObservableObject {
         var limitations = evidence.isEmpty ? ["No evidence is available from this session."] : []
         limitations.append(contentsOf: attachments.compactMap(\.limitation))
         if let gitLimitation = terminal.gitLimitation { limitations.append(gitLimitation) }
-        else if terminal.gitEvidence == nil { limitations.append(SessionEvaluationGit.unavailable) }
+        let recordedPatchSources = Set((terminal.gitEvidence ?? []).compactMap(\.sourceActivity))
+        if terminal.evidence.contains(where: { evidence in
+            guard evidence.kind == "fileChange", evidence.detail == nil else { return false }
+            let source = evidence.id.components(separatedBy: "#change-").first ?? evidence.id
+            return !recordedPatchSources.contains(source)
+        }) {
+            limitations.append("Some file operations reported a path without a patch.")
+        }
         if terminal.status != "completed" {
             limitations.append("The execution turn ended with status \(terminal.status).")
         }

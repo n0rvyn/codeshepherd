@@ -1197,7 +1197,7 @@ final class SessionEvaluationTests: XCTestCase {
     }
 
     @MainActor
-    func testEvaluationKeepsTurnBoundGitEvidenceAcrossLaterWorktreeChanges() async throws {
+    func testEvaluationKeepsToolPatchesAndCommandResultsBoundToTheirTurns() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1227,23 +1227,113 @@ final class SessionEvaluationTests: XCTestCase {
         await workspace.startSessionEvaluation()
         func emit(_ method: String, _ params: JSONObject) { workspace.consume(["method": method, "params": params]) }
         emit("thread/started", ["thread": ["id": "root", "cwd": directory.path]])
+        emit("thread/started", ["thread": ["id": "other", "cwd": directory.path]])
+        try Data("dirty-before-both-turns\n".utf8).write(to: unrelated)
         emit("turn/started", ["threadId": "root", "turn": ["id": "initial", "status": "inProgress"]])
+        emit("turn/started", ["threadId": "other", "turn": ["id": "concurrent", "status": "inProgress"]])
         try Data("from-this-turn\n".utf8).write(to: file)
-        try git(["add", "tracked.txt"])
-        try git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "turn"])
-        try Data("outside-evidence\n".utf8).write(to: unrelated)
         emit("item/completed", ["threadId": "root", "turnId": "initial", "item": [
-            "type": "fileChange", "id": "edit", "status": "completed", "changes": [["path": "tracked.txt", "diff": ""]]]])
+            "type": "fileChange", "id": "edit", "status": "completed", "changes": [
+                ["path": "tracked.txt", "diff": "@@ -1 +1 @@\n-old\n+from-this-turn"],
+                ["path": "new.txt", "diff": "@@ -0,0 +1 @@\n+new-file"],
+                ["path": "path-only.txt", "diff": ""]]]])
+        emit("item/completed", ["threadId": "root", "turnId": "initial", "item": [
+            "type": "fileChange", "id": "failed-edit", "status": "failed",
+            "changes": [["path": "failed.txt", "diff": "+failed-edit"]]]])
+        let shellWritten = directory.appending(path: "shell.txt")
+        try Data("shell-write\n".utf8).write(to: shellWritten)
+        emit("item/completed", ["threadId": "root", "turnId": "initial", "item": [
+            "type": "commandExecution", "id": "shell", "status": "completed",
+            "command": "generate shell.txt", "aggregatedOutput": "saved shell.txt", "exitCode": 0]])
+        emit("item/completed", ["threadId": "root", "turnId": "initial", "item": [
+            "type": "commandExecution", "id": "check", "status": "failed",
+            "command": "check-target", "aggregatedOutput": "regression found", "exitCode": 1]])
+        emit("item/completed", ["threadId": "other", "turnId": "concurrent", "item": [
+            "type": "fileChange", "id": "edit", "status": "completed",
+            "changes": [["path": "tracked.txt", "diff": "+from-concurrent-turn"]]]])
+        emit("turn/completed", ["threadId": "other", "turn": ["id": "concurrent", "status": "completed"]])
         emit("turn/completed", ["threadId": "root", "turn": ["id": "initial", "status": "completed"]])
         try Data("after-this-turn\n".utf8).write(to: file)
         await coordinator.reconcile("root")
         let savedTasks = try await store.sessionEvaluations(session: "root")
         let terminal = try XCTUnwrap(savedTasks.first?.terminals.first)
-        let gitEvidence = try XCTUnwrap(terminal.gitEvidence)
-        XCTAssertEqual(gitEvidence.map(\.title), ["tracked.txt"])
-        XCTAssertEqual(gitEvidence.map(\.turn), ["initial"])
-        XCTAssertTrue(gitEvidence.first?.detail?.contains("+from-this-turn") == true)
-        XCTAssertFalse(gitEvidence.first?.detail?.contains("after-this-turn") == true)
+        let patches = terminal.evidence.filter { $0.kind == "fileChange" }
+        XCTAssertEqual(Set(patches.map(\.title)), ["tracked.txt", "new.txt", "path-only.txt"])
+        XCTAssertEqual(Set(patches.map(\.turn)), ["initial"])
+        XCTAssertEqual(patches.first { $0.title == "tracked.txt" }?.detail, "@@ -1 +1 @@\n-old\n+from-this-turn")
+        XCTAssertEqual(patches.first { $0.title == "new.txt" }?.detail, "@@ -0,0 +1 @@\n+new-file")
+        XCTAssertNil(patches.first { $0.title == "path-only.txt" }?.detail)
+        XCTAssertEqual(terminal.evidence.first { $0.command == "generate shell.txt" }?.exitCode, 0)
+        XCTAssertEqual(terminal.evidence.first { $0.command == "check-target" }?.exitCode, 1)
+        XCTAssertNil(terminal.gitEvidence)
+        XCTAssertEqual(workspace.evaluationTerminal(session: "other", turn: "concurrent")?.evidence.first?.detail,
+                       "+from-concurrent-turn")
+    }
+
+    @MainActor
+    func testClaudeFileEvidenceRequiresAMatchingSuccessfulToolResult() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appending(path: "edit.txt").path
+        let sandboxLink = directory.appending(path: "linked.txt")
+        let outside = directory.deletingLastPathComponent().appending(path: UUID().uuidString)
+        try Data().write(to: outside)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try FileManager.default.createSymbolicLink(at: sandboxLink, withDestinationURL: outside)
+        let hunk: JSONObject = ["oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                                "lines": ["-before", "+after"]]
+        let result: JSONObject = ["filePath": path, "structuredPatch": [hunk], "originalFile": "unrelated old context"]
+        func patch(_ fileResult: JSONObject?, for target: String = "edit.txt", failed: Bool = false,
+                   multiple: Bool = false) throws -> String? {
+            let tool: JSONObject = ["type": "tool_result", "tool_use_id": "edit", "is_error": failed]
+            let other: JSONObject = ["type": "tool_result", "tool_use_id": "other"]
+            var message: JSONObject = ["type": "user", "message": ["content": multiple ? [tool, other] : [tool]]]
+            message["tool_use_result"] = fileResult
+            let parsed = try XCTUnwrap(ClaudeSessionAdapter.Message(message))
+            guard case .toolResults(let tools) = parsed.content else {
+                XCTFail("Expected tool results.")
+                return nil
+            }
+            return try XCTUnwrap(tools.first).evaluationPatch(for: target, in: directory.path)
+        }
+        XCTAssertEqual(try patch(result), "@@ -1,1 +1,1 @@\n-before\n+after")
+        XCTAssertEqual(try patch(["type": "create", "filePath": path, "content": "new\n", "structuredPatch": []]),
+                       "Created file:\nnew\n")
+        XCTAssertEqual(try patch(["type": "create", "filePath": path, "content": ""]), "Created an empty file.")
+        XCTAssertNil(try patch(result, for: "other.txt"))
+        XCTAssertNil(try patch(result, failed: true))
+        XCTAssertNil(try patch(result, multiple: true))
+        XCTAssertNil(try patch(result.merging(["staged": true]) { _, new in new }))
+        XCTAssertNil(try patch(["filePath": sandboxLink.path, "structuredPatch": [hunk]], for: sandboxLink.path))
+        XCTAssertNil(try patch(["filePath": outside.path, "structuredPatch": [hunk]], for: outside.path))
+        XCTAssertNil(try patch(["filePath": path, "structuredPatch": []]))
+        XCTAssertNil(try patch(nil))
+    }
+
+    @MainActor
+    func testReEvaluationReadsSavedGitEvidenceAndReportsPathOnlyEvidence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        var task = try makeTask()
+        let old = SessionEvaluation.Evidence(id: "git:initial:old", turn: "initial", kind: "git",
+            title: "legacy.txt", detail: "+retained content", command: nil, exitCode: nil)
+        let missing = SessionEvaluation.Evidence(id: "root/initial/edit#change-0", turn: "initial", kind: "fileChange",
+            title: "path-only.txt", detail: nil, command: nil, exitCode: nil)
+        task.automaticStopped = true
+        task.terminals = [.init(turn: "initial", status: "completed", ended: .now, evidence: [missing], deliveryIDs: [],
+                                gitEvidence: [old])]
+        _ = try await OperationsStore(directory: directory).createSessionEvaluation(task, replacing: nil)
+        let coordinator = try evaluatorCoordinator(workspace, store: OperationsStore(directory: directory))
+        workspace.sessionEvaluation = coordinator
+        await workspace.startSessionEvaluation()
+        try await coordinator.reEvaluate("root")
+        let attempt = try XCTUnwrap(coordinator.active("root")?.latestAttempt)
+        XCTAssertTrue(attempt.evidence.contains(old))
+        XCTAssertTrue(attempt.evidence.contains(missing))
+        XCTAssertTrue(attempt.evidenceLimitations?.contains("Some file operations reported a path without a patch.") == true)
+        XCTAssertEqual(attempt.results.first?.verdict, .unknown)
     }
 
     @MainActor
@@ -1699,7 +1789,10 @@ final class SessionEvaluationTests: XCTestCase {
             event("thread/started", ["thread": ["id": session, "name": "Fixture", "cwd": "/tmp"]])
         }
         func start(_ turn: String, session: String = "root") {
-            event("turn/started", ["threadId": session, "turn": ["id": turn, "status": "inProgress"]])
+            var payload: JSONObject = ["id": turn, "status": "inProgress"]
+            // This session's Goal turns carry Codex's whole-second timestamps.
+            if session == "other" { payload["startedAt"] = floor(Date.now.timeIntervalSince1970) }
+            event("turn/started", ["threadId": session, "turn": payload])
             event("item/completed", ["threadId": session, "turnId": turn,
                 "item": ["id": "message", "type": "userMessage", "content": [["type": "text", "text": source.text]]]])
         }
@@ -1778,6 +1871,7 @@ final class SessionEvaluationTests: XCTestCase {
         event("turn/started", ["threadId": "other", "turn": ["id": "goal-finish", "status": "inProgress",
                               "startedAt": now]])
         end("goal-finish", session: "other", reply: "The goal is complete.")
+        XCTAssertEqual(workspace.latestEvaluationTurn("other", ignoring: []), "goal-finish")
         await coordinator.reconcile("other")
         goal["status"] = "complete"
         try JSONSerialization.data(withJSONObject: goal).write(to: goalURL)

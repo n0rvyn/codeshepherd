@@ -90,7 +90,7 @@ Each task starts with five model requests and permits at most three automatic at
 
 **Resources** shows model requests, tokens, cost, and duration. **Resource details** breaks down evaluation requests and original-session repairs. Claude Code repair cost is an estimate when two consecutive SDK totals establish the cost of that turn. Missing or unattributable measurements stay unavailable.
 
-When a pinned connection changes, open **Review Destinations** in Evaluation to approve the updated profiles for the same task. Its saved criteria, attempts, and budgets remain available. Git evidence is captured for observed execution turns. Retrospective turns without an attributable Git snapshot retain their recorded Workflow evidence.
+When a pinned connection changes, open **Review Destinations** in Evaluation to approve the updated profiles for the same task. Its saved criteria, attempts, and budgets remain available. Evaluation uses Workflow command results and patches reported by file tools. A reported path without a patch is recorded as a limitation, and a tool patch covers only that operation. Saved evaluations retain their recorded Git evidence.
 
 Build the `CodeShepherdVerify` scheme and use these probes with new, project-local output directories:
 

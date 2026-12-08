@@ -285,6 +285,37 @@ final class ClaudeSessionAdapter {
         let id: String
         let failed: Bool
         let content: Any?
+        let fileEdit: JSONObject?
+
+        var stagedFileEdit: Bool { fileEdit?["staged"] as? Bool == true }
+
+        func evaluationPatch(for path: String, in directory: String) -> String? {
+            guard !failed, !stagedFileEdit, let fileEdit, let reportedPath = fileEdit.string("filePath"),
+                  directory.hasPrefix("/"), !path.isEmpty, !reportedPath.isEmpty else { return nil }
+            let project = URL(fileURLWithPath: directory, isDirectory: true).resolvingSymlinksInPath()
+            func resolve(_ value: String) -> String {
+                let url = value.hasPrefix("/") ? URL(fileURLWithPath: value) : project.appending(path: value)
+                return url.resolvingSymlinksInPath().standardizedFileURL.path
+            }
+            let target = resolve(path)
+            guard project.path != "/", target.hasPrefix(project.path + "/"),
+                  target == resolve(reportedPath) else { return nil }
+            if fileEdit.string("type") == "create", let written = fileEdit.string("content") {
+                return EvaluationPrivacy.redact(written.isEmpty ? "Created an empty file." : "Created file:\n" + written)
+            }
+            let hunks = fileEdit.objects("structuredPatch")
+            guard !hunks.isEmpty else { return nil }
+            var patch: [String] = []
+            for hunk in hunks {
+                guard let oldStart = hunk["oldStart"] as? Int, let oldLines = hunk["oldLines"] as? Int,
+                      let newStart = hunk["newStart"] as? Int, let newLines = hunk["newLines"] as? Int,
+                      let lines = hunk["lines"] as? [String],
+                      lines.contains(where: { $0.hasPrefix("+") || $0.hasPrefix("-") }) else { return nil }
+                patch.append("@@ -\(oldStart),\(oldLines) +\(newStart),\(newLines) @@")
+                patch.append(contentsOf: lines)
+            }
+            return EvaluationPrivacy.redact(patch.joined(separator: "\n"))
+        }
     }
 
     struct Message {
@@ -317,9 +348,13 @@ final class ClaudeSessionAdapter {
                     return (item, path, false)
                 })
             case "user":
-                content = .toolResults(blocks.compactMap { block in
-                    guard block.string("type") == "tool_result", let id = block.string("tool_use_id") else { return nil }
-                    return ToolResult(id: id, failed: block["is_error"] as? Bool == true, content: block["content"])
+                let toolBlocks = blocks.filter { $0.string("type") == "tool_result" }
+                // The SDK associates its message-level structured result with one tool call.
+                let fileEdit = toolBlocks.count == 1 ? message.object("tool_use_result") : nil
+                content = .toolResults(toolBlocks.compactMap { block in
+                    guard let id = block.string("tool_use_id") else { return nil }
+                    return ToolResult(id: id, failed: block["is_error"] as? Bool == true,
+                                      content: block["content"], fileEdit: fileEdit)
                 })
             case "system":
                 guard let subtype = message.string("subtype"), ["hook_started", "hook_response"].contains(subtype),

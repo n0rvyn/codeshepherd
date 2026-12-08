@@ -173,9 +173,27 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             if any(block.get("type") == "tool_result" for block in blocks) or any(
                     "SESSION_EVAL_RESULT_RED" in text or "codeshepherd-evaluation:" in text for text in texts):
                 break
-        if any(block.get("type") == "tool_result" for block in blocks):
+        result_ids = {block.get("tool_use_id", "") for block in blocks if block.get("type") == "tool_result"}
+        if "toolu_eval_file_read" in result_ids:
+            block = {"type": "tool_use", "id": "toolu_eval_file_edit", "name": "Edit",
+                     "input": {"file_path": str(self.server.claude_project / "existing.txt"),
+                               "old_string": "before", "new_string": "after"}}
+            stop = "tool_use"
+        elif "toolu_eval_file_edit" in result_ids:
+            block = {"type": "tool_use", "id": "toolu_eval_file_write", "name": "Write",
+                     "input": {"file_path": str(self.server.claude_project / "new.txt"), "content": "created by tool\n"}}
+            stop = "tool_use"
+        elif "toolu_eval_file_write" in result_ids:
+            block = {"type": "tool_use", "id": "toolu_eval_red", "name": "Bash",
+                     "input": {"command": "/usr/bin/printf SESSION_EVAL_RESULT_RED"}}
+            stop = "tool_use"
+        elif result_ids:
             block = {"type": "text", "text": "The requested tool command finished."}
             stop = "end_turn"
+        elif any("SESSION_EVAL_FILE_FIXTURE" in text for text in texts):
+            block = {"type": "tool_use", "id": "toolu_eval_file_read", "name": "Read",
+                     "input": {"file_path": str(self.server.claude_project / "existing.txt")}}
+            stop = "tool_use"
         elif any("SESSION_EVAL_RESULT_RED" in text or "codeshepherd-evaluation:" in text for text in texts):
             green = any("codeshepherd-evaluation:" in text for text in texts)
             color = "GREEN" if green else "RED"
@@ -207,6 +225,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 def main():
     verify, runtime, output = sys.argv[1:]
     assert runtime in {"codex", "claude", "attachments", "opening-goal"}
+    output = str(Path(output).resolve())
     env = os.environ.copy()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -227,6 +246,7 @@ stream_max_retries = 0
         env["CODEX_HOME"] = str(codex_home)
         server.opening_goal_requests = []
     if runtime == "claude":
+        server.claude_project = Path(output).resolve()
         config = Path(output).parent / (Path(output).name + "-claude-config")
         config.mkdir(parents=True, exist_ok=True)
         env.update({

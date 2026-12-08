@@ -42,6 +42,10 @@ struct Benchmark {
                 alarm(90)
                 do { try await WorkflowPerformance.sessionSwitch(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
                 catch { print("Session switch check failed: \(error)"); exit(1) }
+            case "evaluation-turn":
+                alarm(120)
+                do { try await evaluationTurn(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
+                catch { print("Evaluation turn check failed: \(error)"); exit(1) }
             case "storage":
                 alarm(60)
                 do { try await checkStorage(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
@@ -178,8 +182,58 @@ struct Benchmark {
         }
     }
 
+    @MainActor
+    private static func evaluationTurn(in directory: URL) async throws {
+        let storeDirectory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storeDirectory) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        workspace.sessionEvaluation = SessionEvaluationCoordinator(workspace: workspace,
+            store: OperationsStore(directory: storeDirectory))
+        await workspace.startSessionEvaluation()
+        let clock = ContinuousClock()
+        func emit(_ method: String, _ params: JSONObject) {
+            workspace.consume(["method": method, "params": params])
+        }
+        func childCPU() -> Double {
+            var usage = rusage()
+            precondition(getrusage(RUSAGE_CHILDREN, &usage) == 0)
+            return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+                + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
+        }
+        for name in ["normal", "deep"] {
+            let repository = directory.appending(path: name)
+            let file = repository.appending(path: "tracked.txt")
+            let original = try Data(contentsOf: file)
+            defer { try? original.write(to: file) }
+            emit("thread/started", ["thread": ["id": name, "cwd": repository.path]])
+            workspace.selectedSession = name
+            for sample in 0..<7 {
+                try original.write(to: file)
+                let turn = "\(name)-\(sample)"
+                let cpuBefore = childCPU()
+                let begin = clock.now
+                emit("turn/started", ["threadId": name, "turn": ["id": turn, "status": "inProgress"]])
+                let startElapsed = begin.duration(to: clock.now).components
+                let changed = "changed by the fixture"
+                try Data((changed + "\n").utf8).write(to: file)
+                emit("item/completed", ["threadId": name, "turnId": turn, "item": [
+                    "type": "fileChange", "id": turn + "-edit", "status": "completed",
+                    "changes": [["path": "tracked.txt", "diff": "@@ -1 +1 @@\n-before\n+\(changed)"]]]])
+                emit("turn/completed", ["threadId": name, "turn": ["id": turn, "status": "completed"]])
+                let elapsed = begin.duration(to: clock.now).components
+                let cpu = childCPU() - cpuBefore
+                let terminal = workspace.evaluationTerminal(session: name, turn: turn)
+                precondition(terminal?.evidence.contains { $0.detail?.contains(changed) == true } == true)
+                let startMS = Double(startElapsed.seconds) * 1_000 + Double(startElapsed.attoseconds) / 1e15
+                let totalMS = Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15
+                print(String(format: "%@ %d start_ms=%.3f total_ms=%.3f child_cpu_ms=%.3f",
+                             name, sample, startMS, totalMS, cpu * 1_000))
+            }
+        }
+    }
+
     static func usage() -> Never {
-        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory> | waterfall-scroll <artifact-directory> | session-tabs <artifact-directory> | session-switch <artifact-directory>]")
+        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory> | waterfall-scroll <artifact-directory> | session-tabs <artifact-directory> | session-switch <artifact-directory> | evaluation-turn <fixture-directory>]")
         exit(2)
     }
 
