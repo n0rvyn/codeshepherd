@@ -20,6 +20,13 @@ xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherd \
 
 - Use isolated sessions for probes that send model prompts. Verify approval or answer changes through the actual App Server request and confirm the original turn continues. Inspect an offscreen render for UI changes. Keep builds, captures, profiles, and local Xcode state out of Git.
 
+## Build artifact cleanup
+
+- Reuse SwiftPM checkouts for the same package revisions and a compatible toolchain. Use separate build directories when jobs run concurrently or when a comparison needs a frozen baseline.
+- After verification, clean up the task's unused compiler output, reproducible fixtures, and duplicate staging copies, including after a failed release attempt. Check for active consumers and verify the retained copies before deleting anything. Keep the current review build and profile, test results, and performance evidence.
+- At task and release closeout, verify that the checkout uses at most 4 GiB (4,194,304 KiB) with `du -xsk .`. This cap uses the previous verified 3.97 GiB checkout as its reference. Before starting a build, separately check that the volume has enough temporary space with `df -k .`.
+- Keep signed release ZIPs and their matching dSYMs in place. If verified cleanup cannot meet the closeout cap, report the remaining allocation and ask before retiring unique evidence or release artifacts.
+
 ## Code map and behavior
 
 - `CodeShepherd/RPC.swift` and `UnixWebSocket.swift` handle the managed stdio connection and the existing daemon’s Unix socket. `Workspace.swift` projects App Server events into sessions, activity, and pending requests. Verify protocol changes against the installed server schema and update [docs/signals.md](docs/signals.md).
