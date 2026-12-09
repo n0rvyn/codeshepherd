@@ -1253,15 +1253,17 @@ struct NewSessionSheet: View {
     @ObservedObject var workspace: Workspace
     @Binding var directory: String
     private var projects = SavedProjectFolders()
+    private let claudeGatewaysOverride: [ClaudeRuntime]?
 
-    init(workspace: Workspace, directory: Binding<String>) {
+    init(workspace: Workspace, directory: Binding<String>, claudeGatewaysOverride: [ClaudeRuntime]? = nil) {
         self.workspace = workspace
         _directory = directory
+        self.claudeGatewaysOverride = claudeGatewaysOverride
     }
 
     var body: some View {
         NewSessionForm(workspace: workspace, directory: $directory, folder: directory,
-                       savedProjects: projects.paths, status: .init(
+                       savedProjects: projects.paths, claudeGatewaysOverride: claudeGatewaysOverride, status: .init(
             starting: workspace.startingSession, skillCatalogRevision: workspace.codexSkillCatalogRevision,
             claudeConnectionRevision: workspace.claudeConnectionRevision,
             claudeSubscriptionEnabled: workspace.claudeSubscriptionEnabled
@@ -1286,6 +1288,7 @@ private struct NewSessionForm: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.workspace === rhs.workspace && lhs.folder == rhs.folder
             && lhs.savedProjects == rhs.savedProjects && lhs.status == rhs.status
+            && lhs.claudeGatewaysOverride == rhs.claudeGatewaysOverride
     }
 
     private struct CatalogRequest: Equatable {
@@ -1301,6 +1304,7 @@ private struct NewSessionForm: View, Equatable {
     @Binding var directory: String
     let folder: String
     let savedProjects: [String]
+    let claudeGatewaysOverride: [ClaudeRuntime]?
     let status: Status
     @State private var prompt = ""
     @State private var recalledPrompts: [String] = []
@@ -1321,7 +1325,7 @@ private struct NewSessionForm: View, Equatable {
     private var platform: AgentPlatform { runtimeID == AgentPlatform.codex.rawValue ? .codex : .claudeCode }
 
     private var claudeRuntimes: [ClaudeRuntime] {
-        (status.claudeSubscriptionEnabled ? [.subscription] : []) + claudeGateways
+        (status.claudeSubscriptionEnabled ? [.subscription] : []) + (claudeGatewaysOverride ?? claudeGateways)
     }
 
     private var catalogRequest: CatalogRequest {
@@ -1367,9 +1371,11 @@ private struct NewSessionForm: View, Equatable {
                     .font(.body)
                     .scrollContentBackground(.hidden)
                     .focused($editingPrompt)
+                    .background { ComposerEditorLayout().allowsHitTesting(false) }
                     .accessibilityLabel(!platform.supports(.goals) ? "Message" : input.rawValue)
-                    .modifier(CodexSlashCompletion(text: editablePrompt, selections: $slashSelections,
-                        context: platform.supports(.slashCompletion) ? .init(workspace: workspace, cwd: cwd) : nil, focused: editingPrompt,
+                    .modifier(ComposerCompletion(text: editablePrompt, selections: $slashSelections,
+                        context: platform.supports(.slashCompletion) ? .init(workspace: workspace, cwd: cwd) : nil,
+                        projectDirectory: cwd, focused: editingPrompt,
                         goalOnly: input == .goal, above: false, historyKey: recallOpeningPrompt))
                 if prompt.isEmpty {
                     Text(placeholder)
@@ -1407,6 +1413,7 @@ private struct NewSessionForm: View, Equatable {
             editingPrompt = true
         }
         .task(id: status.claudeConnectionRevision) {
+            guard claudeGatewaysOverride == nil else { return }
             if let catalog = try? await ClaudeRuntimeStore.read(), !Task.isCancelled {
                 claudeGateways = catalog.gateways
             }
@@ -2043,7 +2050,7 @@ struct SessionChatComposer: View {
                         .onChange(of: editing) { sendNowPrefix = false }
                         .onChange(of: shortcutSession) { sendNowPrefix = false }
                         .background {
-                            ConversationEditorLayout { height in editorHeight = height }
+                            ComposerEditorLayout { height in editorHeight = height }
                                 .allowsHitTesting(false)
                         }
                         .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
@@ -2054,9 +2061,10 @@ struct SessionChatComposer: View {
                             if press.phase == .down, canSend { send() }
                             return .handled
                         }
-                        .modifier(CodexSlashCompletion(text: Binding(get: { draft.text }, set: draft.edit),
+                        .modifier(ComposerCompletion(text: Binding(get: { draft.text }, set: draft.edit),
                             selections: Binding(get: { draft.slashSelections }, set: { draft.slashSelections = $0 }),
-                            context: sendsShellCommand ? nil : slashContext, focused: editing && limitation == nil,
+                            context: sendsShellCommand ? nil : slashContext,
+                            projectDirectory: sendsShellCommand ? nil : shellDirectory, focused: editing && limitation == nil,
                             above: true, historyKey: messageHistory == nil ? nil : handleHistoryKey))
                     if draft.text.isEmpty {
                         Text("Message this session")
@@ -2129,8 +2137,8 @@ private struct SessionSendButtonStyle: PrimitiveButtonStyle {
     }
 }
 
-private struct ConversationEditorLayout: NSViewRepresentable {
-    let onHeightChange: (CGFloat) -> Void
+private struct ComposerEditorLayout: NSViewRepresentable {
+    var onHeightChange: ((CGFloat) -> Void)? = nil
 
     final class Marker: NSView {
         private weak var editor: NSTextView?
@@ -2157,7 +2165,7 @@ private struct ConversationEditorLayout: NSViewRepresentable {
                 guard let self else { return }
                 self.measurementPending = false
                 self.configureEditor()
-                guard let editor = self.editor, let window = editor.window,
+                guard let onHeightChange = self.onHeightChange, let editor = self.editor, let window = editor.window,
                       let container = editor.textContainer, container.size.width > 0,
                       let layout = editor.layoutManager else { return }
                 // Leave room for Live activity. Longer drafts scroll in the native editor.
@@ -2176,7 +2184,7 @@ private struct ConversationEditorLayout: NSViewRepresentable {
                 let height = min(ceil(textBottom + verticalInsets), availableHeight)
                 guard self.reportedHeight != height else { return }
                 self.reportedHeight = height
-                self.onHeightChange?(height)
+                onHeightChange(height)
             }
         }
 
@@ -2195,7 +2203,11 @@ private struct ConversationEditorLayout: NSViewRepresentable {
                 }
                 editor = window.contentView.flatMap { editorAtCenter(in: $0) }
             }
-            if let editor, editor.isAutomaticDashSubstitutionEnabled {
+            guard let editor else { return }
+            if editor.isAutomaticTextReplacementEnabled {
+                editor.isAutomaticTextReplacementEnabled = false
+            }
+            if onHeightChange != nil, editor.isAutomaticDashSubstitutionEnabled {
                 editor.isAutomaticDashSubstitutionEnabled = false
             }
         }
@@ -2213,7 +2225,78 @@ struct CodexSlashContext {
     let cwd: String
 }
 
-private struct CodexSlashCompletion: ViewModifier {
+private struct ProjectPathCompletion {
+    struct Directory: Equatable, Sendable {
+        let root: String
+        let relativePath: String
+
+        func entries() -> [Entry] {
+            let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+            let directory = rootURL.appendingPathComponent(relativePath, isDirectory: true).standardizedFileURL
+            let resolvedRoot = rootURL.resolvingSymlinksInPath().pathComponents
+            guard directory.resolvingSymlinksInPath().pathComponents.starts(with: resolvedRoot),
+                  let children = try? FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+                  ) else { return [] }
+            return children.compactMap { child -> Entry? in
+                guard let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
+                else { return nil }
+                if values.isSymbolicLink == true {
+                    let target = child.resolvingSymlinksInPath()
+                    guard target.pathComponents.starts(with: resolvedRoot),
+                          let targetValues = try? target.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey]),
+                          targetValues.isDirectory == true || targetValues.isRegularFile == true else { return nil }
+                    return Entry(url: child, isDirectory: targetValues.isDirectory == true)
+                }
+                guard values.isDirectory == true || values.isRegularFile == true else { return nil }
+                return Entry(url: child, isDirectory: values.isDirectory == true)
+            }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    struct Entry: Sendable {
+        let url: URL
+        let isDirectory: Bool
+        var name: String { url.lastPathComponent }
+    }
+
+    struct Mention: Equatable {
+        let directory: Directory
+        let prefix: String
+        let range: NSRange
+    }
+
+    private static let tokenStart = try! NSRegularExpression(pattern: #"(?<!\S)@((?:[^\s\\]|\\[^\r\n])*)\z"#)
+    private static let tokenEnd = try! NSRegularExpression(pattern: #"(?:[^\s\\]|\\[^\r\n])*"#)
+    private static let escapedCharacter = try! NSRegularExpression(pattern: #"\\([^\r\n])"#)
+
+    static func mention(in text: String, at offset: Int, root: String?) -> Mention? {
+        guard let root, root.hasPrefix("/"), offset > 0,
+              let caret = Range(NSRange(location: offset, length: 0), in: text)?.lowerBound else { return nil }
+        let beforeCaret = String(text[..<caret])
+        guard let start = tokenStart.firstMatch(in: beforeCaret, range: NSRange(location: 0, length: offset)),
+              let query = Range(start.range(at: 1), in: beforeCaret) else { return nil }
+        let escaped = String(beforeCaret[query])
+        let path = escapedCharacter.stringByReplacingMatches(in: escaped,
+            range: NSRange(escaped.startIndex..., in: escaped), withTemplate: "$1")
+        guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { return nil }
+
+        let directory = path.lastIndex(of: "/").map { String(path[...$0]) } ?? ""
+        let suffix = tokenEnd.firstMatch(in: text, options: .anchored,
+            range: NSRange(caret..., in: text))?.range.length ?? 0
+        return Mention(directory: Directory(root: root, relativePath: directory),
+                       prefix: String(path.dropFirst(directory.count)),
+                       range: NSRange(location: start.range.location, length: start.range.length + suffix))
+    }
+
+    static func escape(_ path: String) -> String {
+        String(path.flatMap { character in
+            character.isWhitespace || character == "\\" ? ["\\", character] : [character]
+        })
+    }
+}
+
+private struct ComposerCompletion: ViewModifier {
     private typealias Style = Theme.SlashCompletion
 
     private struct CatalogKey: Equatable {
@@ -2222,9 +2305,22 @@ private struct CodexSlashCompletion: ViewModifier {
         let revision: UUID
     }
 
+    private enum Suggestion: Identifiable {
+        case command(CodexSlashCommand)
+        case path(ProjectPathCompletion.Entry)
+
+        var id: String {
+            switch self {
+            case .command(let command): command.id
+            case .path(let entry): entry.url.path
+            }
+        }
+    }
+
     @Binding var text: String
     @Binding var selections: [CodexSlashCommand]
     let context: CodexSlashContext?
+    let projectDirectory: String?
     let focused: Bool
     var goalOnly = false
     let above: Bool
@@ -2232,6 +2328,9 @@ private struct CodexSlashCompletion: ViewModifier {
     @State private var inventory: [CodexSlashCommand] = []
     @State private var loadedCatalog: CatalogKey?
     @State private var dismissedMention: CodexSlashCommand.Mention?
+    @State private var dismissedPath: ProjectPathCompletion.Mention?
+    @State private var pathEntries: [ProjectPathCompletion.Entry] = []
+    @State private var listedDirectory: ProjectPathCompletion.Directory?
     @State private var insertionOffset: Int?
     @State private var highlighted = 0
 
@@ -2241,12 +2340,22 @@ private struct CodexSlashCompletion: ViewModifier {
     }
 
     private var mention: CodexSlashCommand.Mention? {
-        guard context != nil, focused, text.contains("/") else { return nil }
+        guard context != nil, focused, pathMention == nil, text.contains("/") else { return nil }
         return CodexSlashCommand.mention(in: text, at: insertionOffset ?? text.utf16.count)
     }
 
-    private var matches: [CodexSlashCommand] {
-        suggestions(for: mention)
+    private var pathMention: ProjectPathCompletion.Mention? {
+        guard focused, projectDirectory != nil, text.contains("@") else { return nil }
+        return ProjectPathCompletion.mention(in: text, at: insertionOffset ?? text.utf16.count, root: projectDirectory)
+    }
+
+    private func pathSuggestions(for token: ProjectPathCompletion.Mention) -> [Suggestion] {
+        guard listedDirectory == token.directory, token != dismissedPath else { return [] }
+        return pathEntries.filter { entry in
+            guard token.prefix.hasPrefix(".") || !entry.name.hasPrefix(".") else { return false }
+            return token.prefix.isEmpty ||
+                entry.name.range(of: token.prefix, options: [.anchored, .caseInsensitive]) != nil
+        }.map(Suggestion.path)
     }
 
     private func suggestions(for mention: CodexSlashCommand.Mention?) -> [CodexSlashCommand] {
@@ -2261,33 +2370,47 @@ private struct CodexSlashCompletion: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let commands = matches
+        let path = pathMention
+        let matches = path.map(pathSuggestions) ?? suggestions(for: mention).map(Suggestion.command)
         content
             .background {
                 let ranges = completedRanges
                 if !ranges.isEmpty {
                     SlashCommandTextStyle(ranges: ranges, text: text)
                 }
-                if (focused && context != nil) || historyKey != nil {
+                if (focused && (context != nil || projectDirectory != nil)) || historyKey != nil {
                     MessageEditorKeys(onSelection: { offset in
                         if insertionOffset != offset { insertionOffset = offset }
                     }, handle: { code, editor in
-                        (focused && context != nil && handleKey(code, editor: editor)) ||
+                        (focused && handleKey(code, editor: editor)) ||
                             historyKey?(Int(code), editor) == true
                     })
                 }
             }
             .overlay(alignment: .topLeading) {
-                if !commands.isEmpty {
-                    menu(commands)
+                if !matches.isEmpty {
+                    menu(matches, paths: path != nil)
                         .offset(y: above
-                            ? -(menuHeight(for: commands.count) + 2 * Style.menuInset + Style.gap)
+                            ? -(menuHeight(for: matches.count) + 2 * Style.menuInset + Style.gap)
                             : Style.editorLineHeight)
                 }
             }
             .onChange(of: mention) {
                 if dismissedMention != nil { dismissedMention = nil }
                 if highlighted != 0 { highlighted = 0 }
+            }
+            .onChange(of: path) {
+                dismissedPath = nil
+                highlighted = 0
+            }
+            .task(id: path?.directory) {
+                listedDirectory = nil
+                pathEntries = []
+                guard let directory = path?.directory else { return }
+                let entries = await Task.detached(priority: .userInitiated) { directory.entries() }.value
+                guard !Task.isCancelled else { return }
+                pathEntries = entries
+                listedDirectory = directory
             }
             .onChange(of: focused) { if !focused { insertionOffset = nil } }
             .onChange(of: catalog?.cwd) { selections = [] }
@@ -2306,22 +2429,41 @@ private struct CodexSlashCompletion: ViewModifier {
             }
     }
 
-    private func menu(_ commands: [CodexSlashCommand]) -> some View {
-        let current = commands[min(highlighted, commands.count - 1)].id
+    private func menu(_ matches: [Suggestion], paths: Bool) -> some View {
+        let current = matches[min(highlighted, matches.count - 1)].id
+        let commands = matches.compactMap { match -> CodexSlashCommand? in
+            if case .command(let command) = match { return command }
+            return nil
+        }
         let duplicateNames = Set(Dictionary(grouping: commands, by: \.name).filter { $0.value.count > 1 }.keys)
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(commands) { command in
-                        let active = command.id == current
+                    ForEach(matches) { match in
+                        let active = match.id == current
                         Button {
-                            complete(command)
+                            let editor = NSApp.keyWindow?.firstResponder as? NSTextView
+                            switch match {
+                            case .command(let command):
+                                if let mention { complete(command, token: mention, editor: editor) }
+                            case .path(let entry):
+                                if let pathMention { complete(entry, token: pathMention, editor: editor, descend: false) }
+                            }
                         } label: {
-                            VStack(alignment: .leading, spacing: Style.rowSpacing) {
-                                Text("/" + command.name).font(.system(.callout, design: .monospaced).weight(.medium))
-                                Text((duplicateNames.contains(command.name) ? command.skillPath : nil)
-                                    .map { ($0 as NSString).deletingLastPathComponent } ?? command.detail)
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Group {
+                                switch match {
+                                case .command(let command):
+                                    VStack(alignment: .leading, spacing: Style.rowSpacing) {
+                                        Text("/" + command.name).font(.system(.callout, design: .monospaced).weight(.medium))
+                                        Text((duplicateNames.contains(command.name) ? command.skillPath : nil)
+                                            .map { ($0 as NSString).deletingLastPathComponent } ?? command.detail)
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                case .path(let entry):
+                                    Label(entry.name + (entry.isDirectory ? "/" : ""),
+                                          systemImage: entry.isDirectory ? "folder" : "doc")
+                                        .font(.system(.callout, design: .monospaced))
+                                }
                             }
                             .lineLimit(1)
                             .padding(.horizontal, Style.rowInset)
@@ -2333,11 +2475,11 @@ private struct CodexSlashCompletion: ViewModifier {
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(active ? .isSelected : [])
-                        .id(command.id)
+                        .id(match.id)
                     }
                 }
             }
-            .frame(height: menuHeight(for: commands.count))
+            .frame(height: menuHeight(for: matches.count))
             .onChange(of: current) { _, id in reader.scrollTo(id) }
         }
         .padding(Style.menuInset)
@@ -2347,7 +2489,7 @@ private struct CodexSlashCompletion: ViewModifier {
         }
         .shadow(radius: Style.radius)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Codex command suggestions")
+        .accessibilityLabel(paths ? "Project path suggestions" : "Codex command suggestions")
     }
 
     private func menuHeight(for count: Int) -> CGFloat {
@@ -2356,26 +2498,47 @@ private struct CodexSlashCompletion: ViewModifier {
 
     private func handleKey(_ code: UInt16, editor: NSTextView) -> Bool {
         let key = Int(code)
-        guard key == kVK_UpArrow || key == kVK_DownArrow || key == kVK_Tab || key == kVK_Escape,
-              editor.selectedRange().length == 0,
-              let token = CodexSlashCommand.mention(in: editor.string, at: editor.selectedRange().location) else {
-            return false
-        }
-        let commands = suggestions(for: token)
-        guard !commands.isEmpty else { return false }
-        let index = min(highlighted, commands.count - 1)
+        guard [kVK_UpArrow, kVK_DownArrow, kVK_Tab, kVK_Escape, kVK_Return, kVK_ANSI_KeypadEnter].contains(key),
+              editor.selectedRange().length == 0 else { return false }
+        let offset = editor.selectedRange().location
+        let path = editor.string.contains("@")
+            ? ProjectPathCompletion.mention(in: editor.string, at: offset, root: projectDirectory) : nil
+        let command = path == nil && context != nil
+            ? CodexSlashCommand.mention(in: editor.string, at: offset) : nil
+        let matches = path.map(pathSuggestions) ?? suggestions(for: command).map(Suggestion.command)
+        guard !matches.isEmpty else { return false }
+        let index = min(highlighted, matches.count - 1)
         switch key {
-        case kVK_UpArrow: highlighted = (index + commands.count - 1) % commands.count
-        case kVK_DownArrow: highlighted = (index + 1) % commands.count
-        case kVK_Tab: complete(commands[index], token: token, editor: editor)
-        default: dismissedMention = token
+        case kVK_UpArrow: highlighted = (index + matches.count - 1) % matches.count
+        case kVK_DownArrow: highlighted = (index + 1) % matches.count
+        case kVK_Escape:
+            dismissedPath = path
+            dismissedMention = command
+        default:
+            switch matches[index] {
+            case .command(let match):
+                guard key == kVK_Tab, let command else { return false }
+                complete(match, token: command, editor: editor)
+            case .path(let entry):
+                guard let path else { return false }
+                complete(entry, token: path, editor: editor, descend: key == kVK_Tab && entry.isDirectory)
+            }
         }
         return true
     }
 
-    private func complete(_ command: CodexSlashCommand) {
-        guard let mention else { return }
-        complete(command, token: mention, editor: NSApp.keyWindow?.firstResponder as? NSTextView)
+    private func complete(_ entry: ProjectPathCompletion.Entry, token: ProjectPathCompletion.Mention,
+                          editor: NSTextView?, descend: Bool) {
+        let draft = editor?.string ?? text
+        guard let range = Range(token.range, in: draft) else { return }
+        let replacement = descend
+            ? "@" + ProjectPathCompletion.escape(token.directory.relativePath + entry.name) + "/"
+            : entry.url.path + (range.upperBound == draft.endIndex ? " " : "")
+        let completed = draft.replacingCharacters(in: range, with: replacement)
+        if let editor {
+            editor.insertText(replacement, replacementRange: token.range)
+        }
+        if text != completed { text = completed }
     }
 
     private func complete(_ command: CodexSlashCommand, token: CodexSlashCommand.Mention, editor: NSTextView?) {
@@ -2514,7 +2677,7 @@ private struct MessageEditorKeys: NSViewRepresentable {
         private func reportSelection(_ editor: NSTextView) {
             guard editor === window?.firstResponder, contains(editor) else { return }
             let selection = editor.selectedRange()
-            guard editor.string.contains("/") else { onSelection?(nil); return }
+            guard editor.string.contains("/") || editor.string.contains("@") else { onSelection?(nil); return }
             onSelection?(selection.length == 0 && selection.location != NSNotFound ? selection.location : -1)
         }
 

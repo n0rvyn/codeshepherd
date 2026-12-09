@@ -119,6 +119,9 @@ struct Verify {
         case "new-session-recall":
             guard args.count == 2 else { exit(2) }
             try await verifyNewSessionRecall(directory: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "composer-path-completion":
+            guard args.count == 2 else { exit(2) }
+            try await verifyComposerPathCompletion(directory: URL(fileURLWithPath: args[1], isDirectory: true))
         case "composer-history":
             guard args.count == 2 else { exit(2) }
             try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true), historyOnly: true)
@@ -1524,6 +1527,107 @@ struct Verify {
     }
 
     @MainActor
+    private static func verifyComposerPathCompletion(directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Foundation returns directory entries using the physical path, even when the fixture root is an alias.
+        let canonicalRoot = try requireValue(realpath(directory.path, nil), "Could not resolve the fixture directory.")
+        let project = URL(fileURLWithPath: String(cString: canonicalRoot), isDirectory: true).appending(path: "fixture-project")
+        free(canonicalRoot)
+        let folder = project.appending(path: "abc")
+        let nested = folder.appending(path: "read me.txt")
+        let rootFile = project.appending(path: "archive.txt")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data().write(to: nested)
+        try Data().write(to: rootFile)
+        let draft = SessionChatDraft("")
+        var sends = 0
+        let defaults = try requireValue(UserDefaults(suiteName: "CodeShepherd.PathProbe." + UUID().uuidString),
+                                        "Could not isolate composer preferences.")
+        let enterSends = CommandPaletteShortcutSettings.enterSendsChatKey
+        defaults.set(true, forKey: enterSends)
+        defer { defaults.removeObject(forKey: enterSends) }
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        for newSession in [true, false] {
+            let window = if newSession {
+                makeRenderWindow(NewSessionSheet(workspace: workspace, directory: .constant(project.path),
+                                                 claudeGatewaysOverride: []),
+                                 size: CGSize(width: 720, height: 520))
+            } else {
+                makeRenderWindow(VStack {
+                    Spacer()
+                    SessionChatComposer(action: .send, draft: draft, shellDirectory: project.path,
+                                        slashContext: nil, focusRequest: UUID(), send: { sends += 1 })
+                }.padding().defaultAppStorage(defaults), size: CGSize(width: 720, height: 300))
+            }
+            defer { window.close() }
+            window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
+            window.orderBack(nil)
+            let editor = try requireValue(window.contentView.flatMap(messageEditor), "Missing composer editor.")
+            try require(window.windowNumber > 0 && window.makeFirstResponder(editor),
+                        "The composer did not take native focus.")
+            let name = newSession ? "New-Session" : "Message"
+            let replacementDisabled = await wait(.seconds(2)) { !editor.isAutomaticTextReplacementEnabled }
+            try require(replacementDisabled, "\(name) allows automatic system text replacement.")
+            func edit(_ value: String, caret: Int? = nil) async throws {
+                editor.insertText(value, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                if let caret { editor.setSelectedRange(NSRange(location: caret, length: 0)) }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            func press(_ text: String, code: UInt16, expecting expected: String) async throws {
+                let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code),
+                    "Could not construct a composer key event.")
+                NSApp.sendEvent(event)
+                let inserted = await wait(.seconds(2)) { editor.string == expected }
+                try require(inserted, "\(name): expected \(expected.debugDescription), found \(editor.string.debugDescription).")
+            }
+            try await edit("hold")
+            let space = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49),
+                "Could not construct a space key event.")
+            editor.keyDown(with: space)
+            try await Task.sleep(for: .milliseconds(250))
+            try require(editor.string == "hold ", "\(name) changed literal input to \(editor.string.debugDescription).")
+            try await edit("@a")
+            capture(window, path: directory.appending(path: "\(name)-Path-Candidates.png").path)
+            try await press("\r", code: 36, expecting: folder.path + " ")
+            try await edit("@a")
+            try await press("\u{F701}", code: 125, expecting: "@a")
+            try await press("\r", code: 36, expecting: rootFile.path + " ")
+            try await edit("@a")
+            try await press("\t", code: 48, expecting: "@abc/")
+            try await Task.sleep(for: .milliseconds(250))
+            capture(window, path: directory.appending(path: "\(name)-Nested-Paths.png").path)
+            try await press("\t", code: 48, expecting: nested.path + " ")
+            try await edit("@abc")
+            let viewport = try requireValue(editor.enclosingScrollView, "Missing native editor viewport.")
+            let host = try requireValue(window.contentView, "Missing native composer host.")
+            let frame = viewport.convert(viewport.bounds, to: nil)
+            let menu = Theme.SlashCompletion.self
+            let rowCenter = menu.menuInset + menu.rowHeight / 2
+            let y = host.bounds.height - frame.maxY + (newSession ? menu.editorLineHeight + rowCenter : -(menu.gap + rowCenter))
+            try Self.press(window, fromTopLeft: CGPoint(x: frame.minX + 40, y: y))
+            let clicked = await wait(.seconds(2)) { editor.string == folder.path + " " }
+            try require(clicked, "\(name): clicking abc/ did not insert the directory path.")
+            try await edit("Review @archXYZ please", caret: "Review @arch".utf16.count)
+            let expected = "Review \(rootFile.path) please"
+            try await press("\r", code: 36, expecting: expected)
+            if !newSession {
+                try require(draft.text == expected, "The completed path did not reach the editable draft.")
+            } else {
+                try await edit("/g")
+                try await press("\t", code: 48, expecting: "/goal ")
+            }
+            try require(sends == 0 && !workspace.startingSession && workspace.liveTurns.isEmpty,
+                        "Choosing a path sent a message.")
+        }
+        puts("Verified project paths through both native composers: prefix, directory traversal, file names with spaces and caret-only replacement.")
+    }
+
+    @MainActor
     private static func verifyNewSessionRecall(directory: URL) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         let cache = SessionCache(directory: directory.appending(path: "cache"))
@@ -1559,16 +1663,15 @@ struct Verify {
                     "The fixture did not sort root sessions by creation.")
         let savedOpening = await workspace.openingPrompt(for: newer)
         try require(savedOpening == newerPrompt, "The saved history did not supply the opening prompt.")
-        let window = makeRenderWindow(NewSessionSheet(workspace: workspace, directory: .constant(directory.path)),
+        let window = makeRenderWindow(NewSessionSheet(workspace: workspace, directory: .constant(directory.path),
+                                                     claudeGatewaysOverride: []),
                                       size: CGSize(width: 720, height: 520))
         defer { window.close() }
         window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
         window.orderBack(nil)
-        let focused = await wait(.seconds(2)) { window.firstResponder is NSTextView }
-        try require(focused, "New Session did not focus its prompt.")
-        try await Task.sleep(for: .milliseconds(250))
-        let editor = try requireValue(window.firstResponder as? NSTextView, "Missing New Session editor.")
+        let editor = try requireValue(window.contentView.flatMap(messageEditor), "Missing New Session editor.")
         try require(window.windowNumber > 0 && window.makeFirstResponder(editor), "The prompt window could not receive keyboard events.")
+        try await Task.sleep(for: .milliseconds(250))
         capture(window, path: directory.appending(path: "New-Session-Empty.png").path)
         func arrow(_ up: Bool, expects text: String) async throws {
             let key = up ? "\u{F700}" : "\u{F701}"
