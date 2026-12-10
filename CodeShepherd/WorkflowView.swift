@@ -238,7 +238,14 @@ struct WorkflowView: View {
                     .frame(width: 9, height: 9).accessibilityHidden(true)
                 Text("Agent turns")
             }
-            ForEach([WorkflowCategory.tools, .agents, .requests]) { category in
+            ForEach(WorkflowToolKind.allCases, id: \.self) { kind in
+                HStack(spacing: 4) {
+                    RoundedRectangle(cornerRadius: 2).fill(kind.tint(colors))
+                        .frame(width: 9, height: 9).accessibilityHidden(true)
+                    Text(kind.legendTitle)
+                }
+            }
+            ForEach([WorkflowCategory.agents, .requests]) { category in
                 HStack(spacing: 4) {
                     RoundedRectangle(cornerRadius: 2).fill(colors[category, default: category.defaultColor])
                         .frame(width: 9, height: 9).accessibilityHidden(true)
@@ -1758,14 +1765,14 @@ struct WorkflowView: View {
     }
 
     private func bubbleTint(_ block: PlotBlock, colors: [WorkflowCategory: Color]) -> Color {
-        let category = block.primary.span.category
-        return block.primary.span.failed ? .red : colors[category, default: category.defaultColor]
+        let span = block.primary.span
+        return span.failed ? .red : span.tint(colors)
     }
 
     private func verticalMark(_ block: PlotBlock, colors: [WorkflowCategory: Color],
                               recovery: WorkflowCommandRecovery?) -> some View {
         let span = block.primary.span
-        let tint = colors[span.category, default: span.category.defaultColor]
+        let tint = span.tint(colors)
         let focus = selected(block)
         let status: Color? = span.failed ? .red : span.waiting ? .orange
             : block.marks.contains { $0.span.id == recovery?.success.id } ? .green : nil
@@ -1790,7 +1797,7 @@ struct WorkflowView: View {
         }
         .buttonStyle(.plain)
         .help(blockHelp(block))
-        .accessibilityLabel(span.overviewName)
+        .accessibilityLabel([span.toolKind?.title, span.overviewName].compactMap { $0 }.joined(separator: " · "))
         .accessibilityValue(block.primary.elapsed.map(duration) ?? "")
         .accessibilityHint("Open in Inspector")
         return blockContext(control, block: block)
@@ -2274,7 +2281,8 @@ struct WorkflowView: View {
             request.finished == nil ? request.waitLabel : request.expired || request.resolvedByServer ? request.closedLabel : "Ended"
         }
         let agent = span.source ?? span.thread.flatMap { workspace.sessions[$0]?.titleForLane }
-        let details = [agent, status, span.start.formatted(time), block.primary.elapsed.map(duration)].compactMap { $0 }
+        let details = [span.toolTypeName, agent, status, span.start.formatted(time), block.primary.elapsed.map(duration)]
+            .compactMap { $0 }
         return (span.operationName, details)
     }
 
@@ -2390,7 +2398,7 @@ struct WorkflowView: View {
         let linked = block.marks.contains { related.contains($0.span.id) }
         let recovered = block.marks.contains { $0.span.id == recovery?.success.id }
         let waitingOn = span.item?.delegation.flatMap { $0.tool == .wait ? $0.recipients.count : nil }
-        let tint = colors[span.category, default: span.category.defaultColor]
+        let tint = span.tint(colors)
         let summaryColors: [WorkflowCategory] = if summary && block.marks.count > 1 {
             WorkflowCategory.allCases.filter(Set(block.marks.map(\.span.category)).contains)
         } else { [] }
@@ -2642,7 +2650,8 @@ struct WorkflowView: View {
             let subagentStart = ruler + messageHeight + mainHeight
             if !expanded {
                 agentPlots = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, 2) })
-                agentHeights = agents.isEmpty ? [] : [vertical ? 94 : Self.subagentHeading]
+                let overflow = extraTracks.count > 2 ? extraTracks[2] : 0
+                agentHeights = agents.isEmpty ? [] : [(vertical ? 94 : Self.subagentHeading) + CGFloat(overflow) * Self.trackPitch]
                 agentOrigins = agents.isEmpty ? [] : [subagentStart]
                 agentTrackCounts = []
                 return
@@ -2816,10 +2825,11 @@ struct WorkflowView: View {
     }
 
     private func blocks(for track: Projection, rows: Rows, width: CGFloat) -> (blocks: [PlotBlock], overflow: Int) {
-        let separatesCategories = track.id == 1 || (track.id >= 2 && rows.expanded)
-        let firstSlot: CGFloat = track.id == 1 ? 7 : 3
+        let collapsed = track.id >= 2 && !rows.expanded
+        let separatesCategories = track.id != 0 && !collapsed
+        let firstSlot: CGFloat = track.id == 1 ? 7 : collapsed ? 5 : 3
         func slotY(_ mark: PositionedSpan) -> CGFloat {
-            if track.id >= 2 && !rows.expanded { return 5 }
+            if collapsed { return firstSlot }
             let slot = track.id < 2 ? min(mark.span.track, 3) : mark.span.track
             return firstSlot + CGFloat(slot) * Rows.trackPitch
         }
@@ -2839,9 +2849,11 @@ struct WorkflowView: View {
                         message: false, primary: mark))
                 }
             }
-            let compactTracks = separatesCategories ? [compact, hooks].flatMap { marks in
+            let compactTracks = track.id != 0 ? [compact, hooks].flatMap { marks in
                 Dictionary(grouping: marks) { mark in
-                    CompactPlotGroup(category: mark.span.category, track: track.id == 1 ? 0 : mark.span.track)
+                    CompactPlotGroup(category: separatesCategories ? mark.span.category : nil,
+                                     toolKind: mark.span.toolKind,
+                                     track: track.id == 1 || collapsed ? 0 : mark.span.track)
                 }.values
             } : [compact, hooks]
             for marks in compactTracks {
@@ -2855,13 +2867,16 @@ struct WorkflowView: View {
             }
             return results
         }
-        if separatesCategories {
-            let count = track.id == 1 ? 4 : rows.agentTrackCounts[track.id - 2]
+        if track.id != 0 {
+            let count = track.id == 1 ? 4 : collapsed ? 1 : rows.agentTrackCounts[track.id - 2]
             var slots = Array(repeating: [PlotBlock](), count: count)
-            for block in blocks.sorted(by: { ($0.rect.minX, $0.rect.minY) < ($1.rect.minX, $1.rect.minY) }) {
+            for block in blocks.sorted(by: {
+                ($0.rect.minX, $0.rect.minY, $0.id) < ($1.rect.minX, $1.rect.minY, $1.id)
+            }) {
                 let preferred = Int((block.rect.minY - firstSlot) / Rows.trackPitch)
                 if let last = slots[preferred].last, last.rect.maxX > block.rect.minX {
-                    if last.primary.span.category == block.primary.span.category {
+                    if (!separatesCategories || last.primary.span.category == block.primary.span.category),
+                       last.primary.span.toolKind == block.primary.span.toolKind {
                         slots[preferred][slots[preferred].count - 1] = last.merging(block)
                         continue
                     }
@@ -2887,7 +2902,8 @@ struct WorkflowView: View {
     }
 
     private struct CompactPlotGroup: Hashable {
-        let category: WorkflowCategory
+        let category: WorkflowCategory?
+        let toolKind: WorkflowToolKind?
         let track: Int
     }
 
@@ -3288,15 +3304,13 @@ struct WorkflowView: View {
         var thread: String? { item?.thread ?? request?.thread }
         var duration: TimeInterval? { item?.reportedDuration }
         var waiting: Bool { request != nil && finish == nil }
-        var toolTypeName: String? {
-            switch item?.kind {
-            case "mcpToolCall": "MCP"
-            case "commandExecution" where category == .tools: "Shell command"
-            default: nil
-            }
-        }
+        let toolKind: WorkflowToolKind?
+        var toolTypeName: String? { toolKind?.title }
+        var typeIcon: String { toolKind?.icon ?? category.icon }
 
-        var typeIcon: String { item?.kind == "mcpToolCall" ? "powerplug" : category.icon }
+        func tint(_ colors: [WorkflowCategory: Color]) -> Color {
+            toolKind?.tint(colors) ?? colors[category, default: category.defaultColor]
+        }
         var track = 0
 
         init(id: String, start: Date, finish: Date?, entry: Entry?, request: HumanRequest?, current: Bool,
@@ -3308,6 +3322,7 @@ struct WorkflowView: View {
             requestRecord = request.map(RequestRecord.init)
             self.current = current
             self.category = category
+            toolKind = WorkflowToolKind(activity: entry?.item, category: category)
             self.source = source
             failed = entry?.item.failed == true || (entry?.item.exitCode ?? 0) != 0
         }
@@ -3553,6 +3568,51 @@ enum WorkflowCategory: String, CaseIterable, Identifiable {
     }
 }
 
+private enum WorkflowToolKind: CaseIterable {
+    case shell, mcp, tool
+
+    init?(activity: Activity?, category: WorkflowCategory) {
+        guard category == .tools, let activity else { return nil }
+        switch activity.kind {
+        case "commandExecution": self = .shell
+        case "mcpToolCall": self = .mcp
+        default: self = .tool
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .shell: "Shell command"
+        case .mcp: "MCP call"
+        case .tool: "Tool call"
+        }
+    }
+
+    var legendTitle: String {
+        switch self {
+        case .shell: "Shell Commands"
+        case .mcp: "MCP Calls"
+        case .tool: "Tool Calls"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .shell: "terminal"
+        case .mcp: "powerplug"
+        case .tool: "wrench.adjustable"
+        }
+    }
+
+    func tint(_ colors: [WorkflowCategory: Color]) -> Color {
+        switch self {
+        case .shell: colors[.tools, default: WorkflowCategory.tools.defaultColor]
+        case .mcp: WorkflowPalette.color(0xC7D96B)
+        case .tool: WorkflowPalette.color(0xD2BBFF)
+        }
+    }
+}
+
 enum WorkflowPalette {
     static let key = "workflow.activityColors"
 
@@ -3778,7 +3838,11 @@ struct WorkflowSettingsView: View {
                                 .frame(width: 4, height: 16)
                                 .frame(width: 12)
                                 .accessibilityHidden(true)
-                            Label { Text(category.title) } icon: { WorkflowIcon.image(category.icon) }
+                            Label {
+                                Text(category == .tools ? WorkflowToolKind.shell.legendTitle : category.title)
+                            } icon: {
+                                WorkflowIcon.image(category.icon)
+                            }
                         }
                     }
                 }
@@ -4648,10 +4712,11 @@ private struct InspectorPages: View {
         let session = workspace.sessions[item.thread]
         let isGuardian = session?.isGuardianReview == true
         let category = WorkflowCategory(item: item, isGuardian: isGuardian)
+        let toolKind = WorkflowToolKind(activity: item, category: category)
         let icon: String
         switch item.kind {
         case "imageView", "imageGeneration": icon = "photo"
-        default: icon = category.icon
+        default: icon = toolKind?.icon ?? category.icon
         }
         let title: String
         switch item.kind {
@@ -4670,7 +4735,8 @@ private struct InspectorPages: View {
         }
         let context = item.kind == "hookRun" ? hookContext(item) ?? (title == item.title ? nil : hookEvent(item)) : nil
         let source = item.kind == "userMessage" && !isGuardian ? nil : session?.titleForLane ?? "Codex agent"
-        return InspectorHeading(title, icon: icon, tint: category.defaultColor, subtitle: source, context: context)
+        return InspectorHeading(title, icon: icon, tint: toolKind?.tint([:]) ?? category.defaultColor,
+                                subtitle: source, context: context)
     }
 
     private func hookEvent(_ item: Activity) -> String {
@@ -5641,9 +5707,11 @@ private struct WorkflowTurnPanel: View {
         let interval = activity.workflowToolInterval(liveEnd: liveEnd)
         guard let start = interval?.start ?? activity.started ?? activity.finished else { return nil }
         let end = interval?.end ?? (activity.finishedWithTurn == true ? start : activity.finished ?? (activity.isRunning ? liveEnd : nil) ?? start)
-        let category = WorkflowCategory(kind: activity.kind, isGuardian: false)
+        let category = WorkflowCategory(item: activity, isGuardian: false)
+        let tint = WorkflowToolKind(activity: activity, category: category)?.tint(colors)
+            ?? colors[category, default: category.defaultColor]
         return Mark(id: activity.id, start: start, end: max(start, end),
-                    tint: activity.failed || (activity.exitCode ?? 0) != 0 ? .red : colors[category, default: category.defaultColor],
+                    tint: activity.failed || (activity.exitCode ?? 0) != 0 ? .red : tint,
                     label: eventTitle(activity)) { workspace.locateWorkflowEntry(.activity(activity.id)) }
     }
 
@@ -5908,6 +5976,7 @@ private struct WorkflowLiveActivity: View {
         let title: () -> Text
         let category: WorkflowCategory
         let failed: Bool
+        var toolKind: WorkflowToolKind?
         var userMessage = false
         var message: String?
         var sender: String?
@@ -5965,7 +6034,8 @@ private struct WorkflowLiveActivity: View {
                     }
                     return Text(label)
                 },
-                             category: category, failed: failed, userMessage: !isReviewInput && item.kind == "userMessage",
+                             category: category, failed: failed, toolKind: WorkflowToolKind(activity: item, category: category),
+                             userMessage: !isReviewInput && item.kind == "userMessage",
                              message: isMessage ? item.detail : nil,
                              sender: item.claudeMessageQualifier.map { "You · " + $0 } ?? laneTitle,
                              suffix: item.claudeMessageQualifier == nil && item.isSteeredUserMessage ? "Steered" : nil,
@@ -5985,7 +6055,7 @@ private struct WorkflowLiveActivity: View {
         let shell = workspace.chatShellCommands[root, default: []].map { command in
             let failed = command.launchError != nil || (command.result?.exitStatus ?? 0) != 0
             return Entry(id: command.id.uuidString, date: command.started,
-                         title: { Text(verbatim: "! " + command.command) }, category: .tools, failed: failed) {
+                         title: { Text(verbatim: "! " + command.command) }, category: .tools, failed: failed, toolKind: .shell) {
                 openShell?(command)
             }
         }
@@ -6171,8 +6241,10 @@ private struct WorkflowLiveActivity: View {
         HStack(spacing: Theme.LiveActivity.columnSpacing) {
             Text(entry.date, format: .dateTime.hour().minute().second())
                 .monospacedDigit().foregroundStyle(.secondary)
-            WorkflowIcon.image(entry.category.icon)
-                .foregroundStyle(entry.failed ? .red : colors[entry.category, default: entry.category.defaultColor])
+            WorkflowIcon.image(entry.toolKind?.icon ?? entry.category.icon)
+                .foregroundStyle(entry.failed ? .red : entry.toolKind?.tint(colors)
+                    ?? colors[entry.category, default: entry.category.defaultColor])
+                .accessibilityLabel(entry.toolKind?.title ?? entry.category.title)
                 .frame(width: rowHeight)
         }
         .frame(minHeight: rowHeight)
