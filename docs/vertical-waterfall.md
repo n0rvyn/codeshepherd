@@ -5,6 +5,8 @@ This is the source of truth for the card viewport in **Sessions → Workflow →
 ## Reading and following activity
 
 - The time axis, chart marks, connectors, and activity cards scroll together. A chart mark and its card refer to the same activity.
+- Recorded activity determines the time range shared by the chart and the Full session navigator. While a turn waits for more activity, the chart holds its position and the Inspector can continue updating elapsed time.
+- A newly visible activity at the live edge fades in with its chart mark and connector. Its card moves into place by four points. Activities arriving in the same update enter together. With Reduce Motion enabled, they appear immediately.
 - **Follow Live** tracks the newest activity allowed by the current filters, including messages, Commands, and Hooks. It stays caught up when several activities arrive together or a layout update shifts the existing tail.
 - When a followed session completes, keep the final card visible above the composer. Hide the vertical scrollbar during automatic following and jumps.
 - Scrolling up to read older cards pauses Follow Live. Incoming activity leaves the reading position in place while following is paused. History and jump actions remain available after the session ends.
