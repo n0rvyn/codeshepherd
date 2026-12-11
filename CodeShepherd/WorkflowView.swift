@@ -392,7 +392,7 @@ struct WorkflowView: View {
     }
 
     private func filters(_ colors: [WorkflowCategory: Color]) -> some View {
-        WorkflowFilters(colors: colors, hidden: hidden) { category, visible in
+        WorkflowFilters(colors: colors, readHidden: { hidden }) { category, visible in
             if visible { hidden.remove(category) } else { hidden.insert(category) }
             Self.measurement?(.filter(hidden))
         }
@@ -4157,7 +4157,17 @@ private enum WorkflowIcon {
     }
 }
 
-private struct WorkflowFilters: NSViewRepresentable {
+private struct WorkflowFilters: View {
+    let colors: [WorkflowCategory: Color]
+    let readHidden: () -> Set<WorkflowCategory>
+    let changed: (WorkflowCategory, Bool) -> Void
+
+    var body: some View {
+        WorkflowFilterBar(colors: colors, hidden: readHidden(), changed: changed)
+    }
+}
+
+private struct WorkflowFilterBar: NSViewRepresentable {
     let colors: [WorkflowCategory: Color]
     let hidden: Set<WorkflowCategory>
     let changed: (WorkflowCategory, Bool) -> Void
