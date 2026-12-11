@@ -104,6 +104,9 @@ struct Verify {
         case "waterfall-navigation":
             guard args.count == 2 else { exit(2) }
             try await verifyWaterfallNavigation(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        case "workflow-event-refresh":
+            guard args.count == 3, let orientation = WorkflowView.Orientation(rawValue: args[2]) else { exit(2) }
+            try await verifyWorkflowEventRefresh(at: URL(fileURLWithPath: args[1], isDirectory: true), orientation: orientation)
         case "workflow-stability":
             guard args.count == 2 else { exit(2) }
             try await verifyWorkflowStability(at: URL(fileURLWithPath: args[1], isDirectory: true))
@@ -171,7 +174,7 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             try await history(id: args[1], forkSession: args[0] == "history")
         default:
-            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | workflow-message-images <output-directory> <png> | waterfall-render <fixture-directory> | vertical-workflow-render <fixture-directory> | waterfall-navigation <output-directory> | workflow-stability <output-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | workflow-message-images <output-directory> <png> | waterfall-render <fixture-directory> | vertical-workflow-render <fixture-directory> | waterfall-navigation <output-directory> | workflow-stability <output-directory> | workflow-event-refresh <output-directory> <horizontal|vertical> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
         }
     }
@@ -874,6 +877,10 @@ struct Verify {
 
         let rejected = "Reject this waterfall message"
         draft.edit(rejected)
+        let editorReady = await wait(.seconds(2)) {
+            !draft.isSending && window.contentView.flatMap(messageEditor)?.string == rejected
+        }
+        try require(editorReady, "The rejected case must reach the native editor before Return.")
         try send()
         try require(draft.text.isEmpty, "A draft must clear immediately even if the runtime will reject it.")
         let failure = await wait(.seconds(3)) {
@@ -5200,6 +5207,103 @@ struct Verify {
 
     static func require(_ predicate: @autoclosure () -> Bool, _ message: String) throws {
         if !predicate() { throw RPCError.rejected(message) }
+    }
+
+    @MainActor
+    private static func verifyWorkflowEventRefresh(at directory: URL, orientation: WorkflowView.Orientation) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        UserDefaults.standard.setVolatileDomain([
+            WorkflowView.orientationKey: orientation.rawValue, WorkflowSettingsView.followLiveKey: true,
+            "codexExecutable": RPC.executable
+        ], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: nil)
+        defer { rpc.close() }
+        await workspace.connect(.managed)
+        let thread = "chat-fixture"
+        try require(workspace.connected && workspace.sessions[thread] != nil, workspace.error ?? "The isolated session fixture did not connect.")
+        await workspace.select(thread)
+        let turn = "event-refresh"
+        let start = Date.now.addingTimeInterval(-20)
+        func emit(_ method: String, _ fields: JSONObject, at time: Date) {
+            let params = fields.merging(["threadId": thread]) { supplied, _ in supplied }
+            workspace.consume(["method": method, "params": params], received: time)
+        }
+        func command(_ id: String, finished: Bool, at time: Date) {
+            emit(finished ? "item/completed" : "item/started", ["turnId": turn, "item": [
+                "id": id, "type": "commandExecution", "command": "printf fixture",
+                "status": finished ? "completed" : "inProgress"
+            ]], at: time)
+        }
+        emit("turn/started", ["turn": ["id": turn, "status": "inProgress"]], at: start)
+        // Give the new command its own card, so the probe observes its actual rendered geometry.
+        let control: JSONObject = ["id": "control", "type": "agentMessage", "text": "Ready for the next command."]
+        emit("item/completed", ["turnId": turn, "item": control], at: start.addingTimeInterval(2))
+
+        var domain: DateInterval?
+        var live = false
+        var plotUpdates = 0
+        var navigatorUpdates = 0
+        var marks: [String: CGRect] = [:]
+        var cardVisible = false
+        var appearances: [CGFloat] = []
+        let freshID = "\(thread)/\(turn)/new-command"
+        WorkflowView.arrivalAnimation = { appearances.append($0) }
+        WorkflowView.navigatorRange = { domain = $0; live = $1; navigatorUpdates += 1 }
+        WorkflowView.plotBlockFrames = { marks = $0; plotUpdates += 1 }
+        WorkflowView.verticalRenderedCardTarget = ([freshID], { _, _ in cardVisible = true })
+        WorkflowView.liveActivityTarget = (freshID, { _ in cardVisible = true })
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 850), scheme: .dark)
+        defer {
+            window.close()
+            WorkflowView.navigatorRange = nil
+            WorkflowView.arrivalAnimation = nil
+            WorkflowView.plotBlockFrames = nil
+            WorkflowView.verticalRenderedCardTarget = nil
+            WorkflowView.liveActivityTarget = nil
+        }
+
+        let initialRendered = await wait(.seconds(2)) { live && domain != nil && !marks.isEmpty }
+        try require(initialRendered, "The running chart did not render.")
+        try await Task.sleep(for: .seconds(1))
+        try require(appearances.isEmpty, "Opening history should not replay activity transitions.")
+        let initialDomain = domain
+        let initialMarks = marks
+        let initialPlotUpdates = plotUpdates
+        let initialNavigatorUpdates = navigatorUpdates
+        try await Task.sleep(for: .seconds(3))
+        try require(domain == initialDomain && marks == initialMarks && plotUpdates == initialPlotUpdates
+                    && navigatorUpdates == initialNavigatorUpdates,
+                    "Idle chart or navigator changed. Plot \(initialPlotUpdates) to \(plotUpdates), navigator \(initialNavigatorUpdates) to \(navigatorUpdates), end \(String(describing: initialDomain?.end)) to \(String(describing: domain?.end)).")
+        capture(window, path: directory.appending(path: "Before.png").path)
+
+        let next = start.addingTimeInterval(5)
+        command("new-command", finished: false, at: next)
+        let arrived = await wait(.milliseconds(500)) { domain?.end == next && marks["new-command"] != nil && cardVisible }
+        capture(window, path: directory.appending(path: arrived ? "Arrival.png" : "Missing-arrival.png").path)
+        try require(arrived && plotUpdates > initialPlotUpdates && navigatorUpdates > initialNavigatorUpdates,
+                    "Arrival: domain \(domain?.end == next), mark \(marks["new-command"] != nil), card \(cardVisible).")
+        let markAppearances = appearances.filter { $0 == 0 }.count
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            try require(appearances.isEmpty, "Reduce Motion must suppress activity transitions.")
+        } else {
+            try require(markAppearances >= (orientation == .vertical ? 2 : 1) && appearances.contains(4),
+                        "The new mark and card must animate, including the connector in Vertical. Observed \(appearances).")
+        }
+        let end = next.addingTimeInterval(2)
+        let startedFrame = marks["new-command"]
+        command("new-command", finished: true, at: end)
+        let finished = await wait(.milliseconds(500)) { domain?.end == end && marks["new-command"] != startedFrame }
+        try require(finished, "A completion must update the existing mark without another activity.")
+        let complete = end.addingTimeInterval(1)
+        emit("turn/completed", ["turn": ["id": turn, "status": "completed"]], at: complete)
+        let completed = await wait(.milliseconds(500)) { !live && domain?.end == complete }
+        try require(completed, "The final range must end at recorded turn completion.")
+        capture(window, path: directory.appending(path: "Completed.png").path)
+        print("\(orientation.rawValue): no chart or navigator re-evaluation while idle; new mark and card, same-ID completion and terminal range verified.")
     }
 
     @MainActor

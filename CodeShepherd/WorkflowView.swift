@@ -22,6 +22,7 @@ struct WorkflowView: View {
     @MainActor static var plotBlockFrames: (([String: CGRect]) -> Void)?
     @MainActor static var renderedInspectorFocus: ((Workspace.WorkflowInspectorDestination?) -> Void)?
     @MainActor static var navigatorRange: ((DateInterval, Bool) -> Void)?
+    @MainActor static var arrivalAnimation: ((CGFloat) -> Void)?
     @MainActor static var timeRulerTarget: ((CGRect) -> Void)?
     @MainActor static var questionTarget: ((String, CGRect) -> Void)?
     @MainActor static var messageFilterTarget: ((CGRect) -> Void)?
@@ -51,10 +52,12 @@ struct WorkflowView: View {
     }
 
     @AppStorage(WorkflowView.orientationKey) private var orientation = Orientation.vertical
+    @State private var presentation = UUID()
     @State private var hover = WorkflowBlockHover()
     @ObservedObject var workspace: Workspace
     @ObservedObject var deliveryHistory: SessionEvaluationCoordinator.DeliveryHistory
     @Environment(\.sessionViewState) private var sessionViewState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let root: String
     let layoutCache: LayoutCache
     var composer: SessionChatComposer?
@@ -137,7 +140,7 @@ struct WorkflowView: View {
             let measuresFilter = Self.filterTarget != nil
             let measuresFollow = Self.followTarget != nil
             let bounds = historyBounds(layout)
-            let full = domain(bounds.start, end: live ? max(bounds.latest, .now) : bounds.latest)
+            let full = domain(bounds.start, end: bounds.latest)
             let viewport = visibleRange(full, live: live)
             VStack(spacing: 0) {
                 HStack {
@@ -182,10 +185,10 @@ struct WorkflowView: View {
                     filters(colors)
                 }
                 Divider()
-                timeline(layout, colors: colors)
+                timeline(layout, full: full, latest: bounds.latest, live: live, colors: colors)
             }
-            .onChange(of: live && following, initial: true) { wasFollowing, followsClock in
-                if followsClock {
+            .onChange(of: live && following, initial: true) { wasFollowing, isFollowing in
+                if isFollowing {
                     frozen = nil
                 } else if orientation == .vertical, wasFollowing, !live, following {
                     // Completion can arrive in the same update as the last message.
@@ -412,12 +415,10 @@ struct WorkflowView: View {
         return (start, latest ?? workspace.sessions[root]?.updated ?? .distantPast)
     }
 
-    private func timeline(_ layout: Layout, colors: [WorkflowCategory: Color]) -> some View {
-        let live = hasLiveActivity(layout)
-        let bounds = historyBounds(layout)
-        return GeometryReader { geometry in
-            timelineContent(layout, size: geometry.size, earliest: bounds.start, latest: bounds.latest,
-                            live: live, colors: colors)
+    private func timeline(_ layout: Layout, full: DateInterval, latest: Date, live: Bool,
+                          colors: [WorkflowCategory: Color]) -> some View {
+        GeometryReader { geometry in
+            timelineContent(layout, size: geometry.size, full: full, latest: latest, live: live, colors: colors)
         }
     }
 
@@ -427,16 +428,15 @@ struct WorkflowView: View {
     }
 
     private func timelineContent(_ layout: Layout, size: CGSize,
-                                 earliest: Date?, latest: Date, live: Bool,
+                                 full: DateInterval, latest: Date, live: Bool,
                                  colors: [WorkflowCategory: Color]) -> some View {
-        let history = domain(earliest, end: latest)
         let stack = orientation == .vertical
             ? AnyLayout(VerticalWorkflowLayout())
             : AnyLayout(VStackLayout(spacing: 0))
         return stack {
-            timelinePlot(layout, size: size, earliest: earliest, latest: latest, history: history,
-                         live: live, colors: colors)
-            liveActivity(colors: colors, includesActivities: layout.hasItems, paired: orientation == .vertical)
+            timelinePlot(layout, size: size, full: full, latest: latest, live: live, colors: colors)
+            liveActivity(colors: colors, includesActivities: layout.hasItems, paired: orientation == .vertical,
+                         arrivals: layout.arrivals)
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 AnyView(ScrollView {
                     Group {
@@ -473,44 +473,27 @@ struct WorkflowView: View {
             if orientation == .horizontal {
                 Spacer(minLength: 0).layoutPriority(-1)
             }
-            if live {
-                AnyView(TimelineView(.periodic(from: .now, by: 1)) { clock in
-                    sessionNavigator(layout, full: domain(earliest, end: max(latest, clock.date)), live: true)
-                })
-            } else {
-                sessionNavigator(layout, full: history, live: false)
-            }
+            sessionNavigator(layout, full: full, live: live)
         }
     }
 
-    private func timelinePlot(_ layout: Layout, size: CGSize, earliest: Date?, latest: Date,
-                              history: DateInterval, live: Bool, colors: [WorkflowCategory: Color]) -> AnyView {
+    private func timelinePlot(_ layout: Layout, size: CGSize, full: DateInterval, latest: Date,
+                              live: Bool, colors: [WorkflowCategory: Color]) -> AnyView {
+        // Unfinished spans extend through recorded activity. Inspector clocks stay independent.
+        let liveEnd = live ? latest : nil
         if orientation == .vertical {
             return AnyView(GeometryReader { geometry in
-                if live {
-                    AnyView(TimelineView(.periodic(from: .now, by: 1)) { clock in
-                        let current = domain(earliest, end: max(latest, clock.date))
-                        timelineChart(layout, size: geometry.size, domain: current, now: clock.date,
-                                      latestRecorded: latest, colors: colors)
-                    })
-                } else {
-                    timelineChart(layout, size: geometry.size, domain: history, now: nil,
-                                  latestRecorded: latest, colors: colors)
-                }
+                timelineChart(layout, size: geometry.size, domain: full, now: liveEnd,
+                              latestRecorded: latest, colors: colors)
             })
         }
-        if live {
-            return AnyView(TimelineView(.periodic(from: .now, by: 1)) { clock in
-                let current = domain(earliest, end: max(latest, clock.date))
-                horizontalChart(layout, size: size, domain: current, now: clock.date, colors: colors)
-            })
-        }
-        return AnyView(horizontalChart(layout, size: size, domain: history, now: nil, colors: colors))
+        return AnyView(horizontalChart(layout, size: size, domain: full, now: liveEnd, colors: colors))
     }
 
-    private func liveActivity(colors: [WorkflowCategory: Color], includesActivities: Bool, paired: Bool = false) -> AnyView {
+    private func liveActivity(colors: [WorkflowCategory: Color], includesActivities: Bool, paired: Bool = false,
+                              arrivals: WorkflowArrivals = .init()) -> AnyView {
         AnyView(WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
-                             composer: composer, openShell: openShell, includesActivities: includesActivities, paired: paired,
+                             composer: composer, openShell: openShell, includesActivities: includesActivities, paired: paired, arrivals: arrivals,
                              checks: deliveryHistory.checks[root] ?? [:], expandedDeliveryCheck: $expandedDeliveryCheck)
             .padding(.horizontal, 12)
             .padding(.bottom, 8))
@@ -807,6 +790,17 @@ struct WorkflowView: View {
 
         let entry: Entry
         var id: String { entry.id }
+        var activityIdentity: String {
+            if case .block(let block) = entry { return block.activityIdentity }
+            return id
+        }
+        func arrival(in arrivals: WorkflowArrivals) -> ContinuousClock.Instant? {
+            if case .group(_, let children, _, _) = entry {
+                return children.lazy.compactMap { $0.arrival(in: arrivals) }.first
+            }
+            return arrivals[activityIdentity]
+        }
+
         let anchor: CGFloat
         let top: CGFloat
         let height: CGFloat
@@ -977,7 +971,7 @@ struct WorkflowView: View {
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                     } else {
                                         verticalBubbleList(visible, width: cardWidth, height: height,
-                                                           colors: colors, recovery: recovery) { card in
+                                                           colors: colors, recovery: recovery, arrivals: layout.arrivals) { card in
                                             inspectVerticalCard(card, natural: natural, viewport: viewport,
                                                                 arranged: arranged, latestActivity: latestRecorded)
                                         }
@@ -986,7 +980,8 @@ struct WorkflowView: View {
                                 .frame(width: cardWidth + VerticalDimensions.connector, alignment: .topLeading)
                                 .background(.quaternary.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
                             }
-                            .overlay { verticalConnectors(visible, chartWidth: chartWidth, colors: colors, viewport: viewport) }
+                            .overlay { verticalConnectors(visible, chartWidth: chartWidth, colors: colors,
+                                                           viewport: viewport, arrivals: layout.arrivals) }
                             .contentShape(Rectangle())
                             .simultaneousGesture(SpatialTapGesture().onEnded { tap in
                                 selectConnector(at: tap.location, bubbles: visible, plot: allBlocks, chartWidth: chartWidth)
@@ -1001,7 +996,7 @@ struct WorkflowView: View {
                         }
                         .task(id: shouldResumeFollowing) {
                             guard shouldResumeFollowing else { return }
-                            // The live clock and layout can move a card after its first appearance.
+                            // New activity can move a card while the scroll layout settles.
                             await Task.yield()
                             guard !Task.isCancelled, following, !liveFollowHeld,
                                   verticalJump == nil || verticalJump?.destination == .follow else { return }
@@ -1438,7 +1433,7 @@ struct WorkflowView: View {
         let reveal = workspace.workflowReveal
         let lanesOverflow = rows.total + VerticalDimensions.ruler > chartWidth
         let plot = AnyView(verticalPlot(tracks, blocks: chartBlocks, rows: rows, length: length,
-                                        domain: domain, range: range, now: now, colors: colors, recovery: recovery))
+                                        domain: domain, range: range, now: now, colors: colors, recovery: recovery, layout: layout))
         return AnyView(VStack(alignment: .leading, spacing: 1) {
             Group {
                 if lanesOverflow {
@@ -1731,7 +1726,7 @@ struct WorkflowView: View {
 
     private func verticalPlot(_ tracks: [Projection], blocks: [[PlotBlock]], rows: Rows, length: CGFloat,
                               domain: DateInterval, range: DateInterval, now: Date?, colors: [WorkflowCategory: Color],
-                              recovery: WorkflowCommandRecovery?) -> some View {
+                              recovery: WorkflowCommandRecovery?, layout: Layout) -> some View {
         let width = rows.total + VerticalDimensions.ruler
         let selectionFrame = inspectedRange?.intersection(with: range).map { selection in
             CGRect(x: 0, y: 10 + length * selection.start.timeIntervalSince(range.start) / range.duration,
@@ -1744,10 +1739,14 @@ struct WorkflowView: View {
             }
             .accessibilityHidden(true)
             ForEach(tracks) { track in
-                ForEach(blocks[track.id]) { block in
+                ForEach(blocks[track.id], id: \.activityIdentity) { block in
                     let frame = verticalRect(block.rect)
                     verticalMark(block, colors: colors, recovery: recovery)
                         .frame(width: frame.width, height: frame.height)
+                        .animation(reduceMotion ? nil : WorkflowArrivalEffect.animation,
+                                   value: block.primary.span.finish)
+                        .animation(reduceMotion ? nil : WorkflowArrivalEffect.animation, value: block.primary.span.failed)
+                        .modifier(WorkflowArrivalEffect(arrival: layout.arrivals[block.activityIdentity]))
                         .offset(x: frame.minX, y: frame.minY)
                         .background(alignment: .topLeading) {
                             if let test = Self.interactionTarget, test.item == block.primary.span.item?.item {
@@ -1861,7 +1860,7 @@ struct WorkflowView: View {
         let end = range.end.timeIntervalSince1970
         let format: Date.FormatStyle = step < 1 ? .dateTime.minute().second().secondFraction(.fractional(3))
             : step < 60 ? .dateTime.hour().minute().second() : .dateTime.hour().minute()
-        let live = now.map { abs(range.end.timeIntervalSince($0)) < 1 } ?? false
+        let showsLatest = now == range.end
         func tick(_ timestamp: Double, label: @autoclosure () -> String, tint: Color) {
             let y = 10 + length * (timestamp - start) / range.duration
             let tickX: CGFloat = labels ? width - 8 : 0
@@ -1873,10 +1872,10 @@ struct WorkflowView: View {
             }
         }
         for time in stride(from: ceil(start / step) * step, through: end, by: step) {
-            if live && (end - time) * length / range.duration < 18 { continue }
+            if showsLatest && (end - time) * length / range.duration < 18 { continue }
             tick(time, label: Date(timeIntervalSince1970: time).formatted(format), tint: .secondary)
         }
-        if live { tick(end, label: "Now", tint: .blue) }
+        if showsLatest { tick(end, label: Date(timeIntervalSince1970: end).formatted(format), tint: .blue) }
     }
 
     private func verticalRelations(in context: GraphicsContext, blocks: [[PlotBlock]], rows: Rows,
@@ -1966,7 +1965,7 @@ struct WorkflowView: View {
     }
 
     private func verticalConnectors(_ bubbles: ArraySlice<Bubble>, chartWidth: CGFloat, colors: [WorkflowCategory: Color],
-                                    viewport: CGRect) -> some View {
+                                    viewport: CGRect, arrivals: WorkflowArrivals) -> some View {
         let routes = connectorRoutes(bubbles, chartWidth: chartWidth, viewport: viewport)
         Self.connectorEndpointsTarget?(routes.map { ($0.block.id, $0.source, $0.end) })
         let focused = routes.first { selected($0.block) }
@@ -1985,13 +1984,14 @@ struct WorkflowView: View {
             }
         }
         return ZStack {
-            ForEach(drawnRoutes, id: \.block.id) { route in
+            ForEach(drawnRoutes, id: \.block.activityIdentity) { route in
                 let active = route.block.id == focused?.block.id
                 let deflection = connectorDeflection(route, selected: focused)
                 ConnectorShape(route: route, deflection: deflection, animatesEnd: returningCard != nil)
                     .stroke(active ? Color.primary.opacity(0.57) : bubbleTint(route.block, colors: colors).opacity(0.42),
                             style: StrokeStyle(lineWidth: active ? 1.4 : 1, lineCap: .round))
                     .animation(.easeInOut(duration: 0.18), value: deflection)
+                    .modifier(WorkflowArrivalEffect(arrival: arrivals[route.block.activityIdentity]))
                     .zIndex(active ? 1 : 0)
             }
         }
@@ -2033,9 +2033,9 @@ struct WorkflowView: View {
 
     private func verticalBubbleList(_ bubbles: ArraySlice<Bubble>, width: CGFloat, height: CGFloat,
                                     colors: [WorkflowCategory: Color], recovery: WorkflowCommandRecovery?,
-                                    inspect: @escaping (Bubble) -> Void) -> some View {
+                                    arrivals: WorkflowArrivals, inspect: @escaping (Bubble) -> Void) -> some View {
         ZStack(alignment: .topLeading) {
-            ForEach(bubbles) { bubble in
+            ForEach(bubbles, id: \.activityIdentity) { bubble in
                 let measureCard = Self.verticalRenderedCardTarget?.ids.contains(bubble.id) == true
                 verticalCard(bubble, width: width, colors: colors, recovery: recovery) { inspect(bubble) }
                     .frame(width: width, height: bubble.height, alignment: .topLeading)
@@ -2048,6 +2048,7 @@ struct WorkflowView: View {
                             }
                         }
                     }
+                    .modifier(WorkflowArrivalEffect(arrival: bubble.arrival(in: arrivals), displacement: 4))
                     .offset(y: bubble.top)
                     .zIndex(pinnedCard?.card.id == bubble.id ? 1 : 0)
             }
@@ -2620,9 +2621,13 @@ struct WorkflowView: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             ForEach(tracks) { track in
-                ForEach(activityBlocks[track.id]) { block in
+                ForEach(activityBlocks[track.id], id: \.activityIdentity) { block in
                     blockControl(block, recovery: recovery, colors: colors, summary: track.id == 2 && !rows.expanded)
                         .frame(width: block.rect.width, height: block.rect.height)
+                        .animation(reduceMotion ? nil : WorkflowArrivalEffect.animation,
+                                   value: block.primary.span.finish)
+                        .animation(reduceMotion ? nil : WorkflowArrivalEffect.animation, value: block.primary.span.failed)
+                        .modifier(WorkflowArrivalEffect(arrival: layout.arrivals[block.activityIdentity]))
                         .offset(x: block.rect.minX, y: block.rect.minY)
                 }
                 ForEach(track.turns, id: \.id) { turn in
@@ -2732,12 +2737,12 @@ struct WorkflowView: View {
             let labelX = min(width + 16 - half, max(4 + half, x))
             context.draw(label, at: CGPoint(x: labelX, y: rows.ruler / 2), anchor: .center)
         }
-        let showsNow = now != nil && abs(end - (now?.timeIntervalSince1970 ?? 0)) < 1
+        let showsLatest = now == range.end
         for at in stride(from: first, through: end, by: step) {
-            if showsNow, (end - at) / range.duration * width < 72 { continue }
+            if showsLatest, (end - at) / range.duration * width < 72 { continue }
             tick(at, text: Date(timeIntervalSince1970: at).formatted(format), color: .secondary)
         }
-        if showsNow { tick(end, text: "Now", color: .blue) }
+        if showsLatest { tick(end, text: Date(timeIntervalSince1970: end).formatted(format), color: .blue) }
     }
 
     private func draw(_ track: Projection, in context: GraphicsContext, rows: Rows) {
@@ -3222,6 +3227,7 @@ struct WorkflowView: View {
         let message: Bool
         let primary: PositionedSpan
         var id: String { primary.span.id }
+        var activityIdentity: String { primary.span.activityIdentity }
 
         func stretched(by scale: CGFloat) -> Self {
             let anchor = 10 + (primary.leading - 10) * scale
@@ -3427,6 +3433,10 @@ struct WorkflowView: View {
 
     @MainActor private final class Layout {
         lazy var agentTitles = WorkflowAgentTiming.agentTitles(lanes.filter { !$0.isUser }.map(\.session))
+        var arrivals = WorkflowArrivals()
+        lazy var activityDates: [String: Date] = Dictionary(lanes.lazy.flatMap(\.spans)
+            .filter { $0.start != .distantPast }.map { ($0.activityIdentity, $0.start) },
+            uniquingKeysWith: min)
         lazy var longestMainTurn = WorkflowLongestTurn.longest(in: lanes.first { !$0.isUser && $0.depth == 0 }?.turns ?? [])
         lazy var latestCards: [Span] = latestSpans { $0.item != nil || $0.request != nil }
         lazy var latestChatMessages: [Span] = latestSpans { span in
@@ -3606,6 +3616,9 @@ struct WorkflowView: View {
         private var structure: Structure?
         private var activityRevisions: [String: UInt64] = [:]
         private var cached: Layout?
+        private var latestShellID: UUID?
+        private var presentation: UUID?
+        private var orientation: Orientation?
         private var spansByLane: [String: (version: SpanVersion, spans: [Span])] = [:]
         private var headerWidth: CGFloat?
         private let headerHeights = NSCache<NSString, NSNumber>()
@@ -3633,7 +3646,20 @@ struct WorkflowView: View {
         }
 
         fileprivate func content(for view: WorkflowView) -> some View {
-            view.content(layout(for: view))
+            let samePresentation = workspace === view.workspace && root == view.root
+                && presentation == view.presentation && orientation == view.orientation
+            let layout = layout(for: view)
+            let shell = view.workspace.chatShellCommands[view.root]?.last
+            if !samePresentation {
+                // Restore history directly when opening the pane or changing orientation.
+                layout.arrivals = WorkflowArrivals()
+            } else if let shell, shell.id != latestShellID, shell.result == nil, shell.launchError == nil {
+                layout.arrivals.insert(shell.id.uuidString)
+            }
+            presentation = view.presentation
+            orientation = view.orientation
+            latestShellID = shell?.id
+            return view.content(layout)
         }
 
         private func layout(for view: WorkflowView) -> Layout {
@@ -3665,6 +3691,11 @@ struct WorkflowView: View {
                 let spans = view.spans(items, requests: requests, session: session, child: child)
                 spansByLane[id] = (version, spans)
                 return spans
+            }
+            if self.workspace === workspace, self.root == root, let previous = cached,
+               layout.lanes.contains(where: { !$0.isUser && workspace.runtimeConnected(for: $0.id) }) {
+                layout.arrivals = WorkflowArrivals(previous: previous.activityDates, current: layout.activityDates,
+                                                   latest: previous.last, retaining: previous.arrivals)
             }
             self.workspace = workspace
             self.root = root
@@ -3730,6 +3761,9 @@ struct WorkflowView: View {
         let category: WorkflowCategory
         let failed: Bool
         let source: String?
+        var activityIdentity: String {
+            item?.workflowMessageID?.uuidString ?? item?.queuedMessageID?.uuidString ?? id
+        }
         var isReviewInput: Bool { category == .guardian && item?.kind == "userMessage" }
         var thread: String? { item?.thread ?? request?.thread }
         var duration: TimeInterval? { item?.reportedDuration }
@@ -6576,6 +6610,59 @@ private struct WorkflowDeliveryCheck: View {
     }
 }
 
+private struct WorkflowArrivals {
+    private var starts: [String: ContinuousClock.Instant] = [:]
+
+    init() {}
+
+    init(previous: [String: Date], current: [String: Date], latest: Date?, retaining: Self) {
+        let now = ContinuousClock.now
+        starts = retaining.starts.filter { $0.value.duration(to: now) < .milliseconds(140) }
+        for (id, date) in current where previous[id] == nil && date >= (latest ?? .distantPast) {
+            starts[id] = now
+        }
+    }
+
+    mutating func insert(_ id: String) {
+        let now = ContinuousClock.now
+        starts = starts.filter { $0.value.duration(to: now) < .milliseconds(140) }
+        starts[id] = now
+    }
+
+    subscript(id: String) -> ContinuousClock.Instant? {
+        guard let start = starts[id], start.duration(to: .now) < .milliseconds(140) else { return nil }
+        return start
+    }
+}
+
+private struct WorkflowArrivalEffect: ViewModifier {
+    static let animation = Animation.easeOut(duration: 0.14)
+
+    let arrival: ContinuousClock.Instant?
+    var displacement: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var presented = false
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if !reduceMotion && (arrival != nil || presented) {
+            let opacity = presented ? 1.0 : 0.20
+            let offset = presented ? 0 : displacement
+            content
+                .visualEffect { view, _ in
+                    view.opacity(opacity).offset(y: offset)
+                }
+                .task {
+                    guard !presented else { return }
+                    WorkflowView.arrivalAnimation?(displacement)
+                    withAnimation(Self.animation) { presented = true }
+                }
+        } else {
+            content
+        }
+    }
+}
+
 private struct WorkflowLiveActivity: View {
     @ObservedObject var workspace: Workspace
     let root: String
@@ -6584,6 +6671,7 @@ private struct WorkflowLiveActivity: View {
     let openShell: ((SessionShellCommand) -> Void)?
     let includesActivities: Bool
     var paired = false
+    let arrivals: WorkflowArrivals
     let checks: [String: SessionEvaluation.DeliveryCheck]
     @Binding var expandedDeliveryCheck: String?
     @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
@@ -6605,6 +6693,7 @@ private struct WorkflowLiveActivity: View {
         var suffix: String?
         var queued: Activity?
         var deliveryCheck: SessionEvaluation.DeliveryCheck?
+        var activityIdentity: String?
         let action: () -> Void
     }
 
@@ -6669,7 +6758,8 @@ private struct WorkflowLiveActivity: View {
                              sender: item.claudeMessageQualifier.map { "You · " + $0 } ?? laneTitle,
                              suffix: item.claudeMessageQualifier == nil && item.isSteeredUserMessage ? "Steered" : nil,
                              queued: item.result == "queued" ? item : nil,
-                             deliveryCheck: session.id == root && item.messagePhase == "final_answer" ? checks[item.turn] : nil) {
+                             deliveryCheck: session.id == root && item.messagePhase == "final_answer" ? checks[item.turn] : nil,
+                             activityIdentity: item.workflowMessageID?.uuidString ?? item.queuedMessageID?.uuidString) {
                     if item.result != "queued" { workspace.select(item) }
                 }
             }
@@ -6732,6 +6822,7 @@ private struct WorkflowLiveActivity: View {
                                             .padding(.leading, rowHeight + Theme.LiveActivity.columnSpacing)
                                     }
                                 }
+                                    .modifier(WorkflowArrivalEffect(arrival: arrivals[entry.activityIdentity ?? entry.id], displacement: 4))
                                     .background {
                                         if WorkflowView.liveActivityTarget?.id == entry.id
                                             || WorkflowView.liveActivityFrameTarget?.id == entry.id {
