@@ -120,6 +120,55 @@ struct CodexSlashCommand: Identifiable, Equatable {
         return matches
     }
 
+    // Reserve Codex CLI slash commands even when a plugin has a matching short name.
+    // https://developers.openai.com/codex/cli/slash-commands/
+    private static let builtins = Set("""
+        quit exit permissions approve config tui export recap compact cd pwd cwd worktree daemon
+        warnings model status presets fast statusline daybreak voice plan goal experimental memories
+        skills import clear archive delete ide vim setup-default-sandbox copy raw usage debug-config
+        title theme pets pet keymap ps stop clean diff mention new rename resume fork app side init
+        review mcp apps plugins hooks agents subagents feedback logout cloud cloud-environment
+        ide-context local project reasoning
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+
+    // Keep replacements tied to the original ranges, including repeated mentions.
+    // Skip literal code and quoted examples. Never match a path component.
+    static func skillTokens(in text: String) -> [(range: Range<String.Index>, name: String, slash: Bool)] {
+        var tokens: [(Range<String.Index>, String, Bool)] = []
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            let start = cursor
+            let character = text[cursor]
+            text.formIndex(after: &cursor)
+            let previous = start == text.startIndex ? nil : text[text.index(before: start)]
+            let boundary = previous.map {
+                $0.isWhitespace || "，。：！？（、".contains($0) || (!$0.isASCII && $0.isLetter)
+            } ?? true
+            if character == "`" || (boundary && (character == "\"" || character == "'")) {
+                let delimiter = character == "`" ? String(text[start...].prefix { $0 == character }) : String(character)
+                let end = text.index(start, offsetBy: delimiter.count)
+                if let close = text.range(of: delimiter, range: end..<text.endIndex) {
+                    cursor = close.upperBound
+                }
+                continue
+            }
+            guard boundary, character == "/" || character == "$" else { continue }
+            let nameStart = cursor
+            while cursor < text.endIndex && isNameCharacter(text[cursor]) {
+                text.formIndex(after: &cursor)
+            }
+            while cursor > nameStart, ".:".contains(text[text.index(before: cursor)]) {
+                text.formIndex(before: &cursor)
+            }
+            guard nameStart < cursor, cursor == text.endIndex || text[cursor].isWhitespace ||
+                    ".:,!?;)]}，。！？、；）".contains(text[cursor]) else { continue }
+            let name = String(text[nameStart..<cursor])
+            if character == "/" && builtins.contains(name) { continue }
+            tokens.append((start..<cursor, name, character == "/"))
+        }
+        return tokens
+    }
+
     private static func isNameCharacter(_ character: Character) -> Bool {
         character.isLetter || character.isNumber || "-_.:".contains(character)
     }
@@ -427,8 +476,17 @@ struct Activity: Identifiable {
             detail = value.string("sourcePath")
         case "userMessage":
             title = "Your message"
+            var markers: Set<String> = []
+            if messageContent.contains(where: { $0.string("type") == "skill" }) {
+                for text in messageContent.compactMap({ $0.string("text") }) {
+                    for token in CodexSlashCommand.skillTokens(in: text) where !token.slash {
+                        markers.insert(token.name)
+                    }
+                }
+            }
             detail = messageContent.compactMap { content in
                 if content.string("type") == "text" { return content.string("text") }
+                if content.string("type") == "skill", let name = content.string("name"), markers.contains(name) { return nil }
                 return content.string("name") ?? "Attachment"
             }.joined(separator: "\n\n")
         case "fileChange":
@@ -3262,12 +3320,8 @@ final class Workspace: ObservableObject {
         var created: String?
         do {
             try await ensureRunConnection()
-            let command = try await resolveCodexSlash(submission, cwd: cwd, selections: slashSelections,
-                                                      goalOnly: input == .goal)
-            let text = try slashArgument(command, submission: submission)
-            let startsGoal = command == .goal || input == .goal
-            let skills = startsGoal ? [] : try await selectedSlashSkills(text, cwd: cwd, leading: command,
-                                                                        selections: slashSelections)
+            let (text, skills, startsGoal) = try await prepareCodexInput(submission, cwd: cwd,
+                selections: slashSelections, goalOnly: input == .goal)
             let settings = CodexSessionAdapter.settings(for: options)
             let launch = try await startSession(cwd: cwd, settings: settings, executionTemplate: nil, evidence: evidence)
             let id = launch.id
@@ -3349,50 +3403,46 @@ final class Workspace: ObservableObject {
         }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
     }
 
-    private func resolveCodexSlash(_ text: String, cwd: String, selections: [CodexSlashCommand],
-                                   goalOnly: Bool = false) async throws -> CodexSlashCommand? {
-        guard let token = CodexSlashCommand.token(in: text), !token.name.isEmpty else { return nil }
-        if token.name == CodexSlashCommand.goal.name { return .goal }
-        guard !goalOnly else { return nil }
-        let selected = selections.first { $0.name == token.name }
-        let skills: [CodexSlashCommand]
-        do { skills = try await codexSlashSkills(cwd: cwd) }
+    func prepareCodexInput(_ text: String, cwd: String, selections: [CodexSlashCommand],
+                           goalOnly: Bool = false) async throws -> (text: String, skills: [CodexSlashCommand], goal: Bool) {
+        if let token = CodexSlashCommand.token(in: text), token.name == CodexSlashCommand.goal.name {
+            let objective = token.rest.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !objective.isEmpty else { throw RPCError.rejected("Enter a Codex goal after /goal.") }
+            return (objective, [], true)
+        }
+        guard !goalOnly else { return (text, [], true) }
+        let tokens = CodexSlashCommand.skillTokens(in: text)
+        guard !tokens.isEmpty else { return (text, [], false) }
+        let catalog: [CodexSlashCommand]
+        do { catalog = try await codexSlashSkills(cwd: cwd) }
         catch {
-            if selected != nil { throw error }
-            return nil
+            if !selections.isEmpty { throw error }
+            return (text, [], false)
         }
-        let exactMatches = skills.filter { $0.name == token.name }
-        if let selected {
-            guard let match = exactMatches.first(where: { $0.id == selected.id }) else {
-                throw RPCError.rejected("That skill is no longer enabled for this project.")
-            }
-            return match
-        }
-        let matches = exactMatches.isEmpty ? skills.filter { $0.shortName.map { $0 == token.name } == true } : exactMatches
-        guard matches.count < 2 else { throw RPCError.rejected("Choose the matching skill from the slash menu.") }
-        return matches.first
-    }
 
-    private func selectedSlashSkills(_ text: String, cwd: String, leading: CodexSlashCommand?,
-                                     selections: [CodexSlashCommand]) async throws -> [CodexSlashCommand] {
-        var result = leading.map { [$0] } ?? []
-        let inline = selections.filter { $0.skillPath != nil && $0.id != leading?.id && !$0.ranges(in: text).isEmpty }
-        guard !inline.isEmpty else { return result }
-        let catalog = try await codexSlashSkills(cwd: cwd)
-        for command in inline {
-            guard let current = catalog.first(where: { $0.id == command.id && $0.name == command.name }) else {
-                throw RPCError.rejected("That skill is no longer enabled for this project.")
+        var result = ""
+        var cursor = text.startIndex
+        var skills: [CodexSlashCommand] = []
+        var seen: Set<String> = []
+        for token in tokens {
+            var matches = catalog.filter { $0.name == token.name }
+            if let selected = selections.first(where: { $0.name == token.name }) {
+                matches = matches.filter { $0.id == selected.id }
+                guard !matches.isEmpty else {
+                    throw RPCError.rejected("That skill is no longer enabled for this project.")
+                }
+            } else if matches.isEmpty && token.slash {
+                matches = catalog.filter { $0.shortName == token.name[...] }
             }
-            result.append(current)
+            guard matches.count < 2 else { throw RPCError.rejected("Choose the matching skill from the slash menu.") }
+            guard let skill = matches.first else { continue }
+            result += text[cursor..<token.range.lowerBound]
+            result += "$" + skill.name
+            cursor = token.range.upperBound
+            if seen.insert(skill.id).inserted { skills.append(skill) }
         }
-        return result
-    }
-
-    private func slashArgument(_ command: CodexSlashCommand?, submission: String) throws -> String {
-        guard command != nil, let token = CodexSlashCommand.token(in: submission) else { return submission }
-        let argument = token.rest.trimmingCharacters(in: .whitespacesAndNewlines)
-        if command == .goal, argument.isEmpty { throw RPCError.rejected("Enter a Codex goal after /goal.") }
-        return argument
+        result += text[cursor...]
+        return (result, skills, false)
     }
 
     private func startCodexGoal(_ objective: String, thread: String, effort: String? = nil, opening: Bool = false) async throws {
@@ -3802,16 +3852,13 @@ final class Workspace: ObservableObject {
         guard sessionChatAction(for: thread) == action else {
             throw RPCError.rejected("The session changed. Review the draft before sending again.")
         }
-        let command = sessionManager.origin(for: thread).platform == .claudeCode ? nil :
-            try await resolveCodexSlash(text, cwd: sessions[thread]?.cwd ?? "", selections: slashSelections)
-        let argument = try slashArgument(command, submission: text)
-        let skills = sessionManager.origin(for: thread).platform == .claudeCode || command == .goal ? [] :
-            try await selectedSlashSkills(argument, cwd: sessions[thread]?.cwd ?? "", leading: command,
-                                          selections: slashSelections)
+        let (argument, skills, startsGoal): (String, [CodexSlashCommand], Bool) =
+            sessionManager.origin(for: thread).platform == .claudeCode ? (text, [], false) :
+            try await prepareCodexInput(text, cwd: sessions[thread]?.cwd ?? "", selections: slashSelections)
         guard sessionChatAction(for: thread) == action else {
             throw RPCError.rejected("The session changed. Review the draft before sending again.")
         }
-        if command == .goal {
+        if startsGoal {
             try await startCodexGoal(argument, thread: thread)
             if let workflowMessage { clearWorkflowMessage(workflowMessage, thread: thread) }
             recordSessionVisit(thread)

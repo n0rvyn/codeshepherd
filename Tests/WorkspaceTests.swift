@@ -39,6 +39,121 @@ struct TelemetryLinkTests {
 
 final class WorkspaceTests: XCTestCase {
     @MainActor
+    func testClaudeSkillSubmissionPreservesSlash() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bridge = try writeAppServerFixture(in: directory, script: #"""
+        #!/usr/bin/python3
+        import json, pathlib, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if request["method"] == "turn/start":
+                pathlib.Path(__file__).with_name("prompt").write_text(request["params"]["text"])
+            print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+            if request["method"] == "turn/start": break
+        """#)
+        let keys = ["AGENTTRACTER_CLAUDE_NODE", "AGENTTRACTER_CLAUDE_BRIDGE", "AGENTTRACTER_CLAUDE"]
+        let original = ProcessInfo.processInfo.environment
+        defer {
+            for key in keys {
+                if let value = original[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+        for key in keys { setenv(key, bridge.path, 1) }
+        let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+        var session = Session(id: "claude:skill-test", title: "Slash test", cwd: directory.path)
+        session.claudeManaged = true
+        session.claudeLaunchOptions = .init(claudeRuntimeID: ClaudeRuntime.subscriptionID)
+        try await cache.save(index: .init(sessions: [session], selected: nil, lastRefreshed: nil), histories: [:], removing: [])
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        try await workspace.sendSessionChat("/issue file this", thread: session.id, action: .send)
+        XCTAssertEqual(try String(contentsOf: directory.appending(path: "prompt"), encoding: .utf8), "/issue file this")
+    }
+
+    @MainActor
+    func testCodexSkillSubmission() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = try writeAppServerFixture(in: directory, script: #"""
+        #!/usr/bin/python3
+        import json, sys
+        for line in sys.stdin:
+            req = json.loads(line)
+            if "id" not in req: continue
+            method, p = req["method"], req.get("params", {})
+            result = {"data": []}
+            if method == "skills/list":
+                skills = [{"name": n, "enabled": True, "path": "/" + n + "/SKILL.md"}
+                          for n in ["dev-workflow:issue", "a:check", "b:check", "a:review"]]
+                result = {"data": [{"cwd": p["cwds"][0], "skills": skills}]}
+            elif method == "thread/start":
+                result = {"thread": {"id": "skill-test", "cwd": p["cwd"], "status": {"type": "idle"}}}
+            elif method == "turn/start" and p["input"][0].get("text", "").startswith("please"):
+                result = {"turn": {"id": "active", "status": "inProgress"}}
+            elif method == "turn/steer":
+                result = {"turnId": p["expectedTurnId"]}
+            print(json.dumps({"id": req["id"], "result": result}), flush=True)
+        """#)
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
+                                  cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        let original = UserDefaults.standard.object(forKey: "codexExecutable")
+        defer { rpc.close(); UserDefaults.standard.set(original, forKey: "codexExecutable") }
+        workspace.executable = executable.path
+        await workspace.connect(.managed)
+        var sent: [String] = []
+        var opening: [JSONObject] = []
+        rpc.onRequest = { method, params in
+            guard ["turn/start", "turn/steer"].contains(method) else { return }
+            let items = params.objects("input")
+            if sent.isEmpty { opening = items }
+            sent.append(method + " " + (items.first?.string("text") ?? ""))
+            XCTAssertEqual(items.map { $0.string("type") }, ["text", "skill"])
+            XCTAssertEqual(items.last?.string("name"), "dev-workflow:issue")
+            XCTAssertEqual(items.last?.string("path"), "/dev-workflow:issue/SKILL.md")
+        }
+        let created = await workspace.newSession(cwd: directory.path, prompt: "/issue file this")
+        XCTAssertTrue(created, workspace.error ?? "")
+        let message = try XCTUnwrap(Activity(item: ["id": "message", "type": "userMessage", "content": opening],
+            thread: "skill-test", turn: "opening", started: nil, finished: nil))
+        XCTAssertEqual(message.detail, "$dev-workflow:issue file this")
+        XCTAssertEqual(message.evaluationSourceParts?.last?.name, "dev-workflow:issue")
+        let catalog = try await workspace.codexSlashSkills(cwd: directory.path)
+        let issue = try XCTUnwrap(catalog.first { $0.name == "dev-workflow:issue" })
+        let chinese = try await workspace.prepareCodexInput("请用/issue 提交", cwd: directory.path, selections: [])
+        XCTAssertEqual(chinese.text, "请用$dev-workflow:issue 提交")
+        try await workspace.sendSessionChat("please /dev-workflow:issue and /issue", thread: "skill-test",
+                                            action: .send, slashSelections: [issue])
+        try await workspace.sendSessionChat("/dev-workflow:issue", thread: "skill-test",
+                                            action: .steer("active"), slashSelections: [issue])
+        XCTAssertEqual(sent, ["turn/start $dev-workflow:issue file this",
+                              "turn/start please $dev-workflow:issue and $dev-workflow:issue",
+                              "turn/steer $dev-workflow:issue"])
+        let literal = "/review /tmp/issue https://example.org/issue `/issue` \"/issue\" /unknown"
+        let untouched = try await workspace.prepareCodexInput(literal, cwd: directory.path, selections: [])
+        XCTAssertEqual(untouched.text, literal)
+        XCTAssertTrue(untouched.skills.isEmpty)
+        let native = try await workspace.prepareCodexInput("$dev-workflow:issue /a:check /issue.",
+                                                           cwd: directory.path, selections: [])
+        XCTAssertEqual(native.text, "$dev-workflow:issue $a:check $dev-workflow:issue.")
+        XCTAssertEqual(native.skills.map(\.name), ["dev-workflow:issue", "a:check"])
+        let goal = try await workspace.prepareCodexInput("/goal use /issue", cwd: directory.path, selections: [])
+        XCTAssertTrue(goal.goal)
+        XCTAssertEqual(goal.text, "use /issue")
+        XCTAssertTrue(goal.skills.isEmpty)
+        let stale = CodexSlashCommand(name: issue.name, detail: "", skillPath: "/missing/SKILL.md")
+        for (prompt, selections) in [("please /check", []), ("/dev-workflow:issue", [stale])] {
+            do {
+                _ = try await workspace.prepareCodexInput(prompt, cwd: directory.path, selections: selections)
+                XCTFail("Expected rejection for \(prompt)")
+            } catch RPCError.rejected { }
+        }
+    }
+
+    @MainActor
     func testDecisionProfilesAreExplicitScopedAndPersistent() throws {
         let domain = "CodeShepherdTests.DecisionProfiles." + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: domain))
