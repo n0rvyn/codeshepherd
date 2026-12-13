@@ -1432,11 +1432,14 @@ struct WorkflowView: View {
         let revealsLane = selectedThread.map { $0 != root } ?? false
         let reveal = workspace.workflowReveal
         let lanesOverflow = rows.total + VerticalDimensions.ruler > chartWidth
+        // A category toggle can free the last overlapping track. Once this
+        // layout has needed a horizontal viewport, keep its plot mounted.
+        if lanesOverflow { layout.hasUsedLaneScroll = true }
         let plot = AnyView(verticalPlot(tracks, blocks: chartBlocks, rows: rows, length: length,
                                         domain: domain, range: range, now: now, colors: colors, recovery: recovery, layout: layout))
         return AnyView(VStack(alignment: .leading, spacing: 1) {
             Group {
-                if lanesOverflow {
+                if layout.hasUsedLaneScroll {
                     ScrollViewReader { laneScroll in
                         ScrollView(.horizontal) {
                             plot
@@ -1454,14 +1457,16 @@ struct WorkflowView: View {
                                     .allowsHitTesting(false)
                                 }
                         }
+                        .scrollDisabled(!lanesOverflow)
+                        .scrollClipDisabled(!lanesOverflow)
                         .onScrollGeometryChange(for: CGFloat.self) {
                             max(0, $0.contentOffset.x + $0.contentInsets.leading)
-                        } action: { _, offset in verticalLaneOffset = offset }
+                        } action: { _, offset in verticalLaneOffset = lanesOverflow ? offset : 0 }
                         .onChange(of: reveal) {
-                            if let selectedThread, !revealsLane || rows.expanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                            if lanesOverflow, let selectedThread, !revealsLane || rows.expanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
                         }
-                        .onChange(of: subagentsExpanded, initial: true) {
-                            if let selectedThread, subagentsExpanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
+                        .onChange(of: lanesOverflow && subagentsExpanded, initial: true) {
+                            if lanesOverflow, let selectedThread, subagentsExpanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
                         }
                     }
                 } else {
@@ -3434,6 +3439,7 @@ struct WorkflowView: View {
     @MainActor private final class Layout {
         lazy var agentTitles = WorkflowAgentTiming.agentTitles(lanes.filter { !$0.isUser }.map(\.session))
         var arrivals = WorkflowArrivals()
+        var hasUsedLaneScroll = false
         lazy var activityDates: [String: Date] = Dictionary(lanes.lazy.flatMap(\.spans)
             .filter { $0.start != .distantPast }.map { ($0.activityIdentity, $0.start) },
             uniquingKeysWith: min)
