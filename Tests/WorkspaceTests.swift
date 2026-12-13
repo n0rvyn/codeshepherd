@@ -985,6 +985,43 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedSocketProbePreservesSuccessfulManagedConnection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = try writeAppServerFixture(in: directory, script: #"""
+        #!/usr/bin/python3
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" in request:
+                print(json.dumps({"id": request["id"], "result": {"data": []}}), flush=True)
+        """#)
+        let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        let original = UserDefaults.standard.object(forKey: "codexExecutable")
+        defer { rpc.close(); UserDefaults.standard.set(original, forKey: "codexExecutable") }
+        workspace.executable = executable.path
+        await workspace.restoreSavedData()
+        await workspace.connect(.managed)
+        XCTAssertEqual(workspace.mode, .managed)
+        rpc.close()
+        rpc.onDisconnect?("fixture disconnected")
+        await workspace.connect(.existing, socketPath: directory.appending(path: "absent").path, quietly: true)
+        XCTAssertFalse(workspace.connected)
+        XCTAssertEqual(workspace.codexSessionConnection, "local")
+        await workspace.flushCache()
+        await workspace.reconnect()
+        XCTAssertEqual(workspace.mode, .managed)
+        rpc.close()
+        let restored = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        await restored.restoreSavedData()
+        await restored.reconnect()
+        XCTAssertEqual(restored.mode, .managed)
+    }
+
+    @MainActor
     func testInvalidUnixSocketPathReturnsAnError() {
         for path in ["", "/tmp/has\0null", "/" + String(repeating: "界", count: 35)] {
             XCTAssertThrowsError(try UnixWebSocket(path: path, onText: { _ in }, onError: { _ in })) { error in

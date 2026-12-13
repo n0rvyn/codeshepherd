@@ -11,6 +11,7 @@ This project was previously named AgentTracter. The App keeps its existing bundl
 Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app requires macOS 15 or later. Codex uses the local Codex executable. If the executable is in a nonstandard location, set its path in Settings → Runtime → Codex.
 
 - **Sessions** opens by default and reconnects to the local Codex App Server in the background. The session list keeps saved history and puts tasks waiting on you and recent failures first. Use **New Session** to start a task. Select a session to see its Workflow, Changes, Review, and available usage. **Session evidence** opens traces or source excerpts scoped to that session and its subagents. Live activity from external sessions requires a reachable control socket.
+- After a restart, CodeShepherd reconnects to an independent server or starts a new managed server for the same Codex executable and home. Quitting can interrupt a managed turn. Check the original session for **Interrupted** and use **Send** to follow up. Reconnecting never resends the original message. For older caches without a connection record, CodeShepherd checks the local socket first. If it is missing, an unfinished selected local Codex session triggers managed recovery.
 - A blue dot marks a session whose turn finished while you were away. Opening the session clears the dot. Switching sessions preserves each session’s selected tab, inspector, timeline controls, open sections, and reading position. Running sessions start with **Follow Live** enabled. Change the default in **Settings → Workflow**.
 - In **Workflow → Live activity**, **Send** starts a turn and **Steer turn** sends to the running Codex turn. Use **Your messages** to show or hide your own messages. Click a message to open its details, drag over its text to select it, or click a link to open it. **Answer Question** opens the pending question beside the feed and keeps your draft available.
 - **Insights → Overview** starts with the last seven days of observed activity. Open approvals show their current age across dates for the selected project. Each failure dot opens a matching record from one affected session. Select a day in **Recorded waits** to see its requests and subagent waits. **Explore** links to detailed views and archived telemetry.
@@ -136,6 +137,9 @@ verify="$PWD/.build/Verify/Build/Products/Debug/CodeShepherdVerify"
 "$verify" live
 "$verify" sessions /tmp/agenttracter-new-fixture
 AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" session-chat .build/session-chat-fixture
+# Use a previous verifier as the first argument to check cache migration.
+python3 Tools/ConnectionRecoveryFixture.py "$verify" "$verify" managed
+python3 Tools/ConnectionRecoveryFixture.py "$verify" "$verify" existing
 "$verify" subprocess-disconnect "$(mktemp -d .build/disconnect.XXXXXX)/run" "$PWD/Tools/SubprocessDisconnectFixture.py"
 "$verify" goal
 "$verify" operations /tmp/agenttracter-operations-fixture

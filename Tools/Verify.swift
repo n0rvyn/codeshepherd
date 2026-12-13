@@ -128,6 +128,9 @@ struct Verify {
         case "composer-history":
             guard args.count == 2 else { exit(2) }
             try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true), historyOnly: true)
+        case "connection-recovery":
+            guard args.count == 3 else { exit(2) }
+            try await verifyConnectionRecovery(phase: args[1], transport: args[2])
         case "subprocess-disconnect":
             guard args.count == 3 else { exit(2) }
             try await verifySubprocessDisconnect(directory: URL(fileURLWithPath: args[1], isDirectory: true),
@@ -4966,6 +4969,74 @@ struct Verify {
 
     private final class ProbeWindow: NSWindow {
         override var isKeyWindow: Bool { true }
+    }
+
+    @MainActor
+    static func verifyConnectionRecovery(phase: String, transport: String) async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let home = env["CODEX_HOME"], home == env["CODESHEPHERD_RECOVERY_FIXTURE"],
+              ["start", "recover"].contains(phase), ["managed", "existing"].contains(transport) else { exit(2) }
+        let root = URL(fileURLWithPath: home, isDirectory: true)
+        let receipt = root.appending(path: "receipt")
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
+                                  cache: SessionCache(directory: root.appending(path: "cache")))
+        var sends = 0
+        rpc.onRequest = { method, _ in
+            if ["thread/start", "turn/start", "turn/steer", "turn/interrupt"].contains(method) {
+                print("request", method)
+                sends += 1
+            }
+        }
+        let target: RPC.Mode = transport == "managed" ? .managed : .existing
+        print("client", ProcessInfo.processInfo.processIdentifier, phase, transport)
+        if phase == "start" {
+            await workspace.restoreSavedData()
+            await workspace.connect(target)
+            try require(workspace.connected, workspace.error ?? "Could not connect")
+            let thread = try await workspace.createSession(cwd: home)
+            workspace.selectedSession = thread
+            let turn = try requireValue(try await workspace.send("Return OK", thread: thread), "Missing turn")
+            let running = await wait(.seconds(10)) { workspace.liveTurns[thread] == turn }
+            try require(running && sends == 2, "Expected one running turn")
+            await workspace.flushCache()
+            try [thread, turn].joined(separator: "\n").write(to: receipt, atomically: true, encoding: .utf8)
+            print("started", thread, turn, "child", workspace.managedProcessIdentity?.pid ?? 0)
+            let quit = await wait(.seconds(30)) { FileManager.default.fileExists(atPath: root.appending(path: "quit").path) }
+            try require(quit && sends == 2, "Unexpected mutation or missing quit signal")
+            await workspace.saveBeforeQuit()
+            return
+        }
+        let ids = try String(contentsOf: receipt, encoding: .utf8).components(separatedBy: "\n")
+        try require(ids.count == 2, "Invalid recovery fixture")
+        if env["CODESHEPHERD_RECOVERY_RENDER"] == "1" {
+            _ = NSApplication.shared.setActivationPolicy(.prohibited)
+            await workspace.restoreSavedData()
+            render(workspace, path: root.appending(path: "offline.png").path)
+        }
+        await workspace.open()
+        let ready = await wait(.seconds(12)) { workspace.connected && !workspace.connecting }
+        try require(ready && workspace.mode == target, workspace.attachmentMessage ?? workspace.error ?? "Wrong transport")
+        let thread = ids[0], turn = ids[1]
+        try require(workspace.selectedSession == thread && workspace.sessions[thread] != nil, "Lost original session")
+        print("restored", thread, turn, workspace.turns[turn]?.status ?? "missing", "child", workspace.managedProcessIdentity?.pid ?? 0)
+        if target == .existing {
+            try require(workspace.liveTurns[thread] == turn, "Original turn no longer live")
+            try Data().write(to: root.appending(path: "finish"))
+            let done = await wait(.seconds(15)) { workspace.turns[turn]?.status == "completed" }
+            try require(done, "Missing completion from independent server")
+        } else {
+            try require(workspace.liveTurns[thread] == nil && workspace.turns[turn]?.status == "interrupted",
+                        "Expected interrupted history")
+            try require(workspace.selected.map(workspace.workbenchStatus) == "Interrupted" &&
+                        workspace.sessionChatAction(for: thread) == .send, "Original session cannot accept a follow-up")
+            if env["CODESHEPHERD_RECOVERY_RENDER"] == "1" {
+                render(workspace, path: root.appending(path: "restored.png").path)
+            }
+        }
+        try require(sends == 0, "Recovery changed the conversation")
+        print("recovered", workspace.turns[turn]?.status ?? "missing", "mutations", sends)
+        rpc.close()
     }
 
     @MainActor

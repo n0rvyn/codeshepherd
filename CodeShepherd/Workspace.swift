@@ -1591,6 +1591,7 @@ final class Workspace: ObservableObject {
     private var reviewThreads: [String: String] = [:]
     private var reviewTurns: Set<String> = []
     private var lastMode: RPC.Mode?
+    private var lastCodexConnectionID: String?
     private var socketPath: String?
 
     init(telemetry: TelemetryStore? = nil, rpc: RPC? = nil, cache: SessionCache? = nil,
@@ -1636,6 +1637,8 @@ final class Workspace: ObservableObject {
     }
 
     func saveBeforeQuit() async {
+        observationTask?.cancel()
+        connectionTask?.cancel()
         asyncQuestionExpiryTask?.cancel()
         sessionManager.claude.client.close()
         receiver?.stop()
@@ -1653,6 +1656,10 @@ final class Workspace: ObservableObject {
             defer { self.cacheReady = true }
             do {
                 guard let index = try await cache.index() else { return }
+                if lastMode == nil {
+                    lastCodexConnectionID = index.lastCodexConnectionID
+                    if lastCodexConnectionID == evaluationConnectionIdentity(.managed) { lastMode = .managed }
+                }
                 restoredSessionIDs = Set(index.sessions.map(\.id))
                 self.sessions = Dictionary(index.sessions.map { session in
                     var saved = session
@@ -1751,7 +1758,8 @@ final class Workspace: ObservableObject {
         removedHistory.removeAll()
         let savedSessions = sessions.merging(hiddenCachedSessions) { visible, _ in visible }
         let index = SessionCache.Index(sessions: Array(savedSessions.values), selected: selectedSession,
-                                       lastRefreshed: lastRefreshed, unread: unreadSessions, favorites: favoriteSessions)
+                                       lastRefreshed: lastRefreshed, unread: unreadSessions, favorites: favoriteSessions,
+                                       lastCodexConnectionID: lastCodexConnectionID)
         do {
             let histories = try Dictionary(uniqueKeysWithValues: dirty.subtracting(removed).map { id in
                 let values = turns.values.filter { $0.thread == id }
@@ -1776,11 +1784,27 @@ final class Workspace: ObservableObject {
         }
     }
 
+    private var shouldRestoreManagedServer: Bool {
+        if let lastCodexConnectionID {
+            return lastCodexConnectionID == evaluationConnectionIdentity(.managed)
+        }
+        // Older indexes have no transport record. Prefer a reachable independent server.
+        // Only recover an unfinished local session when its socket is absent.
+        guard let id = selectedSession, restoredSessionIDs.contains(id),
+              sessions[id]?.origin == .local(.codex, id: id),
+              workbenchTurn(for: id)?.status == "inProgress" else { return false }
+        return UnixWebSocket.isMissing(at: RPC.existingSocketPath(override: nil))
+    }
+
     private func attachInBackground(socketPath: String?) async {
         if let connectionTask { await connectionTask.value; return }
         let task = Task { [weak self] in
-            guard let self else { return }
-            await self.connect(.existing, socketPath: socketPath, quietly: true)
+            guard let self, !Task.isCancelled, !self.connected, !self.startingSession else { return }
+            if socketPath == nil, self.shouldRestoreManagedServer {
+                await self.connect(.managed, quietly: true)
+            } else {
+                await self.connect(.existing, socketPath: socketPath ?? self.socketPath, quietly: true)
+            }
         }
         connectionTask = task
         await task.value
@@ -2288,8 +2312,6 @@ final class Workspace: ObservableObject {
             if UnixWebSocket.isMissing(at: path) {
                 let message = "No existing Codex socket at \(path)."
                 if attachmentMessage != message { attachmentMessage = message }
-                lastMode = target
-                self.socketPath = socketPath
                 return
             }
         }
@@ -2298,14 +2320,17 @@ final class Workspace: ObservableObject {
         connecting = true
         if !quietly { error = nil }
         attachmentMessage = nil
-        lastMode = target
-        self.socketPath = socketPath
         defer { connecting = false }
         do {
             if target == .managed { await startTelemetry() }
+            try Task.checkCancellation()
             _ = try await rpc.connect(mode: target, executable: executable,
                                       telemetry: target == .managed ? httpCollector : nil, socketPath: socketPath)
+            lastMode = target
+            self.socketPath = socketPath
+            lastCodexConnectionID = evaluationConnectionIdentity(target)
             mode = target
+            scheduleCacheWrite()
             if target == .existing {
                 telemetryStatus = "Existing Codex sessions keep their own export settings."
             } else if httpCollector != nil {
@@ -2338,6 +2363,8 @@ final class Workspace: ObservableObject {
         } catch {
             if target == .existing {
                 attachmentMessage = "Couldn't attach to the existing Codex server. " + (attachmentMessage ?? error.localizedDescription)
+            } else if quietly {
+                attachmentMessage = attachmentMessage ?? error.localizedDescription
             } else {
                 self.error = attachmentMessage ?? error.localizedDescription
             }
@@ -3117,6 +3144,8 @@ final class Workspace: ObservableObject {
 
     private func historyNeedsRefresh(_ thread: String) async -> Bool {
         if loadedHistory.contains(thread) { return false }
+        // A disconnected turn can end within the same server timestamp as the cached snapshot.
+        if workbenchTurn(for: thread)?.status == "inProgress", liveTurns[thread] == nil { return true }
         guard cachedComplete.contains(thread), !needsPromptBackfill(thread),
               let saved = historyVersions[thread] else { return true }
         if serverVersions[thread] == nil {
