@@ -3,6 +3,10 @@ options:
   deploymentTarget:
     macOS: "15.0"
 settings:
+  configs:
+    Release:
+      # Avoid runtime type-name decoding when mounting the SwiftUI workbench.
+      OTHER_SWIFT_FLAGS: "$(inherited) -Xfrontend -disable-concrete-type-metadata-mangled-name-accessors"
   base:
     SWIFT_VERSION: "5.0"
     CODE_SIGN_IDENTITY: Apple Development
