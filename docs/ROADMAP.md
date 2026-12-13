@@ -33,6 +33,20 @@ The Evaluation sidebar placement remains open for design review. The proposal pr
 
 [Research report](../reports/CodeShepherd%20%E8%B7%A8%E4%BC%9A%E8%AF%9D%E8%A1%8C%E4%B8%BA%E5%88%86%E6%9E%90.md)
 
+## Under consideration
+
+### Verified file handoffs between workflow steps
+
+Extend [workflow handoffs](../CodeShepherd/WorkflowOperations.swift) so a step can share a named file alongside its final response. Record which run and step produced the file, its type, and its content hash. Verify the required file before passing it to a dependent step.
+
+For example, if a report step promises a CSV but returns only a message saying “Export complete,” show which file is missing and keep the chart step from starting. A valid CSV should reach the chart step with the same content hash.
+
+### Separate retrieval and analysis checks in Evaluation
+
+For a reviewed case, check whether the agent retrieved the expected records, then check whether its conclusions follow from the records it actually received. Report both results with the evidence for each.
+
+For example, if page two fails to load, the agent can still sum page one correctly. Retrieval fails, the calculation passes for the available rows, and the overall case fails. With both pages present and an incorrect total, only the analysis check fails.
+
 ## Completed
 
 - [x] Session Insight → Repeated activity → Commands shows each run's duration and status in chronological order. Runs after the first successful completion are highlighted, and each row opens its original Workflow event. The summary chart counts runs.
