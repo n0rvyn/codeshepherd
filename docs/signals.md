@@ -52,6 +52,7 @@ The App Server inventory below was generated from installed Codex CLI **0.169.1*
 - Built-in Codex slash commands are reserved. A leading `/goal` uses `thread/goal/set` with user origin. Claude Code follows its own submission path without Codex skill conversion.
 - Session Evaluation saves an acknowledged opening Codex goal as a selectable source. For older sessions, it uses the rollout path from `thread/read` and requires a goal update before the first execution and a goal-triggered first turn. This preserves the opening objective when the current goal has since changed.
 - Auto Evaluation reads `thread/goal/get` on a completed candidate turn and handles `thread/goal/updated` when the completion update arrives afterwards. Only `complete` can qualify a Goal. An ordinary Codex turn needs a final answer and a successful same-thread delivery check. The check is bound to its original turn through a persisted receipt and a distinct `clientUserMessageId`; the prompt also carries the receipt marker so the transcript remains attributable when older servers omit the ID. Check turns do not enter the user source list or replace the evaluated turn.
+- Ordinary checks require a status and explanation. A `WAITING` receipt carries the original turn and prerequisite across later checks in the same session, origin and automation period. To resolve it the agent appends a JSON line with `action`, `message` and `result`. Approval, cancellation or replacement must cite a user message from the checked turn. Previously approved work can finish later with `completed`. Delivery of guarded work also requires a result excerpt from that turn's final answer. The app checks quote provenance. The agent interprets intent and the evaluator checks actual evidence. Cancellation or replacement starts a new scope for automatic criteria.
 - **Choose from Codex** saves a reviewed provider, catalog model and endpoint. If Codex exposes an environment credential reference, the picker displays its name. The credential value stays in Codex's environment. The app validates each reviewed route with `modelProvider/list` and the provider-scoped `model/list`. A missing provider, changed endpoint, missing catalog model or unsupported reasoning effort can select an explicitly reviewed fallback before any turn starts. An unconfirmed response stops validation. Run History shows the selected endpoint and the reason for using the fallback. The app checks the selected endpoint again immediately before dispatch. Existing revisions with a manually entered pair use exact model and provider readback.
 - Eval cases snapshot only the explicitly selected final-answer item of the recorded root turn. Checks rerun locally from that versioned snapshot.
 - An isolated Codex 0.170.0 run kept the provider's message item ID in both the live final-answer item and the reopened App Server history. The provider's response ID appeared only in the opt-in raw completion notifications. Raw item notifications reported the item and turn, while raw completion notifications reported the response and turn. Neither payload contained both IDs. In a turn that made two provider requests, the tool item and final-answer item preceded their respective completion notifications. Restarting App Server restored the final item but replayed neither raw notification. The captured OTLP traces carried exact turn scope on some spans and contained neither provider ID.
@@ -237,10 +238,23 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - `item/tool/requestUserInput`
 - `mcpServer/elicitation/request`
 
-Approvals displays the recognized empty Chrome Computer Use form as **Allow** or **Decline**.
-Both reply to the original elicitation ID. **Allow** returns `accept` with an empty object,
-and **Decline** returns `decline` with null content. Other MCP forms and URL requests keep
-their existing reply behavior. Decision Profiles rank only actions the request supports.
+For a Codex `cua_repl` empty app consent form, the inspector reads the
+`computer-use` connector's `mcp_tool_call` request metadata. When `_meta.persist`
+lists supported scopes, it sends the selected reply to the original elicitation ID.
+
+| Button | When offered | Action | Content | Response metadata |
+| --- | --- | --- | --- | --- |
+| Allow | Always | `accept` | `{}` | None |
+| Allow for this session | List contains `session` | `accept` | `{}` | `_meta.persist = "session"` |
+| Always allow | List contains `always` | `accept` | `{}` | `_meta.persist = "always"` |
+| Cancel | Always | `cancel` | `null` | `_meta.codex_approval_cancellation_reason = "user"` |
+
+Only an explicit button press requests extended access. Decision Profiles can
+suggest only the single-call action or cancellation for these requests. Computer
+Use manages the lifetime of the grant. CodeShepherd does not store permissions.
+Legacy empty forms without recognized scope metadata retain **Allow** and
+**Decline** (`decline` with null content). Other MCP forms and URL requests keep
+their existing reply behavior.
 
 ### Server requests handled by other clients or outside this workflow
 

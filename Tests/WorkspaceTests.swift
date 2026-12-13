@@ -227,10 +227,10 @@ final class WorkspaceTests: XCTestCase {
         let chrome = try request(server: "cua_repl", schema: empty)
         XCTAssertEqual(chrome.computerUseApp, "Google Chrome")
         XCTAssertEqual(chrome.title, "Computer Use approval")
-        XCTAssertEqual(chrome.computerUseDecision(allow: true).string("action"), "accept")
-        XCTAssertEqual(chrome.computerUseDecision(allow: true).object("content")?.isEmpty, true)
-        XCTAssertEqual(chrome.computerUseDecision(allow: false).string("action"), "decline")
-        XCTAssertTrue(chrome.computerUseDecision(allow: false)["content"] is NSNull)
+        XCTAssertEqual(chrome.computerUseDecision(.once)?.string("action"), "accept")
+        XCTAssertEqual(chrome.computerUseDecision(.once)?.object("content")?.isEmpty, true)
+        XCTAssertEqual(chrome.computerUseDecision(.decline)?.string("action"), "decline")
+        XCTAssertTrue(chrome.computerUseDecision(.decline)?["content"] is NSNull)
         XCTAssertNil(try request(server: "another", schema: empty).computerUseApp)
         XCTAssertNil(try request(server: "cua_repl", schema: empty, mode: "url",
                                  url: "https://example.com").computerUseApp)
@@ -242,6 +242,45 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNil(try request(server: "cua_repl", schema: ["type": "object", "properties": [
             "field": ["type": "string"]
         ]]).computerUseApp)
+    }
+
+    func testComputerUseScopesAreExplicitAndBoundToTheRequest() throws {
+        func request(_ modes: Any, server: String = "cua_repl", connector: String = "computer-use",
+                     kind: String = "mcp_tool_call") throws -> HumanRequest {
+            let params: JSONObject = [
+                "serverName": server, "threadId": "thread", "mode": "form",
+                "message": "Allow Computer Use to use \"Google Chrome\"?",
+                "requestedSchema": ["type": "object", "properties": [:] as JSONObject] as JSONObject,
+                "_meta": ["codex_approval_kind": kind, "connector_id": connector, "persist": modes] as JSONObject
+            ]
+            return try XCTUnwrap(HumanRequest(message: ["id": 0, "method": "mcpServer/elicitation/request",
+                                                         "params": params]))
+        }
+        let chrome = try request(["always", "session", "session", "unknown"])
+        XCTAssertEqual(chrome.computerUseChoices, [.once, .session, .always, .cancel])
+        XCTAssertEqual(chrome.decisionFacts(project: "/tmp/docs")?.actions, [.accept, .cancel])
+        XCTAssertNil(chrome.computerUseDecision(.once)?["_meta"])
+        XCTAssertNil(chrome.computerUseDecision(.decline))
+        for choice in [HumanRequest.ComputerUseChoice.session, .always] {
+            let reply = try XCTUnwrap(chrome.computerUseDecision(choice))
+            XCTAssertEqual(reply.string("action"), "accept")
+            XCTAssertEqual(reply.object("content")?.isEmpty, true)
+            XCTAssertEqual(reply["_meta"] as? [String: String], ["persist": choice.rawValue])
+        }
+        let cancel = try XCTUnwrap(chrome.computerUseDecision(.cancel))
+        XCTAssertEqual(cancel.string("action"), "cancel")
+        XCTAssertTrue(cancel["content"] is NSNull)
+        XCTAssertEqual(cancel["_meta"] as? [String: String], ["codex_approval_cancellation_reason": "user"])
+        let session = try request(["session"])
+        XCTAssertEqual(session.computerUseChoices, [.once, .session, .cancel])
+        XCTAssertNil(session.computerUseDecision(.always))
+        XCTAssertEqual(try request(["always"]).computerUseChoices, [.once, .always, .cancel])
+        XCTAssertEqual(try request(["unknown"]).computerUseChoices, [.once, .cancel])
+        for other in try [request("always"), request(["always"], server: "other"),
+                          request(["always"], connector: "other"), request(["always"], kind: "other")] {
+            XCTAssertEqual(other.computerUseChoices, [.decline, .once])
+            XCTAssertNil(other.computerUseDecision(.always))
+        }
     }
 
     func testApprovalModelRequestScopesProjectExcerptsAndValidatesActions() throws {

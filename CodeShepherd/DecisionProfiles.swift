@@ -558,15 +558,50 @@ extension HumanRequest {
             .map { String(message[$0]) }.first
     }
 
-    func computerUseDecision(allow: Bool) -> JSONObject {
-        if allow { return ["action": "accept", "content": [:] as JSONObject] }
-        return decision(accept: false)
+    enum ComputerUseChoice: String {
+        case once, session, always, cancel, decline
+
+        var title: String {
+            switch self {
+            case .once: "Allow"
+            case .session: "Allow for this session"
+            case .always: "Always allow"
+            case .cancel: "Cancel"
+            case .decline: "Decline"
+            }
+        }
+    }
+
+    var computerUseChoices: [ComputerUseChoice] {
+        guard isEmptyMCPApproval else { return [] }
+        guard computerUseApp != nil, let meta = data.object("_meta"),
+              meta.string("connector_id") == "computer-use",
+              meta.string("codex_approval_kind") == "mcp_tool_call",
+              let modes = meta["persist"] as? [String] else { return [.decline, .once] }
+        var choices: [ComputerUseChoice] = [.once]
+        if modes.contains("session") { choices.append(.session) }
+        if modes.contains("always") { choices.append(.always) }
+        return choices + [.cancel]
+    }
+
+    func computerUseDecision(_ choice: ComputerUseChoice) -> JSONObject? {
+        guard computerUseChoices.contains(choice) else { return nil }
+        switch choice {
+        case .once: return ["action": "accept", "content": [:] as JSONObject]
+        case .session, .always:
+            return ["action": "accept", "content": [:] as JSONObject, "_meta": ["persist": choice.rawValue]]
+        case .cancel:
+            return ["action": "cancel", "content": NSNull(), "_meta": ["codex_approval_cancellation_reason": "user"]]
+        case .decline: return decision(accept: false)
+        }
     }
 
     func decisionFacts(project: String, changedFiles: [JSONObject] = []) -> DecisionProfile.Facts? {
         guard finished == nil else { return nil }
         if let app = computerUseApp {
-            return .init(project: project, kind: .computerUse, target: app)
+            // Recommendations never grant session or persistent access.
+            return .init(project: project, kind: .computerUse, target: app,
+                         actions: [.accept, computerUseChoices.contains(.cancel) ? .cancel : .decline])
         }
         if isEmptyMCPApproval, let server = data.string("serverName") {
             return .init(project: project, kind: .mcpApproval, target: server)

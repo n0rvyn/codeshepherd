@@ -3444,10 +3444,10 @@ struct WorkflowView: View {
             .filter { $0.start != .distantPast }.map { ($0.activityIdentity, $0.start) },
             uniquingKeysWith: min)
         lazy var longestMainTurn = WorkflowLongestTurn.longest(in: lanes.first { !$0.isUser && $0.depth == 0 }?.turns ?? [])
-        lazy var latestCards: [Span] = latestSpans { $0.item != nil || $0.request != nil }
+        lazy var latestCards: [Span] = latestSpans { $0.record != nil || $0.request != nil }
         lazy var latestChatMessages: [Span] = latestSpans { span in
-            guard let item = span.item, item.kind == "userMessage" || item.kind == "agentMessage",
-                  !span.isReviewInput, let text = item.detail else { return false }
+            guard let record = span.record, record.activity.kind == "userMessage" || record.activity.kind == "agentMessage",
+                  !span.isReviewInput, let text = record.activity.detail else { return false }
             return !text.isEmpty
         }
 
@@ -3460,7 +3460,7 @@ struct WorkflowView: View {
             for lane in lanes {
                 for span in lane.spans {
                     guard span.start != .distantPast, isCandidate(span) else { continue }
-                    let source = Source(category: span.category, isUser: span.item?.kind == "userMessage")
+                    let source = Source(category: span.category, isUser: span.record?.activity.kind == "userMessage")
                     if let previous = latest[source], (previous.start, previous.id) >= (span.start, span.id) { continue }
                     latest[source] = span
                 }
@@ -3759,8 +3759,8 @@ struct WorkflowView: View {
         let id: String
         let start: Date
         let finish: Date?
-        private let entry: Entry?
-        var item: Activity? { entry?.item }
+        let record: ActivityRecord?
+        var item: Activity? { record?.activity }
         private let requestRecord: RequestRecord?
         var request: HumanRequest? { requestRecord?.request }
         let current: Bool
@@ -3768,11 +3768,11 @@ struct WorkflowView: View {
         let failed: Bool
         let source: String?
         var activityIdentity: String {
-            item?.workflowMessageID?.uuidString ?? item?.queuedMessageID?.uuidString ?? id
+            record?.activity.workflowMessageID?.uuidString ?? id
         }
-        var isReviewInput: Bool { category == .guardian && item?.kind == "userMessage" }
-        var thread: String? { item?.thread ?? request?.thread }
-        var duration: TimeInterval? { item?.reportedDuration }
+        var isReviewInput: Bool { category == .guardian && record?.activity.kind == "userMessage" }
+        var thread: String? { record?.activity.thread ?? requestRecord?.request.thread }
+        var duration: TimeInterval? { record?.activity.reportedDuration }
         var waiting: Bool { request != nil && finish == nil }
         let toolKind: WorkflowToolKind?
         var toolTypeName: String? { toolKind?.title }
@@ -3788,97 +3788,128 @@ struct WorkflowView: View {
             self.id = id
             self.start = start
             self.finish = finish
-            self.entry = entry
+            record = entry?.record
             requestRecord = request.map(RequestRecord.init)
             self.current = current
             self.category = category
-            toolKind = WorkflowToolKind(activity: entry?.item, category: category)
+            toolKind = WorkflowToolKind(kind: entry?.record.activity.kind, category: category)
             self.source = source
-            failed = entry?.item.failed == true || (entry?.item.exitCode ?? 0) != 0
+            failed = entry?.record.activity.failed == true || (entry?.record.activity.exitCode ?? 0) != 0
         }
 
-        lazy var operationName: String = {
-            if isReviewInput { return "Review input" }
-            if let request { return request.finished == nil ? request.waitLabel : request.title }
-            guard let item else { return category.title }
-            if item.kind == "agentMessage" { return overviewLabel.singular }
-            if item.kind == "commandExecution", item.title == item.command {
-                return WorkflowOverviewLabel.commandLabel(String(item.title.prefix(160)))
-            }
-            return item.diagnosticTitle
-        }()
+        // Keep text storage off historical spans until a view needs a label.
+        private final class Labels {
+            var operationName: String?
+            var name: String?
+            var overviewLabel: WorkflowOverviewLabel?
+            var groupLabel: WorkflowOverviewLabel?
+            var overviewName: String?
+            var help: String?
+        }
 
-        lazy var name: String = {
-            let title: String
-            if let request {
-                title = request.finished == nil ? request.waitLabel : request.title
-            } else if let item {
-                let preview = item.detail?.split(whereSeparator: \.isNewline).first.map { String($0.prefix(160)) }
-                switch item.kind {
-                case "userMessage": title = isReviewInput ? "Review input" : preview ?? item.title
-                case "agentMessage":
-                    title = (item.messagePhase == "final_answer" ? "Final reply" : "Agent update")
-                        + (preview.map { " · " + $0 } ?? "")
-                case "mcpToolCall":
-                    title = [item.toolServer, item.title].compactMap { $0 }.joined(separator: " / ")
-                case "commandExecution" where item.title == item.command:
-                    title = WorkflowOverviewLabel.commandLabel(item.title)
-                default: title = item.title
+        private lazy var labels = Labels()
+
+        private func cached<Value>(_ key: ReferenceWritableKeyPath<Labels, Value?>, make: () -> Value) -> Value {
+            if let value = labels[keyPath: key] { return value }
+            let value = make()
+            labels[keyPath: key] = value
+            return value
+        }
+
+        var operationName: String {
+            cached(\.operationName) {
+                if isReviewInput { return "Review input" }
+                if let request { return request.finished == nil ? request.waitLabel : request.title }
+                guard let item else { return category.title }
+                if item.kind == "agentMessage" { return overviewLabel.singular }
+                if item.kind == "commandExecution", item.title == item.command {
+                    return WorkflowOverviewLabel.commandLabel(String(item.title.prefix(160)))
                 }
-            } else {
-                title = category.title
+                return item.diagnosticTitle
             }
-            return source.map { $0 + " · " + title } ?? title
-        }()
-        lazy var overviewLabel: WorkflowOverviewLabel = {
-            if let request {
-                return request.finished == nil
-                    ? WorkflowOverviewLabel(request.waitLabel, plural: "requests waiting")
-                    : WorkflowOverviewLabel("Request closed", plural: "requests closed")
+        }
+
+        var name: String {
+            cached(\.name) {
+                let title: String
+                if let request {
+                    title = request.finished == nil ? request.waitLabel : request.title
+                } else if let item {
+                    let preview = item.detail?.split(whereSeparator: \.isNewline).first.map { String($0.prefix(160)) }
+                    switch item.kind {
+                    case "userMessage": title = isReviewInput ? "Review input" : preview ?? item.title
+                    case "agentMessage":
+                        title = (item.messagePhase == "final_answer" ? "Final reply" : "Agent update")
+                            + (preview.map { " · " + $0 } ?? "")
+                    case "mcpToolCall":
+                        title = [item.toolServer, item.title].compactMap { $0 }.joined(separator: " / ")
+                    case "commandExecution" where item.title == item.command:
+                        title = WorkflowOverviewLabel.commandLabel(item.title)
+                    default: title = item.title
+                    }
+                } else {
+                    title = category.title
+                }
+                return source.map { $0 + " · " + title } ?? title
             }
-            guard let item else { return WorkflowOverviewLabel(category.title, plural: category.title) }
-            if item.skillReadPaths != nil { return WorkflowOverviewLabel("Read skill", plural: "skill reads") }
-            switch item.kind {
-            case "userMessage":
-                return isReviewInput ? WorkflowOverviewLabel("Review input", plural: "review inputs")
-                    : WorkflowOverviewLabel("Your message", plural: "messages from you")
-            case "agentMessage":
-                return item.messagePhase == "final_answer"
-                    ? WorkflowOverviewLabel("Final reply", plural: "final replies")
-                    : WorkflowOverviewLabel("Agent update", plural: "agent updates")
-            case "commandExecution":
-                return item.failed || (item.exitCode ?? 0) != 0
-                    ? WorkflowOverviewLabel("Command failed", plural: "commands failed")
-                    : WorkflowOverviewLabel("Run command", plural: "commands")
-            case "mcpToolCall", "dynamicToolCall": return WorkflowOverviewLabel("Call tool", plural: "tool calls")
-            case "fileChange": return WorkflowOverviewLabel("Edit files", plural: "file edits")
-            case "hookRun": return WorkflowOverviewLabel("Run hook", plural: "hook runs")
-            case "webSearch": return WorkflowOverviewLabel("Search the web", plural: "web searches")
-            case "imageView": return WorkflowOverviewLabel("View image", plural: "images viewed")
-            case "plan": return WorkflowOverviewLabel("Update plan", plural: "plan updates")
-            default: return WorkflowOverviewLabel(item.title, plural: category.title.lowercased())
+        }
+        var overviewLabel: WorkflowOverviewLabel {
+            cached(\.overviewLabel) {
+                if let request {
+                    return request.finished == nil
+                        ? WorkflowOverviewLabel(request.waitLabel, plural: "requests waiting")
+                        : WorkflowOverviewLabel("Request closed", plural: "requests closed")
+                }
+                guard let item else { return WorkflowOverviewLabel(category.title, plural: category.title) }
+                if item.skillReadPaths != nil { return WorkflowOverviewLabel("Read skill", plural: "skill reads") }
+                switch item.kind {
+                case "userMessage":
+                    return isReviewInput ? WorkflowOverviewLabel("Review input", plural: "review inputs")
+                        : WorkflowOverviewLabel("Your message", plural: "messages from you")
+                case "agentMessage":
+                    return item.messagePhase == "final_answer"
+                        ? WorkflowOverviewLabel("Final reply", plural: "final replies")
+                        : WorkflowOverviewLabel("Agent update", plural: "agent updates")
+                case "commandExecution":
+                    return item.failed || (item.exitCode ?? 0) != 0
+                        ? WorkflowOverviewLabel("Command failed", plural: "commands failed")
+                        : WorkflowOverviewLabel("Run command", plural: "commands")
+                case "mcpToolCall", "dynamicToolCall": return WorkflowOverviewLabel("Call tool", plural: "tool calls")
+                case "fileChange": return WorkflowOverviewLabel("Edit files", plural: "file edits")
+                case "hookRun": return WorkflowOverviewLabel("Run hook", plural: "hook runs")
+                case "webSearch": return WorkflowOverviewLabel("Search the web", plural: "web searches")
+                case "imageView": return WorkflowOverviewLabel("View image", plural: "images viewed")
+                case "plan": return WorkflowOverviewLabel("Update plan", plural: "plan updates")
+                default: return WorkflowOverviewLabel(item.title, plural: category.title.lowercased())
+                }
             }
-        }()
+        }
 
         var isRoutineHook: Bool { item?.kind == "hookRun" && !failed }
 
-        lazy var groupLabel: WorkflowOverviewLabel = {
-            guard let item, item.kind == "commandExecution", item.title == item.command,
-                  !failed, (item.exitCode ?? 0) == 0,
-                  let executable = WorkflowOverviewLabel.executable(in: item.title) else { return overviewLabel }
-            return WorkflowOverviewLabel("Run " + executable, plural: executable + " commands")
-        }()
+        var groupLabel: WorkflowOverviewLabel {
+            cached(\.groupLabel) {
+                guard let item, item.kind == "commandExecution", item.title == item.command,
+                      !failed, (item.exitCode ?? 0) == 0,
+                      let executable = WorkflowOverviewLabel.executable(in: item.title) else { return overviewLabel }
+                return WorkflowOverviewLabel("Run " + executable, plural: executable + " commands")
+            }
+        }
 
-        lazy var overviewName: String = {
-            guard let item, item.kind == "commandExecution", item.title == item.command else { return name }
-            let action = overviewLabel.singular
-            return WorkflowOverviewLabel.executable(in: item.title).map { action + " · " + $0 } ?? action
-        }()
+        var overviewName: String {
+            cached(\.overviewName) {
+                guard let item, item.kind == "commandExecution", item.title == item.command else { return name }
+                let action = overviewLabel.singular
+                return WorkflowOverviewLabel.executable(in: item.title).map { action + " · " + $0 } ?? action
+            }
+        }
 
-        lazy var help: String = {
-            let status = failed ? " · Failed" : current ? " · Running" : ""
-            return "\(name) · \(category.title)\(status)"
-        }()
+        var help: String {
+            cached(\.help) {
+                let status = failed ? " · Failed" : current ? " · Running" : ""
+                return "\(name) · \(category.title)\(status)"
+            }
+        }
     }
 
     private func spans(_ items: [Entry], requests: [HumanRequest], session: Session, child: Bool) -> [Span] {
@@ -3888,7 +3919,7 @@ struct WorkflowView: View {
         }, uniquingKeysWith: min)
         let source = child ? session.titleForLane : nil
         let work = items.map { entry -> Span in
-            let item = entry.item
+            let item = entry.record.activity
             let start = item.started ?? item.finished ?? .distantPast
             let current = item.isRunning && item.started != nil &&
                 (workspace.liveTurns[item.thread] == item.turn ||
@@ -4051,9 +4082,9 @@ enum WorkflowCategory: String, CaseIterable, Identifiable {
 private enum WorkflowToolKind: CaseIterable {
     case shell, mcp, tool
 
-    init?(activity: Activity?, category: WorkflowCategory) {
-        guard category == .tools, let activity else { return nil }
-        switch activity.kind {
+    init?(kind: String?, category: WorkflowCategory) {
+        guard category == .tools, let kind else { return nil }
+        switch kind {
         case "commandExecution": self = .shell
         case "mcpToolCall": self = .mcp
         default: self = .tool
@@ -4272,7 +4303,67 @@ private struct WorkflowFilterBar: NSViewRepresentable {
 
 
 private final class FilterCell: NSButtonCell {
-    var icon: NSImage?
+    var icon: NSImage? { didSet { drawing = nil } }
+
+    private struct Appearance: Equatable {
+        let frame: CGRect
+        let scale: CGFloat
+        let style: NSAppearance.Name
+        let accent: NSColor
+        let state: NSControl.StateValue
+        let keyWindow: Bool
+        let mainWindow: Bool
+        let active: Bool
+        let direction: NSUserInterfaceLayoutDirection
+    }
+
+    private var drawing: (appearance: Appearance, layer: CGLayer)?
+
+    override func draw(withFrame frame: NSRect, in view: NSView) {
+        guard isEnabled, !isHighlighted, !showsFirstResponder, !frame.isEmpty,
+              frame.origin == .zero, view.isFlipped, let window = view.window,
+              let graphics = NSGraphicsContext.current?.cgContext,
+              let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB) else {
+            drawing = nil
+            super.draw(withFrame: frame, in: view)
+            return
+        }
+        let scale = window.backingScaleFactor
+        let pixels = graphics.convertToDeviceSpace(frame)
+        // Leave fractional positions, printing at other scales and transformed
+        // controls to AppKit rather than resampling their text.
+        guard pixels == pixels.integral, graphics.ctm.a == scale, graphics.ctm.d == -scale,
+              graphics.ctm.b == 0, graphics.ctm.c == 0 else {
+            super.draw(withFrame: frame, in: view)
+            return
+        }
+        let appearance = Appearance(frame: frame, scale: scale, style: view.effectiveAppearance.name,
+                                    accent: accent, state: state, keyWindow: window.isKeyWindow,
+                                    mainWindow: window.isMainWindow, active: NSApp.isActive,
+                                    direction: view.userInterfaceLayoutDirection)
+        if drawing?.appearance != appearance {
+            guard let layer = CGLayer(graphics, size: pixels.size, auxiliaryInfo: nil),
+                  let context = layer.context else {
+                super.draw(withFrame: frame, in: view)
+                return
+            }
+            context.scaleBy(x: scale, y: scale)
+            context.translateBy(x: 0, y: frame.height)
+            context.scaleBy(x: 1, y: -1)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            super.draw(withFrame: frame, in: view)
+            NSGraphicsContext.restoreGraphicsState()
+            drawing = (appearance, layer)
+        }
+        if let drawing {
+            graphics.saveGState()
+            graphics.translateBy(x: 0, y: frame.height)
+            graphics.scaleBy(x: 1, y: -1)
+            graphics.draw(drawing.layer, in: frame)
+            graphics.restoreGState()
+        }
+    }
 
     override func drawTitle(_ title: NSAttributedString, withFrame frame: NSRect, in controlView: NSView) -> NSRect {
         guard let icon else { return super.drawTitle(title, withFrame: frame, in: controlView) }
@@ -5294,7 +5385,7 @@ private struct InspectorPages: View {
         let session = workspace.sessions[item.thread]
         let isGuardian = session?.isGuardianReview == true
         let category = WorkflowCategory(item: item, isGuardian: isGuardian)
-        let toolKind = WorkflowToolKind(activity: item, category: category)
+        let toolKind = WorkflowToolKind(kind: item.kind, category: category)
         let icon: String
         switch item.kind {
         case "imageView", "imageGeneration": icon = "photo"
@@ -5702,7 +5793,7 @@ private struct InspectorLinkSurface: ViewModifier {
 
 struct RequestDetails: View {
     @MainActor static var sendAnswerTarget: ((String, CGRect) -> Void)?
-    @MainActor static var computerUseActionTarget: ((UUID, Bool, CGRect) -> Void)?
+    @MainActor static var computerUseActionTarget: ((UUID, HumanRequest.ComputerUseChoice, CGRect) -> Void)?
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
     @SessionRemembered("request.selected") private var selected: [String: String] = [:]
@@ -5755,7 +5846,7 @@ struct RequestDetails: View {
             if let app = request.computerUseApp {
                 LabeledContent("App", value: app)
             }
-            if request.questions.isEmpty {
+            if request.questions.isEmpty && !request.computerUseChoices.contains(.cancel) {
                 LabeledContent("Scope", value: request.method == "item/permissions/requestApproval" ? "This turn" : "This request")
             }
             if let reason = request.data.string("reason"), !reason.isEmpty {
@@ -5868,30 +5959,41 @@ struct RequestDetails: View {
             if let message = request.data.string("message") { Text(message).textSelection(.enabled) }
             if request.finished == nil {
                 decisionSuggestion
-                HStack {
-                    computerUseButton(allow: false)
-                    computerUseButton(allow: true)
+                ViewThatFits(in: .horizontal) {
+                    HStack { computerUseButtons }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading) { computerUseButtons }
                 }
             }
         }
     }
 
-    @ViewBuilder private func computerUseButton(allow: Bool) -> some View {
-        let button = Button {
-            workspace.reply(request, result: request.computerUseDecision(allow: allow))
-        } label: {
-            Text(allow ? "Allow" : "Decline")
+    private var computerUseButtons: some View {
+        ForEach(request.computerUseChoices, id: \.self) { choice in
+            computerUseButton(choice)
+        }
+    }
+
+    @ViewBuilder private func computerUseButton(_ choice: HumanRequest.ComputerUseChoice) -> some View {
+        let button = Button(choice.title) {
+            guard let result = request.computerUseDecision(choice) else { return }
+            workspace.reply(request, result: result)
+        }
+        let primary = switch choice {
+        case .once: !prefersDecline && !prefersCancel
+        case .cancel: prefersCancel
+        case .decline: prefersDecline
+        case .session, .always: false
         }
         Group {
-            if allow != prefersDecline { button.buttonStyle(PrimaryButtonStyle()) }
+            if primary { button.buttonStyle(PrimaryButtonStyle()) }
             else { button.buttonStyle(.bordered) }
         }
         .background {
             if Self.computerUseActionTarget != nil {
                 GeometryReader { proxy in
-                    Color.clear.onAppear { Self.computerUseActionTarget?(request.receipt, allow, proxy.frame(in: .global)) }
+                    Color.clear.onAppear { Self.computerUseActionTarget?(request.receipt, choice, proxy.frame(in: .global)) }
                         .onChange(of: proxy.frame(in: .global)) { _, frame in
-                            Self.computerUseActionTarget?(request.receipt, allow, frame)
+                            Self.computerUseActionTarget?(request.receipt, choice, frame)
                         }
                 }.allowsHitTesting(false)
             }
@@ -6290,7 +6392,7 @@ private struct WorkflowTurnPanel: View {
         guard let start = interval?.start ?? activity.started ?? activity.finished else { return nil }
         let end = interval?.end ?? (activity.finishedWithTurn == true ? start : activity.finished ?? (activity.isRunning ? liveEnd : nil) ?? start)
         let category = WorkflowCategory(item: activity, isGuardian: false)
-        let tint = WorkflowToolKind(activity: activity, category: category)?.tint(colors)
+        let tint = WorkflowToolKind(kind: activity.kind, category: category)?.tint(colors)
             ?? colors[category, default: category.defaultColor]
         return Mark(id: activity.id, start: start, end: max(start, end),
                     tint: activity.failed || (activity.exitCode ?? 0) != 0 ? .red : tint,
@@ -6768,7 +6870,7 @@ private struct WorkflowLiveActivity: View {
                     }
                     return Text(label)
                 },
-                             category: category, failed: failed, toolKind: WorkflowToolKind(activity: item, category: category),
+                             category: category, failed: failed, toolKind: WorkflowToolKind(kind: item.kind, category: category),
                              userMessage: !isReviewInput && item.kind == "userMessage",
                              message: isMessage ? item.detail : nil,
                              sender: item.claudeMessageQualifier.map { "You · " + $0 } ?? laneTitle,

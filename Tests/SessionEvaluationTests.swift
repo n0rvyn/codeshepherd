@@ -2,6 +2,53 @@ import XCTest
 @testable import CodeShepherd
 
 final class SessionEvaluationTests: XCTestCase {
+    func testBareDeliveryCannotStartAutomation() {
+        var check = SessionEvaluation.DeliveryCheck(id: UUID(), session: "root", origin: .local(.codex, id: "root"),
+                                                     originalTurn: "side", enabledSince: .distantPast)
+        check.receive(.init(turn: "check", status: "completed", ended: .now,
+                            evidence: [], deliveryIDs: [], finalReply: "DELIVERED"))
+        XCTAssertEqual(check.status, .unclear)
+    }
+
+    func testPendingWorkSurvivesRecoveryAndRequiresMatchingDecisionAndOutcome() throws {
+        typealias Check = SessionEvaluation.DeliveryCheck
+        var initial = Check(id: UUID(), session: "root", origin: .local(.codex, id: "root"),
+                            originalTurn: "main", enabledSince: .distantPast)
+        func reply(_ text: String) -> SessionEvaluation.Terminal {
+            .init(turn: "check", status: "completed", ended: .now, evidence: [], deliveryIDs: [], finalReply: text)
+        }
+        initial.receive(reply("WAITING\nImplementation needs approval."))
+        let saved = try JSONEncoder().encode(initial)
+        let restored = try JSONDecoder().decode(Check.self, from: saved)
+        func next(_ previous: Check, _ response: String, user: String, result: String = "") -> Check {
+            var check = Check(id: UUID(), session: "root", origin: previous.origin, originalTurn: "next",
+                              enabledSince: previous.enabledSince, pendingWork: previous.pendingWork)
+            check.receive(reply(response), userMessages: [user], originalReply: result)
+            return check
+        }
+        let approval = #"{"action":"approved","message":"Proceed.","result":""}"#
+        let spoof = next(restored, "DELIVERED\nFiled.\n" + approval, user: "File an issue.")
+        XCTAssertEqual(spoof.status, .awaitingApproval)
+        XCTAssertEqual(spoof.pendingWork?.turn, "main")
+        XCTAssertEqual(next(spoof, "PLAN_READY\nRevised.", user: "Revise the plan.").status, .awaitingApproval)
+        let approved = next(spoof, "IN_PROGRESS\nRunning tests.\n" + approval, user: "Proceed.")
+        XCTAssertEqual(approved.status, .inProgress)
+        XCTAssertEqual(approved.pendingWork?.approved, true)
+        XCTAssertEqual(next(approved, "DELIVERED\nFiled.", user: "File an issue.").status, .inProgress)
+        let done = "DELIVERED\nVerified.\n" + #"{"action":"completed","message":"","result":"Tests passed."}"#
+        XCTAssertEqual(next(approved, done, user: "Status?", result: "Still testing.").status, .unclear)
+        let finished = next(approved, done, user: "Status?", result: "Updated the app. Tests passed.")
+        XCTAssertEqual(finished.status, .delivered)
+        XCTAssertNil(finished.pendingWork)
+        for action in ["cancelled", "replaced"] {
+            let decision = #"{"action":"\#(action)","message":"Stop development. Plan only.","result":""}"#
+            let changed = next(restored, "PLAN_READY\nPlan supplied.\n" + decision, user: "Stop development. Plan only.")
+            XCTAssertNil(changed.pendingWork)
+            XCTAssertEqual(changed.scopeStart, "next")
+            XCTAssertEqual(changed.status, .planReady)
+        }
+    }
+
     @MainActor
     func testSavedAPIPresetsResolveWithoutCodexAndKeepCustomEndpoint() async throws {
         let suiteName = "CodeShepherdTests." + UUID().uuidString
@@ -1710,8 +1757,16 @@ final class SessionEvaluationTests: XCTestCase {
                     turn = "check-" + str(checks)
                     if checks == 1:
                         reply = "PLAN_READY\nThe requested proposal is ready for review."
-                    elif checks in (2, 3):
+                    elif checks == 2:
                         reply = "WAITING\nWaiting for your approval to start implementation."
+                    elif checks == 3:
+                        assert "waiting for a user decision" in status_prompt
+                        reply = "DELIVERED\nThe requested GitHub issue was filed."
+                    elif checks == 4:
+                        assert "Waiting for your approval to start implementation." in status_prompt
+                        reply = "DELIVERED\nThe targeted check ran.\n" + json.dumps({
+                            "action": "approved", "message": "Approved. Run the targeted check.",
+                            "result": "The requested check is delivered."})
                     else:
                         reply = "DELIVERED\nWork handed off."
                 else:
@@ -1788,13 +1843,13 @@ final class SessionEvaluationTests: XCTestCase {
         for session in ["root", "other"] {
             event("thread/started", ["thread": ["id": session, "name": "Fixture", "cwd": "/tmp"]])
         }
-        func start(_ turn: String, session: String = "root") {
+        func start(_ turn: String, session: String = "root", text: String? = nil) {
             var payload: JSONObject = ["id": turn, "status": "inProgress"]
             // This session's Goal turns carry Codex's whole-second timestamps.
             if session == "other" { payload["startedAt"] = floor(Date.now.timeIntervalSince1970) }
             event("turn/started", ["threadId": session, "turn": payload])
             event("item/completed", ["threadId": session, "turnId": turn,
-                "item": ["id": "message", "type": "userMessage", "content": [["type": "text", "text": source.text]]]])
+                "item": ["id": "message", "type": "userMessage", "content": [["type": "text", "text": text ?? source.text]]]])
         }
         func end(_ turn: String, session: String = "root", reply: String, status: String = "completed") {
             event("item/completed", ["threadId": session, "turnId": turn,
@@ -1826,18 +1881,24 @@ final class SessionEvaluationTests: XCTestCase {
         try await waitUntil { coordinator.deliveryHistory.checks["root"]?["plan-only"]?.status == .planReady }
         XCTAssertEqual(modelRequests, 0)
         XCTAssertNil(coordinator.active("root"))
-        start("progress")
+        start("progress", text: "Plan first. Run the targeted check only after I approve.")
         end("progress", reply: "The plan is ready. I am waiting for your approval to start.")
         try await waitUntil { coordinator.deliveryHistory.checks["root"]?["progress"]?.status == .awaitingApproval }
         XCTAssertEqual(modelRequests, 0)
         XCTAssertNil(coordinator.active("root"))
         XCTAssertFalse(workspace.evaluationSources("root").contains { ["check-1", "check-2"].contains($0.turn) })
-        start("side-request")
+        start("side-request", text: "File a separate GitHub issue.")
         end("side-request", reply: "The separate issue has been filed. The implementation plan still awaits approval.")
         try await waitUntil { coordinator.deliveryHistory.checks["root"]?["side-request"]?.status == .awaitingApproval }
         XCTAssertEqual(modelRequests, 0)
         XCTAssertNil(coordinator.active("root"))
-        start("initial")
+        let side = try XCTUnwrap(coordinator.deliveryHistory.checks["root"]?["side-request"])
+        XCTAssertEqual(side.pendingWork?.turn, "progress")
+        XCTAssertTrue(side.answer?.contains("GitHub issue was filed") == true)
+        let restored = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+        await restored.start()
+        XCTAssertEqual(restored.deliveryHistory.checks["root"]?["side-request"]?.pendingWork, side.pendingWork)
+        start("initial", text: "Approved. Run the targeted check.")
         event("item/completed", ["threadId": "root", "turnId": "initial",
             "item": ["id": "test", "type": "commandExecution", "command": "check-target", "status": "completed", "exitCode": 1]])
         end("initial", reply: "The requested check is delivered.")

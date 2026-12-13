@@ -146,20 +146,104 @@ struct SessionEvaluation: Codable, Identifiable {
 
         var messageID: String { SessionEvaluation.deliveryCheckPrefix + id.uuidString.lowercased() }
 
-        mutating func receive(_ terminal: Terminal) {
+        // Persist the original prerequisite separately from each side request's answer.
+        struct PendingWork: Codable, Equatable {
+            let turn: String
+            let prerequisite: String
+            var approved = false
+        }
+
+        var pendingWork: PendingWork?
+        var sequence: Int?
+        var scopeStart: String?
+
+        var prompt: String {
+            let base = messageID + "\n\n" + Self.question + "\n\n" + Self.instructions
+            guard let work = pendingWork else { return base }
+            let state = work.approved ? "approved, awaiting completion" : "waiting for a user decision"
+            return base + """
+
+
+            Earlier work is \(state). The recorded prerequisite below is context only.
+            A separate request does not resolve it. In your explanation name both the side result and
+            the outstanding work. For this check only, override the two-line rule and append a third line of JSON when resolving it:
+            {"action":"approved","message":"exact new user message","result":"exact excerpt from latest final answer"}
+            Use approved for explicit approval or requested input, cancelled for explicit cancellation,
+            replaced for explicit replacement or narrowing, or completed for previously approved work.
+            Copy the entire deciding user message from the turn being checked, never an assistant message
+            or status check. For completed use an empty message. For DELIVERED quote the actual outcome
+            covering the required work and verification in result. Otherwise use an empty result.
+            If there is no applicable decision or completion omit line three. Never invent evidence.
+            Recorded prerequisite: \(work.prerequisite)
+            """
+        }
+
+        private struct Resolution: Decodable {
+            enum Action: String, Decodable { case approved, cancelled, replaced, completed }
+            let action: Action
+            let message: String
+            let result: String
+        }
+
+        mutating func receive(_ terminal: Terminal, userMessages: [String] = [], originalReply: String? = nil) {
             checkTurn = terminal.turn
-            let lines = terminal.finalReply?.split(separator: "\n", maxSplits: 1)
-            if terminal.status == "completed", let code = lines?.first?.trimmingCharacters(in: .whitespaces) {
-                switch code {
-                case "DELIVERED": status = .delivered
-                case "WAITING": status = .awaitingApproval
-                case "PLAN_READY": status = .planReady
-                case "IN_PROGRESS": status = .inProgress
-                default: status = .unclear
+            status = .unclear
+            guard terminal.status == "completed", terminal.evidence.allSatisfy({ $0.kind == "agentMessage" }),
+                  let reply = terminal.finalReply else { return }
+            let lines = reply.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard (2...3).contains(lines.count), !lines[1].isEmpty else {
+                if let work = pendingWork, !work.approved {
+                    status = .awaitingApproval
+                    answer = work.prerequisite
                 }
-                if let lines, lines.count == 2 { answer = String(lines[1]) }
-            } else {
-                status = .unclear
+                return
+            }
+            let verdict: Status
+            switch lines[0] {
+            case "DELIVERED": verdict = .delivered
+            case "WAITING": verdict = .awaitingApproval
+            case "PLAN_READY": verdict = .planReady
+            case "IN_PROGRESS": verdict = .inProgress
+            case "UNCLEAR": verdict = .unclear
+            default: return
+            }
+            if var work = pendingWork {
+                let proof = lines.count == 3 ? (try? JSONDecoder().decode(Resolution.self, from: Data(lines[2].utf8))) : nil
+                let decision = proof.flatMap { proof -> Resolution.Action? in
+                    if proof.action == .completed { return work.approved ? .completed : nil }
+                    guard !proof.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          userMessages.contains(proof.message) else { return nil }
+                    return proof.action
+                }
+                switch decision {
+                case .cancelled, .replaced:
+                    scopeStart = originalTurn
+                    pendingWork = nil
+                case .approved, .completed:
+                    guard verdict != .planReady else { return }
+                    work.approved = true
+                    pendingWork = work
+                case nil:
+                    if verdict != .awaitingApproval && (!work.approved || verdict == .delivered || verdict == .planReady) {
+                        status = work.approved ? .inProgress : .awaitingApproval
+                        let reminder = work.approved ? "The approved work still needs verification." : work.prerequisite
+                        answer = lines[1] + "\n" + reminder
+                        return
+                    }
+                }
+                if verdict == .awaitingApproval && pendingWork?.approved == true {
+                    pendingWork = nil // A new decision is required after approval.
+                }
+                if verdict == .delivered {
+                    guard let result = proof?.result.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !result.isEmpty, originalReply?.contains(result) == true else { return }
+                    pendingWork = nil
+                }
+            } else if lines.count != 2 { return }
+            status = verdict
+            answer = lines[1]
+            if status == .awaitingApproval && pendingWork == nil {
+                pendingWork = PendingWork(turn: originalTurn, prerequisite: EvaluationPrivacy.redact(lines[1]))
             }
         }
     }

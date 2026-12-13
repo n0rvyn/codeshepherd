@@ -4206,8 +4206,8 @@ struct Verify {
         workspace.selectDecisionProfile(profile.id)
         await workspace.connect(.managed)
         try require(workspace.connected, workspace.error ?? "Could not connect to the app-server fixture.")
-        let ready = await wait(.seconds(3)) { workspace.pending.count == 4 }
-        try require(ready, "Expected two Chrome decisions and two ordinary MCP requests.")
+        let ready = await wait(.seconds(3)) { workspace.pending.count == 7 }
+        try require(ready, "Expected five Chrome decisions and two ordinary MCP requests.")
 
         func pending(_ wireID: Int) throws -> HumanRequest {
             try requireValue(workspace.pending.first { ($0.wireID as? Int) == wireID },
@@ -4221,28 +4221,34 @@ struct Verify {
                     formRequest.computerUseApp == nil && urlRequest.computerUseApp == nil, "Consent classification changed.")
         try require(profile.recommendation(for: workspace.decisionFacts(for: allowRequest)) == .suggested(.accept, .computerUse),
                     "The profile did not match the live project and consent target.")
-        var controls: [UUID: [Bool: CGRect]] = [:]
-        RequestDetails.computerUseActionTarget = { receipt, allow, frame in controls[receipt, default: [:]][allow] = frame }
+        var controls: [UUID: [HumanRequest.ComputerUseChoice: CGRect]] = [:]
+        RequestDetails.computerUseActionTarget = { receipt, choice, frame in controls[receipt, default: [:]][choice] = frame }
         workspace.select(allowRequest)
         let window = makeRenderWindow(WorkView(workspace: workspace))
         defer { window.close() }
-        let firstShown = await wait(.seconds(3)) { controls[allowRequest.receipt]?[true] != nil }
-        try require(firstShown, "The native Allow button did not render.")
+        let firstShown = await wait(.seconds(3)) { controls[allowRequest.receipt]?.count == 4 }
+        try require(firstShown, "The four Computer Use choices did not render.")
         try require(!FileManager.default.fileExists(atPath: responseLog.path), "Showing a suggestion submitted a response.")
         capture(window, path: directory.appending(path: "Pending.png").path)
 
-        func choose(_ allow: Bool, on request: HumanRequest) async throws {
+        func choose(_ choice: HumanRequest.ComputerUseChoice, on request: HumanRequest) async throws {
             workspace.select(request)
-            let shown = await wait(.seconds(3)) { controls[request.receipt]?[allow] != nil }
+            let shown = await wait(.seconds(3)) { controls[request.receipt]?[choice] != nil }
             try require(shown, "The requested native action did not render.")
-            let frame = try requireValue(controls[request.receipt]?[allow], "Missing native action geometry.")
+            let frame = try requireValue(controls[request.receipt]?[choice], "Missing native action geometry.")
             try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window)
             let resolved = await wait(.seconds(3)) { workspace.requests[request.id]?.resolvedByServer == true }
             try require(resolved, "The original request was not resolved after the native click.")
         }
-        try await choose(true, on: allowRequest)
+        try await choose(.once, on: allowRequest)
         capture(window, path: directory.appending(path: "Resolved.png").path)
-        try await choose(false, on: declineRequest)
+        try await choose(.decline, on: declineRequest)
+        let sessionRequest = try pending(106)
+        try await choose(.session, on: sessionRequest)
+        try require(controls[sessionRequest.receipt]?[.always] == nil, "Unexpected persistent grant.")
+        try await choose(.always, on: pending(107))
+        let cancelRequest = try pending(108)
+        try await choose(.cancel, on: cancelRequest)
 
         workspace.select(formRequest)
         try await Task.sleep(for: .milliseconds(120))
@@ -4261,7 +4267,8 @@ struct Verify {
         await workspace.operations.flushSecurityAudit()
         let audit = try await workspace.operations.securityAudit()
         try require(audit.contains { $0.receipt == allowRequest.receipt && $0.decision == .approved } &&
-                    audit.contains { $0.receipt == declineRequest.receipt && $0.decision == .declined },
+                    audit.contains { $0.receipt == declineRequest.receipt && $0.decision == .declined } &&
+                    audit.contains { $0.receipt == cancelRequest.receipt && $0.decision == .dismissed },
                     "Approval history did not capture both decisions.")
         workspace.approvalsSection = .history
         let historyWindow = makeRenderWindow(WorkView(workspace: workspace))
@@ -4272,7 +4279,7 @@ struct Verify {
             .background(Color(nsColor: .windowBackgroundColor))
         capture(makeRenderWindow(settings, size: CGSize(width: 800, height: 620)),
                 path: directory.appending(path: "Decision-Profiles.png").path)
-        print("Native Allow and Decline clicks reached the original fixture requests, both ordinary MCP replies resolved, and the original turn completed.")
+        print("All four Computer Use choices and legacy Decline clicks reached the original fixture requests, both ordinary MCP replies resolved, and the original turn completed.")
     }
 
     @MainActor
