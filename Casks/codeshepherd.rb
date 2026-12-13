@@ -1,6 +1,6 @@
 cask "codeshepherd" do
-  version "0.2.18"
-  sha256 "814e751a9586928f1003b71dafd9bd15085f3ef9ecd0d3a2f44c49c821649c03"
+  version "0.2.19"
+  sha256 "ea5d6cecbc62e2bdc58074d42fcf4fe71bc26bfcc40892fc2f06bef65450ef19"
 
   url "https://github.com/n0rvyn/codeshepherd/releases/download/v#{version}/CodeShepherd-#{version}.zip"
   name "CodeShepherd"
