@@ -237,10 +237,23 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - `item/tool/requestUserInput`
 - `mcpServer/elicitation/request`
 
-Approvals displays the recognized empty Chrome Computer Use form as **Allow** or **Decline**.
-Both reply to the original elicitation ID. **Allow** returns `accept` with an empty object,
-and **Decline** returns `decline` with null content. Other MCP forms and URL requests keep
-their existing reply behavior. Decision Profiles rank only actions the request supports.
+For a Codex `cua_repl` empty app consent form, the inspector reads the
+`computer-use` connector's `mcp_tool_call` request metadata. When `_meta.persist`
+lists supported scopes, it sends the selected reply to the original elicitation ID.
+
+| Button | When offered | Action | Content | Response metadata |
+| --- | --- | --- | --- | --- |
+| Allow | Always | `accept` | `{}` | None |
+| Allow for this session | List contains `session` | `accept` | `{}` | `_meta.persist = "session"` |
+| Always allow | List contains `always` | `accept` | `{}` | `_meta.persist = "always"` |
+| Cancel | Always | `cancel` | `null` | `_meta.codex_approval_cancellation_reason = "user"` |
+
+Only an explicit button press requests extended access. Decision Profiles can
+suggest only the single-call action or cancellation for these requests. Computer
+Use manages the lifetime of the grant. CodeShepherd does not store permissions.
+Legacy empty forms without recognized scope metadata retain **Allow** and
+**Decline** (`decline` with null content). Other MCP forms and URL requests keep
+their existing reply behavior.
 
 ### Server requests handled by other clients or outside this workflow
 

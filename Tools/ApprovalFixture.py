@@ -14,6 +14,8 @@ session = {
 }
 file = Path(__file__).with_name("responses.jsonl")
 expected = {101: ("accept", {}), 102: ("decline", None), 103: ("accept", {"name": "fixture"}), 104: ("accept", None)}
+scopes = {106: "session", 107: "always"}
+expected.update({106: ("accept", {}), 107: ("accept", {}), 108: ("cancel", None)})
 model_mode = os.environ.get("CODESHEPHERD_APPROVAL_MODEL_FIXTURE") == "1"
 
 if model_mode:
@@ -74,8 +76,11 @@ def requests():
         }, 105)
         return
     shared = {"threadId": thread, "turnId": turn, "mode": "form"}
-    for request_id in (101, 102):
+    for request_id in (101, 102, 106, 107, 108):
+        meta = {"codex_approval_kind": "mcp_tool_call", "connector_id": "computer-use",
+                "persist": ["session"] if request_id == 106 else ["session", "always"]}
         event("mcpServer/elicitation/request", shared | {
+            **({"_meta": meta} if request_id != 102 else {}),
             "serverName": "cua_repl",
             "message": "Allow Computer Use to use ‘Google Chrome’?",
             "requestedSchema": {"type": "object", "properties": {}}
@@ -106,6 +111,12 @@ for line in sys.stdin:
         result = message.get("result", {})
         with file.open("a") as output:
             output.write(json.dumps(message) + "\n")
+        if not model_mode:
+            metadata = {"persist": scopes[request_id]} if request_id in scopes else None
+            if request_id == 108:
+                metadata = {"codex_approval_cancellation_reason": "user"}
+            if result.get("_meta") != metadata or "content" not in result:
+                sys.exit("Unexpected approval scope or missing content")
         if (result.get("action", result.get("decision")), result.get("content")) != expected.pop(request_id):
             print("Unexpected consent response", file=sys.stderr)
             sys.exit(1)

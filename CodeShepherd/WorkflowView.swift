@@ -5702,7 +5702,7 @@ private struct InspectorLinkSurface: ViewModifier {
 
 struct RequestDetails: View {
     @MainActor static var sendAnswerTarget: ((String, CGRect) -> Void)?
-    @MainActor static var computerUseActionTarget: ((UUID, Bool, CGRect) -> Void)?
+    @MainActor static var computerUseActionTarget: ((UUID, HumanRequest.ComputerUseChoice, CGRect) -> Void)?
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
     @SessionRemembered("request.selected") private var selected: [String: String] = [:]
@@ -5755,7 +5755,7 @@ struct RequestDetails: View {
             if let app = request.computerUseApp {
                 LabeledContent("App", value: app)
             }
-            if request.questions.isEmpty {
+            if request.questions.isEmpty && !request.computerUseChoices.contains(.cancel) {
                 LabeledContent("Scope", value: request.method == "item/permissions/requestApproval" ? "This turn" : "This request")
             }
             if let reason = request.data.string("reason"), !reason.isEmpty {
@@ -5868,30 +5868,41 @@ struct RequestDetails: View {
             if let message = request.data.string("message") { Text(message).textSelection(.enabled) }
             if request.finished == nil {
                 decisionSuggestion
-                HStack {
-                    computerUseButton(allow: false)
-                    computerUseButton(allow: true)
+                ViewThatFits(in: .horizontal) {
+                    HStack { computerUseButtons }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading) { computerUseButtons }
                 }
             }
         }
     }
 
-    @ViewBuilder private func computerUseButton(allow: Bool) -> some View {
-        let button = Button {
-            workspace.reply(request, result: request.computerUseDecision(allow: allow))
-        } label: {
-            Text(allow ? "Allow" : "Decline")
+    private var computerUseButtons: some View {
+        ForEach(request.computerUseChoices, id: \.self) { choice in
+            computerUseButton(choice)
+        }
+    }
+
+    @ViewBuilder private func computerUseButton(_ choice: HumanRequest.ComputerUseChoice) -> some View {
+        let button = Button(choice.title) {
+            guard let result = request.computerUseDecision(choice) else { return }
+            workspace.reply(request, result: result)
+        }
+        let primary = switch choice {
+        case .once: !prefersDecline && !prefersCancel
+        case .cancel: prefersCancel
+        case .decline: prefersDecline
+        case .session, .always: false
         }
         Group {
-            if allow != prefersDecline { button.buttonStyle(PrimaryButtonStyle()) }
+            if primary { button.buttonStyle(PrimaryButtonStyle()) }
             else { button.buttonStyle(.bordered) }
         }
         .background {
             if Self.computerUseActionTarget != nil {
                 GeometryReader { proxy in
-                    Color.clear.onAppear { Self.computerUseActionTarget?(request.receipt, allow, proxy.frame(in: .global)) }
+                    Color.clear.onAppear { Self.computerUseActionTarget?(request.receipt, choice, proxy.frame(in: .global)) }
                         .onChange(of: proxy.frame(in: .global)) { _, frame in
-                            Self.computerUseActionTarget?(request.receipt, allow, frame)
+                            Self.computerUseActionTarget?(request.receipt, choice, frame)
                         }
                 }.allowsHitTesting(false)
             }
