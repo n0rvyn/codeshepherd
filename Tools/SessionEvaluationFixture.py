@@ -146,6 +146,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             assert "Unreadable" in output["missing-output.png"]["limitation"]
             assert "outside" in output["outside.png"]["limitation"]
             assert all(output[name]["id"] not in observed for name in ("missing-output.png", "outside.png"))
+            # One approved source image and exactly two assistant screenshots.
+            assert sum(block["type"] == "input_image" for block in content) == 3
         return {"specificationIssues": [], "results": [
             {"criterion": criterion["id"], "verdict": "pass" if index < 2 else "unknown",
              "evidence": [(image, notes)[index]["id"]] if index < 2 else [],
@@ -225,7 +227,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 def main():
     verify, runtime, output = sys.argv[1:]
     assert runtime in {"codex", "claude", "attachments", "opening-goal"}
-    output = str(Path(output).resolve())
+    # Keep the caller's /tmp or /private/tmp spelling for attachment containment tests.
+    output = str(Path(output).absolute() if runtime == "attachments" else Path(output).resolve())
     env = os.environ.copy()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -304,7 +307,7 @@ child.on('exit', code => process.exit(code ?? 1));
             print("Loopback server received exactly the selected source in each generator request.")
             return 0
         if runtime == "attachments":
-            return subprocess.run([verify, "session-evaluation-attachments", str(Path(output).resolve()),
+            return subprocess.run([verify, "session-evaluation-attachments", output,
                                    base + "/v1/responses"], env=env, check=False).returncode
         return subprocess.run([verify, "session-evaluation-live", runtime, output], env=env, check=False).returncode
     finally:

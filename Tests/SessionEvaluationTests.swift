@@ -580,6 +580,42 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(history.last).archived)
     }
 
+    func testAssistantScreenshotsRespectProjectBoundaryAcrossTemporaryAliases() async throws {
+        let files = FileManager.default
+        let name = UUID().uuidString
+        let root = URL(fileURLWithPath: "/private/tmp").appending(path: name)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let project = root.appending(path: "project")
+        try files.createDirectory(at: project, withIntermediateDirectories: false)
+        let png = try XCTUnwrap(Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNg+A8AAQIBAEK+vGgAAAAASUVORK5CYII="))
+        try png.write(to: project.appending(path: "before.png"))
+        try png.write(to: project.appending(path: "after.png"))
+        try png.write(to: root.appending(path: "outside.png"))
+        try files.createSymbolicLink(at: project.appending(path: "escape"), withDestinationURL: root)
+        let message = SessionEvaluation.Evidence(id: "reply", turn: "turn", kind: "agentMessage", title: "",
+            detail: "[Before](\(project.path)/before.png) ![After](./after.png) " +
+                "[Missing](\(project.path)/missing.png) [Escape](escape/outside.png)", command: nil, exitCode: nil)
+        for cwd in ["/tmp/\(name)/project", project.path] {
+            let inputs = await SessionEvaluationAttachment.outputImages([message], cwd: cwd,
+                                                                        target: try openAIResponsesTarget())
+            XCTAssertEqual(inputs.map { $0.receipt.name }, ["before.png", "after.png", "missing.png", "outside.png"])
+            XCTAssertEqual(inputs.compactMap { $0.evidence?.sourceActivity }, ["reply", "reply"], cwd)
+            for input in inputs.prefix(2) {
+                guard case .image(_, let data) = input.content else { return XCTFail("Missing image in \(cwd)") }
+                XCTAssertFalse(data.isEmpty)
+                XCTAssertEqual(input.evidence?.turn, message.turn)
+            }
+            XCTAssertEqual(inputs.suffix(2).map { $0.review.limitation },
+                           ["Unreadable · excluded", "Image outside the session project · excluded"])
+            for input in inputs.suffix(2) {
+                XCTAssertNil(input.content)
+                XCTAssertNil(input.evidence)
+            }
+        }
+    }
+
     @MainActor
     func testAttachmentReviewPinsTheFileVersionAndRespectsModelCapabilities() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

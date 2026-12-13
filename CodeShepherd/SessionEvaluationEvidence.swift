@@ -129,6 +129,7 @@ enum SessionEvaluationAttachment {
                              target: EvaluationJudgeTarget) async -> [Input] {
         await Task.detached(priority: .utility) {
             let project = cwd.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0).resolvingSymlinksInPath() : nil }
+            let boundary = project.flatMap { projectDescriptorPath($0.path) }
             return evidence.flatMap { entry -> [Input] in
                 guard entry.kind == "agentMessage", let text = entry.detail,
                       let message = try? AttributedString(markdown: text,
@@ -146,13 +147,13 @@ enum SessionEvaluationAttachment {
                     let resolved = local?.standardizedFileURL.path ?? path
                     guard seen.insert(resolved).inserted else { return nil }
                     let reference = Reference(sourceID: entry.id, turn: entry.turn, path: resolved)
-                    guard let project else {
+                    guard let boundary else {
                         return unavailable(reference, "Session project folder unavailable · excluded")
                     }
                     guard reference.supported(by: target) else {
                         return unavailable(reference, "Image input unsupported · excluded")
                     }
-                    return read(reference, within: project.path)
+                    return read(reference, within: boundary)
                 }
             }
         }.value
@@ -160,6 +161,21 @@ enum SessionEvaluationAttachment {
 
     private static func unavailable(_ reference: Reference, _ reason: String) -> Input {
         .init(review: .init(reference: reference, digest: nil, limitation: reason), content: nil)
+    }
+
+    // Foundation can report /tmp where F_GETPATH reports /private/tmp. Use the
+    // filesystem spelling for both the project and the opened screenshot.
+    private static func projectDescriptorPath(_ path: String) -> String? {
+        let fd = open(path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        return openedPath(fd)
+    }
+
+    private static func openedPath(_ fd: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return nil }
+        return String(validatingUTF8: buffer)
     }
 
     private static func read(_ reference: Reference, within project: String? = nil) -> Input {
@@ -171,8 +187,11 @@ enum SessionEvaluationAttachment {
         guard imageFile || textFile else { return unavailable(reference, "Unsupported file type · excluded") }
         let outsideProject = "Image outside the session project · excluded"
         if let project {
-            let canonicalPath = URL(fileURLWithPath: reference.path).resolvingSymlinksInPath().path
-            guard canonicalPath.hasPrefix(project + "/") else { return unavailable(reference, outsideProject) }
+            guard let path = realpath(reference.path, nil) else { return unavailable(reference, "Unreadable · excluded") }
+            defer { free(path) }
+            guard String(validatingUTF8: path)?.hasPrefix(project + "/") == true else {
+                return unavailable(reference, outsideProject)
+            }
         }
         let fd = open(reference.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return unavailable(reference, "Unreadable · excluded") }
@@ -180,12 +199,9 @@ enum SessionEvaluationAttachment {
         defer { try? handle.close() }
         if let project {
             // Check the opened file before reading bytes, even if a parent symlink changed during open.
-            var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-            let openedPath = pathBuffer.withUnsafeMutableBufferPointer { buffer -> String? in
-                guard let path = buffer.baseAddress, fcntl(fd, F_GETPATH, path) == 0 else { return nil }
-                return String(cString: path)
+            guard openedPath(fd)?.hasPrefix(project + "/") == true else {
+                return unavailable(reference, outsideProject)
             }
-            guard openedPath?.hasPrefix(project + "/") == true else { return unavailable(reference, outsideProject) }
         }
         var status = stat()
         guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
