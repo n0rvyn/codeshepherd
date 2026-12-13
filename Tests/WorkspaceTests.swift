@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 import SQLite3
 import Testing
@@ -2897,5 +2898,84 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(entry.session, "conversation-123")
         XCTAssertEqual(entry.name, "codex.tool_result")
         XCTAssertNil(entry.attributes["output"])
+    }
+}
+
+struct OpeningScreenshotTests {
+    private let path = "/var/folders/fixture/drop/T/TemporaryItems/NSIRD_screencaptureui_test/Screen shot.png"
+
+    @Test @MainActor func providerBytesReplaceOnlyDroppedScreenshot() async throws {
+        let provider = NSItemProvider()
+        let url = URL(fileURLWithPath: path)
+        let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO++T5cAAAAASUVORK5CYII="))
+        provider.registerDataRepresentation(forTypeIdentifier: "public.file-url", visibility: .all) { done in
+            done(url.dataRepresentation, nil)
+            return nil
+        }
+        provider.registerDataRepresentation(forTypeIdentifier: "public.png", visibility: .all) { done in
+            done(png, nil)
+            return nil
+        }
+        let files = await withCheckedContinuation { continuation in
+            TemporaryScreenshot.loadFiles([provider]) { continuation.resume(returning: $0) }
+        }
+        let copy = try #require(files.first?.screenshot)
+        defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+        var drops = OpeningScreenshots()
+        drops.record(files)
+        let pasted = path.replacingOccurrences(of: "Screen shot", with: "Pasted")
+        let prefix = "/issue inspect\n" + pasted
+        let draft = TemporaryScreenshot.appending(files, to: prefix)
+        #expect(draft == prefix + "\n" + path)
+        let sent = try await drops.submission(draft)
+        #expect(sent == prefix + "\n" + copy.path)
+        #expect(try Data(contentsOf: copy) == png)
+    }
+
+    @Test func missingDropBlocksOnlyWhilePresent() async throws {
+        var drops = OpeningScreenshots()
+        let text = "/issue inspect\n" + path
+        #expect(try await drops.submission(text) == text)
+        drops.record([(path, nil)])
+        do {
+            _ = try await drops.submission(text)
+            Issue.record("Expired drop bypassed validation")
+        } catch RPCError.rejected(let message) {
+            #expect(message == String(localized: "This temporary screenshot is gone. Take a new screenshot and drop it here."))
+        }
+        drops.retainPaths(in: "/issue inspect")
+        #expect(try await drops.submission(text) == text)
+    }
+
+    @Test func deniedReadAndRecovery() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "TemporaryItems/NSIRD_screencaptureui_" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = directory.appending(path: "Screenshot.png")
+        let bytes = Data("fixture".utf8)
+        try bytes.write(to: image)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: image.path)
+        var drops = OpeningScreenshots()
+        drops.record([(image.path, nil)])
+        do {
+            _ = try await drops.submission(image.path)
+            Issue.record("Unreadable drop bypassed validation")
+        } catch RPCError.rejected(let message) {
+            #expect(message == String(localized: "Can’t read this temporary screenshot. Drop the screenshot itself or save it to a folder and use that path."))
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: image.path)
+        let sent = try await drops.submission(image.path)
+        try #require(sent != image.path)
+        let copy = URL(fileURLWithPath: sent)
+        defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+        #expect(try Data(contentsOf: copy) == bytes)
+    }
+
+    @Test func normalFilesDoNotRequireScreenshotAccess() async throws {
+        var drops = OpeningScreenshots()
+        drops.record([("/tmp/ordinary.png", nil), ("/tmp/test.txt", nil)])
+        let text = "Review\n/tmp/ordinary.png\n/tmp/test.txt"
+        #expect(try await drops.submission(text) == text)
     }
 }

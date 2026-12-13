@@ -1307,6 +1307,9 @@ private struct NewSessionForm: View, Equatable {
     let claudeGatewaysOverride: [ClaudeRuntime]?
     let status: Status
     @State private var prompt = ""
+    @State private var screenshots = OpeningScreenshots()
+    @State private var pendingDrops = 0
+    @State private var preparing = false
     @State private var recalledPrompts: [String] = []
     @State private var recallIndex: Int?
     @State private var remainingRecallSessions: ArraySlice<Session>?
@@ -1387,6 +1390,7 @@ private struct NewSessionForm: View, Equatable {
             }
             .padding(Theme.Conversation.composerInset)
             .frame(minHeight: Theme.NewSession.editorHeight)
+            .onDrop(of: [UTType.fileURL], isTargeted: nil, perform: receiveFiles)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: Theme.Conversation.composerRadius))
             .overlay(RoundedRectangle(cornerRadius: Theme.Conversation.composerRadius).strokeBorder(.quaternary))
 
@@ -1403,9 +1407,10 @@ private struct NewSessionForm: View, Equatable {
                     .keyboardShortcut(.return, modifiers: .command)
                     .help("Start (⌘↩)")
                     .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                              cwd.isEmpty || status.starting || runtimeID.isEmpty || subscriptionWasRemoved)
+                              cwd.isEmpty || pendingDrops > 0 || preparing || status.starting || runtimeID.isEmpty || subscriptionWasRemoved)
             }
         }
+        .disabled(preparing)
         .padding(Theme.NewSession.inset)
         .frame(width: Theme.NewSession.width)
         .task {
@@ -1432,6 +1437,18 @@ private struct NewSessionForm: View, Equatable {
         }
     }
 
+    private func receiveFiles(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty, !preparing, !status.starting else { return false }
+        pendingDrops += 1
+        TemporaryScreenshot.loadFiles(providers) { files in
+            defer { pendingDrops -= 1 }
+            guard !files.isEmpty else { return }
+            screenshots.record(files)
+            editablePrompt.wrappedValue = TemporaryScreenshot.appending(files, to: prompt)
+        }
+        return true
+    }
+
     private var editablePrompt: Binding<String> {
         Binding(get: { prompt }, set: { text in
             if prompt != text {
@@ -1439,6 +1456,7 @@ private struct NewSessionForm: View, Equatable {
                 recallIndex = nil
                 recalledPrompts = []
                 remainingRecallSessions = nil
+                screenshots.retainPaths(in: text)
                 prompt = text
             }
         })
@@ -1485,6 +1503,7 @@ private struct NewSessionForm: View, Equatable {
     private func showRecalledPrompt(at index: Int?) {
         recallIndex = index
         slashSelections = []
+        screenshots = OpeningScreenshots()
         prompt = index.map { recalledPrompts[$0] } ?? ""
     }
 
@@ -1533,7 +1552,7 @@ private struct NewSessionForm: View, Equatable {
     }
 
     private func start() {
-        guard !runtimeID.isEmpty, !subscriptionWasRemoved else { return }
+        guard !preparing, pendingDrops == 0, !status.starting, !runtimeID.isEmpty, !subscriptionWasRemoved else { return }
         let folder = cwd
         let text = prompt
         let mode = input
@@ -1542,8 +1561,17 @@ private struct NewSessionForm: View, Equatable {
         let commands = slashSelections
         let evidence = sharedEvidence
         let platform = platform
+        preparing = true
         Task {
-            await workspace.newSession(platform: platform, cwd: folder, prompt: text, input: mode,
+            let submission: String
+            do {
+                defer { preparing = false }
+                submission = try await screenshots.submission(text)
+            } catch {
+                workspace.error = error.localizedDescription
+                return
+            }
+            await workspace.newSession(platform: platform, cwd: folder, prompt: submission, input: mode,
                                        evidence: evidence, options: launch, slashSelections: commands) {
                 dismiss()
             }
@@ -1823,37 +1851,74 @@ private struct SessionFileDrop: DropDelegate {
         let providers = info.itemProviders(for: [.fileURL])
         guard !providers.isEmpty else { return false }
         let draft = SessionChatDraft.saved(in: workspace, thread: session.id)
-        let files = providers.map { provider in
-            AsyncStream<(path: String, screenshot: URL?)> { continuation in
-                _ = provider.loadDataRepresentation(for: .fileURL) { data, _ in
-                    guard let data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else {
-                        continuation.finish()
-                        return
-                    }
-                    TemporaryScreenshot.copyDropped(url, provider: provider) { copy in
-                        continuation.yield((url.path, copy))
-                        continuation.finish()
-                    }
-                }
+        TemporaryScreenshot.loadFiles(providers) { files in
+            guard !files.isEmpty else { return }
+            for item in files {
+                if let copy = item.screenshot { draft.droppedScreenshots[item.path] = copy }
             }
-        }
-        Task { @MainActor in
-            var paths: [String] = []
-            for file in files {
-                for await item in file {
-                    paths.append(item.path)
-                    if let copy = item.screenshot { draft.droppedScreenshots[item.path] = copy }
-                }
-            }
-            guard !paths.isEmpty else { return }
-            let separator = draft.text.isEmpty || draft.text.hasSuffix("\n") ? "" : "\n"
-            draft.edit(draft.text + separator + paths.joined(separator: "\n"))
+            draft.edit(TemporaryScreenshot.appending(files, to: draft.text))
         }
         return true
     }
 }
 
+struct OpeningScreenshots {
+    private var paths: Set<String> = []
+    private var copies: [String: URL] = [:]
+
+    mutating func record(_ files: [TemporaryScreenshot.File]) {
+        for file in files where TemporaryScreenshot.matches(file.path) {
+            paths.insert(file.path)
+            if let copy = file.screenshot { copies[file.path] = copy }
+        }
+    }
+
+    mutating func retainPaths(in text: String) {
+        paths = paths.filter { text.contains($0) }
+        copies = copies.filter { paths.contains($0.key) }
+    }
+
+    func submission(_ text: String) async throws -> String {
+        guard !paths.isEmpty else { return text }
+        return try await TemporaryScreenshot.submission(text, copies: copies, droppedPaths: paths)
+    }
+}
+
 enum TemporaryScreenshot {
+    typealias File = (path: String, screenshot: URL?)
+
+    static func appending(_ files: [File], to text: String) -> String {
+        let separator = text.isEmpty || text.hasSuffix("\n") ? "" : "\n"
+        return text + separator + files.map(\.path).joined(separator: "\n")
+    }
+
+    @MainActor static func loadFiles(_ providers: [NSItemProvider], complete: @escaping @MainActor ([File]) -> Void) {
+        let files = providers.map { provider in
+            AsyncStream<File> { continuation in
+                let stage: @MainActor @Sendable (URL) -> Void = { url in
+                    TemporaryScreenshot.copyDropped(url, provider: provider) { copy in
+                        continuation.yield((url.path, copy))
+                        continuation.finish()
+                    }
+                }
+                _ = provider.loadDataRepresentation(for: .fileURL) { data, _ in
+                    guard let data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else {
+                        continuation.finish()
+                        return
+                    }
+                    Task { @MainActor in stage(url) }
+                }
+            }
+        }
+        Task { @MainActor in
+            var results: [File] = []
+            for file in files {
+                for await item in file { results.append(item) }
+            }
+            complete(results)
+        }
+    }
+
     private static let pathPattern =
         #"(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T/TemporaryItems/NSIRD_screencaptureui_[^/\s]+/[^/\r\n"'<>]+?\.(?:png|jpe?g|heic|heif|tiff?)(?=$|[\s"',.)\]>])"#
     private static let transferFormats: [String: String] = [
@@ -1861,14 +1926,20 @@ enum TemporaryScreenshot {
         UTType.heic.identifier: "heic", UTType.heif.identifier: "heif"
     ]
 
+    static func matches(_ path: String) -> Bool {
+        path.range(of: "^\(pathPattern)$", options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     static func copyDropped(_ original: URL, provider: NSItemProvider, complete: @escaping @Sendable (URL?) -> Void) {
-        guard original.path.range(of: "^\(pathPattern)$", options: [.regularExpression, .caseInsensitive]) != nil else {
+        guard matches(original.path) else {
             complete(nil)
             return
         }
         guard let identifier = provider.registeredTypeIdentifiers.first(where: { transferFormats[$0] != nil }),
               let fileExtension = transferFormats[identifier] else {
-            complete(try? stage(Data(contentsOf: original), named: original.lastPathComponent))
+            Task.detached(priority: .utility) {
+                complete(try? stage(Data(contentsOf: original), named: original.lastPathComponent))
+            }
             return
         }
         _ = provider.loadDataRepresentation(forTypeIdentifier: identifier) { data, _ in
@@ -1878,8 +1949,8 @@ enum TemporaryScreenshot {
         }
     }
 
-    static func submission(_ input: String, copies: [String: URL]) async throws -> String {
-        guard !input.hasPrefix("!"), input.contains("/TemporaryItems/NSIRD_screencaptureui_") else { return input }
+    static func submission(_ input: String, copies: [String: URL], droppedPaths: Set<String>? = nil) async throws -> String {
+        guard (droppedPaths != nil || !input.hasPrefix("!")), input.contains("/TemporaryItems/NSIRD_screencaptureui_") else { return input }
         return try await Task.detached(priority: .utility) {
             let expression = try NSRegularExpression(pattern: pathPattern, options: .caseInsensitive)
             let matches = expression.matches(in: input, range: NSRange(input.startIndex..., in: input))
@@ -1888,11 +1959,12 @@ enum TemporaryScreenshot {
             for match in matches.reversed() {
                 guard let range = Range(match.range, in: input) else { continue }
                 let path = String(input[range])
+                if let droppedPaths, !droppedPaths.contains(path) { continue }
                 let source = URL(fileURLWithPath: path)
                 let copy: URL
                 do {
-                    if let saved = available[path] ?? available[source.path] {
-                        _ = try Data(contentsOf: saved, options: .mappedIfSafe)
+                    if let saved = available[path] ?? available[source.path],
+                       (try? Data(contentsOf: saved, options: .mappedIfSafe)) != nil {
                         copy = saved
                     } else {
                         copy = try stage(Data(contentsOf: source), named: source.lastPathComponent)
