@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 import SQLite3
 import Testing
@@ -2977,5 +2978,66 @@ struct OpeningScreenshotTests {
         drops.record([("/tmp/ordinary.png", nil), ("/tmp/test.txt", nil)])
         let text = "Review\n/tmp/ordinary.png\n/tmp/test.txt"
         #expect(try await drops.submission(text) == text)
+    }
+}
+
+@MainActor
+struct MessageCompositionTests {
+    @Test func markedTextSurvivesComposerRefresh() async throws {
+        let draft = SessionChatDraft("去查")
+        var sends = 0
+        func composer(_ revision: Int) -> some View {
+            SessionChatComposer(action: .steer("turn"), draft: draft, shellDirectory: nil,
+                                slashContext: nil, messageHistory: { ["Message \(revision)"] },
+                                send: { sends += 1 })
+                .frame(width: 750, height: 100)
+        }
+        let host = NSHostingView(rootView: composer(0))
+        let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 750, height: 100),
+                              styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        window.orderBack(nil)
+        func findEditor(_ view: NSView) -> NSTextView? {
+            if let editor = view as? NSTextView, editor.isEditable { return editor }
+            return view.subviews.lazy.compactMap(findEditor).first
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let editor = try #require(findEditor(host))
+        try #require(window.makeFirstResponder(editor))
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        let selection = NSRange(location: NSNotFound, length: 0)
+        for (revision, code) in ["u", "uk", "ukd"].enumerated() {
+            editor.setMarkedText(code, selectedRange: NSRange(location: code.utf16.count, length: 0),
+                                 replacementRange: selection)
+            try #require(editor.hasMarkedText())
+            // Recreate the parent's closures as WorkView does on incoming activity.
+            host.rootView = composer(revision + 1)
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(window.firstResponder === editor)
+            #expect(editor.markedRange() == NSRange(location: 2, length: code.utf16.count))
+            #expect(editor.string == "去查" + code)
+            #expect(draft.text == "去查")
+        }
+        editor.insertText("问", replacementRange: selection)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!editor.hasMarkedText())
+        #expect(editor.string == "去查问")
+        #expect(draft.text == "去查问")
+        #expect(sends == 0)
+    }
+
+    @Test func editingStillClearsRecallAndStaleDraftState() {
+        let draft = SessionChatDraft()
+        #expect(draft.recallMessage(older: true) { ["older"] })
+        draft.error = "Previous error"
+        draft.droppedScreenshots["/tmp/example.png"] = URL(fileURLWithPath: "/tmp/copy.png")
+        draft.editableText = "去查问"
+        #expect(draft.error == nil)
+        #expect(draft.droppedScreenshots.isEmpty)
+        #expect(!draft.recallMessage(older: false) { [] })
+        #expect(draft.text == "去查问")
     }
 }

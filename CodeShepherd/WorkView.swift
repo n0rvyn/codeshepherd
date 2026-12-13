@@ -1794,6 +1794,12 @@ final class SessionChatDraft: ObservableObject {
         workspace.sessionViewState(for: thread).value("workflow.draft", initial: SessionChatDraft()).current
     }
 
+    // A stable key-path binding keeps SwiftUI from replacing marked text on session updates.
+    var editableText: String {
+        get { text }
+        set { edit(newValue) }
+    }
+
     func edit(_ value: String) {
         if value != text { clearRecall() }
         replaceText(value)
@@ -2113,7 +2119,7 @@ struct SessionChatComposer: View {
                     .frame(width: ActivityStyle.rowHeight, height: ActivityStyle.controlHeight)
                     .accessibilityHidden(true)
                 ZStack(alignment: .topLeading) {
-                    TextEditor(text: Binding(get: { draft.text }, set: draft.edit))
+                    TextEditor(text: $draft.editableText)
                         .font(.caption.monospaced())
                         .scrollContentBackground(.hidden)
                         .focused($editing)
@@ -2133,7 +2139,7 @@ struct SessionChatComposer: View {
                             if press.phase == .down, canSend { send() }
                             return .handled
                         }
-                        .modifier(ComposerCompletion(text: Binding(get: { draft.text }, set: draft.edit),
+                        .modifier(ComposerCompletion(text: $draft.editableText,
                             selections: Binding(get: { draft.slashSelections }, set: { draft.slashSelections = $0 }),
                             context: sendsShellCommand ? nil : slashContext,
                             projectDirectory: sendsShellCommand ? nil : shellDirectory, focused: editing && limitation == nil,
