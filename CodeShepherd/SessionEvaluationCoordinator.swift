@@ -692,6 +692,12 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 return true
             }
         }
+        if confirmed, goalObjective == nil, let start = deliveryChecks[session]?[terminal.turn]?.scopeStart,
+           let index = timeline.firstIndex(where: { $0.turn == start }) {
+            let excluded = Set(timeline[..<index].map(\.id))
+            additions.removeAll { excluded.contains($0.id) }
+            priorTurns = Set(additions.map(\.turn))
+        }
         guard confirmed || hasFinalReply, let lastSource = timeline.last, lastSource.turn == terminal.turn,
               additions.contains(where: { $0.id == lastSource.id }) else { return false }
         if settings.origin.platform != .codex {
@@ -748,6 +754,19 @@ final class SessionEvaluationCoordinator: ObservableObject {
               workspace.evaluationFeedbackBlocker(settings.session, origin: settings.origin) == nil else { return }
         var check = SessionEvaluation.DeliveryCheck(id: UUID(), session: settings.session, origin: settings.origin,
                                                    originalTurn: terminal.turn, enabledSince: enabledSince)
+        let previous = deliveryChecks[settings.session]?.values.filter {
+            $0.origin == settings.origin && $0.enabledSince == enabledSince && $0.goalObjective == nil
+        }.max {
+            ($0.sequence ?? 0, workspace.turns[$0.originalTurn]?.finished ?? .distantPast) <
+            ($1.sequence ?? 0, workspace.turns[$1.originalTurn]?.finished ?? .distantPast)
+        }
+        check.sequence = (previous?.sequence ?? 0) + 1
+        check.scopeStart = previous?.scopeStart
+        check.pendingWork = previous?.pendingWork
+        if let previous, previous.sequence == nil, previous.status == .awaitingApproval {
+            check.pendingWork = .init(turn: previous.originalTurn,
+                                      prerequisite: EvaluationPrivacy.redact(previous.answer ?? previous.status.title))
+        }
         guard try await store.reserveSessionDeliveryCheck(check) else { return }
         deliveryHistory.checks[check.session, default: [:]][check.originalTurn] = check
         do {
@@ -776,9 +795,12 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard original.status == .checking || lateReply,
               let workspace, workspace.evaluationOrigin(original.session) == original.origin else { return }
         var check = original
-        check.receive(terminal)
-        if terminal.evidence.contains(where: { $0.kind != "agentMessage" }) {
-            check.status = .unclear
+        if check.pendingWork != nil {
+            let messages = workspace.evaluationSources(check.session).filter { $0.turn == check.originalTurn }
+            let reply = workspace.evaluationTerminal(session: check.session, turn: check.originalTurn)?.finalReply
+            check.receive(terminal, userMessages: messages.map(\.text), originalReply: reply)
+        } else {
+            check.receive(terminal)
         }
         try await saveDeliveryCheck(check)
         if check.status == .delivered {

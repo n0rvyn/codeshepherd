@@ -67,6 +67,8 @@ In **Sessions**, open **Automation** beside **Fork**. Turn on **Auto Evaluation*
 
 For a Codex Goal, the check starts when Codex reports the goal complete. In an ordinary Codex conversation, CodeShepherd asks the main agent whether it delivered the work, is waiting for approval, or is still working. The **Automation** row under the reply shows the status and expands to show the check and its answer. Only a confirmed delivery starts specification generation. This status check uses the original session and is recorded separately from your messages in Workflow.
 
+When implementation needs your approval, filing a separate issue or refining a prompt leaves **Waiting for your approval** in place. Expand **Automation** to see what finished and what still needs your decision. A request for a plan alone can reach **Plan ready**. A delivery check never grants permission to start work.
+
 Turn on **Auto Feedback** separately to let CodeShepherd send an actionable correction or request for missing evidence to the original Codex or app-managed Claude Code session. It waits for the conversation to be ready and checks the follow-up against the same criteria. Turn off **Auto Evaluation** to stop new automatic checks and unsent feedback in that session.
 
 To start manually, open **Sessions → Evaluation**, select the original messages, and generate a specification. Review the interpreted goal and success criteria, then choose **Confirm specification**. The Evaluator judges all criteria independently using recorded evidence from the session. Later evidence can supersede earlier results. Later user messages are available through **New Evaluation**.

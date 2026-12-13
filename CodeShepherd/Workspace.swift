@@ -1212,9 +1212,7 @@ final class Workspace: ObservableObject {
     }
 
     func sendDeliveryCheck(_ check: SessionEvaluation.DeliveryCheck, willSend: () -> Bool) async throws -> String? {
-        let type = SessionEvaluation.DeliveryCheck.self
-        let text = check.messageID + "\n\n" + type.question + "\n\n" + type.instructions
-        return try await sendCodexTurn(text, thread: check.session, active: nil, clientMessageID: check.messageID,
+        return try await sendCodexTurn(check.prompt, thread: check.session, active: nil, clientMessageID: check.messageID,
             effort: nil, workflowContext: nil, requiresCurrentTurn: false, requiresIdle: true, skills: [],
             maySend: { willSend() && self.evaluationFeedbackBlocker(check.session, origin: check.origin) == nil })
     }
