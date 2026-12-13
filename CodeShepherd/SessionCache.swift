@@ -9,6 +9,7 @@ actor SessionCache {
         let lastRefreshed: Date?
         var unread: Set<String>? = nil
         var favorites: Set<String>? = nil
+        var lastCodexConnectionID: String? = nil
     }
 
     struct History: Codable {

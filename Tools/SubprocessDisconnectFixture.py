@@ -21,31 +21,51 @@ if exit_on_launch.exists():
 
 session = {"id": "pipe-fixture", "name": "Pipe fixture", "cwd": str(root), "status": {"type": "idle"}}
 break_pipe = root / "break-pipe"
-stdin = os.fdopen(0, "rb", buffering=0)
+partial = root / "partial"
+buffer = bytearray()
+
+
+def close_reader(*, during_write=False):
+    # Keep stdout and the process alive to isolate a broken write from an EOF.
+    signal.alarm(45)
+    marker = root / "closing"
+    marker.write_text(str(os.getpid()))
+    if during_write:
+        # The writer can terminate this process as soon as close wakes it.
+        marker.rename(root / "closed-reader")
+        os.close(0)
+    else:
+        os.close(0)
+        marker.rename(root / "closed-reader")
+    while True:
+        signal.pause()
+
+
 while True:
     if break_pipe.exists():
         break_pipe.unlink()
-        os.close(0)
-        # Keep stdout and the process alive so the parent's next write detects the break.
-        signal.alarm(45)
-        marker = root / "closing"
-        marker.write_text(str(os.getpid()))
-        marker.rename(root / "closed-reader")
-        while True:
-            signal.pause()
-    if not select.select([0], [], [], 0.05)[0]:
+        close_reader()
+    if b"\n" not in buffer:
+        if not select.select([0], [], [], 0.05)[0]:
+            continue
+        chunk = os.read(0, 4096)
+        if not chunk:
+            break
+        buffer.extend(chunk)
+        if b"\n" not in buffer and b"mid-write-xxxxxxxx" in buffer and not partial.exists():
+            partial.write_bytes(buffer)
+            close_reader(during_write=True)
         continue
-    line = stdin.readline()
-    if not line:
-        break
+    line, _, buffer = buffer.partition(b"\n")
     message = json.loads(line)
     method = message["method"]
     params = message.get("params", {})
     if "id" not in message:
         continue
-    if method == "fixture/hold":
+    target = params.get("threadId") or params.get("sessionId") or ""
+    if method == "fixture/hold" or (method in ("sessions/read", "thread/turns/list") and target.startswith("hold-")):
         with (root / "held").open("a") as log:
-            log.write("held\n")
+            log.write((target or "held") + "\n")
         continue
     result = {}
     if method == "thread/list":

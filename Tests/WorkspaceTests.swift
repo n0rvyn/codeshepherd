@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 import SQLite3
 import Testing
@@ -38,6 +40,121 @@ struct TelemetryLinkTests {
 }
 
 final class WorkspaceTests: XCTestCase {
+    @MainActor
+    func testClaudeSkillSubmissionPreservesSlash() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bridge = try writeAppServerFixture(in: directory, script: #"""
+        #!/usr/bin/python3
+        import json, pathlib, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if request["method"] == "turn/start":
+                pathlib.Path(__file__).with_name("prompt").write_text(request["params"]["text"])
+            print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+            if request["method"] == "turn/start": break
+        """#)
+        let keys = ["AGENTTRACTER_CLAUDE_NODE", "AGENTTRACTER_CLAUDE_BRIDGE", "AGENTTRACTER_CLAUDE"]
+        let original = ProcessInfo.processInfo.environment
+        defer {
+            for key in keys {
+                if let value = original[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+        for key in keys { setenv(key, bridge.path, 1) }
+        let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+        var session = Session(id: "claude:skill-test", title: "Slash test", cwd: directory.path)
+        session.claudeManaged = true
+        session.claudeLaunchOptions = .init(claudeRuntimeID: ClaudeRuntime.subscriptionID)
+        try await cache.save(index: .init(sessions: [session], selected: nil, lastRefreshed: nil), histories: [:], removing: [])
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+        await workspace.restoreSavedData()
+        try await workspace.sendSessionChat("/issue file this", thread: session.id, action: .send)
+        XCTAssertEqual(try String(contentsOf: directory.appending(path: "prompt"), encoding: .utf8), "/issue file this")
+    }
+
+    @MainActor
+    func testCodexSkillSubmission() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = try writeAppServerFixture(in: directory, script: #"""
+        #!/usr/bin/python3
+        import json, sys
+        for line in sys.stdin:
+            req = json.loads(line)
+            if "id" not in req: continue
+            method, p = req["method"], req.get("params", {})
+            result = {"data": []}
+            if method == "skills/list":
+                skills = [{"name": n, "enabled": True, "path": "/" + n + "/SKILL.md"}
+                          for n in ["dev-workflow:issue", "a:check", "b:check", "a:review"]]
+                result = {"data": [{"cwd": p["cwds"][0], "skills": skills}]}
+            elif method == "thread/start":
+                result = {"thread": {"id": "skill-test", "cwd": p["cwd"], "status": {"type": "idle"}}}
+            elif method == "turn/start" and p["input"][0].get("text", "").startswith("please"):
+                result = {"turn": {"id": "active", "status": "inProgress"}}
+            elif method == "turn/steer":
+                result = {"turnId": p["expectedTurnId"]}
+            print(json.dumps({"id": req["id"], "result": result}), flush=True)
+        """#)
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
+                                  cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        let original = UserDefaults.standard.object(forKey: "codexExecutable")
+        defer { rpc.close(); UserDefaults.standard.set(original, forKey: "codexExecutable") }
+        workspace.executable = executable.path
+        await workspace.connect(.managed)
+        var sent: [String] = []
+        var opening: [JSONObject] = []
+        rpc.onRequest = { method, params in
+            guard ["turn/start", "turn/steer"].contains(method) else { return }
+            let items = params.objects("input")
+            if sent.isEmpty { opening = items }
+            sent.append(method + " " + (items.first?.string("text") ?? ""))
+            XCTAssertEqual(items.map { $0.string("type") }, ["text", "skill"])
+            XCTAssertEqual(items.last?.string("name"), "dev-workflow:issue")
+            XCTAssertEqual(items.last?.string("path"), "/dev-workflow:issue/SKILL.md")
+        }
+        let created = await workspace.newSession(cwd: directory.path, prompt: "/issue file this")
+        XCTAssertTrue(created, workspace.error ?? "")
+        let message = try XCTUnwrap(Activity(item: ["id": "message", "type": "userMessage", "content": opening],
+            thread: "skill-test", turn: "opening", started: nil, finished: nil))
+        XCTAssertEqual(message.detail, "$dev-workflow:issue file this")
+        XCTAssertEqual(message.evaluationSourceParts?.last?.name, "dev-workflow:issue")
+        let catalog = try await workspace.codexSlashSkills(cwd: directory.path)
+        let issue = try XCTUnwrap(catalog.first { $0.name == "dev-workflow:issue" })
+        let chinese = try await workspace.prepareCodexInput("请用/issue 提交", cwd: directory.path, selections: [])
+        XCTAssertEqual(chinese.text, "请用$dev-workflow:issue 提交")
+        try await workspace.sendSessionChat("please /dev-workflow:issue and /issue", thread: "skill-test",
+                                            action: .send, slashSelections: [issue])
+        try await workspace.sendSessionChat("/dev-workflow:issue", thread: "skill-test",
+                                            action: .steer("active"), slashSelections: [issue])
+        XCTAssertEqual(sent, ["turn/start $dev-workflow:issue file this",
+                              "turn/start please $dev-workflow:issue and $dev-workflow:issue",
+                              "turn/steer $dev-workflow:issue"])
+        let literal = "/review /tmp/issue https://example.org/issue `/issue` \"/issue\" /unknown"
+        let untouched = try await workspace.prepareCodexInput(literal, cwd: directory.path, selections: [])
+        XCTAssertEqual(untouched.text, literal)
+        XCTAssertTrue(untouched.skills.isEmpty)
+        let native = try await workspace.prepareCodexInput("$dev-workflow:issue /a:check /issue.",
+                                                           cwd: directory.path, selections: [])
+        XCTAssertEqual(native.text, "$dev-workflow:issue $a:check $dev-workflow:issue.")
+        XCTAssertEqual(native.skills.map(\.name), ["dev-workflow:issue", "a:check"])
+        let goal = try await workspace.prepareCodexInput("/goal use /issue", cwd: directory.path, selections: [])
+        XCTAssertTrue(goal.goal)
+        XCTAssertEqual(goal.text, "use /issue")
+        XCTAssertTrue(goal.skills.isEmpty)
+        let stale = CodexSlashCommand(name: issue.name, detail: "", skillPath: "/missing/SKILL.md")
+        for (prompt, selections) in [("please /check", []), ("/dev-workflow:issue", [stale])] {
+            do {
+                _ = try await workspace.prepareCodexInput(prompt, cwd: directory.path, selections: selections)
+                XCTFail("Expected rejection for \(prompt)")
+            } catch RPCError.rejected { }
+        }
+    }
+
     @MainActor
     func testDecisionProfilesAreExplicitScopedAndPersistent() throws {
         let domain = "CodeShepherdTests.DecisionProfiles." + UUID().uuidString
@@ -865,6 +982,43 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: workspace.workbenchTasks.map { ($0.session.id, $0.status) }),
                        [completed.id: "Completed", running.id: "Last seen running", unknown.id: "History"])
         XCTAssertTrue(workspace.pending.isEmpty)
+    }
+
+    @MainActor
+    func testFailedSocketProbePreservesSuccessfulManagedConnection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = try writeAppServerFixture(in: directory, script: #"""
+        #!/usr/bin/python3
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" in request:
+                print(json.dumps({"id": request["id"], "result": {"data": []}}), flush=True)
+        """#)
+        let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        let original = UserDefaults.standard.object(forKey: "codexExecutable")
+        defer { rpc.close(); UserDefaults.standard.set(original, forKey: "codexExecutable") }
+        workspace.executable = executable.path
+        await workspace.restoreSavedData()
+        await workspace.connect(.managed)
+        XCTAssertEqual(workspace.mode, .managed)
+        rpc.close()
+        rpc.onDisconnect?("fixture disconnected")
+        await workspace.connect(.existing, socketPath: directory.appending(path: "absent").path, quietly: true)
+        XCTAssertFalse(workspace.connected)
+        XCTAssertEqual(workspace.codexSessionConnection, "local")
+        await workspace.flushCache()
+        await workspace.reconnect()
+        XCTAssertEqual(workspace.mode, .managed)
+        rpc.close()
+        let restored = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc, cache: cache)
+        await restored.restoreSavedData()
+        await restored.reconnect()
+        XCTAssertEqual(restored.mode, .managed)
     }
 
     @MainActor
@@ -2782,5 +2936,145 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(entry.session, "conversation-123")
         XCTAssertEqual(entry.name, "codex.tool_result")
         XCTAssertNil(entry.attributes["output"])
+    }
+}
+
+struct OpeningScreenshotTests {
+    private let path = "/var/folders/fixture/drop/T/TemporaryItems/NSIRD_screencaptureui_test/Screen shot.png"
+
+    @Test @MainActor func providerBytesReplaceOnlyDroppedScreenshot() async throws {
+        let provider = NSItemProvider()
+        let url = URL(fileURLWithPath: path)
+        let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO++T5cAAAAASUVORK5CYII="))
+        provider.registerDataRepresentation(forTypeIdentifier: "public.file-url", visibility: .all) { done in
+            done(url.dataRepresentation, nil)
+            return nil
+        }
+        provider.registerDataRepresentation(forTypeIdentifier: "public.png", visibility: .all) { done in
+            done(png, nil)
+            return nil
+        }
+        let files = await withCheckedContinuation { continuation in
+            TemporaryScreenshot.loadFiles([provider]) { continuation.resume(returning: $0) }
+        }
+        let copy = try #require(files.first?.screenshot)
+        defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+        var drops = OpeningScreenshots()
+        drops.record(files)
+        let pasted = path.replacingOccurrences(of: "Screen shot", with: "Pasted")
+        let prefix = "/issue inspect\n" + pasted
+        let draft = TemporaryScreenshot.appending(files, to: prefix)
+        #expect(draft == prefix + "\n" + path)
+        let sent = try await drops.submission(draft)
+        #expect(sent == prefix + "\n" + copy.path)
+        #expect(try Data(contentsOf: copy) == png)
+    }
+
+    @Test func missingDropBlocksOnlyWhilePresent() async throws {
+        var drops = OpeningScreenshots()
+        let text = "/issue inspect\n" + path
+        #expect(try await drops.submission(text) == text)
+        drops.record([(path, nil)])
+        do {
+            _ = try await drops.submission(text)
+            Issue.record("Expired drop bypassed validation")
+        } catch RPCError.rejected(let message) {
+            #expect(message == String(localized: "This temporary screenshot is gone. Take a new screenshot and drop it here."))
+        }
+        drops.retainPaths(in: "/issue inspect")
+        #expect(try await drops.submission(text) == text)
+    }
+
+    @Test func deniedReadAndRecovery() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "TemporaryItems/NSIRD_screencaptureui_" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = directory.appending(path: "Screenshot.png")
+        let bytes = Data("fixture".utf8)
+        try bytes.write(to: image)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: image.path)
+        var drops = OpeningScreenshots()
+        drops.record([(image.path, nil)])
+        do {
+            _ = try await drops.submission(image.path)
+            Issue.record("Unreadable drop bypassed validation")
+        } catch RPCError.rejected(let message) {
+            #expect(message == String(localized: "Can’t read this temporary screenshot. Drop the screenshot itself or save it to a folder and use that path."))
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: image.path)
+        let sent = try await drops.submission(image.path)
+        try #require(sent != image.path)
+        let copy = URL(fileURLWithPath: sent)
+        defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+        #expect(try Data(contentsOf: copy) == bytes)
+    }
+
+    @Test func normalFilesDoNotRequireScreenshotAccess() async throws {
+        var drops = OpeningScreenshots()
+        drops.record([("/tmp/ordinary.png", nil), ("/tmp/test.txt", nil)])
+        let text = "Review\n/tmp/ordinary.png\n/tmp/test.txt"
+        #expect(try await drops.submission(text) == text)
+    }
+}
+
+@MainActor
+struct MessageCompositionTests {
+    @Test func markedTextSurvivesComposerRefresh() async throws {
+        let draft = SessionChatDraft("去查")
+        var sends = 0
+        func composer(_ revision: Int) -> some View {
+            SessionChatComposer(action: .steer("turn"), draft: draft, shellDirectory: nil,
+                                slashContext: nil, messageHistory: { ["Message \(revision)"] },
+                                send: { sends += 1 })
+                .frame(width: 750, height: 100)
+        }
+        let host = NSHostingView(rootView: composer(0))
+        let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 750, height: 100),
+                              styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        window.orderBack(nil)
+        func findEditor(_ view: NSView) -> NSTextView? {
+            if let editor = view as? NSTextView, editor.isEditable { return editor }
+            return view.subviews.lazy.compactMap(findEditor).first
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let editor = try #require(findEditor(host))
+        try #require(window.makeFirstResponder(editor))
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        let selection = NSRange(location: NSNotFound, length: 0)
+        for (revision, code) in ["u", "uk", "ukd"].enumerated() {
+            editor.setMarkedText(code, selectedRange: NSRange(location: code.utf16.count, length: 0),
+                                 replacementRange: selection)
+            try #require(editor.hasMarkedText())
+            // Recreate the parent's closures as WorkView does on incoming activity.
+            host.rootView = composer(revision + 1)
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(window.firstResponder === editor)
+            #expect(editor.markedRange() == NSRange(location: 2, length: code.utf16.count))
+            #expect(editor.string == "去查" + code)
+            #expect(draft.text == "去查")
+        }
+        editor.insertText("问", replacementRange: selection)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!editor.hasMarkedText())
+        #expect(editor.string == "去查问")
+        #expect(draft.text == "去查问")
+        #expect(sends == 0)
+    }
+
+    @Test func editingStillClearsRecallAndStaleDraftState() {
+        let draft = SessionChatDraft()
+        #expect(draft.recallMessage(older: true) { ["older"] })
+        draft.error = "Previous error"
+        draft.droppedScreenshots["/tmp/example.png"] = URL(fileURLWithPath: "/tmp/copy.png")
+        draft.editableText = "去查问"
+        #expect(draft.error == nil)
+        #expect(draft.droppedScreenshots.isEmpty)
+        #expect(!draft.recallMessage(older: false) { [] })
+        #expect(draft.text == "去查问")
     }
 }

@@ -128,6 +128,9 @@ struct Verify {
         case "composer-history":
             guard args.count == 2 else { exit(2) }
             try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true), historyOnly: true)
+        case "connection-recovery":
+            guard args.count == 3 else { exit(2) }
+            try await verifyConnectionRecovery(phase: args[1], transport: args[2])
         case "subprocess-disconnect":
             guard args.count == 3 else { exit(2) }
             try await verifySubprocessDisconnect(directory: URL(fileURLWithPath: args[1], isDirectory: true),
@@ -1182,26 +1185,57 @@ struct Verify {
             let received = try String(contentsOf: accepted, encoding: .utf8)
             try require(received == prompt, "The healthy runtime must receive the exact draft once after two send shortcuts.")
             try manager.removeItem(at: accepted)
-            try Data().write(to: breakPipe)
-            let readerClosed = await wait(.seconds(3)) { manager.fileExists(atPath: closedReader.path) }
-            try require(readerClosed, "The \(runtime) fixture did not close its reader.")
-            let pidText = try String(contentsOf: closedReader, encoding: .utf8)
-            let pid = try requireValue(Int32(pidText), "The fixture did not record its PID.")
-            try require(kill(pid, 0) == 0, "The fixture must still be alive when the send starts.")
-            draft.edit(prompt)
-            let failed = try await send { draft.error != nil }
-            try require(failed && draft.text == prompt && !manager.fileExists(atPath: accepted.path),
-                        "The \(runtime) pipe failure did not preserve the unsent draft. Error: \(draft.error ?? "none"); draft: \(draft.text)")
-            let exited = await wait(.seconds(3)) { kill(pid, 0) == -1 && errno == ESRCH }
-            try require(exited, "\(runtime) still owns a running subprocess after its input pipe closed (PID \(pid)).")
-            if !isClaude { await workspace.connect(.managed) }
-            let retried = try await send {
-                !draft.isSending && draft.text.isEmpty && workspace.liveTurns[session.id] == nil
+            for midWrite in [false, true] {
+                // A request larger than the pipe must still be in flight when the reader stops.
+                let message = midWrite ? "mid-write-" + String(repeating: "x", count: 512 * 1024) : prompt
+                var completed: [String] = []
+                if midWrite {
+                    try manager.removeItem(at: accepted)
+                    try manager.removeItem(at: closedReader)
+                    // Hold two real history requests on the same transport as the composer.
+                    let held = root.appending(path: "held")
+                    for id in ["hold-1", "hold-2"] {
+                        let other = Session(id: isClaude ? ClaudeCode.prefix + id : id, title: id, cwd: root.path)
+                        Task { @MainActor in
+                            if await workspace.openingPrompt(for: other) == nil { completed.append(id) }
+                        }
+                    }
+                    let pending = await wait(.seconds(3)) {
+                        (try? String(contentsOf: held, encoding: .utf8).split(separator: "\n").sorted()) == ["hold-1", "hold-2"]
+                    }
+                    try require(pending && completed.isEmpty, "\(runtime) did not hold both history requests.")
+                } else {
+                    try Data().write(to: breakPipe)
+                    let readerClosed = await wait(.seconds(3)) { manager.fileExists(atPath: closedReader.path) }
+                    try require(readerClosed, "The \(runtime) fixture did not close its reader.")
+                    let pidText = try String(contentsOf: closedReader, encoding: .utf8)
+                    let pid = try requireValue(Int32(pidText), "The fixture did not record its PID.")
+                    try require(kill(pid, 0) == 0, "The fixture must still be alive when the send starts.")
+                }
+                draft.edit(message)
+                let failed = try await send { draft.error != nil && !draft.isSending }
+                try require(failed && draft.text == message && !manager.fileExists(atPath: accepted.path),
+                            "The \(runtime) pipe failure did not preserve the unsent draft. Error: \(draft.error ?? "none")")
+                if midWrite {
+                    let prefix = try Data(contentsOf: root.appending(path: "partial"))
+                    try require(prefix.contains(Data("mid-write-".utf8)) && !prefix.contains(10) && prefix.count < message.utf8.count,
+                                "Expected a partial \(runtime) request.")
+                    let settled = await wait(.seconds(3)) { completed.sorted() == ["hold-1", "hold-2"] }
+                    try require(settled, "Pending \(runtime) requests did not settle after disconnect.")
+                }
+                let pidText = try String(contentsOf: closedReader, encoding: .utf8)
+                let pid = try requireValue(Int32(pidText), "The fixture did not record its PID.")
+                let exited = await wait(.seconds(3)) { kill(pid, 0) == -1 && errno == ESRCH }
+                try require(exited, "\(runtime) still owns a running subprocess after its input pipe closed (PID \(pid)).")
+                if !isClaude { await workspace.connect(.managed) }
+                let retried = try await send {
+                    !draft.isSending && draft.text.isEmpty && workspace.liveTurns[session.id] == nil
+                }
+                try require(retried, draft.error ?? "The \(runtime) manual retry did not finish.")
+                let retriedText = try String(contentsOf: accepted, encoding: .utf8)
+                try require(retriedText == message, "The replacement runtime received the wrong draft.")
+                print("\(runtime): \(midWrite ? "mid-write disconnect with two pending requests" : "closed reader"), child cleanup, draft preservation and exactly one manual retry passed.")
             }
-            try require(retried, draft.error ?? "The \(runtime) manual retry did not finish.")
-            let retriedText = try String(contentsOf: accepted, encoding: .utf8)
-            try require(retriedText == prompt, "The replacement runtime received the wrong draft.")
-            print("\(runtime): immediate exit, healthy send, live child cleanup, draft preservation and manual retry passed.")
         }
     }
 
@@ -4935,6 +4969,74 @@ struct Verify {
 
     private final class ProbeWindow: NSWindow {
         override var isKeyWindow: Bool { true }
+    }
+
+    @MainActor
+    static func verifyConnectionRecovery(phase: String, transport: String) async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let home = env["CODEX_HOME"], home == env["CODESHEPHERD_RECOVERY_FIXTURE"],
+              ["start", "recover"].contains(phase), ["managed", "existing"].contains(transport) else { exit(2) }
+        let root = URL(fileURLWithPath: home, isDirectory: true)
+        let receipt = root.appending(path: "receipt")
+        let rpc = RPC()
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
+                                  cache: SessionCache(directory: root.appending(path: "cache")))
+        var sends = 0
+        rpc.onRequest = { method, _ in
+            if ["thread/start", "turn/start", "turn/steer", "turn/interrupt"].contains(method) {
+                print("request", method)
+                sends += 1
+            }
+        }
+        let target: RPC.Mode = transport == "managed" ? .managed : .existing
+        print("client", ProcessInfo.processInfo.processIdentifier, phase, transport)
+        if phase == "start" {
+            await workspace.restoreSavedData()
+            await workspace.connect(target)
+            try require(workspace.connected, workspace.error ?? "Could not connect")
+            let thread = try await workspace.createSession(cwd: home)
+            workspace.selectedSession = thread
+            let turn = try requireValue(try await workspace.send("Return OK", thread: thread), "Missing turn")
+            let running = await wait(.seconds(10)) { workspace.liveTurns[thread] == turn }
+            try require(running && sends == 2, "Expected one running turn")
+            await workspace.flushCache()
+            try [thread, turn].joined(separator: "\n").write(to: receipt, atomically: true, encoding: .utf8)
+            print("started", thread, turn, "child", workspace.managedProcessIdentity?.pid ?? 0)
+            let quit = await wait(.seconds(30)) { FileManager.default.fileExists(atPath: root.appending(path: "quit").path) }
+            try require(quit && sends == 2, "Unexpected mutation or missing quit signal")
+            await workspace.saveBeforeQuit()
+            return
+        }
+        let ids = try String(contentsOf: receipt, encoding: .utf8).components(separatedBy: "\n")
+        try require(ids.count == 2, "Invalid recovery fixture")
+        if env["CODESHEPHERD_RECOVERY_RENDER"] == "1" {
+            _ = NSApplication.shared.setActivationPolicy(.prohibited)
+            await workspace.restoreSavedData()
+            render(workspace, path: root.appending(path: "offline.png").path)
+        }
+        await workspace.open()
+        let ready = await wait(.seconds(12)) { workspace.connected && !workspace.connecting }
+        try require(ready && workspace.mode == target, workspace.attachmentMessage ?? workspace.error ?? "Wrong transport")
+        let thread = ids[0], turn = ids[1]
+        try require(workspace.selectedSession == thread && workspace.sessions[thread] != nil, "Lost original session")
+        print("restored", thread, turn, workspace.turns[turn]?.status ?? "missing", "child", workspace.managedProcessIdentity?.pid ?? 0)
+        if target == .existing {
+            try require(workspace.liveTurns[thread] == turn, "Original turn no longer live")
+            try Data().write(to: root.appending(path: "finish"))
+            let done = await wait(.seconds(15)) { workspace.turns[turn]?.status == "completed" }
+            try require(done, "Missing completion from independent server")
+        } else {
+            try require(workspace.liveTurns[thread] == nil && workspace.turns[turn]?.status == "interrupted",
+                        "Expected interrupted history")
+            try require(workspace.selected.map(workspace.workbenchStatus) == "Interrupted" &&
+                        workspace.sessionChatAction(for: thread) == .send, "Original session cannot accept a follow-up")
+            if env["CODESHEPHERD_RECOVERY_RENDER"] == "1" {
+                render(workspace, path: root.appending(path: "restored.png").path)
+            }
+        }
+        try require(sends == 0, "Recovery changed the conversation")
+        print("recovered", workspace.turns[turn]?.status ?? "missing", "mutations", sends)
+        rpc.close()
     }
 
     @MainActor
