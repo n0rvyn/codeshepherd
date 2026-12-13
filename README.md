@@ -136,6 +136,7 @@ verify="$PWD/.build/Verify/Build/Products/Debug/CodeShepherdVerify"
 "$verify" live
 "$verify" sessions /tmp/agenttracter-new-fixture
 AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" session-chat .build/session-chat-fixture
+"$verify" subprocess-disconnect "$(mktemp -d .build/disconnect.XXXXXX)/run" "$PWD/Tools/SubprocessDisconnectFixture.py"
 "$verify" goal
 "$verify" operations /tmp/agenttracter-operations-fixture
 "$verify" runs-render /tmp/agenttracter-runs-render

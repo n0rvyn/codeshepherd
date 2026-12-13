@@ -1182,26 +1182,57 @@ struct Verify {
             let received = try String(contentsOf: accepted, encoding: .utf8)
             try require(received == prompt, "The healthy runtime must receive the exact draft once after two send shortcuts.")
             try manager.removeItem(at: accepted)
-            try Data().write(to: breakPipe)
-            let readerClosed = await wait(.seconds(3)) { manager.fileExists(atPath: closedReader.path) }
-            try require(readerClosed, "The \(runtime) fixture did not close its reader.")
-            let pidText = try String(contentsOf: closedReader, encoding: .utf8)
-            let pid = try requireValue(Int32(pidText), "The fixture did not record its PID.")
-            try require(kill(pid, 0) == 0, "The fixture must still be alive when the send starts.")
-            draft.edit(prompt)
-            let failed = try await send { draft.error != nil }
-            try require(failed && draft.text == prompt && !manager.fileExists(atPath: accepted.path),
-                        "The \(runtime) pipe failure did not preserve the unsent draft. Error: \(draft.error ?? "none"); draft: \(draft.text)")
-            let exited = await wait(.seconds(3)) { kill(pid, 0) == -1 && errno == ESRCH }
-            try require(exited, "\(runtime) still owns a running subprocess after its input pipe closed (PID \(pid)).")
-            if !isClaude { await workspace.connect(.managed) }
-            let retried = try await send {
-                !draft.isSending && draft.text.isEmpty && workspace.liveTurns[session.id] == nil
+            for midWrite in [false, true] {
+                // A request larger than the pipe must still be in flight when the reader stops.
+                let message = midWrite ? "mid-write-" + String(repeating: "x", count: 512 * 1024) : prompt
+                var completed: [String] = []
+                if midWrite {
+                    try manager.removeItem(at: accepted)
+                    try manager.removeItem(at: closedReader)
+                    // Hold two real history requests on the same transport as the composer.
+                    let held = root.appending(path: "held")
+                    for id in ["hold-1", "hold-2"] {
+                        let other = Session(id: isClaude ? ClaudeCode.prefix + id : id, title: id, cwd: root.path)
+                        Task { @MainActor in
+                            if await workspace.openingPrompt(for: other) == nil { completed.append(id) }
+                        }
+                    }
+                    let pending = await wait(.seconds(3)) {
+                        (try? String(contentsOf: held, encoding: .utf8).split(separator: "\n").sorted()) == ["hold-1", "hold-2"]
+                    }
+                    try require(pending && completed.isEmpty, "\(runtime) did not hold both history requests.")
+                } else {
+                    try Data().write(to: breakPipe)
+                    let readerClosed = await wait(.seconds(3)) { manager.fileExists(atPath: closedReader.path) }
+                    try require(readerClosed, "The \(runtime) fixture did not close its reader.")
+                    let pidText = try String(contentsOf: closedReader, encoding: .utf8)
+                    let pid = try requireValue(Int32(pidText), "The fixture did not record its PID.")
+                    try require(kill(pid, 0) == 0, "The fixture must still be alive when the send starts.")
+                }
+                draft.edit(message)
+                let failed = try await send { draft.error != nil && !draft.isSending }
+                try require(failed && draft.text == message && !manager.fileExists(atPath: accepted.path),
+                            "The \(runtime) pipe failure did not preserve the unsent draft. Error: \(draft.error ?? "none")")
+                if midWrite {
+                    let prefix = try Data(contentsOf: root.appending(path: "partial"))
+                    try require(prefix.contains(Data("mid-write-".utf8)) && !prefix.contains(10) && prefix.count < message.utf8.count,
+                                "Expected a partial \(runtime) request.")
+                    let settled = await wait(.seconds(3)) { completed.sorted() == ["hold-1", "hold-2"] }
+                    try require(settled, "Pending \(runtime) requests did not settle after disconnect.")
+                }
+                let pidText = try String(contentsOf: closedReader, encoding: .utf8)
+                let pid = try requireValue(Int32(pidText), "The fixture did not record its PID.")
+                let exited = await wait(.seconds(3)) { kill(pid, 0) == -1 && errno == ESRCH }
+                try require(exited, "\(runtime) still owns a running subprocess after its input pipe closed (PID \(pid)).")
+                if !isClaude { await workspace.connect(.managed) }
+                let retried = try await send {
+                    !draft.isSending && draft.text.isEmpty && workspace.liveTurns[session.id] == nil
+                }
+                try require(retried, draft.error ?? "The \(runtime) manual retry did not finish.")
+                let retriedText = try String(contentsOf: accepted, encoding: .utf8)
+                try require(retriedText == message, "The replacement runtime received the wrong draft.")
+                print("\(runtime): \(midWrite ? "mid-write disconnect with two pending requests" : "closed reader"), child cleanup, draft preservation and exactly one manual retry passed.")
             }
-            try require(retried, draft.error ?? "The \(runtime) manual retry did not finish.")
-            let retriedText = try String(contentsOf: accepted, encoding: .utf8)
-            try require(retriedText == prompt, "The replacement runtime received the wrong draft.")
-            print("\(runtime): immediate exit, healthy send, live child cleanup, draft preservation and manual retry passed.")
         }
     }
 
