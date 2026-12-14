@@ -978,7 +978,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
         let allowedTurns = Set(turns)
         let saved = value.terminals.filter { allowedTurns.contains($0.turn) }
         let observed = turns.compactMap { workspace.evaluationTerminal(session: value.session, turn: $0) }
-        return Self.sessionEvidence(saved + observed).compactMap { evidence in
+        typealias Input = SessionEvaluationDecision.GenerationInput
+        let current = Self.sessionEvidence(saved + observed).compactMap { evidence -> Input.ExecutionReference? in
             switch evidence.kind {
             case "agentMessage":
                 guard let text = evidence.detail, !text.isEmpty else { return nil }
@@ -991,6 +992,18 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 return nil
             }
         }
+        // Adjacent turns can exist only in the generator request after a restart.
+        // Never mix a stale snapshot into a turn that still has a terminal.
+        let available = Set((saved + observed).map(\.turn))
+        guard !allowedTurns.isSubset(of: available),
+              let prior = value.invocations.last(where: { $0.role == .generator }),
+              prior.matchesGeneratorTarget(value.generatorTarget),
+              let recorded = try? JSONDecoder().decode(Input.RecordedExecution.self, from: Data(prior.input.utf8))
+        else { return current }
+        let missing = recorded.executionContext.filter { allowedTurns.contains($0.turn) && !available.contains($0.turn) }
+        guard !missing.isEmpty else { return current }
+        let byTurn = Dictionary(grouping: current + missing, by: \.turn)
+        return turns.flatMap { byTurn[$0] ?? [] }
     }
 
     private func invokedSkills(for value: SessionEvaluation) async -> [SessionEvaluationDecision.GenerationInput.InvokedSkill] {
@@ -1389,6 +1402,9 @@ final class SessionEvaluationCoordinator: ObservableObject {
             provider: target.provider, route: EvaluationPrivacy.redact(target.destination), model: profile.model,
             version: value.specification?.version, attempt: attempt?.id, input: input, started: .now,
             runtime: target.runtime ?? .api, schemaVersion: SessionEvaluation.judgmentSchemaVersion)
+        if role == .generator {
+            entry.generatorTargetDigest = EvaluationPrivacy.digest(try SessionEvaluationDecision.encode(value.generatorTarget))
+        }
         if !attachments.isEmpty { entry.attachments = attachments.map(\.receipt) }
         if let current = records[value.session]?.first(where: { $0.id == value.id }), current.revision != value.revision {
             if automatic && current.paused { throw SessionEvaluationError.busy }

@@ -616,7 +616,11 @@ enum SessionEvaluationDecision {
             let invokedSkills: [InvokedSkill]?
         }
 
-        struct ExecutionReference: Encodable {
+        struct RecordedExecution: Decodable {
+            let executionContext: [ExecutionReference]
+        }
+
+        struct ExecutionReference: Codable {
             let id: String
             let turn: String
             let kind: String
