@@ -88,13 +88,16 @@ final class WorkspaceTests: XCTestCase {
             method, p = req["method"], req.get("params", {})
             result = {"data": []}
             if method == "skills/list":
-                skills = [{"name": n, "enabled": True, "path": "/" + n + "/SKILL.md"}
+                skills = [{"name": n, "enabled": True, "path": "/" + n + "/SKILL.md",
+                           "description": "File a report. api_key=fixture-secret-value"}
                           for n in ["dev-workflow:issue", "a:check", "b:check", "a:review"]]
                 result = {"data": [{"cwd": p["cwds"][0], "skills": skills}]}
             elif method == "thread/start":
                 result = {"thread": {"id": "skill-test", "cwd": p["cwd"], "status": {"type": "idle"}}}
             elif method == "turn/start" and p["input"][0].get("text", "").startswith("please"):
                 result = {"turn": {"id": "active", "status": "inProgress"}}
+            elif method == "turn/start":
+                result = {"turn": {"id": "opening", "status": "completed"}}
             elif method == "turn/steer":
                 result = {"turnId": p["expectedTurnId"]}
             print(json.dumps({"id": req["id"], "result": result}), flush=True)
@@ -107,11 +110,12 @@ final class WorkspaceTests: XCTestCase {
         workspace.executable = executable.path
         await workspace.connect(.managed)
         var sent: [String] = []
-        var opening: [JSONObject] = []
+        await workspace.restoreSavedData()
+        var submissions: [[JSONObject]] = []
         rpc.onRequest = { method, params in
             guard ["turn/start", "turn/steer"].contains(method) else { return }
             let items = params.objects("input")
-            if sent.isEmpty { opening = items }
+            submissions.append(items)
             sent.append(method + " " + (items.first?.string("text") ?? ""))
             XCTAssertEqual(items.map { $0.string("type") }, ["text", "skill"])
             XCTAssertEqual(items.last?.string("name"), "dev-workflow:issue")
@@ -119,6 +123,7 @@ final class WorkspaceTests: XCTestCase {
         }
         let created = await workspace.newSession(cwd: directory.path, prompt: "/issue file this")
         XCTAssertTrue(created, workspace.error ?? "")
+        let opening = try XCTUnwrap(submissions.first)
         let message = try XCTUnwrap(Activity(item: ["id": "message", "type": "userMessage", "content": opening],
             thread: "skill-test", turn: "opening", started: nil, finished: nil))
         XCTAssertEqual(message.detail, "$dev-workflow:issue file this")
@@ -134,6 +139,22 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(sent, ["turn/start $dev-workflow:issue file this",
                               "turn/start please $dev-workflow:issue and $dev-workflow:issue",
                               "turn/steer $dev-workflow:issue"])
+        await workspace.flushCache()
+        let cache = SessionCache(directory: directory.appending(path: "Sessions"))
+        let index = try await cache.index()
+        let restored = try XCTUnwrap(index?.sessions.first { $0.id == "skill-test" })
+        let path = try XCTUnwrap(issue.skillPath)
+        for (i, content) in submissions.enumerated() {
+            let source = SessionEvaluation.Source(id: "m", turn: i == 0 ? "opening" : "active",
+                text: sent[i], redacted: false, parts: content.compactMap(SessionEvaluation.Source.Part.init))
+            XCTAssertEqual(restored.submittedPurpose(for: source, name: issue.name, path: path),
+                           "File a report. [redacted]")
+            XCTAssertNil(restored.submittedPurpose(for: source, name: issue.name, path: "/other/SKILL.md"))
+            XCTAssertNil(restored.submittedPurpose(for: source, name: "other:issue", path: path))
+        }
+        let oldData = try JSONEncoder().encode(Session(id: "legacy", title: "Legacy", cwd: "/tmp"))
+        XCTAssertFalse(String(decoding: oldData, as: UTF8.self).contains("submittedSkillPurposes"))
+        XCTAssertNil(try JSONDecoder().decode(Session.self, from: oldData).submittedSkillPurposes)
         let literal = "/review /tmp/issue https://example.org/issue `/issue` \"/issue\" /unknown"
         let untouched = try await workspace.prepareCodexInput(literal, cwd: directory.path, selections: [])
         XCTAssertEqual(untouched.text, literal)

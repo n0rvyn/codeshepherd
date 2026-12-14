@@ -980,7 +980,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard value.sources.contains(where: { $0.parts?.contains(where: { $0.type == "skill" }) == true }) else {
             return []
         }
-        let current = await catalogInvokedSkills(for: value)
+        let current = await resolvedInvokedSkills(for: value)
         let saved = value.invocations.reversed().lazy.filter { $0.role == .generator }.compactMap { invocation in
             try? JSONDecoder().decode(SessionEvaluationDecision.GenerationInput.RecordedSkills.self,
                                       from: Data(invocation.input.utf8)).invokedSkills
@@ -994,19 +994,26 @@ final class SessionEvaluationCoordinator: ObservableObject {
         }
     }
 
-    private func catalogInvokedSkills(for value: SessionEvaluation) async -> [SessionEvaluationDecision.GenerationInput.InvokedSkill] {
-        guard let workspace, let session = workspace.sessions[value.session], session.platform == .codex,
-              let catalog = try? await workspace.codexSlashSkills(cwd: session.cwd) else { return [] }
-        return value.sources.flatMap { source in
+    private func resolvedInvokedSkills(for value: SessionEvaluation) async -> [SessionEvaluationDecision.GenerationInput.InvokedSkill] {
+        guard let workspace, let session = workspace.sessions[value.session], session.platform == .codex else { return [] }
+        var catalog: [CodexSlashCommand]?
+        var resolved: [SessionEvaluationDecision.GenerationInput.InvokedSkill] = []
+        for source in value.sources {
             var matchedPaths: Set<String> = []
-            return (source.parts ?? []).compactMap { part -> SessionEvaluationDecision.GenerationInput.InvokedSkill? in
-                guard part.type == "skill", let name = part.name, let path = part.localReference,
-                      let entry = catalog.first(where: { $0.skillPath == path && $0.name == name }),
-                      let description = entry.purpose?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !description.isEmpty, matchedPaths.insert(path).inserted else { return nil }
-                return .init(sourceID: source.id, name: name, purpose: EvaluationPrivacy.redact(description))
+            for part in source.parts ?? [] where part.type == "skill" {
+                guard let name = part.name, let path = part.localReference, !matchedPaths.contains(path) else { continue }
+                var purpose = session.submittedPurpose(for: source, name: name, path: path)
+                if purpose == nil {
+                    if catalog == nil { catalog = (try? await workspace.codexSlashSkills(cwd: session.cwd)) ?? [] }
+                    purpose = catalog?.first { $0.skillPath == path && $0.name == name }?
+                        .purpose?.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                guard let purpose, !purpose.isEmpty else { continue }
+                matchedPaths.insert(path)
+                resolved.append(.init(sourceID: source.id, name: name, purpose: EvaluationPrivacy.redact(purpose)))
             }
         }
+        return resolved
     }
 
     private func finishGeneration(_ original: SessionEvaluation, input: String, correction: String?, automatic: Bool) async throws {
