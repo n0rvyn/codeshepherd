@@ -1026,28 +1026,58 @@ struct WorkView: View {
     }
 
     private func changes(_ id: String) -> some View {
-        let items = workspace.changeItems(for: id)
-        let combined = workspace.diffs[id] ?? [:]
+        let changes = workspace.sessionChanges(for: id)
+        let state = workspace.sessionViewState(for: id)
         return ScrollView {
-            VStack(alignment: .leading, spacing: 13) {
-                if items.isEmpty && combined.isEmpty {
-                    ContentUnavailableView("No changes reported", systemImage: "doc.badge.ellipsis")
+            LazyVStack(alignment: .leading, spacing: 14) {
+                if changes.hasUnknownFiles {
+                    Label("Some changes are only available in turn history", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                } else if changes.files.isEmpty {
+                    ContentUnavailableView(changes.history.isEmpty ? "No changes reported" : "No remaining changes",
+                                           systemImage: "doc.badge.ellipsis")
+                        .frame(maxWidth: .infinity)
                 }
-                ForEach(items) { activity in
-                    ForEach(Array(activity.changes.enumerated()), id: \.offset) { index, change in
-                        DisclosureGroup(isExpanded: workspace.sessionViewState(for: id)
-                            .disclosure("changes/\(activity.id)/\(index)")) {
-                            code(change.string("diff") ?? "Diff unavailable")
-                                .padding(.top, 8)
-                        } label: {
-                            Label(change.string("path") ?? "File", systemImage: "doc")
-                                .font(.subheadline).textSelection(.enabled)
+                ForEach(changes.files) { file in
+                    DisclosureGroup(isExpanded: state.disclosure("net/" + file.path, initiallyExpanded: changes.files.count == 1)) {
+                        if file.incomplete {
+                            Label("Incomplete diff · See turn history", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.secondary)
+                        } else if !file.diff.isEmpty {
+                            patchText(file.diff)
                         }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc")
+                            Text(file.originalPath == file.path ? file.path : file.originalPath + " → " + file.path)
+                                .font(.headline).textSelection(.enabled)
+                            if let kind = file.kind { Text(kind).foregroundStyle(.secondary) }
+                            Spacer()
+                            if file.incomplete {
+                                Text("Incomplete").foregroundStyle(.secondary)
+                            } else {
+                                Text("+\(file.additions)").foregroundStyle(.green)
+                                Text("−\(file.deletions)").foregroundStyle(.red)
+                            }
+                        }.monospacedDigit()
                     }
                 }
-                ForEach(combined.keys.sorted(), id: \.self) { key in
-                    DisclosureGroup("Combined diff", isExpanded: workspace.sessionViewState(for: id).disclosure("combined-diff/" + key)) {
-                        code(combined[key] ?? "")
+                if !changes.history.isEmpty {
+                    Divider()
+                    DisclosureGroup("Turn history", isExpanded: state.disclosure("changes/history")) {
+                        ForEach(Array(changes.history.enumerated()), id: \.offset) { _, report in
+                            DisclosureGroup("Turn " + report.turn, isExpanded: state.disclosure("history/" + report.turn)) {
+                                ForEach(Array(report.changes.enumerated()), id: \.offset) { _, change in
+                                    Text(change.string("path") ?? "File").textSelection(.enabled)
+                                    code(change.string("diff") ?? change.string("evaluationDiff") ?? "Diff unavailable")
+                                }
+                                if let diff = report.combined, !diff.isEmpty {
+                                    DisclosureGroup("Combined diff", isExpanded: state.disclosure("combined-diff/" + report.turn)) {
+                                        code(diff)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
@@ -1055,28 +1085,95 @@ struct WorkView: View {
         }
     }
 
+    private func patchText(_ diff: String) -> some View {
+        var text = AttributedString()
+        for line in diff.split(separator: "\n") {
+            var row = AttributedString(String(line) + "\n")
+            row.foregroundColor = line.first == "+" ? Color.green : line.first == "-" ? Color.red : Color.secondary
+            text += row
+        }
+        return ScrollView(.horizontal) {
+            Text(text).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                .fixedSize().padding(12)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+    }
+
     private func review(_ id: String) -> some View {
-        ScrollView {
+        let runs = workspace.reviews(for: id)
+        let pending = workspace.startingReviews.contains(id)
+        let running = pending || runs.first?.state == .running
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Text("Review").font(.title2.bold())
                     Spacer()
                     Button("Start review", systemImage: "checkmark.message") { showReviewSheet = true }
                         .buttonStyle(PrimaryButtonStyle())
-                        .disabled(!workspace.connected)
+                        .disabled(!workspace.connected || running)
                 }
-                let findings = workspace.reviewItems(for: id)
-                if findings.isEmpty {
-                    ContentUnavailableView("No review findings", systemImage: "checkmark.message")
+                if running {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("Review in progress").font(.headline)
+                    }
+                } else if let latest = runs.first {
+                    reviewHeading(latest)
+                    reviewResult(latest)
+                } else {
+                    ContentUnavailableView("Review not started", systemImage: "checkmark.message",
+                        description: workspace.connected ? nil : Text("Connect to Codex to start a review."))
+                        .frame(maxWidth: .infinity).padding(.top, 32)
                 }
-                ForEach(findings) { item in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(item.title).font(.headline)
-                        Text(item.detail ?? "Review completed.").textSelection(.enabled)
+                let previous = runs.dropFirst(pending && runs.first?.state != .running ? 0 : 1)
+                if !previous.isEmpty {
+                    Divider()
+                    Text("Previous reviews").font(.headline)
+                    ForEach(previous) { run in
+                        if run.findings.isEmpty && run.summary == nil {
+                            reviewHeading(run)
+                        } else {
+                            DisclosureGroup(isExpanded: workspace.sessionViewState(for: id).disclosure("review/run/" + run.id)) {
+                                reviewResult(run)
+                            } label: {
+                                reviewHeading(run)
+                            }
+                        }
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
             .rememberSessionScroll("review")
+        }
+    }
+
+    private func reviewHeading(_ run: SessionReview) -> some View {
+        HStack {
+            Label(run.state.rawValue, systemImage: run.state == .clean ? "checkmark.circle" : "checkmark.message")
+                .font(.headline)
+            if run.date != .distantPast {
+                Text(run.date.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func reviewResult(_ run: SessionReview) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let summary = run.summary {
+                Text(summary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            ForEach(Array(run.findings.enumerated()), id: \.offset) { _, finding in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(finding.title).font(.headline)
+                    if let location = finding.location {
+                        Label(location, systemImage: "doc").font(.callout.monospaced()).foregroundStyle(.secondary)
+                    }
+                    if !finding.detail.isEmpty { Text(finding.detail).lineSpacing(3) }
+                }
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+            }
         }
     }
 

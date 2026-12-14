@@ -121,6 +121,9 @@ actor SessionCache {
         var sessionIssue: SessionIssue? = nil
         var versionVerified: Bool? = nil
 
+        var changeOrder: [String]? = nil
+        var diffDates: [String: Date]? = nil
+
         var verifiedVersion: Date? { versionVerified == true ? version : nil }
     }
 
@@ -279,7 +282,8 @@ actor SessionCache {
         return History(activities: items, turns: header.turns, requests: header.requests, diffs: header.diffs,
                        usage: header.usage, reviewTurns: header.reviewTurns, version: header.version,
                        complete: header.complete, includesPrompts: header.includesPrompts,
-                       sessionIssue: header.sessionIssue, versionVerified: header.versionVerified)
+                       sessionIssue: header.sessionIssue, versionVerified: header.versionVerified,
+                       changeOrder: header.changeOrder, diffDates: header.diffDates)
     }
 
     // Split only at commas in the top-level activities array. The JSON decoder

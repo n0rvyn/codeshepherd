@@ -966,6 +966,10 @@ final class Workspace: ObservableObject {
         var handoffIDs: Set<String> = []
     }
     private var activityProgressByThread: [String: [String: TurnProgress]] = [:]
+    private var cachedChanges: (root: String, directories: [String: String], value: SessionChanges)?
+    private var changeOrder: [String: Int] = [:]
+    private var diffDates: [String: Date] = [:]
+    @Published private(set) var startingReviews: Set<String> = []
     private var changedActivityIDsByThread: [String: Set<String>] = [:]
     private var activityRefreshScheduled = false
     private var activityInsightSignals: [String: [SessionInsightSignal]] = [:]
@@ -995,7 +999,7 @@ final class Workspace: ObservableObject {
         }
     }
     @Published private var turnPlanProgress: [String: String] = [:]
-    @Published private(set) var diffs: [String: [String: String]] = [:]
+    @Published private(set) var diffs: [String: [String: String]] = [:] { didSet { cachedChanges = nil } }
     @Published private(set) var usage: [String: JSONObject] = [:]
     private var loadedClaudeHistory: Set<String> = []
     @Published private(set) var claudeConnected = false {
@@ -1783,6 +1787,8 @@ final class Workspace: ObservableObject {
             activities.reserveCapacity(activities.count + histories.values.reduce(0) { $0 + $1.activities.count })
             for (id, history) in histories {
                 guard sessions[id] != nil else { continue }
+                for key in history.changeOrder ?? [] where changeOrder[key] == nil { changeOrder[key] = changeOrder.count }
+                diffDates.merge(history.diffDates ?? [:]) { current, _ in current }
                 try restoreActivities(history.activities, for: id)
                 if sessionIssues[id] == nil { sessionIssues[id] = history.sessionIssue }
                 for turn in history.turns where turns[turn.id] == nil { turns[turn.id] = turn }
@@ -1869,7 +1875,9 @@ final class Workspace: ObservableObject {
                     version: historyVersions[id],
                     complete: cachedComplete.contains(id),
                     includesPrompts: cachedPrompts.contains(id), sessionIssue: sessionIssues[id],
-                    versionVerified: historyVersions[id] != nil ? true : nil)
+                    versionVerified: historyVersions[id] != nil ? true : nil,
+                    changeOrder: changedActivityIDsByThread[id]?.sorted { changeOrder[$0, default: 0] < changeOrder[$1, default: 0] },
+                    diffDates: diffs[id].map { snapshot in diffDates.filter { snapshot[$0.key] != nil } })
                 return (id, snapshot)
             })
             try await cache.save(index: index, histories: histories, removing: removed)
@@ -2386,24 +2394,60 @@ final class Workspace: ObservableObject {
 
     func changeItems(for root: String) -> [Activity] {
         lanes(root).flatMap { lane in
-            (changedActivityIDsByThread[lane.session.id]?.compactMap { activities[$0] } ?? [])
-                .sorted { $0.timelineDate < $1.timelineDate }
+            (changedActivityIDsByThread[lane.session.id] ?? []).compactMap { activities[$0] }
+        }.sorted {
+            let lhs = $0.started ?? $0.finished ?? turns[$0.turn]?.started ?? .distantPast
+            let rhs = $1.started ?? $1.finished ?? turns[$1.turn]?.started ?? .distantPast
+            return (lhs, changeOrder[$0.id] ?? 0) < (rhs, changeOrder[$1.id] ?? 0)
         }
     }
 
-    func changeCount(for root: String) -> Int {
-        lanes(root).reduce(into: 0) { count, lane in
-            for id in changedActivityIDsByThread[lane.session.id] ?? [] {
-                count += activities[id]?.changes.count ?? 0
+    func sessionChanges(for root: String) -> SessionChanges {
+        let members = lanes(root).map { $0.session }
+        let directories = Dictionary(uniqueKeysWithValues: members.map { ($0.id, $0.cwd) })
+        if let cachedChanges, cachedChanges.root == root, cachedChanges.directories == directories {
+            return cachedChanges.value
+        }
+        let items = Dictionary(grouping: changeItems(for: root).filter { !$0.failed && $0.result != "inProgress" },
+                               by: { $0.thread })
+        var reports: [SessionChanges.Report] = []
+        for session in members {
+            let byTurn = Dictionary(grouping: items[session.id] ?? [], by: \.turn)
+            let combined = diffs[session.id] ?? [:]
+            for turn in Set(byTurn.keys).union(combined.keys) {
+                let edits = byTurn[turn] ?? []
+                let first = edits.first
+                let time = turns[turn]?.started ?? first?.started ?? first?.finished ?? diffDates[turn] ?? .distantPast
+                reports.append(.init(turn: turn, time: time, directory: session.cwd,
+                                     changes: edits.flatMap(\.changes), combined: combined[turn]))
             }
         }
+        let result = SessionChanges(reports: reports.sorted { ($0.time, $0.turn) < ($1.time, $1.turn) })
+        cachedChanges = (root, directories, result)
+        return result
     }
 
-    func reviewItems(for root: String) -> [Activity] {
+    func changeCount(for root: String) -> Int { sessionChanges(for: root).files.count }
+
+    func reviews(for root: String) -> [SessionReview] {
         let threads = [root] + reviewThreads.compactMap { $0.value == root && $0.key != root ? $0.key : nil }
-        return threads.flatMap { activities(in: $0) }.filter {
-            $0.kind == "exitedReviewMode" || ($0.kind == "agentMessage" && reviewTurns.contains($0.turn))
-        }.sorted { ($0.finished ?? .distantPast) < ($1.finished ?? .distantPast) }
+        var runs: [SessionReview] = []
+        for thread in threads {
+            let groups = Dictionary(grouping: activities(in: thread).filter {
+                $0.kind == "enteredReviewMode" || $0.kind == "exitedReviewMode" ||
+                    ($0.kind == "agentMessage" && reviewTurns.contains($0.turn))
+            }, by: \.turn)
+            let ids = reviewTurns.filter { turns[$0]?.thread == thread }
+            for id in Set(groups.keys).union(ids) {
+                let items = (groups[id] ?? []).sorted { ($0.timelineDate, $0.id) < ($1.timelineDate, $1.id) }
+                let span = turns[id]
+                let exit = items.last { $0.kind == "exitedReviewMode" && $0.result != "inProgress" }
+                runs.append(.init(id: id, date: span?.started ?? items.first?.timelineDate ?? span?.finished ?? .distantPast,
+                                  status: span?.status, exited: exit?.detail,
+                                  messages: items.filter { $0.kind == "agentMessage" }.compactMap(\.detail)))
+            }
+        }
+        return runs.sorted { ($0.date, $0.id) > ($1.date, $1.id) }
     }
 
     func connect(_ target: RPC.Mode, socketPath: String? = nil, quietly: Bool = false) async {
@@ -4307,13 +4351,20 @@ final class Workspace: ObservableObject {
     }
 
     func review(_ thread: String, target: JSONObject) async {
+        guard startingReviews.insert(thread).inserted else { return }
+        defer { startingReviews.remove(thread) }
+        let started = Date.now
         await subscribe(thread)
         guard subscribed.contains(thread) else { return }
         do {
             let result = try await rpc.request("review/start", ["threadId": thread, "target": target, "delivery": "inline"])
             if let reviewThread = result.string("reviewThreadId"), reviewThread != thread { reviewThreads[reviewThread] = thread }
-            if let turn = result.object("turn")?.string("id") { reviewTurns.insert(turn) }
-            pane = .review
+            if let turn = result.object("turn"), let id = turn.string("id") {
+                reviewTurns.insert(id)
+                if turns[id] == nil {
+                    recordTurn(turn, thread: result.string("reviewThreadId") ?? thread, began: started)
+                }
+            }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -5011,6 +5062,7 @@ final class Workspace: ObservableObject {
                              evaluationGitEvidence: previous?.evaluationGitEvidence,
                              evaluationGitLimitation: previous?.evaluationGitLimitation,
                              evaluationFinalReply: previous?.evaluationFinalReply)
+        if turns[id]?.started != previous?.started { cachedChanges = nil }
         if turns[id]?.finished != previous?.finished { queueAsyncQuestionExpiryRefresh() }
         scheduleCacheWrite(history: thread, checkpoint: false)
     }
@@ -5161,6 +5213,13 @@ final class Workspace: ObservableObject {
                 "\(steps.count { $0.string("status") == "completed" }.formatted())/\(steps.count.formatted()) plan steps"
             } else { nil }
             if progress != turnPlanProgress[turn] { turnPlanProgress[turn] = progress }
+        case "item/fileChange/patchUpdated":
+            guard let thread = params.string("threadId"), let turn = params.string("turnId"),
+                  let id = params.string("itemId"), let changes = params["changes"] as? [JSONObject],
+                  let existing = activities[thread + "/" + turn + "/" + id], existing.kind == "fileChange" else { return }
+            var item: JSONObject = ["id": id, "type": "fileChange", "changes": changes]
+            item["status"] = existing.result
+            add(item, thread: thread, turn: turn, start: existing.started, end: existing.finished)
         case "item/started", "item/completed":
             guard let thread = params.string("threadId"), let turn = params.string("turnId"),
                   let item = params.object("item") else { return }
@@ -5203,6 +5262,7 @@ final class Workspace: ObservableObject {
             }
         case "turn/diff/updated":
             if let thread = params.string("threadId"), let turn = params.string("turnId"), let diff = params.string("diff") {
+                if diffDates[turn] == nil { diffDates[turn] = received }
                 diffs[thread, default: [:]][turn] = diff
                 scheduleCacheWrite(history: thread, checkpoint: false)
             }
@@ -5406,7 +5466,7 @@ final class Workspace: ObservableObject {
                 add(skill, thread: thread, turn: turn, start: activity.started, end: activity.finished)
             }
         }
-        if activity.kind == "enteredReviewMode" { reviewTurns.insert(turn) }
+        if activity.kind == "enteredReviewMode" || activity.kind == "exitedReviewMode" { reviewTurns.insert(turn) }
         if let handoff = activity.delegation { applyHandoff(handoff, item: item) }
     }
 
@@ -5509,8 +5569,11 @@ final class Workspace: ObservableObject {
         }
         updateTaskProgress(for: activity, replacing: previous)
         if !activity.changes.isEmpty {
+            cachedChanges = nil
+            if changeOrder[activity.id] == nil { changeOrder[activity.id] = changeOrder.count }
             changedActivityIDsByThread[activity.thread, default: []].insert(activity.id)
         } else if let previous, !previous.changes.isEmpty {
+            cachedChanges = nil
             changedActivityIDsByThread[activity.thread]?.remove(activity.id)
         }
         let changedCoverage = observation.map { $0.timeIntervalSince(lastObservation) >= 60 } ?? false

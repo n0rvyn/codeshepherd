@@ -3191,3 +3191,141 @@ struct MessageCompositionTests {
         #expect(draft.text == "去查问")
     }
 }
+
+@MainActor
+struct SessionChangeTests {
+    private func sample() -> Workspace {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        for thread in ["demo", "other"] {
+            workspace.consume(["method": "thread/started", "params": ["thread": ["id": thread, "cwd": "/fixture"]]])
+        }
+        return workspace
+    }
+
+    private func send(_ workspace: Workspace, _ id: String, _ diff: String, type: String = "update",
+                      path: String = "/fixture/a.txt", turn: String? = nil, thread: String = "demo",
+                      status: String = "completed") {
+        let change: JSONObject = ["path": path, "kind": ["type": type], "diff": diff]
+        let item: JSONObject = ["id": id, "type": "fileChange", "status": status, "changes": [change]]
+        workspace.consume(["method": "item/completed", "params": ["threadId": thread, "turnId": turn ?? id, "item": item]])
+    }
+
+    @Test func oneFileAcrossTurns() {
+        let workspace = sample()
+        send(workspace, "a", "@@ -2 +2 @@\n-draft\n+ready")
+        send(workspace, "b", "@@ -8 +8 @@\n-off\n+on")
+        #expect(workspace.changeCount(for: "demo") == 1)
+        send(workspace, "c", "@@ -2 +2 @@\n-ready\n+draft", turn: "b")
+        #expect(workspace.changeCount(for: "demo") == 1)
+        send(workspace, "d", "@@ -8 +8 @@\n-on\n+off")
+        #expect(workspace.changeCount(for: "demo") == 0)
+    }
+
+    @Test func transientFilesAndFailures() {
+        let workspace = sample()
+        send(workspace, "add", "new\n", type: "add")
+        send(workspace, "failed", "@@ -1 +1 @@\n-new\n+changed", path: "bad", status: "failed")
+        send(workspace, "other", "foreign", type: "add", thread: "other")
+        send(workspace, "delete", "new\n", type: "delete")
+        #expect(workspace.changeCount(for: "demo") == 0)
+        #expect(workspace.changeCount(for: "other") == 1)
+    }
+
+    @Test func revisionInsertionAndReversal() throws {
+        let workspace = sample()
+        send(workspace, "first", "@@ -2 +2 @@\n-draft\n+ready")
+        send(workspace, "next", "@@ -8 +8 @@\n-off\n+on")
+        send(workspace, "again", "@@ -2 +2 @@\n-ready\n+final")
+        let result = try #require(workspace.sessionChanges(for: "demo").files.first)
+        #expect(result.diff == "@@ -2,1 +2,1 @@\n-draft\n+final\n@@ -8,1 +8,1 @@\n-off\n+on\n")
+        #expect(result.additions == 2 && result.deletions == 2)
+        send(workspace, "insert", "@@ -0,0 +1 @@\n+prefix")
+        send(workspace, "undo", "@@ -2,3 +2,3 @@\n before\n-final\n+draft\n after\n@@ -9 +9 @@\n-on\n+off")
+        #expect(workspace.sessionChanges(for: "demo").files.first?.diff == "@@ -0,0 +1,1 @@\n+prefix\n")
+        send(workspace, "remove", "@@ -1 +0,0 @@\n-prefix")
+        #expect(workspace.sessionChanges(for: "demo").files.isEmpty)
+    }
+
+    @Test func snapshotsReplaceRatherThanAccumulate() throws {
+        let workspace = sample()
+        func snapshot(_ patch: String) {
+            workspace.consume(["method": "turn/diff/updated", "params": [
+                "threadId": "demo", "turnId": "turn",
+                "diff": "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -2 +2 @@\n-a\n+" + patch
+            ]])
+        }
+        snapshot("b")
+        snapshot("c")
+        #expect(workspace.sessionChanges(for: "demo").files.first?.diff.contains("+c") == true)
+        send(workspace, "item", "@@ -2 +2 @@\n-a\n+c", turn: "turn")
+        let file = try #require(workspace.sessionChanges(for: "demo").files.first)
+        #expect(!file.incomplete && file.additions == 1)
+        send(workspace, "item", "@@ -2 +2 @@\n-a\n+d", turn: "turn")
+        #expect(workspace.sessionChanges(for: "demo").files.first?.diff.contains("+d") == true)
+        send(workspace, "unexpected", "@@ -2 +2 @@\n-foreign\n+other")
+        #expect(workspace.sessionChanges(for: "demo").files.first?.incomplete == true)
+        #expect(workspace.sessionChanges(for: "demo").history.count == 2)
+    }
+
+    @Test func reviewLifecycleAndHistory() throws {
+        let workspace = sample()
+        func item(_ turn: String, _ kind: String, _ text: String) {
+            workspace.consume(["method": "item/completed", "params": ["threadId": "demo", "turnId": turn,
+                "item": ["type": kind, "id": kind, "review": text, "text": text]]])
+        }
+        #expect(workspace.reviews(for: "demo").isEmpty)
+        item("one", "enteredReviewMode", "Working tree")
+        #expect(workspace.reviews(for: "demo").first?.state == .running)
+        let output = "[P1] Preserve line — a.txt:8\nDetails\n\n[P2] Count files — b.txt:3-5\nMore"
+        item("one", "agentMessage", output)
+        item("one", "exitedReviewMode", output)
+        let run = try #require(workspace.reviews(for: "demo").first)
+        #expect(run.state == .complete)
+        #expect(run.findings.map(\.location) == ["a.txt:8", "b.txt:3-5"])
+        #expect(run.findings.first?.detail == "Details")
+        item("two", "enteredReviewMode", "Base branch")
+        #expect(workspace.reviews(for: "demo").first?.state == .running)
+        item("two", "exitedReviewMode", "No findings.")
+        #expect(workspace.reviews(for: "demo").map(\.state) == [.clean, .complete])
+        #expect(workspace.reviews(for: "other").isEmpty)
+        item("three", "enteredReviewMode", "Commit")
+        workspace.consume(["method": "turn/completed", "params": ["threadId": "demo",
+            "turn": ["id": "three", "status": "failed"]]])
+        #expect(workspace.reviews(for: "demo").first?.state == .failed)
+    }
+
+    @Test func reloadPreservesSameTurnOrder() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let session = Session(id: "demo", title: "Demo", cwd: "/fixture")
+        try await cache.save(index: .init(sessions: [session], selected: "demo", lastRefreshed: nil), histories: [:], removing: [])
+        func load() async -> Workspace {
+            let w = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
+            await w.restoreSavedData()
+            return w
+        }
+        let workspace = await load()
+        let changes = ["z", "a"].enumerated().map { index, key -> JSONObject in
+            let change: JSONObject = ["path": "a.txt", "diff": index == 0 ? "@@ -1 +1 @@\n-a\n+b" : "@@ -1 +1 @@\n-b\n+c"]
+            return ["id": key, "type": "fileChange", "status": "completed", "changes": [change]]
+        }
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": "demo", "cwd": "/fixture",
+            "turns": [["id": "saved", "status": "completed", "items": changes]]]]])
+        await workspace.flushCache()
+        let restored = await load()
+        #expect(restored.sessionChanges(for: "demo").files.first?.diff == "@@ -1,1 +1,1 @@\n-a\n+c\n")
+    }
+
+    @Test func patchReplacementsAndIncompleteRecords() {
+        let workspace = sample()
+        send(workspace, "edit", "@@ -1 +1 @@\n-a\n+b")
+        let updated: JSONObject = ["path": "a.txt", "kind": ["type": "update"], "diff": "@@ -1 +1 @@\n-a\n+c"]
+        workspace.consume(["method": "item/fileChange/patchUpdated", "params": [
+            "threadId": "demo", "turnId": "edit", "itemId": "edit", "changes": [updated]]])
+        #expect(workspace.sessionChanges(for: "demo").files.first?.diff == "@@ -1,1 +1,1 @@\n-a\n+c\n")
+        workspace.consume(["method": "turn/diff/updated", "params": [
+            "threadId": "other", "turnId": "t", "diff": "Binary files differ"]])
+        #expect(workspace.sessionChanges(for: "other").hasUnknownFiles)
+    }
+}
