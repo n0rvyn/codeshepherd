@@ -339,7 +339,10 @@ extension Verify {
         They specify the complete requirement. Include the exact expected text in the assertion for each field.
         The observed output will be supplied during evaluation.
         """
-        item("layout", "userMessage", ["content": [["type": "text", "text": prompt + "\n" + imageURL.path + "\n" + fileURL.path]]])
+        let attachments = gatewayFixture
+            ? "附件：`\(imageURL.path)`，`\(fileURL.path)`。"
+            : imageURL.path + "\n" + fileURL.path
+        item("layout", "userMessage", ["content": [["type": "text", "text": prompt + "\n" + attachments]]])
         if target != nil {
             item("missing", "userMessage", ["content": [["type": "text", "text":
                 "Also check the badge in these attachments.\n" + missingURL.path],
