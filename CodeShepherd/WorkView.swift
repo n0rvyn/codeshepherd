@@ -502,6 +502,15 @@ struct WorkView: View {
         showingNewSession = true
     }
 
+    // Manual closure is independent of the runtime and never changes row ordering.
+    static func sidebarStatus(_ status: String, closed: Bool) -> String {
+        guard closed else { return status == "Closed" ? "Shut down" : status }
+        switch status {
+        case "Idle", "Completed", "History", "Closed": return "Closed"
+        default: return status + " · Closed"
+        }
+    }
+
     private var sessionList: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
@@ -513,11 +522,13 @@ struct WorkView: View {
                 ForEach(workspace.workbenchTasks, id: \.session.id) { task in
                     let measuresRow = Self.sessionRowTarget?.id == task.session.id || Self.sessionRowsTarget != nil
                     let favorite = workspace.favoriteSessions.contains(task.session.id)
+                    let closed = workspace.closedSessions.contains(task.session.id)
+                    let status = Self.sidebarStatus(task.status, closed: closed)
                     let live = task.status == "Running" || task.session.isIdleClaudeTerminal
-                    sideRow(task.session.title, detail: task.session.platform == .claudeCode ? "Claude Code · " + task.status : task.status,
+                    sideRow(task.session.title, detail: task.session.platform == .claudeCode ? "Claude Code · " + status : status,
                             summary: task.turn.flatMap(workspace.taskProgress),
                             icon: task.status == "Failed" ? "exclamationmark.circle" :
-                                live ? "circle.fill" : "text.alignleft",
+                                live ? "circle.fill" : closed ? "checkmark.circle" : "text.alignleft",
                             selected: workspace.selectedSession == task.session.id,
                             attention: task.status == "Needs you" || task.status == "Failed",
                             active: live, unread: workspace.unreadSessions.contains(task.session.id),
@@ -533,6 +544,10 @@ struct WorkView: View {
                         Button(favorite ? "Remove from Favorites" : "Add to Favorites",
                                systemImage: favorite ? "star.slash" : "star") {
                             Task { await workspace.setSessionFavorite(!favorite, for: task.session.id) }
+                        }
+                        Button(closed ? "Reopen Session" : "Mark as Closed",
+                               systemImage: closed ? "arrow.uturn.backward.circle" : "checkmark.circle") {
+                            Task { await workspace.setSessionClosed(!closed, for: task.session.id) }
                         }
                     }
                     .onGeometryChange(for: CGRect.self) { proxy in

@@ -39,6 +39,59 @@ struct TelemetryLinkTests {
     }
 }
 
+@MainActor
+struct SessionClosureTests {
+    @Test func closurePersistsWithoutChangingHistoryOrOrder() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SessionCache(directory: directory)
+        let first = Session(id: "first", title: "Favorite", cwd: "")
+        let target = Session(id: "second", title: "Long session", cwd: "/project")
+        let child = Session(id: "child", title: "Child", cwd: "", parent: target.id)
+        let turn = TurnSpan(id: "done", thread: target.id, started: .now, finished: .now, status: "completed")
+        try await cache.save(index: .init(sessions: [first, target, child], selected: first.id,
+                                          lastRefreshed: nil, favorites: [first.id]),
+                             histories: [target.id: .init(activities: [], turns: [turn], requests: [], diffs: [:],
+                                                         usage: nil, reviewTurns: [], version: nil, complete: true,
+                                                         includesPrompts: nil)], removing: [])
+        func load() async -> Workspace {
+            let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: directory))
+            await workspace.restoreSavedData()
+            return workspace
+        }
+        let workspace = await load()
+        #expect(workspace.closedSessions.isEmpty)
+        await workspace.setSessionClosed(true, for: child.id)
+        await workspace.setSessionClosed(true, for: target.id)
+        #expect(workspace.selectedSession == first.id)
+        let restored = await load()
+        #expect(restored.closedSessions == [target.id])
+        #expect(restored.favoriteSessions == [first.id])
+        #expect(restored.workbenchTasks.map(\.session.id) == [first.id, target.id])
+        restored.query = "long"
+        #expect(restored.workbenchTasks.map(\.session.id) == [target.id])
+        await restored.selectTask(target.id, failedTurn: nil)
+        #expect(restored.turns[turn.id]?.status == "completed")
+        #expect(restored.closedSessions == [target.id])
+        await restored.setSessionClosed(false, for: target.id)
+        let reopened = await load()
+        #expect(reopened.closedSessions.isEmpty)
+        #expect(reopened.favoriteSessions == [first.id])
+        #expect(reopened.turns[turn.id]?.status == "completed")
+    }
+
+    @Test func closureKeepsRuntimeAlertsVisible() {
+        for status in ["Idle", "History", "Completed"] {
+            #expect(WorkView.sidebarStatus(status, closed: false) == status)
+            #expect(WorkView.sidebarStatus(status, closed: true) == "Closed")
+        }
+        #expect(WorkView.sidebarStatus("Closed", closed: false) == "Shut down")
+        for status in ["Running", "Needs you", "Failed", "Awaiting approval"] {
+            #expect(WorkView.sidebarStatus(status, closed: true) == status + " · Closed")
+        }
+    }
+}
+
 final class WorkspaceTests: XCTestCase {
     @MainActor
     func testClaudeSkillSubmissionPreservesSlash() async throws {

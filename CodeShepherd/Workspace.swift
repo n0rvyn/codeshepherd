@@ -1664,6 +1664,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var chatShellCommands: [String: [SessionShellCommand]] = [:]
     private var loadedChatShells: Set<String> = []
     private var runningChatShells: Set<String> = []
+    @Published private(set) var closedSessions: Set<String> = []
     @Published private(set) var favoriteSessions: Set<String> = [] {
         didSet { cachedWorkbenchTasks = nil }
     }
@@ -1763,6 +1764,7 @@ final class Workspace: ObservableObject {
                 self.lastRefreshed = index.lastRefreshed
                 self.unreadSessions.formUnion(index.unread ?? [])
                 self.favoriteSessions = index.favorites ?? []
+                self.closedSessions = index.closedSessions ?? []
                 self.selectedSession = index.selected.flatMap { self.sessions[$0]?.id }
                 if let selectedSession = self.selectedSession { await self.restoreCachedHistory(selectedSession) }
             } catch { self.cacheError = "Couldn’t read saved sessions. " + error.localizedDescription }
@@ -1852,6 +1854,7 @@ final class Workspace: ObservableObject {
         let savedSessions = sessions.merging(hiddenCachedSessions) { visible, _ in visible }
         let index = SessionCache.Index(sessions: Array(savedSessions.values), selected: selectedSession,
                                        lastRefreshed: lastRefreshed, unread: unreadSessions, favorites: favoriteSessions,
+                                       closedSessions: closedSessions,
                                        lastCodexConnectionID: lastCodexConnectionID)
         do {
             let histories = try Dictionary(uniqueKeysWithValues: dirty.subtracting(removed).map { id in
@@ -2205,6 +2208,15 @@ final class Workspace: ObservableObject {
         let turn = workbenchTurn(for: id)
         return [sessions[id]?.updated, insightActivityDates[id], turn?.finished ?? turn?.started]
             .compactMap { $0 }.max()
+    }
+
+    func setSessionClosed(_ closed: Bool, for id: String) async {
+        await restoreSavedData()
+        guard let session = sessions[id], session.parent == nil, !session.isGuardianReview,
+              closedSessions.contains(id) != closed else { return }
+        if closed { closedSessions.insert(id) }
+        else { closedSessions.remove(id) }
+        await flushCache()
     }
 
     func setSessionFavorite(_ favorite: Bool, for id: String) async {
