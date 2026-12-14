@@ -542,6 +542,17 @@ struct Verify {
     }
 
     @MainActor
+    private static func pressComposerReturn(in target: NSWindow) throws {
+        let editor = try requireValue(target.contentView.flatMap(messageEditor), "The composer editor was missing.")
+        try require(target.makeFirstResponder(editor), "The composer did not take focus.")
+        let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+            "Could not construct a Return key event.")
+        if !target.performKeyEquivalent(with: event) { target.sendEvent(event) }
+    }
+
+    @MainActor
     private static func verifyWaterfallNavigation(at directory: URL) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         let completionOnly = ProcessInfo.processInfo.environment["CODESHEPHERD_VERIFY_COMPLETION_ONLY"] == "1"
@@ -549,7 +560,8 @@ struct Verify {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         UserDefaults.standard.setVolatileDomain([
             "workflow.orientation": "vertical", CommandPaletteShortcutSettings.enterSendsChatKey: true,
-            WorkflowSettingsView.followLiveKey: completionOnly
+            WorkflowSettingsView.followLiveKey: completionOnly,
+            "codexExecutable": RPC.executable
         ], forName: UserDefaults.argumentDomain)
         defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
         let rpc = RPC()
@@ -662,17 +674,6 @@ struct Verify {
                     + "Latest available \(activityButton != nil), Jump to latest message available \(messageButton != nil).")
             }
         }
-        func send(in target: NSWindow? = nil) throws {
-            let target = target ?? window
-            let editor = try requireValue(target.contentView.flatMap(messageEditor), "The composer editor was missing.")
-            try require(target.makeFirstResponder(editor), "The composer did not take focus.")
-            let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
-                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
-                "Could not construct a Return key event.")
-            if !target.performKeyEquivalent(with: event) { target.sendEvent(event) }
-        }
-
         func wheelTowardHistory(_ pixels: Int32) throws {
             func surface(in view: NSView) -> WorkflowPanSurface.PlotView? {
                 if let surface = view as? WorkflowPanSurface.PlotView, case .sharedVertical = surface.mode {
@@ -816,13 +817,12 @@ struct Verify {
 
         try await goUp()
         let accepted = "Verify the pending waterfall message"
-        var submissions = 0
+        var requests: [JSONObject] = []
+        var submissions: Int { requests.count }
+        var originalID: UUID?
         if composerOnly {
             rpc.onRequest = { method, params in
-                if ["turn/start", "turn/steer"].contains(method),
-                   params.objects("input").first?.string("text") == accepted {
-                    submissions += 1
-                }
+                if ["turn/start", "turn/steer"].contains(method) { requests.append(params) }
             }
         }
         let editor = try requireValue(window.contentView.flatMap(messageEditor), "The composer editor was missing.")
@@ -846,9 +846,9 @@ struct Verify {
         print("Native typing echoed \(accepted.count) characters in \(typingStarted.duration(to: .now)) without moving the viewport.")
         if composerOnly { snapshot("Draft-Before-Return") }
         let started = ContinuousClock.now
-        try send()
+        try pressComposerReturn(in: window)
         try require(draft.text.isEmpty, "Return did not clear the draft in the submission action.")
-        if composerOnly { try send() }
+        if composerOnly { try pressComposerReturn(in: window) }
         func visiblePending() -> Bool {
             workspace.workflowActivities(in: thread).contains { $0.detail == accepted && $0.result == "pending" && fullyVisible($0.id) }
         }
@@ -865,6 +865,10 @@ struct Verify {
             let dispatched = await wait(.seconds(1)) { submissions > 0 }
             try require(dispatched && submissions == 1 && draft.text.isEmpty,
                         "The same-window Return pair did not leave exactly one submission in flight: \(submissions). \(draft.error ?? "")")
+            let pending = workspace.workflowActivities(in: thread).filter { $0.result == "pending" && $0.kind == "userMessage" }
+            originalID = try requireValue(pending.first?.workflowMessageID, "Missing pending message ID.")
+            try require(pending.count == 1 && requests[0].string("clientUserMessageId") == originalID?.uuidString,
+                        "Expected one pending card matching the outbound request.")
             let secondWindow = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 850),
                                                 scheme: .dark)
             defer { secondWindow.close() }
@@ -872,7 +876,7 @@ struct Verify {
                 secondWindow.contentView.flatMap(messageEditor)?.string.isEmpty == true
             }
             try require(emptyEditor, "The second workspace window did not clear the shared draft.")
-            try send(in: secondWindow)
+            try pressComposerReturn(in: secondWindow)
             _ = await wait(.milliseconds(450)) { submissions > 1 }
             snapshot(submissions > 1 ? "Duplicate-Submission" : "After-Second-Window-Return")
             print("Before acknowledgement, Return in two windows sent \(submissions) requests for the same draft.")
@@ -886,9 +890,11 @@ struct Verify {
         try require(confirmed, "The runtime acknowledgement did not replace the pending card exactly once.")
         snapshot("Acknowledged-Once")
         if composerOnly {
-            try send()
+            try pressComposerReturn(in: window)
             try await Task.sleep(for: .milliseconds(100))
-            let cards = workspace.workflowActivities(in: thread).filter { $0.detail == accepted }.count
+            let confirmedCards = workspace.workflowActivities(in: thread).filter { $0.detail == accepted }
+            let cards = confirmedCards.count
+            try require(confirmedCards.first?.workflowMessageID == originalID, "Acknowledgement changed the message ID.")
             print("Repeated Return: \(submissions) outbound submissions, \(cards) cards, editor empty: \(editor.string.isEmpty).")
             try require(submissions == 1 && cards == 1 && editor.string.isEmpty,
                         "Repeated Return must submit the draft once and clear the native editor.")
@@ -901,7 +907,7 @@ struct Verify {
             !draft.isSending && window.contentView.flatMap(messageEditor)?.string == rejected
         }
         try require(editorReady, "The rejected case must reach the native editor before Return.")
-        try send()
+        try pressComposerReturn(in: window)
         try require(draft.text.isEmpty, "A draft must clear immediately even if the runtime will reject it.")
         let failure = await wait(.seconds(3)) {
             draft.error != nil && draft.text == rejected && !workspace.workflowActivities(in: thread).contains { $0.detail == rejected }
@@ -910,15 +916,29 @@ struct Verify {
         if composerOnly {
             snapshot("Rejected-Draft-Retained")
             draft.edit(accepted)
-            try send()
+            try pressComposerReturn(in: window)
             try require(draft.text.isEmpty, "The newly submitted identical draft did not clear immediately.")
             let nextDraft = "Write another message while the previous one is sending"
             draft.edit(nextDraft)
             let resent = await wait(.seconds(3)) {
-                workspace.activities(in: thread).filter { $0.detail == accepted }.count == 2
+                !draft.isSending && workspace.activities(in: thread).filter { $0.detail == accepted }.count == 2
             }
-            try require(resent && submissions == 2 && draft.text == nextDraft && editor.string == nextDraft,
+            let ids = requests.compactMap { $0.string("clientUserMessageId") }
+            let confirmedIDs = workspace.workflowActivities(in: thread).filter { $0.detail == accepted }.compactMap(\.clientMessageID)
+            try require(requests.map { $0.objects("input").first?.string("text") } == [accepted, rejected, accepted]
+                        && Set(ids).count == 3 && confirmedIDs.count == 2 && Set(confirmedIDs) == [ids[0], ids[2]],
+                        "Expected distinct sends and exactly two confirmed messages after rejection. Requests: \(submissions)")
+            try require(resent && draft.text == nextDraft && editor.string == nextDraft,
                         "A new submission must send once and its acknowledgement must preserve the next draft.")
+            draft.edit(rejected)
+            try pressComposerReturn(in: window)
+            try require(draft.isSending && draft.text.isEmpty, "The rejection probe did not submit.")
+            draft.edit(nextDraft)
+            let rejectedAgain = await wait(.seconds(3)) { !draft.isSending && draft.error != nil }
+            try require(rejectedAgain && submissions == 4 && requests.last?.objects("input").first?.string("text") == rejected
+                        && draft.text == nextDraft && editor.string == nextDraft
+                        && !workspace.workflowActivities(in: thread).contains { $0.detail == rejected },
+                        "A failed send must preserve newer input and remove its pending card.")
             print("Return cleared the editor before acknowledgement, rejection restored the draft, and a new draft survived acknowledgement.")
             return
         }
@@ -4996,6 +5016,33 @@ struct Verify {
     }
 
     @MainActor
+    private static func verifyDoubleReturn(_ workspace: Workspace, thread: String) async throws -> String {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        UserDefaults.standard.setVolatileDomain([
+            "workflow.orientation": "vertical", CommandPaletteShortcutSettings.enterSendsChatKey: true
+        ], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        let draft = SessionChatDraft.saved(in: workspace, thread: thread)
+        draft.edit("Return OK")
+        let window = makeRenderWindow(WorkView(workspace: workspace))
+        defer { window.close() }
+        let ready = await wait(.seconds(5)) { window.contentView.flatMap(messageEditor)?.string == "Return OK" }
+        try require(ready, "The isolated session did not render its draft.")
+        try pressComposerReturn(in: window)
+        try pressComposerReturn(in: window)
+        let acknowledged = await wait(.seconds(10)) {
+            !draft.isSending && workspace.liveTurns[thread] != nil &&
+                workspace.activities(in: thread).contains { $0.kind == "userMessage" && $0.detail == "Return OK" }
+        }
+        let cards = workspace.workflowActivities(in: thread).filter { $0.kind == "userMessage" }
+        try require(acknowledged && cards.count == 1 && draft.text.isEmpty &&
+                    window.contentView.flatMap(messageEditor)?.string.isEmpty == true,
+                    "Double Return left \(cards.count) cards. Acknowledged: \(acknowledged). \(draft.error ?? "")")
+        print("Double Return: one confirmed Codex user card, empty editor.")
+        return try requireValue(workspace.liveTurns[thread], "Missing turn after double Return.")
+    }
+
+    @MainActor
     static func verifyConnectionRecovery(phase: String, transport: String) async throws {
         let env = ProcessInfo.processInfo.environment
         guard let home = env["CODEX_HOME"], home == env["CODESHEPHERD_RECOVERY_FIXTURE"],
@@ -5020,7 +5067,12 @@ struct Verify {
             try require(workspace.connected, workspace.error ?? "Could not connect")
             let thread = try await workspace.createSession(cwd: home)
             workspace.selectedSession = thread
-            let turn = try requireValue(try await workspace.send("Return OK", thread: thread), "Missing turn")
+            let turn: String
+            if env["CODESHEPHERD_VERIFY_DOUBLE_RETURN"] == "1" {
+                turn = try await verifyDoubleReturn(workspace, thread: thread)
+            } else {
+                turn = try requireValue(try await workspace.send("Return OK", thread: thread), "Missing turn")
+            }
             let running = await wait(.seconds(10)) { workspace.liveTurns[thread] == turn }
             let expected = ["thread/start", "turn/start"]
             try require(running && mutations == expected, "Expected one running turn, got \(mutations)")

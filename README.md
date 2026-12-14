@@ -146,6 +146,10 @@ verify="$PWD/.build/Verify/Build/Products/Debug/CodeShepherdVerify"
 "$verify" live
 "$verify" sessions /tmp/agenttracter-new-fixture
 AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" session-chat .build/session-chat-fixture
+# Check double Return with delayed replies, then with an isolated Codex CLI and loopback provider.
+CODESHEPHERD_VERIFY_COMPOSER_ONLY=1 AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" \
+  "$verify" waterfall-navigation .build/composer-return
+CODESHEPHERD_VERIFY_DOUBLE_RETURN=1 python3 Tools/ConnectionRecoveryFixture.py "$verify" "$verify" managed
 # Use a previous verifier as the first argument to check cache migration.
 python3 Tools/ConnectionRecoveryFixture.py "$verify" "$verify" managed
 python3 Tools/ConnectionRecoveryFixture.py "$verify" "$verify" existing
