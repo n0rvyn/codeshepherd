@@ -436,6 +436,18 @@ struct Verify {
     }
 
     @MainActor
+    static func renderClaudeCheck(_ workspace: Workspace, directory: URL) async throws {
+        let coordinator = workspace.sessionEvaluation
+        workspace.sessionEvaluation = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory))
+        let before = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 822), scheme: .dark)
+        defer { before.close() }
+        try await Task.sleep(for: .milliseconds(500))
+        capture(before, path: directory.appending(path: "before.png").path)
+        workspace.sessionEvaluation = coordinator
+        try await renderDeliveryCheck(workspace, deliveryDirectory: directory)
+    }
+
+    @MainActor
     private static func renderCachedConversation(directory: URL, output: String, deliveryDirectory: URL? = nil) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), cache: SessionCache(directory: directory))
@@ -467,24 +479,29 @@ struct Verify {
             workspace.sessionEvaluation = fixture
             defer { workspace.sessionEvaluation = coordinator }
             await fixture.start()
-            var frame: CGRect?
-            var expanded = false
-            WorkflowView.deliveryCheckTarget = { value, isExpanded in
-                if !value.isEmpty { frame = value }
-                expanded = isExpanded
-            }
-            defer { WorkflowView.deliveryCheckTarget = nil }
-            let after = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 822), scheme: .dark)
-            defer { after.close() }
-            let visible = await wait(.seconds(3)) { frame != nil }
-            try require(visible, "The Workflow did not render the delivery check.")
-            capture(after, path: deliveryDirectory.appending(path: "collapsed.png").path)
-            let header = try requireValue(frame, "The delivery check has no disclosure control.")
-            try pressWorkflowControl(CGPoint(x: header.midX, y: header.midY), in: after)
-            let opened = await wait(.seconds(3)) { expanded }
-            try require(opened, "The Workflow delivery check did not expand.")
-            capture(after, path: deliveryDirectory.appending(path: "expanded.png").path)
+            try await renderDeliveryCheck(workspace, deliveryDirectory: deliveryDirectory)
         }
+    }
+
+    @MainActor
+    private static func renderDeliveryCheck(_ workspace: Workspace, deliveryDirectory: URL) async throws {
+        var frame: CGRect?
+        var expanded = false
+        WorkflowView.deliveryCheckTarget = { value, isExpanded in
+            if !value.isEmpty { frame = value }
+            expanded = isExpanded
+        }
+        defer { WorkflowView.deliveryCheckTarget = nil }
+        let after = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 822), scheme: .dark)
+        defer { after.close() }
+        let visible = await wait(.seconds(3)) { frame != nil }
+        try require(visible, "The Workflow did not render the delivery check.")
+        capture(after, path: deliveryDirectory.appending(path: "collapsed.png").path)
+        let header = try requireValue(frame, "The delivery check has no disclosure control.")
+        try pressWorkflowControl(CGPoint(x: header.midX, y: header.midY), in: after)
+        let opened = await wait(.seconds(3)) { expanded }
+        try require(opened, "The Workflow delivery check did not expand.")
+        capture(after, path: deliveryDirectory.appending(path: "expanded.png").path)
     }
 
     @MainActor

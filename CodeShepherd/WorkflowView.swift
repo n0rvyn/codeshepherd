@@ -1588,8 +1588,9 @@ struct WorkflowView: View {
     }
 
     private func deliveryCheck(for item: Activity?) -> SessionEvaluation.DeliveryCheck? {
-        guard let item, item.thread == root, item.messagePhase == "final_answer" else { return nil }
-        return deliveryHistory.checks[root]?[item.turn]
+        guard let item, item.thread == root, let check = deliveryHistory.checks[root]?[item.turn],
+              check.belongs(to: item) else { return nil }
+        return check
     }
 
     private func packBubbles(_ items: [(anchor: CGFloat, bubble: Bubble)], length: CGFloat) -> [Bubble] {
@@ -6660,7 +6661,7 @@ private struct WorkflowDeliveryCheck: View {
 
     private static func details(_ check: SessionEvaluation.DeliveryCheck) -> [(String, String)] {
         let question = check.goalObjective.map { ("Goal", $0) } ?? ("Automation", SessionEvaluation.DeliveryCheck.question)
-        return [question] + (check.answer.map { [("Codex", $0)] } ?? [])
+        return [question] + (check.answer.map { [(check.origin.platform.title, $0)] } ?? [])
     }
 
     static func height(_ check: SessionEvaluation.DeliveryCheck, width: CGFloat, expanded: Bool) -> CGFloat {
@@ -6876,7 +6877,7 @@ private struct WorkflowLiveActivity: View {
                              sender: item.claudeMessageQualifier.map { "You · " + $0 } ?? laneTitle,
                              suffix: item.claudeMessageQualifier == nil && item.isSteeredUserMessage ? "Steered" : nil,
                              queued: item.result == "queued" ? item : nil,
-                             deliveryCheck: session.id == root && item.messagePhase == "final_answer" ? checks[item.turn] : nil,
+                             deliveryCheck: session.id == root ? checks[item.turn].flatMap { $0.belongs(to: item) ? $0 : nil } : nil,
                              activityIdentity: item.workflowMessageID?.uuidString ?? item.queuedMessageID?.uuidString) {
                     if item.result != "queued" { workspace.select(item) }
                 }

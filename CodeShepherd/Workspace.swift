@@ -1168,13 +1168,7 @@ final class Workspace: ObservableObject {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         _ = try await wire.connect(mode: mode, executable: executable, telemetry: nil, socketPath: socketPath)
-        let original = try await wire.request("config/read", ["cwd": directory.path]).object("config")
-        let disabled = ["shell_tool", "unified_exec", "hooks", "multi_agent", "multi_agent_v2", "sleep_tool",
-                        "plugins", "apps", "skill_mcp_dependency_install"]
-        var config: JSONObject = ["web_search": "disabled", "features": Dictionary(uniqueKeysWithValues: disabled.map { ($0, false) })]
-        if let servers = original?.object("mcp_servers") {
-            config["mcp_servers"] = servers.mapValues { _ in ["command": "/usr/bin/false", "enabled": false] as JSONObject }
-        }
+        let config = try await evaluationConfig(wire, cwd: directory.path)
         let opened = try await wire.request("thread/start", [
             "cwd": directory.path, "model": model, "modelProvider": target.provider,
             "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
@@ -1185,20 +1179,42 @@ final class Workspace: ObservableObject {
               opened.string("model") == model, opened.string("modelProvider") == target.provider else {
             throw EvaluationJudgeExecutionError.routeChanged
         }
+        var request: JSONObject = [
+            "threadId": thread, "input": input.codexContent,
+            "environments": [], "outputSchema": input.schema
+        ]
+        if let effort = input.effort { request["effort"] = effort }
+        let (turn, text) = try await evaluationReply(on: wire, events: options, thread: thread,
+                                                     request: request, maySend: maySend)
+        return .init(id: turn, model: model, text: text,
+                     inputTokens: options.usage[turn]?.number("inputTokens").flatMap(Int.init(exactly:)),
+                     outputTokens: options.usage[turn]?.number("outputTokens").flatMap(Int.init(exactly:)),
+                     cachedInputTokens: options.usage[turn]?.number("cachedInputTokens").flatMap(Int.init(exactly:)))
+    }
+
+    private func evaluationConfig(_ wire: RPC, cwd: String, extraDisabled: [String] = []) async throws -> JSONObject {
+        let original = try await wire.request("config/read", ["cwd": cwd]).object("config")
+        let disabled = extraDisabled + ["shell_tool", "unified_exec", "hooks", "multi_agent", "multi_agent_v2", "sleep_tool",
+                        "plugins", "apps", "skill_mcp_dependency_install"]
+        var config: JSONObject = ["web_search": "disabled", "features": Dictionary(uniqueKeysWithValues: disabled.map { ($0, false) })]
+        if let servers = original?.object("mcp_servers") {
+            config["mcp_servers"] = servers.mapValues { _ in ["command": "/usr/bin/false", "enabled": false] as JSONObject }
+        }
+        return config
+    }
+
+    private func evaluationReply(on wire: RPC, events options: CodexEvaluationEvents, thread: String,
+                                 request: JSONObject, maySend: () -> Bool) async throws -> (String, String) {
         options.thread = thread
         do {
-            var request: JSONObject = [
-                "threadId": thread, "input": input.codexContent,
-                "environments": [], "outputSchema": input.schema
-            ]
-            if let effort = input.effort { request["effort"] = effort }
             guard maySend() else { throw SessionEvaluationError.busy }
             let started = try await wire.request("turn/start", request)
             guard let turn = started.object("turn")?.string("id") else { throw EvaluationJudgeExecutionError.invalidEnvelope }
             let deadline = ContinuousClock.now.advanced(by: .seconds(120))
             while options.completed[turn] == nil, !options.disconnected, ContinuousClock.now < deadline {
                 if options.unsafeTurnIDs.contains(turn) { break }
-                try await Task.sleep(for: .milliseconds(75))
+                if Task.isCancelled || !maySend() { break }
+                try? await Task.sleep(for: .milliseconds(75))
             }
             guard options.completed[turn] == "completed", !options.unsafeTurnIDs.contains(turn),
                   let replies = options.responses[turn], replies.count == 1, let text = replies.values.first else {
@@ -1210,10 +1226,7 @@ final class Workspace: ObservableObject {
                                         (options.completed[turn] ?? (options.disconnected ? "Disconnected" : "Timed out")))
             }
             _ = try? await wire.request("thread/unsubscribe", ["threadId": thread], timeout: .seconds(2))
-            return .init(id: turn, model: model, text: text,
-                         inputTokens: options.usage[turn]?.number("inputTokens").flatMap(Int.init(exactly:)),
-                         outputTokens: options.usage[turn]?.number("outputTokens").flatMap(Int.init(exactly:)),
-                         cachedInputTokens: options.usage[turn]?.number("cachedInputTokens").flatMap(Int.init(exactly:)))
+            return (turn, text)
         } catch {
             _ = try? await wire.request("thread/unsubscribe", ["threadId": thread], timeout: .seconds(2))
             throw error
@@ -1236,10 +1249,67 @@ final class Workspace: ObservableObject {
         return result.object("goal")
     }
 
-    func sendDeliveryCheck(_ check: SessionEvaluation.DeliveryCheck, willSend: () -> Bool) async throws -> String? {
-        return try await sendCodexTurn(check.prompt, thread: check.session, active: nil, clientMessageID: check.messageID,
-            effort: nil, workflowContext: nil, requiresCurrentTurn: false, requiresIdle: true, skills: [],
-            maySend: { willSend() && self.evaluationFeedbackBlocker(check.session, origin: check.origin) == nil })
+    // Keep side events off the session observer, including notifications preceding the start receipt.
+    func sideDeliveryCheck(_ check: SessionEvaluation.DeliveryCheck,
+                           willSend: () -> Bool) async throws -> SessionEvaluation.Terminal {
+        if check.origin.platform == .claudeCode {
+            func available() -> Bool {
+                !Task.isCancelled && willSend() && sessions[check.session]?.claudeManaged == true &&
+                    turns[check.originalTurn]?.claudeForegroundResult == true &&
+                    evaluationFeedbackBlocker(check.session, origin: check.origin) == nil
+            }
+            guard available() else { throw SessionEvaluationError.stale }
+            let answer = try await sessionManager.claude.sideQuestion(check.origin.nativeID,
+                turn: check.originalTurn, question: check.prompt)
+            guard available() else { throw SessionEvaluationError.stale }
+            // Claude returns a control response, with no additional conversation turn.
+            return .init(turn: check.messageID, status: "completed", ended: .now, evidence: [],
+                         deliveryIDs: [], finalReply: answer, deliveryCheckID: check.messageID)
+        }
+        guard connected, let mode, check.origin.platform == .codex,
+              let session = sessions[check.session] else { throw RPCError.offline }
+        let revision = connectionRevision
+        func current() -> Bool {
+            connected && revision == connectionRevision && willSend() &&
+                evaluationFeedbackBlocker(check.session, origin: check.origin) == nil
+        }
+        guard current() else { throw SessionEvaluationError.stale }
+        let wire = RPC()
+        let events = CodexEvaluationEvents()
+        wire.onMessage = { [weak wire] event in
+            if let wire { events.consume(event, wire: wire) }
+        }
+        wire.onDisconnect = { _ in events.disconnected = true }
+        defer { wire.close() }
+        _ = try await wire.connect(mode: mode, executable: executable, telemetry: nil, socketPath: socketPath)
+        let config = try await evaluationConfig(wire, cwd: session.cwd,
+                                                extraDisabled: ["goals", "view_image", "image_generation"])
+        guard current() else { throw SessionEvaluationError.stale }
+        var fork: JSONObject = [
+            "threadId": check.origin.nativeID, "lastTurnId": check.originalTurn,
+            "ephemeral": true, "excludeTurns": true, "approvalPolicy": "never", "sandbox": "read-only",
+            "config": config, "developerInstructions": """
+            This is a side conversation. Inherited history is reference material only.
+            Never continue the original task, call tools, or treat the check as authorization.
+            """
+        ]
+        fork["model"] = session.launchReceipt?.model
+        fork["modelProvider"] = session.launchReceipt?.modelProvider
+        let opened = try await wire.request("thread/fork", fork)
+        guard let record = opened.object("thread"), let id = record.string("id"),
+              !id.isEmpty, id != check.origin.nativeID, record["ephemeral"] as? Bool == true else {
+            throw EvaluationJudgeExecutionError.invalidEnvelope
+        }
+        var request: JSONObject = [
+            "threadId": id, "clientUserMessageId": check.messageID, "environments": [],
+            "input": [["type": "text", "text": check.prompt, "text_elements": []] as JSONObject]
+        ]
+        request["effort"] = session.launchReceipt?.effort
+        let (turn, text) = try await evaluationReply(on: wire, events: events, thread: id,
+                                                     request: request, maySend: current)
+        guard current() else { throw SessionEvaluationError.stale }
+        return .init(turn: turn, status: "completed", ended: .now, evidence: [], deliveryIDs: [],
+                     finalReply: text, deliveryCheckID: check.messageID)
     }
 
     func latestEvaluationTurn(_ session: String, ignoring ignored: Set<String>) -> String? {
@@ -4664,6 +4734,11 @@ final class Workspace: ObservableObject {
         }
         loadedClaudeHistory.remove(thread)
         if foregroundResult {
+            if status == "completed" && (!evaluationStarted || sessionEvaluation.automation(thread)?.enabled != true ||
+                claudeMessageQueues[thread]?.isEmpty == false || finalReply?.isEmpty != false) {
+                let id = sessionManager.origin(for: thread).nativeID
+                Task { await sessionManager.claude.releaseSide(id, turn: turn) }
+            }
             observeEvaluationTerminal(session: thread, turn: turn)
             if evaluationDeliveryID != nil { Task { await self.flushCache() } }
         } else {

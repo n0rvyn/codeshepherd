@@ -4,6 +4,7 @@ import base64
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -42,7 +43,25 @@ class Gateway(http.server.BaseHTTPRequestHandler):
     def evaluator(self, body):
         assert body["tools"] == [] and body["tool_choice"] == "none"
         content = body["input"][-1]["content"]
-        if body["model"] == "opening-goal":
+        if self.server.side_probe:
+            data = json.loads(content)
+            assert "codeshepherd-delivery-check:" not in content
+            self.server.evaluations += 1
+            if "evidence" not in data:
+                assert data["finalDelivery"] == "Select Export to save a copy."
+                output = {"goal": "Write export help", "requirements": [], "assumptions": [],
+                          "question": None, "relationship": None, "deliveryClaim": data["finalDelivery"],
+                          "criteria": [{"id": "help", "assertion": "Explain Export.", "required": True,
+                                        "evidence": "Help text", "judgment": "Check the answer.",
+                                        "evidenceRequirements": ["An instruction"],
+                                        "passCondition": "Names Export", "failCondition": "Missing Export",
+                                        "sources": [data["messages"][0]["id"]]}]}
+            else:
+                item = next(row for row in data["evidence"] if row.get("detail") == "Select Export to save a copy.")
+                output = {"specificationIssues": [], "results": [
+                    {"criterion": data["criteria"][0]["id"], "verdict": "pass", "evidence": [item["id"]],
+                     "rationale": "Export is named.", "missingEvidence": [], "correctiveFeedback": None}]}
+        elif body["model"] == "opening-goal":
             self.server.opening_goal_requests.append(json.loads(content))
             output = {"goal": "Verify CSV behavior", "requirements": [], "assumptions": [],
                       "criteria": [], "question": "Which example should I check?", "relationship": None}
@@ -183,7 +202,34 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                     "SESSION_EVAL_RESULT_RED" in text or "codeshepherd-evaluation:" in text for text in texts):
                 break
         result_ids = {block.get("tool_use_id", "") for block in blocks if block.get("type") == "tool_result"}
-        if "toolu_eval_file_read" in result_ids:
+        if self.server.side_probe:
+            history = json.dumps(body["messages"], ensure_ascii=False)
+            markers = ("codeshepherd-delivery-check:", "Plan the export", "Separately, name the button.", "Approved. Write the help text.")
+            current = next((json.dumps(row, ensure_ascii=False) for row in reversed(body["messages"])
+                            if row["role"] == "user" and any(m in str(row) for m in markers)), "")
+            if "codeshepherd-delivery-check:" in current:
+                assert "Has the requested work been delivered?" in current
+                assert self.server.evaluations == 0
+                self.server.questions += 1
+                if self.server.questions == 1:
+                    assert "I will wait for approval." in history
+                    text = "WAITING\nWaiting for your approval to write the export help."
+                elif self.server.questions == 2:
+                    assert "The button is Export." in history
+                    text = "DELIVERED\nThe button was named."
+                else:
+                    assert "Select Export to save a copy." in history
+                    pending = re.search(r'"pendingTurn":"([^"]+)"', current.replace(chr(92), ""))[1]
+                    text = "DELIVERED\nHelp text provided.\n" + json.dumps({
+                        "action": "approved", "pendingTurn": pending, "decision": "Approved.",
+                        "message": "Approved. Write the help text.", "result": "Select Export to save a copy."})
+            else:
+                assert "codeshepherd-delivery-check:" not in history and "WAITING" not in history
+                text = ("I will wait for approval." if "Plan the export" in current else
+                        "The button is Export." if "Separately" in current else
+                        "Select Export to save a copy." if "Approved." in current else "Ready.")
+            block, stop = {"type": "text", "text": text}, "end_turn"
+        elif "toolu_eval_file_read" in result_ids:
             block = {"type": "tool_use", "id": "toolu_eval_file_edit", "name": "Edit",
                      "input": {"file_path": str(self.server.claude_project / "existing.txt"),
                                "old_string": "before", "new_string": "after"}}
@@ -233,11 +279,16 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 
 def main():
     verify, runtime, output = sys.argv[1:]
-    assert runtime in {"codex", "claude", "attachments", "opening-goal"}
+    assert runtime in {"codex", "claude", "claude-side", "attachments", "opening-goal"}
     # Keep the caller's /tmp or /private/tmp spelling for attachment containment tests.
     output = str(Path(output).absolute() if runtime == "attachments" else Path(output).resolve())
     env = os.environ.copy()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+    server.side_probe = runtime == "claude-side"
+    if server.side_probe:
+        server.questions = server.evaluations = 0
+        runtime = "claude"
+        env["CODESHEPHERD_CLAUDE_SIDE_PROBE"] = "1"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_port}"
@@ -316,7 +367,14 @@ child.on('exit', code => process.exit(code ?? 1));
         if runtime == "attachments":
             return subprocess.run([verify, "session-evaluation-attachments", output,
                                    base + "/v1/responses"], env=env, check=False).returncode
-        return subprocess.run([verify, "session-evaluation-live", runtime, output], env=env, check=False).returncode
+        code = subprocess.run([verify, "session-evaluation-live", runtime, output], env=env, check=False).returncode
+        if server.side_probe and code == 0:
+            assert (server.questions, server.evaluations) == (3, 2)
+            transcripts = list((config / "projects").rglob("*.jsonl"))
+            assert any("Plan the export" in path.read_text() for path in transcripts)
+            assert all("codeshepherd-delivery-check:" not in path.read_text() for path in transcripts)
+            print("Three native side questions. No check prompt in the saved Claude transcript.")
+        return code
     finally:
         server.shutdown()
         server.server_close()

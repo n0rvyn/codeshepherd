@@ -141,7 +141,12 @@ final class SessionEvaluationCoordinator: ObservableObject {
         do {
             profiles = try await store.sessionEvaluationProfiles()
             automationSettings = Dictionary(uniqueKeysWithValues: try await store.sessionEvaluationAutomation().map { ($0.session, $0) })
-            for check in try await store.sessionDeliveryChecks() {
+            for var check in try await store.sessionDeliveryChecks() {
+                if check.origin.platform == .claudeCode, check.sideCheck == true, check.status == .checking {
+                    // A restarted bridge cannot reclaim a prior Query's side response.
+                    check.status = .unclear
+                    try await store.saveSessionDeliveryCheck(check)
+                }
                 deliveryHistory.checks[check.session, default: [:]][check.originalTurn] = check
             }
             viewedResults.formUnion(try await store.viewedSessionEvaluationResults())
@@ -497,6 +502,15 @@ final class SessionEvaluationCoordinator: ObservableObject {
             try await perform(session) {
                 for check in (deliveryChecks[session] ?? [:]).values where check.origin == workspace.evaluationOrigin(session) {
                     if check.status == .checking || (check.status == .unclear && check.checkTurn == nil) {
+                        if check.sideCheck == true {
+                            // Ephemeral turns cannot be recovered from the parent transcript.
+                            if check.status == .checking {
+                                var interrupted = check
+                                interrupted.status = .unclear
+                                try await saveDeliveryCheck(interrupted)
+                            }
+                            continue
+                        }
                         let turn = try await workspace.refreshOperationTurn(thread: session, turn: check.checkTurn,
                                                                             clientMessageID: check.messageID)
                         if let turn, let terminal = workspace.evaluationTerminal(session: session, turn: turn.id) {
@@ -572,7 +586,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
 
     private func ingest(_ terminal: SessionEvaluation.Terminal, session: String) async throws {
         if let check = deliveryChecks[session]?.values.first(where: {
-            $0.messageID == terminal.deliveryCheckID || $0.checkTurn == terminal.turn
+            $0.sideCheck != true && ($0.messageID == terminal.deliveryCheckID || $0.checkTurn == terminal.turn)
         }) {
             try await finishDeliveryCheck(check, terminal: terminal)
             return
@@ -643,10 +657,10 @@ final class SessionEvaluationCoordinator: ObservableObject {
         var confirmed = confirmed
         var goalObjective: String?
         var priorTurns = Set(additions.map(\.turn))
-        if settings.origin.platform == .codex && !confirmed {
+        if !confirmed {
             guard deliveryChecks[session]?[terminal.turn] == nil,
                   workspace.latestEvaluationTurn(session, ignoring: []) == terminal.turn else { return false }
-            if let goal = try await workspace.evaluationGoal(session) {
+            if settings.origin.platform == .codex, let goal = try await workspace.evaluationGoal(session) {
                 // Previous completed goals remain in the thread. Only the turn that completed a goal owns it.
                 guard goal.string("status") == "complete",
                       let updated = goal.number("updatedAt"), let created = goal.number("createdAt"),
@@ -700,10 +714,6 @@ final class SessionEvaluationCoordinator: ObservableObject {
         }
         guard confirmed || hasFinalReply, let lastSource = timeline.last, lastSource.turn == terminal.turn,
               additions.contains(where: { $0.id == lastSource.id }) else { return false }
-        if settings.origin.platform != .codex {
-            additions = additions.filter { $0.turn == terminal.turn }
-            priorTurns = []
-        }
         priorTurns.remove(terminal.turn)
         let earlier = priorTurns.compactMap { workspace.evaluationTerminal(session: session, turn: $0) }
             .filter { $0.deliveryCheckID == nil }
@@ -760,6 +770,10 @@ final class SessionEvaluationCoordinator: ObservableObject {
             ($0.sequence ?? 0, workspace.turns[$0.originalTurn]?.finished ?? .distantPast) <
             ($1.sequence ?? 0, workspace.turns[$1.originalTurn]?.finished ?? .distantPast)
         }
+        check.sideCheck = true
+        if settings.origin.platform == .claudeCode {
+            check.replyActivityID = terminal.evidence.last { $0.kind == "agentMessage" }?.id
+        }
         check.sequence = (previous?.sequence ?? 0) + 1
         check.scopeStart = previous?.scopeStart
         check.pendingWork = previous?.pendingWork
@@ -769,18 +783,19 @@ final class SessionEvaluationCoordinator: ObservableObject {
         }
         guard try await store.reserveSessionDeliveryCheck(check) else { return }
         deliveryHistory.checks[check.session, default: [:]][check.originalTurn] = check
+        let result: SessionEvaluation.Terminal
         do {
-            let turn = try await workspace.sendDeliveryCheck(check) {
+            result = try await workspace.sideDeliveryCheck(check) {
                 !self.changingAutomation.contains(settings.session) &&
                     self.automation(settings.session)?.enabledSince == enabledSince &&
                     workspace.latestEvaluationTurn(settings.session, ignoring: []) == terminal.turn
             }
-            check.checkTurn = turn
-            if turn == nil { check.status = .unclear }
         } catch {
             check.status = .unclear
+            try await saveDeliveryCheck(check)
+            return
         }
-        try await saveDeliveryCheck(check)
+        try await finishDeliveryCheck(check, terminal: result)
     }
 
     private func saveDeliveryCheck(_ check: SessionEvaluation.DeliveryCheck) async throws {
@@ -802,6 +817,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
         } else {
             check.receive(terminal)
         }
+        if check.origin.platform == .claudeCode { check.checkTurn = nil }
         try await saveDeliveryCheck(check)
         if check.status == .delivered {
             try await advanceAfterDeliveryCheck(check)
@@ -854,7 +870,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 return
             }
             guard dispatch.state == .confirmed, dispatch.turn == terminal.turn else { return }
-            if value.automated == true, value.origin.platform == .codex {
+            if value.automated == true {
                 guard terminal.status == "completed", terminal.finalReply?.isEmpty == false else {
                     if value.issue == nil {
                         value.issue = "The follow-up ended without a final delivery. Review the conversation to continue."
@@ -864,7 +880,8 @@ final class SessionEvaluationCoordinator: ObservableObject {
                 }
                 guard let settings = automation(value.session) else { return }
                 if let check = deliveryChecks[value.session]?[terminal.turn] {
-                    guard check.status == .delivered, check.enabledSince == settings.enabledSince else { return }
+                    guard check.status == .delivered, check.enabledSince == settings.enabledSince,
+                          check.sideCheck != true || workspace?.latestEvaluationTurn(value.session, ignoring: []) == terminal.turn else { return }
                 } else {
                     try await beginDeliveryCheck(terminal, settings: settings)
                     return
