@@ -51,6 +51,7 @@ def verify_history(root, transport):
     if len(paths) != 1:
         raise RuntimeError(f"Expected one saved session for {thread}, found {len(paths)}")
     events = []
+    messages = []
     with paths[0].open() as history:
         header = json.loads(next(history))
         metadata = header["payload"]
@@ -63,8 +64,14 @@ def verify_history(root, transport):
                 continue
             payload = entry["payload"]
             kind = payload["type"]
+            if kind == "item_completed" and payload["item"]["type"] == "UserMessage":
+                messages.append((payload["turn_id"], [part.get("text") for part in payload["item"]["content"]]))
             if kind in ("task_started", "turn_aborted", "task_complete"):
                 events.append((kind, payload.get("turn_id"), payload.get("reason")))
+    if os.environ.get("CODESHEPHERD_VERIFY_DOUBLE_RETURN") == "1":
+        if messages != [(turn, ["Return OK"])]:
+            raise RuntimeError(f"Expected exactly one saved draft, got {messages!r}")
+        print("Double Return: one saved Codex user message")
     print("history", thread, events)
     terminal = ("turn_aborted", turn, "interrupted") if transport == "managed" else ("task_complete", turn, None)
     if events != [("task_started", turn, None), terminal]:
@@ -93,6 +100,8 @@ stream_max_retries = 0
         env = dict(PATH=os.environ["PATH"], HOME=str(root), CFFIXED_USER_HOME=str(root),
                    CODEX_HOME=str(root), CODESHEPHERD_RECOVERY_FIXTURE=str(root),
                    AGENTTRACTER_CODEX=cli, CLAUDE_CONFIG_DIR=str(root / "claude"))
+        if os.environ.get("CODESHEPHERD_VERIFY_DOUBLE_RETURN") == "1":
+            env["CODESHEPHERD_VERIFY_DOUBLE_RETURN"] = "1"
         renders = os.environ.get("CODESHEPHERD_RECOVERY_RENDER_DIR")
         if renders:
             Path(renders).mkdir(parents=True, exist_ok=False)
