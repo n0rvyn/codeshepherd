@@ -20,10 +20,11 @@ final class SessionEvaluationTests: XCTestCase {
         initial.receive(reply("WAITING\nImplementation needs approval."))
         let saved = try JSONEncoder().encode(initial)
         let restored = try JSONDecoder().decode(Check.self, from: saved)
-        func next(_ previous: Check, _ response: String, user: String, result: String = "") -> Check {
+        func next(_ previous: Check, _ response: String, user: String, result: String = "",
+                  requests: [String] = []) -> Check {
             var check = Check(id: UUID(), session: "root", origin: previous.origin, originalTurn: "next",
                               enabledSince: previous.enabledSince, pendingWork: previous.pendingWork)
-            check.receive(reply(response), userMessages: [user], originalReply: result)
+            check.receive(reply(response), userMessages: [user], originalReply: result, pendingRequests: requests)
             return check
         }
         let approval = #"{"action":"approved","pendingTurn":"main","decision":"Proceed","message":"Proceed.","result":""}"#
@@ -35,6 +36,28 @@ final class SessionEvaluationTests: XCTestCase {
         let unrelated = next(restored, "DELIVERED\nFiled.\n" + mislabeled, user: "File an issue.", result: "Filed.")
         XCTAssertEqual(unrelated.status, .awaitingApproval)
         XCTAssertEqual(unrelated.pendingWork, restored.pendingWork)
+        for (message, decision) in [
+            ("File an issue.", "File an issue."),
+            ("Approve the separate issue.", "Approve"),
+            ("I approve the separate issue.", "I approve the separate issue."),
+            ("Approved. File a separate issue.", "Approved."),
+            ("Do not proceed.", "proceed"),
+            ("Proceed?", "Proceed"),
+            ("请单独提一个问题。", "请单独提一个问题"),
+            ("不同意实施。", "同意")
+        ] {
+            let evidence = #"{"action":"approved","pendingTurn":"main","message":"\#(message)","decision":"\#(decision)","result":"Filed."}"#
+            let side = next(restored, "DELIVERED\nFiled.\n" + evidence, user: message, result: "Filed.")
+            XCTAssertEqual(side.status, .awaitingApproval, message)
+            XCTAssertEqual(side.pendingWork, restored.pendingWork, message)
+        }
+        for message in ["get it done.", "按计划执行。", "Approved. Write the help text.", "I approve the export help text."] {
+            let evidence = #"{"action":"approved","pendingTurn":"main","message":"\#(message)","decision":"\#(message)","result":""}"#
+            let started = next(restored, "IN_PROGRESS\nRunning.\n" + evidence, user: message,
+                               requests: ["Plan the export help text. Wait for approval before writing it."])
+            XCTAssertEqual(started.status, .inProgress)
+            XCTAssertEqual(started.pendingWork?.approved, true)
+        }
         let approved = next(spoof, "IN_PROGRESS\nRunning tests.\n" + approval, user: "Proceed.")
         XCTAssertEqual(approved.status, .inProgress)
         XCTAssertEqual(approved.pendingWork?.approved, true)
@@ -1915,7 +1938,10 @@ final class SessionEvaluationTests: XCTestCase {
                         reply = "WAITING\nWaiting for your approval to start implementation."
                     elif checks == 3:
                         assert "waiting for a user decision" in status_prompt
-                        reply = "DELIVERED\nThe requested GitHub issue was filed."
+                        reply = "DELIVERED\nThe requested GitHub issue was filed.\n" + json.dumps({
+                            "action": "approved", "pendingTurn": "progress",
+                            "decision": "File a separate GitHub issue.", "message": "File a separate GitHub issue.",
+                            "result": "The separate issue has been filed."})
                     elif checks == 4:
                         assert "Waiting for your approval to start implementation." in status_prompt
                         reply = "DELIVERED\nThe targeted check ran.\n" + json.dumps({
