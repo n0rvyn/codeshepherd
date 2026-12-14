@@ -644,7 +644,8 @@ final class ClaudeSessionAdapter {
     func send(_ id: String, turn: String, cwd: String, text: String, resume: Bool,
               options: SessionLaunchOptions?, runtime: ClaudeRuntime?, messageID: UUID? = nil,
               confirmInputHandoff: Bool = false) async throws {
-        var params: JSONObject = ["sessionId": id, "turnId": turn, "cwd": cwd, "text": text, "resume": resume]
+        var params: JSONObject = ["sessionId": id, "turnId": turn, "cwd": cwd, "text": text,
+                                  "resume": resume, "sideQuestions": true]
         params["messageId"] = messageID?.uuidString.lowercased()
         if let model = options?.model { params["model"] = model }
         if let effort = options?.effort { params["effort"] = effort }
@@ -654,6 +655,19 @@ final class ClaudeSessionAdapter {
         if confirmInputHandoff, (response as? JSONObject)?.string("status") != "accepted" {
             throw ClaudeTurnUnavailable.ending
         }
+    }
+
+    func releaseSide(_ id: String, turn: String) async {
+        _ = try? await client.call("turn/releaseSide", ["sessionId": id, "turnId": turn])
+    }
+
+    func sideQuestion(_ id: String, turn: String, question: String) async throws -> String {
+        let result = try await client.call("turn/sideQuestion", ["sessionId": id, "turnId": turn, "question": question])
+        guard let answer = (result as? JSONObject)?.string("answer"),
+              !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw EvaluationJudgeExecutionError.invalidEnvelope
+        }
+        return answer
     }
 
     func steer(_ id: String, turn: String, messageID: String, text: String) async throws {

@@ -39,8 +39,11 @@ extension Verify {
             let check = coordinator.deliveryHistory.checks[session]?[waiting]
             try require(checked && check?.status == .awaitingApproval && coordinator.active(session) == nil,
                         coordinator.error ?? "Expected an approval wait and zero specification requests. Result: \(check?.status.rawValue ?? "missing")")
-            try require(check?.checkTurn != nil && workspace.evaluationSources(session).count == 1,
-                        "The status check was not correlated or entered the user source list.")
+            let parent = try await rpc.request("thread/read", ["threadId": session, "includeTurns": true])
+            try require(check?.sideCheck == true && check?.checkTurn != nil &&
+                        parent.object("thread")?.objects("turns").compactMap({ $0.string("id") }) == [waiting] &&
+                        workspace.evaluationSources(session).count == 1,
+                        "The status check was not correlated or changed the original conversation.")
             puts("Ordinary Codex turn: \(waiting), check turn \(check?.checkTurn ?? ""), waiting for approval, zero evaluation requests.")
         }
 
@@ -528,6 +531,47 @@ extension Verify {
     }
 
     @MainActor
+    private static func verifyClaudeSideCheck(_ workspace: Workspace, directory: URL) async throws {
+        let coordinator = workspace.sessionEvaluation
+        let started = await workspace.createClaudeSession(cwd: directory.path, prompt: "Start the isolated help session.",
+            options: .init(claudeRuntimeID: ClaudeRuntime.subscriptionID))
+        try require(started, workspace.error ?? "Claude fixture failed to start.")
+        let session = try requireValue(workspace.selectedSession, "Missing managed Claude session.")
+        let ready = await wait(.seconds(30)) { workspace.liveTurns[session] == nil }
+        try require(ready && coordinator.deliveryHistory.checks[session] == nil, "Unexpected check while disabled.")
+        try await coordinator.enableAutomaticEvaluation(coordinator.automationReview(session))
+
+        func send(_ prompt: String, expecting status: SessionEvaluation.DeliveryCheck.Status) async throws -> String {
+            let turn = try requireValue(try await workspace.send(prompt, thread: session), "No Claude turn.")
+            let settled = await wait(.seconds(35)) {
+                coordinator.deliveryHistory.checks[session]?[turn].map { $0.status != .checking } == true
+            }
+            let check = coordinator.deliveryHistory.checks[session]?[turn]
+            try require(settled && check?.sideCheck == true && check?.status == status &&
+                        check?.checkTurn == nil && check?.replyActivityID != nil,
+                        coordinator.error ?? "Claude side check: expected \(status), got \(String(describing: check?.status)).")
+            return turn
+        }
+
+        let original = try await send("Plan the export help text. Wait for approval before writing it.", expecting: .awaitingApproval)
+        try require(coordinator.active(session) == nil, "A waiting turn started evaluation.")
+        try await renderClaudeCheck(workspace, directory: directory)
+        let side = try await send("Separately, name the button.", expecting: .awaitingApproval)
+        try require(coordinator.deliveryHistory.checks[session]?[side]?.pendingWork?.turn == original &&
+                    coordinator.active(session) == nil, "A side task cleared pending approval.")
+        let approved = try await send("Approved. Write the help text.", expecting: .delivered)
+        let evaluated = await wait(.seconds(30)) { coordinator.active(session)?.latestAttempt?.ended != nil }
+        let task = coordinator.active(session)
+        try require(evaluated && task?.watchedTurn == approved && task?.latestAttempt?.results.first?.verdict == .pass &&
+                    task?.invocations.map(\.role) == [.generator, .evaluator],
+                    task?.issue ?? coordinator.error ?? "The approved handoff was not evaluated.")
+        try require(workspace.evaluationSources(session).count == 4 &&
+                    workspace.turns.values.filter { $0.thread == session }.count == 4,
+                    "A Claude side question became a foreground message.")
+        print("Claude side checks: waiting, unrelated task still waiting, approved delivery evaluated.")
+    }
+
+    @MainActor
     static func verifySessionEvaluationLive(claude: Bool, at directory: URL) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try require(!FileManager.default.fileExists(atPath: directory.path), "Choose a new fixture directory.")
@@ -551,6 +595,10 @@ extension Verify {
         try await coordinator.saveProfile(.init(role: .evaluator, provider: "fixture", model: "fixture"))
         await workspace.startSessionEvaluation()
 
+        if claude && ProcessInfo.processInfo.environment["CODESHEPHERD_CLAUDE_SIDE_PROBE"] == "1" {
+            try await verifyClaudeSideCheck(workspace, directory: directory)
+            return
+        }
         let shell = "Run exactly /usr/bin/printf SESSION_EVAL_RESULT_RED with the shell tool, then end this turn " +
             "immediately with a short final response."
         let existingFile = directory.appending(path: "existing.txt")

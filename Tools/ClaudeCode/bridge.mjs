@@ -128,6 +128,16 @@ function runtimeQueryOptions(overrides) {
     }
 }
 
+// A side question needs the live Query. Never feed it to the user-message iterator.
+function releaseSide(session) {
+    const side = session.side;
+    if (!side) return;
+    session.side = undefined;
+    clearTimeout(side.expiry);
+    side.abort.abort();
+    if (!session.active && !session.background.size) session.input.close();
+}
+
 async function run(session, { cwd, resume, model, effort, connection }) {
     let cleanup;
     let stream;
@@ -167,7 +177,11 @@ async function run(session, { cwd, resume, model, effort, connection }) {
                 } else {
                     lastForegroundCost.delete(session.id);
                 }
-                if (session.background.size) {
+                if (turn.sideQuestions && !message.is_error && message.subtype === 'success') {
+                    const expiry = setTimeout(() => releaseSide(session), 15000);
+                    session.side = { turn, stream, expiry, abort: new AbortController() };
+                }
+                if (session.background.size || session.side) {
                     session.active = undefined;
                     session.lastTurn = turn;
                     turn.event('turn/message', { message });
@@ -191,11 +205,12 @@ async function run(session, { cwd, resume, model, effort, connection }) {
                 session.background.delete(taskId);
                 session.taskTurns.delete(taskId);
             }
-            if (!session.active && !session.background.size) session.input.close();
+            if (!session.active && !session.background.size && !session.side) session.input.close();
         }
     } catch (error) {
         failure = error.message;
     } finally {
+        releaseSide(session);
         session.input.close();
         try { stream?.close(); }
         catch (error) { failure ??= error.message; }
@@ -220,6 +235,32 @@ function activeSession(params) {
 
 async function request(method, params) {
     switch (method) {
+    case 'turn/releaseSide':
+    case 'turn/sideQuestion': {
+        const session = sessions.get(params.sessionId);
+        const side = session?.side;
+        if (!side || side.turn.id !== params.turnId || session.active) {
+            throw new Error('Claude Code side question is no longer available.');
+        }
+        if (method === 'turn/releaseSide') {
+            releaseSide(session);
+            return {};
+        }
+        if (side.started) throw new Error('A delivery check already started for this turn.');
+        side.started = true;
+        clearTimeout(side.expiry);
+        side.expiry = setTimeout(() => releaseSide(session), 120000);
+        try {
+            const answer = await side.stream.askSideQuestion(requireString(params.question, 'question'),
+                                                             { signal: side.abort.signal });
+            if (session.side !== side || !answer || answer.synthetic || answer.refusalFallback) {
+                throw new Error('Claude Code did not confirm the side answer.');
+            }
+            return { answer: requireString(answer.response, 'side answer') };
+        } finally {
+            if (session.side === side) releaseSide(session);
+        }
+    }
     case 'evaluation/run': {
         const model = requireString(params.model, 'model');
         const instructions = requireString(params.instructions, 'instructions');
@@ -331,7 +372,8 @@ async function request(method, params) {
         if (!isAbsolute(cwd)) throw new Error('Expected an absolute working directory.');
         const event = (event, data) => emit({ event, sessionId: id, turnId, ...data });
         const messageId = params.messageId === undefined ? randomUUID() : requireString(params.messageId, 'message ID');
-        const turn = { id: turnId, awaitingResult: new Set([messageId]), event };
+        const turn = { id: turnId, awaitingResult: new Set([messageId]), event,
+                       sideQuestions: params.sideQuestions === true };
         function sendOpeningMessage(session) {
             if (params.confirmInputHandoff === true) {
                 return new Promise(resolve => session.input.send(messageId, text,
@@ -345,6 +387,7 @@ async function request(method, params) {
             if (existing.active || !params.resume || existing.cwd !== cwd) {
                 throw new Error('This Claude Code session is already running.');
             }
+            releaseSide(existing);
             if (existing.input.closed) {
                 await existing.finished;
                 return request(method, params);
@@ -428,6 +471,7 @@ input.on('line', async (line) => {
 });
 input.on('close', () => {
     for (const session of sessions.values()) {
+        releaseSide(session);
         session.input.close();
         session.abort.abort();
     }

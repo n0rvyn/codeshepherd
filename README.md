@@ -79,7 +79,7 @@ Configure **Specification Generator** and **Evaluator** in **Settings → Evalua
 
 In **Sessions**, open **Automation** beside **Fork**. Turn on **Auto Evaluation** and review the two model destinations. When the main agent delivers the task, CodeShepherd generates success criteria from the user’s request and checks them against recorded evidence. An interrupted turn does not start an evaluation. Unclear requirements and source attachments that need approval open a review in **Evaluation**.
 
-For a Codex Goal, the check starts when Codex reports the goal complete. In an ordinary Codex conversation, CodeShepherd asks the main agent whether it delivered the work, is waiting for approval, or is still working. The **Automation** row under the reply shows the status and expands to show the check and its answer. Only a confirmed delivery starts specification generation. This status check uses the original session and is recorded separately from your messages in Workflow.
+For a Codex Goal, the check starts when Codex reports the goal complete. In an ordinary Codex conversation, CodeShepherd checks delivery in a temporary side conversation using history through the completed turn. The **Automation** row under the reply shows the status and expands to show the check and its answer. Only a confirmed delivery starts specification generation. The check uses a model request. Its question and answer stay out of the original conversation. If the side check fails or a newer turn starts, the result cannot trigger evaluation. For app-managed Claude Code conversations, Auto Evaluation uses the live SDK’s side question (the equivalent of `/btw`) after the foreground reply. The question uses the same runtime and consumes an additional model request. It creates no message or fork. A failed check leaves delivery unconfirmed.
 
 When implementation needs your approval, filing a separate issue or refining a prompt leaves **Waiting for your approval** in place. Expand **Automation** to see what finished and what still needs your decision. A request for a plan alone can reach **Plan ready**. A delivery check never grants permission to start work.
 
@@ -103,6 +103,7 @@ python3 Tools/SessionEvaluationFixture.py "$verify" attachments .build/evaluatio
 python3 Tools/SessionEvaluationFixture.py "$verify" opening-goal .build/evaluation-opening-goal
 python3 Tools/SessionEvaluationFixture.py "$verify" codex .build/evaluation-codex
 python3 Tools/SessionEvaluationFixture.py "$verify" claude .build/evaluation-claude
+python3 Tools/SessionEvaluationFixture.py "$verify" claude-side .build/evaluation-claude-side
 ```
 
 The Python probes use isolated execution sessions and a labeled evaluator fixture. For the Claude probe, point `AGENTTRACTER_CLAUDE_BRIDGE` at the prepared bridge and set `AGENTTRACTER_CLAUDE_NODE` to the locally working Node executable if needed.

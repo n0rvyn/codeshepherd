@@ -98,7 +98,7 @@ struct SessionEvaluation: Codable, Identifiable {
 
         static let question = "Has the requested work been delivered?"
         static let instructions = """
-        This is an automatic delivery check for the work you are handling in this conversation.
+        This is an automatic delivery check for the original conversation before this side question.
         Decide its current state from the actual user requests, your actions and replies, and the results delivered.
         Do not do work, use tools, make changes, ask the user anything, or treat this check as approval.
         DELIVERED starts automatic evaluation. A plan, proposal, or mockup alone must never produce DELIVERED,
@@ -141,6 +141,15 @@ struct SessionEvaluation: Codable, Identifiable {
         let enabledSince: Date
         var goalObjective: String? = nil
         var checkTurn: String? = nil
+        var sideCheck: Bool? = nil // Absent on legacy checks recorded in the original conversation.
+        var replyActivityID: String? = nil
+
+        func belongs(to item: Activity) -> Bool {
+            guard item.thread == session, item.turn == originalTurn else { return false }
+            if let replyActivityID { return item.id == replyActivityID }
+            return item.messagePhase == "final_answer"
+        }
+
         var status: Status = .checking
         var answer: String? = nil
 
@@ -167,7 +176,10 @@ struct SessionEvaluation: Codable, Identifiable {
             Earlier work is \(state). The recorded prerequisite below is context only.
             A separate request does not resolve it. In your explanation name both the side result and
             the outstanding work. For this check only, override the two-line rule and append a third line of JSON when resolving it:
-            {"action":"approved","message":"exact new user message","result":"exact excerpt from latest final answer"}
+            {"action":"approved","pendingTurn":"\(work.turn)","message":"exact new user message","decision":"exact deciding words","result":"exact excerpt from latest final answer"}
+            Copy pendingTurn exactly. For decision quote the user's explicit instruction resolving this particular
+            prerequisite. A request about a different task, a status question, and an approval of something else
+            are not decisions on this work. If no such words exist omit line three. For completed use an empty decision.
             Use approved for explicit approval or requested input, cancelled for explicit cancellation,
             replaced for explicit replacement or narrowing, or completed for previously approved work.
             Copy the entire deciding user message from the turn being checked, never an assistant message
@@ -181,6 +193,8 @@ struct SessionEvaluation: Codable, Identifiable {
         private struct Resolution: Decodable {
             enum Action: String, Decodable { case approved, cancelled, replaced, completed }
             let action: Action
+            let pendingTurn: String?
+            let decision: String?
             let message: String
             let result: String
         }
@@ -210,7 +224,12 @@ struct SessionEvaluation: Codable, Identifiable {
             if var work = pendingWork {
                 let proof = lines.count == 3 ? (try? JSONDecoder().decode(Resolution.self, from: Data(lines[2].utf8))) : nil
                 let decision = proof.flatMap { proof -> Resolution.Action? in
-                    if proof.action == .completed { return work.approved ? .completed : nil }
+                    guard proof.pendingTurn == work.turn else { return nil }
+                    if proof.action == .completed {
+                        return work.approved && proof.message.isEmpty && proof.decision == "" ? .completed : nil
+                    }
+                    guard let words = proof.decision?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !words.isEmpty, proof.message.contains(words) else { return nil }
                     guard !proof.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                           userMessages.contains(proof.message) else { return nil }
                     return proof.action
