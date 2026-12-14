@@ -8,6 +8,8 @@ This project was previously named AgentTracter. The App keeps its existing bundl
 
 ## Run
 
+In **Sessions**, right-click a session and choose **Mark as Closed** when you finish the work. The local **Closed** mark survives restarts. You can still search and read the history in its original place. Right-click and choose **Reopen Session** to clear the mark. Neither action archives the session or changes the running turn.
+
 Open `CodeShepherd.xcodeproj` in Xcode and run the CodeShepherd scheme. The app requires macOS 15 or later. Codex uses the local Codex executable. If the executable is in a nonstandard location, set its path in Settings → Runtime → Codex.
 
 - **Sessions** opens by default and reconnects to the local Codex App Server in the background. The session list keeps saved history and puts tasks waiting on you and recent failures first. Use **New Session** to start a task. Select a session to see its Workflow, Changes, Review, and available usage. **Session evidence** opens traces or source excerpts scoped to that session and its subagents. Live activity from external sessions requires a reachable control socket.
