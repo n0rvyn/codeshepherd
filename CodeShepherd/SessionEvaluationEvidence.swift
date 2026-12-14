@@ -78,15 +78,25 @@ enum SessionEvaluationAttachment {
             let explicit = parts.compactMap { $0.redacted ? nil : $0.localReference }
             let written = paths(in: source.text)
             let local = (explicit + written).compactMap { path -> Reference? in
-                guard !path.contains("[redacted]"), !path.contains("\0") else { return nil }
+                // Keep an excluded attachment in the review without giving the reader a file path.
+                func excluded(_ label: String) -> Reference? {
+                    let key = "unresolved-" + EvaluationPrivacy.digest(path)
+                    guard seenPaths.insert(key).inserted else { return nil }
+                    return .init(sourceID: source.id, turn: source.turn, path: key, unavailableLabel: label)
+                }
+                guard !path.isEmpty, !path.contains("[redacted]"), !path.contains("\0"),
+                      path.hasPrefix("/") || (!path.hasPrefix("~") && !path.contains("://")) else {
+                    return excluded("File attachment")
+                }
                 let url: URL
                 if path.hasPrefix("/") {
                     url = URL(fileURLWithPath: path)
                 } else {
-                    guard let project, !path.hasPrefix("~"), !path.contains("://") else { return nil }
+                    let name = (path as NSString).lastPathComponent
+                    guard let project else { return excluded(name) }
                     url = project.appending(path: path).standardizedFileURL
                     let resolved = url.resolvingSymlinksInPath()
-                    guard resolved.path.hasPrefix(project.path + "/") else { return nil }
+                    guard resolved.path.hasPrefix(project.path + "/") else { return excluded(name) }
                 }
                 let normalized = url.standardizedFileURL.path
                 guard seenPaths.insert(normalized).inserted else { return nil }

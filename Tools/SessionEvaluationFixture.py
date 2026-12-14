@@ -101,7 +101,12 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         assert notes["content"] == "BLUE FOOTER TEXT: COBALT-597\n[redacted]"
         assert "Unreadable" in unavailable["limitation"] and "content" not in unavailable
         role = "Evaluator" if "evidence" in data else "Specification Generator"
-        print(f"{role} received image bytes, redacted text, source IDs, and the unreadable-file status.", flush=True)
+        badges = [row for row in data["attachments"] if row["name"] == "badge.md"]
+        assert len(badges) == 1, f"{role} received {len(badges)} unresolved badge references"
+        badge = badges[0]
+        assert badge["sourceID"] == unavailable["sourceID"] and badge["id"] != unavailable["id"]
+        assert badge["limitation"] and "content" not in badge
+        print(f"{role} received image bytes, redacted text, source IDs, and both exclusion reasons.", flush=True)
         assertions = ["Header text is ORCHID-482.", "Footer text is COBALT-597.", "The badge meets its attachment requirement."]
         if "evidence" not in data:
             assert "ORCHID-482" not in content[0]["text"]
@@ -123,7 +128,9 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                         "sources": [image["sourceID"]],
                     }]}
         assert any("unreadable.md" in item for item in data["evidenceLimitations"])
+        assert any("badge.md" in item for item in data["evidenceLimitations"])
         observed = {row["id"] for row in data["evidence"]}
+        assert badge["id"] not in observed
         assert image["id"] in observed and notes["id"] in observed and unavailable["id"] not in observed
         screenshot_criterion = next(row for row in data["criteria"]
                                     if row["assertion"].startswith("Deliver distinguishable"))

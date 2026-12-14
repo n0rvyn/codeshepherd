@@ -342,7 +342,8 @@ extension Verify {
         item("layout", "userMessage", ["content": [["type": "text", "text": prompt + "\n" + imageURL.path + "\n" + fileURL.path]]])
         if target != nil {
             item("missing", "userMessage", ["content": [["type": "text", "text":
-                "Also check the badge described in this separate attachment.\n" + missingURL.path]]])
+                "Also check the badge in these attachments.\n" + missingURL.path],
+                ["type": "localFile", "name": "badge.md", "path": "../badge.md"]]])
         }
         item("evidence", "commandExecution", ["command": "fixture screenshot and notes check", "status": "completed",
             "exitCode": 0, "aggregatedOutput": imageText + "\n" + fileText])
@@ -355,7 +356,7 @@ extension Verify {
         let selected = Set(sources.map(\.id))
         let references = SessionEvaluationAttachment.references(sources, cwd: project.path)
         let reviewed = await SessionEvaluationAttachment.review(references)
-        try require(reviewed.count == (target == nil ? 2 : 3) && reviewed.filter { $0.digest != nil }.count == 2,
+        try require(reviewed.count == (target == nil ? 2 : 4) && reviewed.filter { $0.digest != nil }.count == 2,
                     "The approved message did not resolve its screenshot and file.")
         let destinations = try await coordinator.destinations()
         if target != nil {
