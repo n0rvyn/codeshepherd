@@ -580,6 +580,31 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(history.last).archived)
     }
 
+    @MainActor
+    func testUnresolvedAttachmentsRemainAssociatedWithoutReadingContents() async throws {
+        let part = try XCTUnwrap(SessionEvaluation.Source.Part([
+            "type": "localFile", "path": "./first/badge.md"
+        ]))
+        let source = SessionEvaluation.Source(id: "root/turn/message", turn: "turn",
+            text: "Check ./first/badge.md and ./second/badge.md", redacted: false, parts: [part])
+        for cwd in [nil, "", "relative"] as [String?] {
+            let references = SessionEvaluationAttachment.references([source], cwd: cwd)
+            XCTAssertEqual(references.map(\.name), ["badge.md", "badge.md"])
+            XCTAssertEqual(Set(references.map(\.id)).count, 2)
+            let reviews = await SessionEvaluationAttachment.review(references)
+            let inputs = await SessionEvaluationAttachment.load(reviews)
+            for input in inputs {
+                XCTAssertEqual(input.receipt.sourceID, source.id)
+                XCTAssertEqual(input.review.reference.turn, source.turn)
+                XCTAssertNotNil(input.review.reference.unavailableLabel)
+                XCTAssertNotNil(input.receipt.limitation)
+                XCTAssertNil(input.review.digest)
+                XCTAssertNil(input.content)
+                XCTAssertNil(input.evidence)
+            }
+        }
+    }
+
     func testAssistantScreenshotsRespectProjectBoundaryAcrossTemporaryAliases() async throws {
         let files = FileManager.default
         let name = UUID().uuidString
