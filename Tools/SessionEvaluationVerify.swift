@@ -198,6 +198,11 @@ extension Verify {
     @MainActor
     static func verifySessionEvaluationOpeningGoal(at directory: URL, destination: String) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        let defaults = UserDefaults.standard
+        let arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defaults.setVolatileDomain(arguments.merging(["codexExecutable": RPC.executable]) { _, new in new },
+                                   forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
         try require(!FileManager.default.fileExists(atPath: directory.path), "Choose a fresh verification directory.")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let endpoint = try requireValue(URL(string: destination), "Invalid fixture destination.")
@@ -258,11 +263,6 @@ extension Verify {
         try require(workspace.evaluationTerminal(session: session, turn: sources[0].turn) != nil,
                     "The goal must retain its original execution turn.")
         try await render("after")
-        await workspace.flushCache()
-        let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
-        await reopened.restoreSavedData()
-        await reopened.restoreCachedHistory(session)
-        try require(reopened.evaluationSources(session) == sources, "The restored source changed after reopening.")
 
         try await coordinator.prepare(session: session, sourceIDs: [sources[1].id], approved: destinations)
         let first = try requireValue(coordinator.active(session), "No specification after selecting the follow-up.")
@@ -273,7 +273,32 @@ extension Verify {
         let second = try requireValue(coordinator.active(session), "No specification after selecting the goal.")
         try require(second.invocations.count == 1 && coordinator.sourceOwners(session)[sources[0].id]?.id == second.id,
                     second.issue ?? "Expected the goal to be assigned to the new evaluation.")
-        print("Recovered the opening goal from real Codex history, verified cache reopen, and generated with and without it.")
+
+        let selected = Set(coordinator.availableSources(session, scope: .fullSession).map(\.id))
+        try await coordinator.prepare(session: session, sourceIDs: selected, approved: destinations,
+                                      replacing: second.id, scope: .fullSession)
+        let combined = try requireValue(coordinator.active(session), "Missing combined evaluation.")
+        try require(combined.sources == sources && combined.invocations.count == 1,
+                    combined.issue ?? "Expected both sources in chronological order.")
+        await workspace.flushCache()
+        let reopened = Workspace(telemetry: TelemetryStore(persistence: false),
+                                 cache: SessionCache(directory: directory.appending(path: "Sessions")))
+        await reopened.restoreSavedData()
+        await reopened.restoreCachedHistory(session)
+        try require(reopened.evaluationSources(session) == sources, "The restored source changed after reopening.")
+
+        let restored = SessionEvaluationCoordinator(workspace: reopened, store: OperationsStore(directory: directory),
+                                                     resolveTarget: { _, _ in target })
+        reopened.sessionEvaluation = restored
+        await reopened.startSessionEvaluation()
+        try require(restored.active(session)?.id == combined.id, "The combined evaluation did not reopen.")
+        let reselected = Set(restored.availableSources(session, scope: .fullSession).map(\.id))
+        try await restored.prepare(session: session, sourceIDs: reselected, approved: destinations,
+                                   replacing: combined.id, scope: .fullSession)
+        let replay = try requireValue(restored.active(session), "Missing reopened evaluation.")
+        try require(replay.sources == sources && replay.invocations.count == 1,
+                    replay.issue ?? "Reopening changed the selected sources.")
+        print("Generated with each source separately, then both before and after reopening.")
     }
 
     @MainActor
