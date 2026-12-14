@@ -357,12 +357,15 @@ child.on('exit', code => process.exit(code ?? 1));
             if result.returncode:
                 return result.returncode
             requests = server.opening_goal_requests
-            assert len(requests) == 2
-            assert [row["text"] for row in requests[0]["messages"]] == ["Also verify that the header stays unchanged."]
-            assert [row["text"] for row in requests[1]["messages"]] == [
-                "Verify that the exported CSV preserves leading zeros."]
+            assert len(requests) == 4, len(requests)
+            follow_up, goal, combined, reopened = (request["messages"] for request in requests)
+            assert [row["text"] for row in follow_up] == ["Also verify that the header stays unchanged."]
+            assert [row["text"] for row in goal] == ["Verify that the exported CSV preserves leading zeros."]
+            assert goal[0]["id"] != follow_up[0]["id"]
+            assert combined == goal + follow_up, combined
+            assert reopened == combined, reopened
             assert all(not row["referenceContext"] for row in requests)
-            print("Loopback server received exactly the selected source in each generator request.")
+            print("Loopback verified four generator requests, including identical ordered messages after reopening.")
             return 0
         if runtime == "attachments":
             return subprocess.run([verify, "session-evaluation-attachments", output,
