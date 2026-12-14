@@ -5005,11 +5005,11 @@ struct Verify {
         let rpc = RPC()
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc,
                                   cache: SessionCache(directory: root.appending(path: "cache")))
-        var sends = 0
+        var mutations: [String] = []
         rpc.onRequest = { method, _ in
-            if ["thread/start", "turn/start", "turn/steer", "turn/interrupt"].contains(method) {
+            if ["thread/start", "thread/fork", "turn/start", "turn/steer", "turn/interrupt"].contains(method) {
                 print("request", method)
-                sends += 1
+                mutations.append(method)
             }
         }
         let target: RPC.Mode = transport == "managed" ? .managed : .existing
@@ -5022,12 +5022,13 @@ struct Verify {
             workspace.selectedSession = thread
             let turn = try requireValue(try await workspace.send("Return OK", thread: thread), "Missing turn")
             let running = await wait(.seconds(10)) { workspace.liveTurns[thread] == turn }
-            try require(running && sends == 2, "Expected one running turn")
+            let expected = ["thread/start", "turn/start"]
+            try require(running && mutations == expected, "Expected one running turn, got \(mutations)")
             await workspace.flushCache()
             try [thread, turn].joined(separator: "\n").write(to: receipt, atomically: true, encoding: .utf8)
             print("started", thread, turn, "child", workspace.managedProcessIdentity?.pid ?? 0)
             let quit = await wait(.seconds(30)) { FileManager.default.fileExists(atPath: root.appending(path: "quit").path) }
-            try require(quit && sends == 2, "Unexpected mutation or missing quit signal")
+            try require(quit && mutations == expected, "Unexpected requests \(mutations) or missing quit signal")
             await workspace.saveBeforeQuit()
             return
         }
@@ -5058,8 +5059,8 @@ struct Verify {
                 render(workspace, path: root.appending(path: "restored.png").path)
             }
         }
-        try require(sends == 0, "Recovery changed the conversation")
-        print("recovered", workspace.turns[turn]?.status ?? "missing", "mutations", sends)
+        try require(mutations.isEmpty, "Recovery changed the conversation: \(mutations)")
+        print("recovered", workspace.turns[turn]?.status ?? "missing", "mutations", mutations.count)
         rpc.close()
     }
 
