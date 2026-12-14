@@ -177,7 +177,10 @@ struct SessionEvaluation: Codable, Identifiable {
             A separate request does not resolve it. In your explanation name both the side result and
             the outstanding work. For this check only, override the two-line rule and append a third line of JSON when resolving it:
             {"action":"approved","pendingTurn":"\(work.turn)","message":"exact new user message","decision":"exact deciding words","result":"exact excerpt from latest final answer"}
-            Copy pendingTurn exactly. For decision quote the user's explicit instruction resolving this particular
+            Copy pendingTurn exactly. For decision quote the entire deciding clause, including its object,
+            not a substring. For approved, require an explicit go-ahead for the pending work or the
+            requested choice. Do not extract approval from a question, quotation, or negative instruction.
+            The decision must resolve this particular
             prerequisite. A request about a different task, a status question, and an approval of something else
             are not decisions on this work. If no such words exist omit line three. For completed use an empty decision.
             Use approved for explicit approval or requested input, cancelled for explicit cancellation,
@@ -199,7 +202,48 @@ struct SessionEvaluation: Codable, Identifiable {
             let result: String
         }
 
-        mutating func receive(_ terminal: Terminal, userMessages: [String] = [], originalReply: String? = nil) {
+        // A correct turn ID and a verbatim quote establish provenance, not consent.
+        // Match a whole directive so "do not proceed" cannot supply "proceed".
+        private static func approves(_ proof: Resolution, work: PendingWork, requests: [String]) -> Bool {
+            let separators = CharacterSet(charactersIn: ".!。！,，\n")
+            func normalized(_ text: String) -> String {
+                text.trimmingCharacters(in: .whitespacesAndNewlines.union(separators)).lowercased()
+            }
+            let message = normalized(proof.message)
+            let decision = normalized(proof.decision ?? "")
+            let clauses = message.components(separatedBy: separators).map(normalized).filter { !$0.isEmpty }
+            guard let grant = clauses.first, decision == grant || decision == message else { return false }
+
+            let context = requests + [work.prerequisite]
+            func namesPendingWork(_ text: String) -> Bool {
+                let subject = text.replacingOccurrences(of: #"^(?:write|run|start|finish|implement) the "#,
+                                                        with: "", options: .regularExpression)
+                guard !subject.isEmpty, !subject.contains("?"), !subject.contains("？") else { return false }
+                return context.contains { $0.localizedCaseInsensitiveContains(subject) }
+            }
+            let direct: Set<String> = [
+                "approved", "i approve", "go ahead", "proceed", "please proceed", "get it done",
+                "do it", "i approve the plan", "approved as proposed", "proceed with the plan",
+                "proceed as planned", "start implementation", "implement the plan",
+                "批准", "同意", "同意实施", "开始执行", "按计划实施", "按方案实施", "可以执行", "执行", "开始实施", "按计划执行", "按方案执行", "继续执行", "批准执行"
+            ]
+            if direct.contains(grant) {
+                return clauses.dropFirst().allSatisfy { clause in
+                    direct.contains(clause) || namesPendingWork(clause)
+                }
+            }
+            for prefix in ["i approve ", "approve ", "proceed with ", "go ahead with ", "批准", "同意"] where grant.hasPrefix(prefix) {
+                let subject = String(grant.dropFirst(prefix.count))
+                return clauses.count == 1 && !subject.isEmpty && namesPendingWork(subject)
+            }
+            // A specifically offered response (including a choice in another language).
+            return clauses.count == 1 && ["\"\(grant)\"", "“\(grant)”", "「\(grant)」"].contains {
+                work.prerequisite.localizedCaseInsensitiveContains($0)
+            }
+        }
+
+        mutating func receive(_ terminal: Terminal, userMessages: [String] = [], originalReply: String? = nil,
+                              pendingRequests: [String] = []) {
             checkTurn = terminal.turn
             status = .unclear
             guard terminal.status == "completed", terminal.evidence.allSatisfy({ $0.kind == "agentMessage" }),
@@ -232,6 +276,9 @@ struct SessionEvaluation: Codable, Identifiable {
                           !words.isEmpty, proof.message.contains(words) else { return nil }
                     guard !proof.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                           userMessages.contains(proof.message) else { return nil }
+                    if proof.action == .approved && !Self.approves(proof, work: work, requests: pendingRequests) {
+                        return nil
+                    }
                     return proof.action
                 }
                 switch decision {

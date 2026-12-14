@@ -810,10 +810,13 @@ final class SessionEvaluationCoordinator: ObservableObject {
         guard original.status == .checking || lateReply,
               let workspace, workspace.evaluationOrigin(original.session) == original.origin else { return }
         var check = original
-        if check.pendingWork != nil {
-            let messages = workspace.evaluationSources(check.session).filter { $0.turn == check.originalTurn }
+        if let work = check.pendingWork {
+            let sources = workspace.evaluationSources(check.session)
+            let messages = sources.filter { $0.turn == check.originalTurn }
+            let requests = sources.filter { $0.turn == work.turn }
             let reply = workspace.evaluationTerminal(session: check.session, turn: check.originalTurn)?.finalReply
-            check.receive(terminal, userMessages: messages.map(\.text), originalReply: reply)
+            check.receive(terminal, userMessages: messages.map(\.text), originalReply: reply,
+                          pendingRequests: requests.map(\.text))
         } else {
             check.receive(terminal)
         }
