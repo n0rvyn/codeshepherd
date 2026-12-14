@@ -1691,6 +1691,7 @@ final class SessionEvaluationTests: XCTestCase {
         let executable = try writeAppServerFixture(in: directory, script: #"""
         #!/usr/bin/python3
         import json, sys
+        path = "/skills/issue/SKILL.md"
         for line in sys.stdin:
             request = json.loads(line)
             if "id" not in request:
@@ -1698,12 +1699,17 @@ final class SessionEvaluationTests: XCTestCase {
             result = {"data": []}
             if request["method"] == "skills/list":
                 result = {"data": [{"cwd": "/tmp", "skills": [
-                    {"name": "dev-workflow:issue", "path": "/skills/issue/SKILL.md", "enabled": True,
+                    {"name": "dev-workflow:issue", "path": path, "enabled": True,
                      "description": "Create a GitHub issue. api_key=fixture-secret-value",
                      "shortDescription": "GitHub"},
                     {"name": "other:issue", "path": "/skills/other/SKILL.md", "enabled": True,
                      "description": "Perform a different task."}
                 ]}]}
+            elif request["method"] == "thread/start":
+                result = {"thread": {"id": "upgrade", "cwd": "/tmp", "status": {"type": "idle"}}}
+            elif request["method"] == "turn/start":
+                result = {"turn": {"id": "original", "status": "completed"}}
+                path = "/upgraded/skills/issue/SKILL.md"
             print(json.dumps({"id": request["id"], "result": result}), flush=True)
         """#)
         let rpc = RPC()
@@ -1760,6 +1766,26 @@ final class SessionEvaluationTests: XCTestCase {
         }
         XCTAssertEqual(requests.count, 3)
 
+        // No generation has run for this message when the original plugin disappears.
+        var sent: [JSONObject] = []
+        rpc.onRequest = { method, params in
+            if method == "turn/start" { sent = params.objects("input") }
+        }
+        let created = await workspace.newSession(cwd: "/tmp", prompt: "/dev-workflow:issue Editable URLs")
+        XCTAssertTrue(created, workspace.error ?? "")
+        XCTAssertEqual(sent.last?.string("path"), "/skills/issue/SKILL.md")
+        XCTAssertNil(sent.last?["purpose"])
+        workspace.consume(["method": "item/completed", "params": ["threadId": "upgrade", "turnId": "original",
+            "item": ["id": "submitted", "type": "userMessage", "content": sent]]])
+        workspace.consume(["method": "thread/started", "params": ["thread": ["id": "upgrade", "cwd": "/tmp"]]])
+        let submitted = try XCTUnwrap(workspace.evaluationSources("upgrade").first)
+        workspace.consume(["method": "skills/changed", "params": JSONObject()])
+        let upgraded = try await workspace.codexSlashSkills(cwd: "/tmp")
+        XCTAssertEqual(upgraded.first { $0.name == "dev-workflow:issue" }?.skillPath, "/upgraded/skills/issue/SKILL.md")
+        try await coordinator.prepare(session: "upgrade", sourceIDs: [submitted.id], approved: approved)
+        let captured = requests.last?.objects("invokedSkills") ?? []
+        XCTAssertEqual(captured.first?.string("sourceID"), submitted.id)
+        XCTAssertEqual(captured.first?.string("purpose"), "Create a GitHub issue. [redacted]")
         await workspace.connect(.existing, socketPath: directory.appending(path: "missing.sock").path)
         XCTAssertFalse(workspace.connected)
         for id in ["filing", "development", "unresolved"] {
@@ -1778,7 +1804,7 @@ final class SessionEvaluationTests: XCTestCase {
                 XCTAssertNil(request["invokedSkills"])
             }
         }
-        XCTAssertEqual(requests.count, 6)
+        XCTAssertEqual(requests.count, 7)
     }
 
     @MainActor

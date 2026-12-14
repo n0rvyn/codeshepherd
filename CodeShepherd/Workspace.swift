@@ -190,6 +190,31 @@ struct Session: Identifiable, Codable, Equatable {
     var origin: SessionOrigin?
     var launchReceipt: SessionLaunchReceipt?
     var evaluationOpeningGoal: SessionEvaluation.OpeningGoal?
+    // Local only. A steer can share its turn with a different skill invocation.
+    fileprivate(set) var submittedSkillPurposes: [String: String]?
+
+    private static func skillKey(turn: String, texts: [String], name: String, path: String) -> String {
+        let fields = [turn, name, path] + texts
+        return EvaluationPrivacy.digest(fields.map { "\($0.utf8.count):\($0)" }.joined())
+    }
+
+    mutating func rememberSkills(_ skills: [CodexSlashCommand], turn: String, texts: [String]) {
+        let redacted = texts.map(EvaluationPrivacy.redact)
+        for skill in skills {
+            guard let path = skill.skillPath,
+                  let purpose = skill.purpose?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !purpose.isEmpty else { continue }
+            let key = Self.skillKey(turn: turn, texts: redacted, name: skill.name, path: path)
+            if submittedSkillPurposes == nil { submittedSkillPurposes = [:] }
+            submittedSkillPurposes?[key] = EvaluationPrivacy.redact(purpose)
+        }
+    }
+
+    func submittedPurpose(for source: SessionEvaluation.Source, name: String, path: String) -> String? {
+        guard let submittedSkillPurposes else { return nil }
+        let texts = (source.parts ?? []).filter { $0.type == "text" }.compactMap(\.text)
+        return submittedSkillPurposes[Self.skillKey(turn: source.turn, texts: texts, name: name, path: path)]
+    }
     var platform: AgentPlatform { (origin ?? .legacy(id)).platform }
     var claudeManaged: Bool?
     var isIdleClaudeTerminal: Bool { status == "terminalIdle" || status == "terminalOpen" }
@@ -3766,7 +3791,12 @@ final class Workspace: ObservableObject {
         if let turn = result.object("turn"), let id = turn.string("id"), turn.string("status") == "inProgress" {
             if turns[id]?.finished == nil { liveTurns[thread] = id }
         }
-        return result.object("turn")?.string("id") ?? result.string("turnId")
+        let turnID = result.object("turn")?.string("id") ?? result.string("turnId")
+        if let turnID, !skills.isEmpty {
+            sessions[thread]?.rememberSkills(skills, turn: turnID, texts: texts)
+            scheduleCacheWrite()
+        }
+        return turnID
     }
 
     enum SessionChatAction: Equatable {
@@ -4859,6 +4889,7 @@ final class Workspace: ObservableObject {
             session.launchReceipt = session.launchReceipt?.fillingMissing(from: previous.launchReceipt)
                 ?? previous.launchReceipt
             session.evaluationOpeningGoal = previous.evaluationOpeningGoal
+            session.submittedSkillPurposes = previous.submittedSkillPurposes
             session.alias = session.alias ?? previous.alias
             session.parent = session.parent ?? previous.parent
             session.guardianReview = previous.guardianReview == true ? true : session.guardianReview ?? previous.guardianReview
