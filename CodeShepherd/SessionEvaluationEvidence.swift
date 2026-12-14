@@ -65,8 +65,9 @@ enum SessionEvaluationAttachment {
 
     // Composer drops are submitted as paths, including an unquoted staged screenshot path.
     // Quoted relative paths are resolved against the message's session folder.
+    private static let pathEnd = #"(?=$|[\s),;.!?，、。；：！？）])"#
     private static let pathPattern = try? NSRegularExpression(pattern:
-        #"(?:^|[\s(])(?:`([^`]+)`|"([^"]+)"|'([^']+)'|(/[^\s]*/CodeShepherd-Screenshots/[^/\s]+/[^/]+?\.(?i:png|jpe?g|heic|heif|tiff?))(?=$|[\s),;.!?])|((?:/|\./)[^\s`"'<>(),;]+?\.[a-zA-Z0-9]+)(?=$|[\s),;.!?]))"#)
+        #"(?:^|[\s(，、。；：！？（])(?:`([^`]+)`|"([^"]+)"|'([^']+)'|(/[^\s]*/CodeShepherd-Screenshots/[^/\s]+/[^/]+?\.(?i:png|jpe?g|heic|heif|tiff?))\#(pathEnd)|((?:/|\./)[^\s`"'<>(),;]+?\.[a-zA-Z0-9]+)\#(pathEnd))"#)
 
     static func references(_ sources: [SessionEvaluation.Source], cwd: String?) -> [Reference] {
         let project = cwd.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0).resolvingSymlinksInPath() : nil }
@@ -250,7 +251,7 @@ enum SessionEvaluationAttachment {
             let line = raw.trimmingCharacters(in: .whitespaces)
             // File drops insert one unquoted path per line.
             if line.range(of: #"^/(?:[^/]+/)*[^/`"'<>]+\.[a-zA-Z0-9]+$"#, options: .regularExpression) != nil,
-               line.range(of: #"\s/"#, options: .regularExpression) == nil {
+               line.range(of: #"(?:\s/|\.[a-zA-Z0-9]+[，、。；：！？]\s*\.?/)"#, options: .regularExpression) == nil {
                 paths.append(line)
                 return
             }

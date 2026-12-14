@@ -580,6 +580,27 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(history.last).archived)
     }
 
+    func testAttachmentPathsInChineseProse() {
+        for text in [
+            "请对比 /tmp/a.png, /tmp/b.png.",
+            "请对比 /tmp/a.png， /tmp/b.png。",
+            "请对比 /tmp/a.png，/tmp/b.png。",
+            "/tmp/a.png，/tmp/b.png",
+            "/tmp/a.png， /tmp/b.png",
+            "对比：/tmp/a.png、/tmp/b.png；谢谢",
+            "（/tmp/a.png）和（/tmp/b.png）"
+        ] {
+            let source = SessionEvaluation.Source(id: "m", turn: "t", text: text, redacted: false)
+            let references = SessionEvaluationAttachment.references([source], cwd: nil)
+            XCTAssertEqual(references.map(\.path), ["/tmp/a.png", "/tmp/b.png"], text)
+            XCTAssertEqual(references.map(\.sourceID), ["m", "m"], text)
+        }
+        XCTAssertEqual(SessionEvaluationAttachment.paths(in: "附件：`/tmp/甲，乙 1.png`，./b.md！"),
+                       ["/tmp/甲，乙 1.png", "./b.md"])
+        XCTAssertEqual(SessionEvaluationAttachment.paths(in: "/tmp/甲，乙 1.png"), ["/tmp/甲，乙 1.png"])
+        XCTAssertEqual(SessionEvaluationAttachment.paths(in: "请看 /tmp/甲，乙.png。"), ["/tmp/甲，乙.png"])
+    }
+
     @MainActor
     func testUnresolvedAttachmentsRemainAssociatedWithoutReadingContents() async throws {
         let part = try XCTUnwrap(SessionEvaluation.Source.Part([
