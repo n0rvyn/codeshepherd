@@ -7,6 +7,8 @@ The App Server inventory below was generated from installed Codex CLI **0.169.1*
 - **Sessions → Insight** counts observed hook invocations by outcome and displays timed invocations in their recorded time buckets. Skill requests and distinct confirmed instruction-file reads are separate measures. The session record does not independently expose skill preload, load or trigger stages. Workspace output counts use distinct paths from completed file changes and completed image generations with a reported `savedPath`. Arbitrary shell-created files and historical images without saved-path evidence are outside that coverage. **Explain** sends the selected chart’s aggregate counts and relative time buckets to the configured Insight model. It keeps event details and file paths local and can open an example from a cited metric in Workflow.
 
 - Thread and turn events supply status, parent relationships, and live controls. Item start and completion events supply activity, duration, tool details, file changes, and review findings.
+- **Sessions → Changes** uses file edits in the selected thread and its subagents. Codex CLI 0.177.4 reports `FileUpdateChange` with a path, kind and diff. Adds and deletes carry file contents. Updates carry unified hunks and an optional `move_path`. A `turn/diff/updated` snapshot replaces the previous snapshot for that turn. Its parsed files supplement paths missing from structured changes. Failed, declined and in-progress edits do not count as applied edits. The cache retains edit order and observation dates for turn-only diffs. No working tree scan is used. Missing patches and conflicting context remain available for inspection in turn history.
+- **Sessions → Review** requests inline delivery with `review/start`. The response, `enteredReviewMode`, `exitedReviewMode` and turn status identify each run. The exit report takes precedence over duplicate agent messages. Explicit priority headings are shown separately, with free-form text preserved. An interrupted, failed or missing result is distinct from a clean review.
 - **Sessions → Workflow** nests automatic approval reviews under their recorded parent in a **Guardian review** lane. Codex 0.171.0 can omit the parent in the state-database-only `thread/list` response. CodeShepherd uses the reported Guardian source to identify the review and reads that exact thread with `thread/read` to recover a missing parent ID.
 - **Sessions** skips ephemeral Codex threads with `threadSource: "thread_title"` and ignores their subsequent events. CodeShepherd checks metadata with `thread/read` before attaching to an already-loaded thread. On connection, it hides an empty cached **Untitled session** with a recorded missing rollout only after the server also reports that exact thread as unavailable. Its saved cache records remain available for later checks.
 - Pending server requests supply Needs you approvals and questions. The resolve event closes the matching request, including when someone responds from another client. The inspector marks a request resolved after that event and displays the status of its original turn when available. A turn ending can also close a request. Locally evaluated rule hits open the exact recorded thread and turn.
@@ -141,6 +143,7 @@ The Trace Inspector also shows the span's `gen_ai.response.finish_reasons` when 
 - `error`
 - `hook/completed`
 - `hook/started`
+- `item/fileChange/patchUpdated` replaces the change list on an existing file edit with the same thread, turn and item IDs. The edit keeps its original status.
 - `item/completed`
 - `item/started`
 - `serverRequest/resolved`
@@ -183,7 +186,6 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - `item/commandExecution/outputDelta`
 - `item/commandExecution/terminalInteraction`
 - `item/fileChange/outputDelta`
-- `item/fileChange/patchUpdated`
 - `item/mcpToolCall/progress`
 - `item/plan/delta`
 - `item/reasoning/summaryPartAdded`
