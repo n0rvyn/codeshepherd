@@ -1641,17 +1641,21 @@ final class SessionEvaluationTests: XCTestCase {
         let target = EvaluationJudgeTarget(runtime: .api, provider: "fixture",
                                            endpoint: try XCTUnwrap(URL(string: "http://127.0.0.1:8765/v1/responses")))
         var requests: [JSONObject] = []
-        let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory),
-            resolveTarget: { _, _ in target }, request: { body, model, _ in
-                let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? JSONObject)
-                let user = try XCTUnwrap(request.objects("input").first { $0.string("role") == "user" }?.string("content"))
-                requests.append(try XCTUnwrap(JSONSerialization.jsonObject(with: Data(user.utf8)) as? JSONObject))
-                return .init(id: UUID().uuidString, model: model,
-                    text: #"{"goal":"Verify the reported failure","requirements":[],"assumptions":[],"criteria":[],"question":"Which check?"}"#,
-                    inputTokens: 1, outputTokens: 1)
-            })
-        workspace.sessionEvaluation = coordinator
-        await workspace.startSessionEvaluation()
+        func start(_ workspace: Workspace, destination: EvaluationJudgeTarget) async -> SessionEvaluationCoordinator {
+            let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: OperationsStore(directory: directory),
+                resolveTarget: { _, _ in destination }, request: { body, model, _ in
+                    let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? JSONObject)
+                    let user = try XCTUnwrap(request.objects("input").first { $0.string("role") == "user" }?.string("content"))
+                    requests.append(try XCTUnwrap(JSONSerialization.jsonObject(with: Data(user.utf8)) as? JSONObject))
+                    return .init(id: UUID().uuidString, model: model,
+                        text: #"{"goal":"Verify the reported failure","requirements":[],"assumptions":[],"criteria":[],"question":"Which check?"}"#,
+                        inputTokens: 1, outputTokens: 1)
+                })
+            workspace.sessionEvaluation = coordinator
+            await workspace.startSessionEvaluation()
+            return coordinator
+        }
+        let coordinator = await start(workspace, destination: target)
         for role in SessionEvaluationRole.allCases {
             try await coordinator.saveProfile(.init(role: role, provider: "fixture", model: "fixture"))
         }
@@ -1699,6 +1703,36 @@ final class SessionEvaluationTests: XCTestCase {
         let followUp = try XCTUnwrap(requests.last)
         XCTAssertEqual(followUp.objects("executionContext").compactMap { $0.string("turn") }, ["issue", "report"])
         XCTAssertEqual(followUp.objects("clarifications").first?.string("text"), "The Follow Live check.")
+
+        let offline = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        let restored = await start(offline, destination: target)
+        try await restored.reload("root")
+        XCTAssertNil(offline.evaluationTerminal(session: "root", turn: "report"))
+        try await restored.generateAgain("root", clarification: "Keep the original issue.")
+        let recovered = try XCTUnwrap(requests.last).objects("executionContext")
+        XCTAssertEqual(recovered as NSArray, context as NSArray)
+
+        offline.consume(["method": "thread/started", "params": ["thread": ["id": "root", "cwd": "/tmp"]]])
+        offline.consume(["method": "item/completed", "params": ["threadId": "root", "turnId": "report",
+            "item": ["type": "agentMessage", "id": "reply", "text": "Follow Live passed."]]])
+        offline.consume(["method": "turn/completed", "params": ["threadId": "root",
+            "turn": ["id": "report", "status": "completed"]]])
+        try await restored.generateAgain("root", clarification: nil)
+        let refreshed = try XCTUnwrap(requests.last).objects("executionContext")
+        XCTAssertEqual(refreshed.compactMap { $0.string("text") }, ["Follow Live passed."])
+        XCTAssertEqual(refreshed.compactMap { $0.string("command") }, ["gh issue view 22"])
+
+        let other = Workspace(telemetry: TelemetryStore(persistence: false), cache: nil)
+        let changed = EvaluationJudgeTarget(runtime: .api, provider: target.provider, endpoint: target.endpoint,
+                                            connectionIdentity: "different-connection")
+        let switched = await start(other, destination: changed)
+        try await switched.reload("root")
+        let task = try XCTUnwrap(switched.active("root"))
+        let review = try await switched.destinationReview(for: task.id)
+        try await switched.approveDestinations(review, session: "root")
+        try await switched.generateAgain("root", clarification: nil)
+        XCTAssertEqual(requests.count, 5)
+        XCTAssertEqual(requests.last?.objects("executionContext").compactMap { $0.string("turn") }, ["issue"])
 
         emit("thread/started", ["thread": ["id": "new", "cwd": "/tmp"]])
         message("new", "initial", "Fix the failure.")

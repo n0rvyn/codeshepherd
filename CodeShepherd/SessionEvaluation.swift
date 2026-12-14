@@ -457,6 +457,18 @@ struct SessionEvaluation: Codable, Identifiable {
         var issue: String?
         var timedOut: Bool? = nil
         var attachments: [SessionEvaluationAttachment.Receipt]? = nil
+        var generatorTargetDigest: String? = nil
+
+        func matchesGeneratorTarget(_ target: EvaluationJudgeTarget) -> Bool {
+            guard role == .generator else { return false }
+            if let generatorTargetDigest {
+                guard let encoded = try? SessionEvaluationDecision.encode(target) else { return false }
+                return generatorTargetDigest == EvaluationPrivacy.digest(encoded)
+            }
+            // Legacy runtime labels do not identify the underlying connection.
+            return runtime == .api && (target.runtime ?? .api) == .api && target.connectionIdentity == nil
+                && provider == target.provider && route == target.endpoint.absoluteString
+        }
 
         var requestTimedOut: Bool {
             if let timedOut { return timedOut }
