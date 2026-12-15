@@ -352,7 +352,7 @@ extension Verify {
             try await coordinator.saveProfile(.init(role: role, provider: target?.provider ?? "openai", model: model,
                                                     route: target == nil ? .codex : .api))
         }
-        let session = "attachment-fixture"
+        let session = gatewayFixture ? UUID().uuidString.lowercased() : "attachment-fixture"
         let turn = "original-turn"
         let project = directory.appending(path: "project")
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
@@ -425,9 +425,13 @@ extension Verify {
             let afterTIFF = try requireValue(afterImage.tiffRepresentation, "The after screenshot did not draw.")
             let afterBitmap = try requireValue(NSBitmapImageRep(data: afterTIFF), "The after screenshot did not decode.")
             try requireValue(afterBitmap.representation(using: .png, properties: [:]), "PNG encoding failed.").write(to: after)
+            let generated = directory.appending(path: "codex-home/generated_images/\(session)/exec-preview.png")
+            try FileManager.default.createDirectory(at: generated.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: after, to: generated)
             item("assistant-output", "agentMessage", ["phase": "final_answer", "text":
                 "[Before](\(before.path)) · ![After](<./after image.png>) · " +
-                "[Missing](\(missing.path)) · [Symlink](\(outside.path)) · [Remote](https://example.invalid/remote.png)"])
+                "[Missing](\(missing.path)) · [Symlink](\(outside.path)) · [Remote](https://example.invalid/remote.png)" +
+                "\n\n```text\n\(generated.path)\n```"])
             completeTurn()
             let judged = await wait(.seconds(8)) {
                 coordinator.active(session)?.latestAttempt?.ended != nil
@@ -452,7 +456,7 @@ extension Verify {
             }, "The image-only criterion did not pass live evaluation.")
         }
         try require(result.invocations.count == 2 && result.invocations.allSatisfy {
-            let expectedReceipts = gatewayFixture && $0.role == .evaluator ? 4 : 2
+            let expectedReceipts = gatewayFixture && $0.role == .evaluator ? 5 : 2
             return $0.responseID != nil && $0.attachments?.filter({ $0.limitation == nil }).count == expectedReceipts &&
                 !$0.input.contains("data:image/") && !$0.input.contains("attachment-fixture-credential")
         }, "Expected two completed requests and metadata-only attachment receipts.")
@@ -1053,9 +1057,15 @@ extension Verify {
             let turn = "turn-\(index + 1)"
             let evidence = SessionEvaluation.Evidence(id: "evidence-\(index)", turn: turn, kind: "commandExecution",
                 title: "CSV validation", detail: "Fixture output", command: "validate-csv", exitCode: index)
-            let results = zip(criteria, statuses).map { criterion, verdict in
-                SessionEvaluation.Result(criterion: criterion.id, verdict: verdict, evidence: [evidence.id],
-                                          rationale: "Fixture verdict", method: "Model judgment")
+            let results = zip(criteria, statuses).map { criterion, verdict -> SessionEvaluation.Result in
+                if verdict == .unknown {
+                    return .init(criterion: criterion.id, verdict: verdict, evidence: [evidence.id],
+                        rationale: "The validation only checked the row count.", method: "Model judgment",
+                        missingEvidence: ["Original and exported column names."],
+                        correctiveFeedback: "Compare the two header rows in order.")
+                }
+                return .init(criterion: criterion.id, verdict: verdict, evidence: [evidence.id],
+                             rationale: "Fixture verdict", method: "Model judgment")
             }
             let attempt = SessionEvaluation.Attempt(version: 1, turn: turn, automatic: true,
                 started: .now.addingTimeInterval(Double(index - 3) * 60), ended: .now, evidence: [evidence], results: results)
@@ -1069,6 +1079,18 @@ extension Verify {
         await workspace.select(session)
         await workspace.flushCache()
         try require(coordinator.active(session)?.automaticAttempts == 3, "Evaluation fixture failed to load persisted attempts.")
+        let first = try requireValue(task.attempts.first, "No evaluation to inspect.")
+        let inspection = SessionEvaluationView(coordinator: coordinator, workspace: workspace, session: session)
+            .inspectionSheet(.init(task: task, attempt: first, criterion: "2"))
+            .disclosureGroupStyle(Theme.Evaluation.disclosure)
+            .background(.background)
+        let size = CGSize(width: Theme.Evaluation.sheetWidth, height: Theme.Evaluation.sheetHeight)
+        for scheme in [ColorScheme.dark, .light] {
+            let window = makeRenderWindow(inspection, size: size, scheme: scheme)
+            try await Task.sleep(for: .milliseconds(250))
+            capture(window, path: directory.appending(path: "unknown-\(scheme).png").path)
+            window.close()
+        }
         try await captureEvaluation(workspace, session: session, at: directory)
     }
 

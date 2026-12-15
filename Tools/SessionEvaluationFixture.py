@@ -157,8 +157,9 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         output = {row["name"]: row for row in data["attachments"] if row["sourceID"] == reply["id"]}
         print(f"Assistant answer reached the Evaluator; related attachments: {', '.join(output) or 'none'}.", flush=True)
         if output:
-            assert set(output) == {"before.png", "after image.png", "missing-output.png", "outside.png"}
-            for name, expected_size in (("before.png", (760, 170)), ("after image.png", (24, 24))):
+            assert set(output) == {"before.png", "after image.png", "missing-output.png", "outside.png", "exec-preview.png"}
+            for name, expected_size in (("before.png", (760, 170)), ("after image.png", (24, 24)),
+                                        ("exec-preview.png", (24, 24))):
                 row = output[name]
                 assert row["id"] in observed and row["type"] == "image"
                 evidence = next(entry for entry in data["evidence"] if entry["id"] == row["id"])
@@ -172,8 +173,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             assert "Unreadable" in output["missing-output.png"]["limitation"]
             assert "outside" in output["outside.png"]["limitation"]
             assert all(output[name]["id"] not in observed for name in ("missing-output.png", "outside.png"))
-            # One approved source image and exactly two assistant screenshots.
-            assert sum(block["type"] == "input_image" for block in content) == 3
+            # One approved source image, two project screenshots and one session-generated image.
+            assert sum(block["type"] == "input_image" for block in content) == 4
         return {"specificationIssues": [], "results": [
             {"criterion": criterion["id"], "verdict": "pass" if index < 2 else "unknown",
              "evidence": [(image, notes)[index]["id"]] if index < 2 else [],
@@ -368,6 +369,7 @@ child.on('exit', code => process.exit(code ?? 1));
             print("Loopback verified four generator requests, including identical ordered messages after reopening.")
             return 0
         if runtime == "attachments":
+            env["CODEX_HOME"] = str(Path(output) / "codex-home")
             return subprocess.run([verify, "session-evaluation-attachments", output,
                                    base + "/v1/responses"], env=env, check=False).returncode
         code = subprocess.run([verify, "session-evaluation-live", runtime, output], env=env, check=False).returncode

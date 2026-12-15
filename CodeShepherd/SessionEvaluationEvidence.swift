@@ -137,20 +137,18 @@ enum SessionEvaluationAttachment {
     }
 
     static func outputImages(_ evidence: [SessionEvaluation.Evidence], cwd: String?,
-                             target: EvaluationJudgeTarget) async -> [Input] {
+                             target: EvaluationJudgeTarget, origin: SessionOrigin? = nil,
+                             codexHome: URL = ProcessInfo.processInfo.environment["CODEX_HOME"].map {
+                                 URL(fileURLWithPath: $0, isDirectory: true)
+                             } ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: ".codex")) async -> [Input] {
         await Task.detached(priority: .utility) {
             let project = cwd.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0).resolvingSymlinksInPath() : nil }
             let boundary = project.flatMap { projectDescriptorPath($0.path) }
+            let generated = generatedImageDirectory(origin: origin, home: codexHome)
             return evidence.flatMap { entry -> [Input] in
-                guard entry.kind == "agentMessage", let text = entry.detail,
-                      let message = try? AttributedString(markdown: text,
-                          options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return [] }
+                guard entry.kind == "agentMessage", let text = entry.detail else { return [] }
                 var seen = Set<String>()
-                return message.runs.compactMap { run in
-                    guard let link = run.link ?? run.imageURL,
-                          link.scheme == nil || link.isFileURL,
-                          link.host() == nil || (link.isFileURL && link.host() == "localhost") else { return nil }
-                    let path = link.path(percentEncoded: false)
+                return outputPaths(text).compactMap { path in
                     guard !path.isEmpty, !path.contains("\0"), !path.contains("[redacted]"),
                           UTType(filenameExtension: (path as NSString).pathExtension)?.conforms(to: .image) == true
                     else { return nil }
@@ -164,10 +162,40 @@ enum SessionEvaluationAttachment {
                     guard reference.supported(by: target) else {
                         return unavailable(reference, "Image input unsupported · excluded")
                     }
+                    // Never grant access to the whole Codex home or another thread's output.
+                    if let generated, (resolved as NSString).deletingLastPathComponent == generated.path {
+                        return read(reference, within: generated.boundary, generatedImage: true)
+                    }
                     return read(reference, within: boundary)
                 }
             }
         }.value
+    }
+
+    private static func outputPaths(_ text: String) -> [String] {
+        let message = try? AttributedString(markdown: text,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+        var paths = message?.runs.compactMap { run -> String? in
+            guard let link = run.link ?? run.imageURL, link.scheme == nil || link.isFileURL,
+                  link.host() == nil || (link.isFileURL && link.host() == "localhost") else { return nil }
+            return link.path(percentEncoded: false)
+        } ?? []
+        // A raw deliverable occupies a line of its own, including inside a fenced code block.
+        text.enumerateLines { line, _ in
+            let path = line.trimmingCharacters(in: .whitespaces)
+            if path.hasPrefix("/") || path.hasPrefix("./") { paths.append(path) }
+        }
+        return paths
+    }
+
+    private static func generatedImageDirectory(origin: SessionOrigin?, home: URL) -> (path: String, boundary: String)? {
+        guard let origin, origin.platform == .codex, origin.connection == "local",
+              UUID(uuidString: origin.nativeID) != nil, let base = projectDescriptorPath(home.path) else { return nil }
+        let suffix = "generated_images/" + origin.nativeID
+        let directory = home.appending(path: suffix).standardizedFileURL.path
+        // Resolve the trusted home only. A redirected generated_images or thread folder must fail closed.
+        guard projectDescriptorPath(directory) == base + "/" + suffix else { return nil }
+        return (directory, base + "/" + suffix)
     }
 
     private static func unavailable(_ reference: Reference, _ reason: String) -> Input {
@@ -189,7 +217,7 @@ enum SessionEvaluationAttachment {
         return String(validatingUTF8: buffer)
     }
 
-    private static func read(_ reference: Reference, within project: String? = nil) -> Input {
+    private static func read(_ reference: Reference, within project: String? = nil, generatedImage: Bool = false) -> Input {
         guard reference.unavailableLabel == nil else { return unavailable(reference, "Source contents unavailable · excluded") }
         let ext = URL(fileURLWithPath: reference.path).pathExtension.lowercased()
         let type = UTType(filenameExtension: ext)
@@ -216,6 +244,7 @@ enum SessionEvaluationAttachment {
         }
         var status = stat()
         guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
+              !generatedImage || status.st_nlink == 1,
               let data = try? handle.readToEnd(), !data.isEmpty else {
             return unavailable(reference, "Unreadable or empty · excluded")
         }
