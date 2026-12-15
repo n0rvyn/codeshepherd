@@ -414,12 +414,20 @@ struct SessionEvaluation: Codable, Identifiable {
         let turn: String
         let kind: String
         let title: String
-        let detail: String?
+        private(set) var detail: String?
         let command: String?
         let exitCode: Int?
         var cwd: String? = nil
         var capturedAt: Date? = nil
         var sourceActivity: String? = nil
+
+        // History can fill in a patch or command output before judging. Only the
+        // evaluated copy can supply missing detail, never the other way around.
+        func coversForFeedback(_ recorded: Self) -> Bool {
+            var snapshot = recorded
+            if snapshot.detail == nil { snapshot.detail = detail }
+            return self == snapshot
+        }
     }
 
     struct Result: Codable, Equatable {
