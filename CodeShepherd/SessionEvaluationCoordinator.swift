@@ -894,7 +894,11 @@ final class SessionEvaluationCoordinator: ObservableObject {
         if let latest = value.latestAttempt, latest.turn == terminal.turn, !latest.automatic { return }
         if let attempt = value.attempts.last(where: { $0.automatic && $0.version == version.version && $0.turn == terminal.turn }) {
             if value.canRepair(attempt),
-               terminal.evidence.filter({ $0.kind != "agentMessage" }).allSatisfy(attempt.evidence.contains) {
+               terminal.evidence.allSatisfy({ recorded in
+                   recorded.kind == "agentMessage" || attempt.evidence.contains {
+                       $0.id == recorded.id && $0.coversForFeedback(recorded)
+                   }
+               }) {
                 try await repair(value, attempt: attempt)
             }
         } else if value.remainingAttempts > 0 && value.issue == nil {

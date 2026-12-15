@@ -967,6 +967,20 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertFalse(value.canRepair(attempt))
     }
 
+    func testFeedbackRequiresEvaluatedEvidenceForEveryRecordedDetail() {
+        func command(_ output: String?, id: String = "check", exit: Int = 1) -> SessionEvaluation.Evidence {
+            .init(id: id, turn: "initial", kind: "commandExecution", title: "Check", detail: output,
+                  command: "check-target", exitCode: exit)
+        }
+        let evaluated = command("Target failed")
+        XCTAssertTrue(evaluated.coversForFeedback(evaluated))
+        XCTAssertTrue(evaluated.coversForFeedback(command(nil)))
+        XCTAssertFalse(command(nil).coversForFeedback(evaluated))
+        XCTAssertFalse(evaluated.coversForFeedback(command("Different failure")))
+        XCTAssertFalse(evaluated.coversForFeedback(command(nil, id: "new")))
+        XCTAssertFalse(evaluated.coversForFeedback(command(nil, exit: 0)))
+    }
+
     func testUnknownAndManualResultsDoNotTriggerRepair() throws {
         var value = try makeTask()
         value.autoFeedback = true
@@ -1977,6 +1991,16 @@ final class SessionEvaluationTests: XCTestCase {
 
     @MainActor
     func testAutomaticEvaluationWaitsForDeliveryAndResumesFeedbackInTheSameSession() async throws {
+        try await verifyFeedbackAfterPatchUpdate(toggleFeedback: false)
+    }
+
+    @MainActor
+    func testDisabledFeedbackWaitsForReactivationAfterPatchUpdate() async throws {
+        try await verifyFeedbackAfterPatchUpdate(toggleFeedback: true)
+    }
+
+    @MainActor
+    private func verifyFeedbackAfterPatchUpdate(toggleFeedback: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2072,6 +2096,11 @@ final class SessionEvaluationTests: XCTestCase {
             resolveTarget: { _, _ in target },
             request: { body, model, _ in
                 modelRequests += 1
+                if modelRequests == 1 {
+                    // The saved terminal has the path. The evaluator also sees the patch from history.
+                    event("item/fileChange/patchUpdated", ["threadId": "root", "turnId": "initial", "itemId": "edit",
+                        "changes": [["path": "Target.swift", "diff": "+let target = 1"]]])
+                }
                 let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? JSONObject)
                 let input = try XCTUnwrap(request.objects("input").last?.string("content"))
                 let context = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(input.utf8)) as? JSONObject)
@@ -2170,13 +2199,27 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertEqual(restored.deliveryHistory.checks["root"]?["side-request"]?.pendingWork, side.pendingWork)
         start("initial", text: "Approved. Run the targeted check.")
         event("item/completed", ["threadId": "root", "turnId": "initial",
+            "item": ["id": "edit", "type": "fileChange", "status": "completed", "changes": [["path": "Target.swift"]]]])
+        event("item/completed", ["threadId": "root", "turnId": "initial",
             "item": ["id": "test", "type": "commandExecution", "command": "check-target", "status": "completed", "exitCode": 1]])
         end("initial", reply: "The requested check is delivered.")
         try await waitUntil { coordinator.active("root")?.issue?.contains("needs your input") == true }
         XCTAssertTrue(coordinator.active("root")?.dispatches.isEmpty == true)
         XCTAssertTrue(workspace.pending.contains { $0.thread == "root" })
+        let pending = try XCTUnwrap(coordinator.active("root"))
+        let original = try XCTUnwrap(pending.terminals.last?.evidence.first { $0.kind == "fileChange" })
+        XCTAssertNil(original.detail)
+        XCTAssertEqual(pending.latestAttempt?.evidence.first { $0.id == original.id }?.detail, "+let target = 1")
+        if toggleFeedback { try await coordinator.setAutomaticFeedback("root", enabled: false) }
         event("serverRequest/resolved", ["threadId": "root", "requestId": "question"])
         event("serverRequest/resolved", ["threadId": "root", "requestId": "question"])
+        if toggleFeedback {
+            await coordinator.reconcile("root")
+            try await waitUntil { coordinator.active("root")?.autoFeedback == false }
+            XCTAssertFalse(workspace.pending.contains { $0.thread == "root" })
+            XCTAssertTrue(coordinator.active("root")?.dispatches.isEmpty == true)
+            try await coordinator.setAutomaticFeedback("root", enabled: true)
+        }
         try await waitUntil { coordinator.active("root")?.completed == true }
 
         let actual = try XCTUnwrap(coordinator.active("root"))
