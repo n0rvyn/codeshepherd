@@ -910,7 +910,9 @@ struct WorkflowView: View {
                     VerticalConnectorReader(geometry: connectorGeometry) { viewport in
                         let natural = cardRows(reorderBubbles(bubbles, viewport: viewport, length: length))
                         let arranged = arrangeVerticalCards(natural, viewport: viewport, width: cardWidth,
-                                                           latestActivity: latestRecorded)
+                                                           latestActivity: latestRecorded,
+                                                           followedCard: now != nil && following && !liveFollowHeld
+                                                               ? latestActivity?.card : nil)
                         let height = max(bottom, (arranged.last.map { $0.top + $0.height } ?? 0) + 4)
                         let activityRow = latestActivity.flatMap { cardRow($0.card, in: arranged) }
                         let latestRow = now == nil && activityRow != nil ? arranged.last : activityRow
@@ -1270,7 +1272,7 @@ struct WorkflowView: View {
     }
 
     private func arrangeVerticalCards(_ natural: [Bubble], viewport: CGRect, width: CGFloat,
-                                      latestActivity: Date) -> [Bubble] {
+                                      latestActivity: Date, followedCard: String?) -> [Bubble] {
         var rows = natural
         if let returning = returningCard {
             let card = natural.first { $0.id == returning.card.id }
@@ -1286,6 +1288,11 @@ struct WorkflowView: View {
                 let heldTop = max(viewport.minY, viewport.minY + windowY - connectorGeometry.viewportTop)
                 // Keep the position through the resize and let incoming activity move it toward the top.
                 top = pin.latestActivity == latestActivity && verticalJump == nil ? heldTop : min(heldTop, naturalTop)
+                // The Inspector anchor follows the viewport. Scrolling alone cannot reveal
+                // the bottom when the selected live tail grows below that anchor.
+                if pin.card.id == followedCard, let row, row.height <= viewport.height {
+                    top = min(top, viewport.maxY - row.height)
+                }
             }
             if row?.top != top {
                 let card = rows.first { $0.id == pin.card.id }
