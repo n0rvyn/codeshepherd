@@ -14,6 +14,9 @@ struct Verify {
     @MainActor
     private static func run(_ args: [String]) async throws {
         switch args.first {
+        case "open-session-tabs":
+            guard args.count == 2 else { exit(2) }
+            try await verifyOpenSessionTabs(in: URL(fileURLWithPath: args[1], isDirectory: true))
         case "render":
             guard args.count == 2 else { exit(2) }
             await render(path: args[1])
@@ -1937,6 +1940,109 @@ struct Verify {
             capture(window, path: directory.appending(path: "Shell-Output-" + platform.rawValue + ".png").path)
         }
         puts("Both conversation runtimes ran local shell commands, captured stdout and stderr, and restored results.")
+    }
+
+    @MainActor
+    private static func verifyOpenSessionTabs(in directory: URL) async throws {
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        func open(_ id: String, _ title: String) async {
+            workspace.consume(["method": "thread/started", "params": [
+                "thread": ["id": id, "name": title, "cwd": "/fixture"]
+            ]])
+            await workspace.select(id)
+            workspace.pane = .changes
+        }
+        await open("a", "API audit")
+        await open("b", "Long session")
+        await open("c", "Build logs and release verification for macOS")
+        await workspace.select("b")
+        SessionChatDraft.saved(in: workspace, thread: "b").edit("Unsent")
+        var frames: [String: CGRect] = [:]
+        WorkView.openTabTarget = { frames[$0] = $1 }
+        let size = CGSize(width: 1100, height: 650)
+        func verifyTitleBarClicks() async throws {
+            // Match WindowGroup: the content view extends behind the title bar. A plain
+            // titled window masks clicks swallowed by the tab strip's scroll view.
+            let window = ProbeWindow(contentRect: CGRect(origin: .zero, size: size),
+                                     styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: .darkAqua)
+            let host = NSHostingView(rootView: WorkView(workspace: workspace))
+            window.contentView = host
+            defer { window.close(); WorkView.openTabTarget = nil }
+            window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
+            window.orderBack(nil)
+            let ready = await wait(.seconds(3)) { frames.count == 3 }
+            try require(ready, "Session tabs did not mount.")
+            try require(host.bounds.height > window.contentLayoutRect.height, "Missing title bar inset.")
+            capture(window, path: directory.appending(path: "titlebar.png").path)
+            let first = try requireValue(frames["a"], "First tab missing.")
+            // Exercise the label, padding and the space above/below the close button.
+            let closeCenter = first.maxX - Theme.SessionTabs.inset - Theme.SessionTabs.closeSize / 2
+            let targets = [
+                CGPoint(x: first.midX, y: first.midY),
+                CGPoint(x: first.maxX - 3, y: first.midY),
+                CGPoint(x: first.minX + 3, y: first.midY),
+                CGPoint(x: closeCenter, y: first.minY + 3),
+                CGPoint(x: closeCenter, y: first.maxY - 3)
+            ]
+            for point in targets {
+                workspace.activateSessionTab("b")
+                window.contentView?.layoutSubtreeIfNeeded()
+                try pressSessionRow(point, in: window)
+                let clicked = await wait(.seconds(2)) { workspace.selectedSession == "a" }
+                try require(clicked && workspace.openSessionIDs == ["a", "b", "c"],
+                            "Tab \(first) did not activate at \(point), selected \(workspace.selectedSession ?? "none").")
+                print("Tab activated at", point)
+            }
+            print("Verified all five title bar hit targets.")
+        }
+        try await verifyTitleBarClicks()
+        frames.removeAll()
+        WorkView.openTabTarget = { frames[$0] = $1 }
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: size, scheme: .dark)
+        defer { window.close(); WorkView.openTabTarget = nil }
+        window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
+        window.orderBack(nil)
+        let ready = await wait(.seconds(3)) { frames.count == 3 }
+        try require(ready, "Session tabs did not mount.")
+        let first = try requireValue(frames["a"], "First tab missing.")
+        func key(backward: Bool, expected: String) async throws {
+            let event = try requireValue(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: backward ? [.control, .shift] : .control, timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t",
+                isARepeat: false, keyCode: 48), "Cannot construct Control+Tab.")
+            NSApp.sendEvent(event)
+            let switched = await wait(.seconds(2)) { workspace.selectedSession == expected }
+            try require(switched, "Control+Tab expected \(expected), got \(workspace.selectedSession ?? "none").")
+        }
+        try await key(backward: true, expected: "c")
+        try await key(backward: false, expected: "a")
+        try await key(backward: false, expected: "b")
+        window.contentView?.layoutSubtreeIfNeeded()
+        capture(window, path: directory.appending(path: "tabs.png").path)
+        let middle = try requireValue(frames["b"], "Middle tab missing.")
+        let closeX = middle.maxX - Theme.SessionTabs.inset - Theme.SessionTabs.closeSize / 2
+        try pressSessionRow(CGPoint(x: closeX, y: middle.midY), in: window)
+        let closed = await wait(.seconds(2)) { workspace.openSessionIDs == ["a", "c"] }
+        try require(closed && workspace.selectedSession == "c", "Close did not select the next tab.")
+        await workspace.select("b")
+        try require(SessionChatDraft.saved(in: workspace, thread: "b").text == "Unsent", "Lost draft.")
+        for i in 1...8 { await open("extra-\(i)", "Additional session \(i)") }
+        let visible = await wait(.seconds(3)) {
+            guard let frame = frames["extra-8"] else { return false }
+            return frame.maxX <= size.width + 1 && frame.minX >= first.minX - 1
+        }
+        capture(window, path: directory.appending(path: "overflow.png").path)
+        try require(visible, "The newest selected tab was outside the viewport.")
+        try await key(backward: false, expected: "a")
+        let returned = await wait(.seconds(3)) { (frames["a"]?.minX ?? 0) >= first.minX - 1 }
+        capture(window, path: directory.appending(path: "wrapped.png").path)
+        print("First tab x before and after wrap:", first.minX, frames["a"]?.minX ?? -1)
+        try require(returned, "Wrapped selection did not restore the first tab inset.")
+        print("Verified opening order, click, both shortcuts, wrap, close, draft recovery and overflow.")
     }
 
     @MainActor

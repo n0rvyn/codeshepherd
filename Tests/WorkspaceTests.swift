@@ -500,6 +500,44 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenSessionTabsKeepDisplayOrderAndDrafts() async {
+        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+        for id in ["a", "b", "c", "unopened"] {
+            workspace.consume(["method": "thread/started", "params": ["thread": ["id": id]]])
+        }
+        for id in ["a", "b", "c", "b"] { await workspace.select(id) }
+        XCTAssertEqual(workspace.openSessionIDs, ["a", "b", "c"])
+        workspace.pane = .changes
+        SessionChatDraft.saved(in: workspace, thread: "b").edit("keep me")
+        workspace.switchSessionTab(backward: false)
+        XCTAssertEqual(workspace.selectedSession, "c")
+        workspace.switchSessionTab(backward: false)
+        XCTAssertEqual(workspace.selectedSession, "a")
+        workspace.switchSessionTab(backward: true)
+        XCTAssertEqual(workspace.selectedSession, "c")
+        workspace.activateSessionTab("b")
+        XCTAssertEqual(workspace.pane, .changes)
+        workspace.closeSessionTab("b")
+        XCTAssertEqual(workspace.selectedSession, "c")
+        workspace.closeSessionTab("a")
+        workspace.switchSessionTab(backward: true)
+        XCTAssertEqual(workspace.selectedSession, "c")
+        workspace.closeSessionTab("c")
+        XCTAssertNil(workspace.selectedSession)
+        XCTAssertTrue(workspace.openSessionIDs.isEmpty)
+        await workspace.select("b")
+        XCTAssertEqual(workspace.openSessionIDs, ["b"])
+        XCTAssertEqual(SessionChatDraft.saved(in: workspace, thread: "b").text, "keep me")
+
+        await workspace.select("a")
+        workspace.page = .projects
+        workspace.consume(["method": "thread/archived", "params": ["threadId": "a"]])
+        XCTAssertEqual(workspace.page, .projects)
+        XCTAssertEqual(workspace.openSessionIDs, ["b"])
+        XCTAssertEqual(workspace.selectedSession, "b")
+    }
+
+    @MainActor
     func testSessionSwitchRestoresTabAndInspectorWithoutOverwritingOtherSessions() async throws {
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
         for id in ["a", "b"] {

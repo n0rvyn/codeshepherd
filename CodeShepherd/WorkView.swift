@@ -165,6 +165,7 @@ struct WorkView: View {
     @MainActor static var sessionRowsTarget: ((String, CGPoint) -> Void)?
     @MainActor static var sessionIssueTarget: ((CGPoint) -> Void)?
     @MainActor static var sessionInsightTarget: (id: String, locate: (CGPoint) -> Void)?
+    @MainActor static var openTabTarget: ((String, CGRect) -> Void)?
     @MainActor static var sessionTabTarget: ((Workspace.Pane, CGRect) -> Void)?
     @MainActor static var shellInspectorTarget: ((SessionShellCommand) -> Void)?
     @MainActor static var stopButtonTarget: ((Bool) -> Void)?
@@ -690,22 +691,29 @@ struct WorkView: View {
 
     private var work: AnyView {
         AnyView(WorkbenchStatusLayout(fillsWorkflow: workspace.pane == .workflow && workspace.selectedSession != nil) {
-            HStack {
-                if !workspace.connected {
-                    Label(workspace.connecting && workspace.lastRefreshed == nil ? "Connecting to Codex"
-                          : workspace.claudeConnected ? "Codex offline" : "Offline",
-                          systemImage: "bolt.horizontal")
-                    if let date = workspace.lastRefreshed {
-                        Text("Last updated \(date.formatted(.dateTime.month().day().hour().minute()))")
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text("Sessions").fontWeight(.semibold)
+            VStack(spacing: 0) {
+                if !workspace.openSessionIDs.isEmpty {
+                    OpenSessionStrip(workspace: workspace)
                 }
-                Spacer()
+                if !workspace.connected || workspace.openSessionIDs.isEmpty {
+                    HStack {
+                        if !workspace.connected {
+                            Label(workspace.connecting && workspace.lastRefreshed == nil ? "Connecting to Codex"
+                                  : workspace.claudeConnected ? "Codex offline" : "Offline",
+                                  systemImage: "bolt.horizontal")
+                            if let date = workspace.lastRefreshed {
+                                Text("Last updated \(date.formatted(.dateTime.month().day().hour().minute()))")
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("Sessions").fontWeight(.semibold)
+                        }
+                        Spacer()
+                    }
+                    .font(.callout).padding()
+                    Divider()
+                }
             }
-            .font(.callout).padding()
-            Divider()
             AnyView(sessionDetail)
         })
     }
@@ -806,18 +814,10 @@ struct WorkView: View {
         let tint: Color = status == "Running" || session.isIdleClaudeTerminal ? .green
             : status == "Needs you" || status.hasPrefix("Awaiting") ? .orange : .gray
         let badge = StatusBadge(title: status, tint: tint)
-        return HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                SessionHeaderTitle(title: session.title, compact: workspace.pane == .evaluation,
-                                   canRename: workspace.canRenameSession(session.id)) { name in
-                    do { _ = try await workspace.renameConfiguredSession(session.id, name: name) }
-                    catch { workspace.error = error.localizedDescription }
-                }
-                .id(session.id)
-                SessionMetadataLayout {
-                    badge
-                    sessionMetadata(session, count: count)
-                }
+        return HStack(spacing: 16) {
+            SessionMetadataLayout {
+                badge
+                sessionMetadata(session, count: count)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 8) {
@@ -2908,38 +2908,26 @@ struct SessionSwitchKeys: NSViewRepresentable {
         private var token: Any?
 
         func install() {
-            token = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self else { return event }
                 return self.handle(event)
             }
-            NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey(_:)),
-                name: NSWindow.didResignKeyNotification, object: nil)
         }
 
         private func handle(_ event: NSEvent) -> NSEvent? {
-            guard let workspace else { return event }
-            if event.type == .flagsChanged {
-                if !event.modifierFlags.contains(.control) { workspace.finishRecentSessionSwitch() }
-                return event
-            }
+            guard let workspace, workspace.page == .work else { return event }
             let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
             guard let window, window.isKeyWindow, event.window === window, window.attachedSheet == nil,
                   Int(event.keyCode) == kVK_Tab, modifiers == .control || modifiers == [.control, .shift] else {
                 return event
             }
-            workspace.switchRecentSession(backward: modifiers.contains(.shift))
+            workspace.switchSessionTab(backward: modifiers.contains(.shift))
             return nil
-        }
-
-        @objc private func windowResignedKey(_ notification: Notification) {
-            if notification.object as? NSWindow === window { workspace?.finishRecentSessionSwitch() }
         }
 
         func remove() {
             if let token { NSEvent.removeMonitor(token) }
             token = nil
-            NotificationCenter.default.removeObserver(self)
-            workspace?.finishRecentSessionSwitch()
         }
     }
 
@@ -3134,9 +3122,150 @@ private struct AutomationStatus: View {
     }
 }
 
+private struct OpenSessionStrip: View {
+    @ObservedObject var workspace: Workspace
+    @Environment(\.displayScale) private var scale
+
+    var body: some View {
+        ScrollViewReader { reader in
+            ScrollView(.horizontal) {
+                HStack(spacing: 0) {
+                    ForEach(workspace.openSessionIDs, id: \.self) { id in
+                        if let session = workspace.sessions[id] {
+                            OpenSessionTab(workspace: workspace, session: session,
+                                           selected: workspace.selectedSession == id)
+                                // Include the outer gutters in the scroll targets at both ends.
+                                .padding(.leading, id == workspace.openSessionIDs.first ? Theme.SessionTabs.inset : 0)
+                                .padding(.trailing, id == workspace.openSessionIDs.last ? Theme.SessionTabs.inset : 0)
+                                .id(id)
+                        }
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+            // Keep the horizontal scroll view below the window title bar safe area.
+            .padding(.top, Theme.SessionTabs.topInset)
+            .background(alignment: .bottom) {
+                Theme.SessionTabs.line.frame(height: 1 / scale)
+            }
+            .background(Theme.SessionTabs.strip)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
+                if let id = workspace.selectedSession { reader.scrollTo(id) }
+            }
+            .onChange(of: workspace.selectedSession, initial: true) { _, id in
+                if let id { reader.scrollTo(id) }
+            }
+        }
+    }
+}
+
+private struct OpenSessionTab: View {
+    typealias Style = Theme.SessionTabs
+    let workspace: Workspace
+    let session: Session
+    let selected: Bool
+    @State private var hovering = false
+    @Environment(\.displayScale) private var scale
+
+    var body: some View {
+        Group {
+            if selected {
+                SessionHeaderTitle(title: session.title, canRename: workspace.canRenameSession(session.id)) { name in
+                    do { _ = try await workspace.renameConfiguredSession(session.id, name: name) }
+                    catch { workspace.error = error.localizedDescription }
+                }
+                .accessibilityAddTraits(.isSelected)
+                .help(session.title)
+            } else {
+                Text(session.title).lineLimit(1)
+                    .frame(maxWidth: Style.titleWidth, alignment: .leading)
+                    .accessibilityHidden(true)
+            }
+        }
+        .font(Theme.Sidebar.titleFont(selected: selected))
+        .padding(.leading, Style.inset)
+        .padding(.trailing, Theme.Sidebar.rowSpacing + Style.closeSize + Style.inset)
+        .frame(height: Style.height)
+        .background {
+            let shape = UnevenRoundedRectangle(topLeadingRadius: Style.radius, topTrailingRadius: Style.radius)
+            if selected {
+                shape.fill(Style.surface)
+                    .overlay {
+                        shape.strokeBorder(Style.line, lineWidth: 1 / scale)
+                            .padding(.bottom, -1 / scale).clipped()
+                    }
+            } else if hovering {
+                shape.fill(Color.primary.opacity(0.04))
+            }
+        }
+        .overlay {
+            if !selected {
+                SessionTabActivation(title: session.title) {
+                    workspace.activateSessionTab(session.id)
+                }
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if selected || hovering {
+                Button {
+                    workspace.closeSessionTab(session.id)
+                } label: {
+                    Image(systemName: "xmark").font(.caption)
+                        .frame(width: Style.closeSize, height: Style.closeSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .sessionControlHover()
+                .accessibilityLabel("Close tab \(session.title)")
+                .help("Close tab")
+                .padding(.trailing, Style.inset)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .background {
+            if WorkView.openTabTarget != nil {
+                Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                    WorkView.openTabTarget?(session.id, frame)
+                }.allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+// Keep native click tracking independent of the SwiftUI label and its hover decoration.
+private struct SessionTabActivation: NSViewRepresentable {
+    let title: String
+    let activate: () -> Void
+
+    final class ActivationButton: NSButton {
+        var activate: (() -> Void)?
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        @objc func selectTab() { activate?() }
+    }
+
+    func makeNSView(context: Context) -> ActivationButton {
+        let button = ActivationButton(frame: .zero)
+        button.isBordered = false
+        button.isTransparent = true
+        button.target = button
+        button.action = #selector(ActivationButton.selectTab)
+        return button
+    }
+
+    func updateNSView(_ button: ActivationButton, context: Context) {
+        button.title = title
+        button.toolTip = title
+        button.activate = activate
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ActivationButton, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+}
+
 private struct SessionHeaderTitle: View {
     let title: String
-    let compact: Bool
     let canRename: Bool
     let rename: (String) async -> Void
     @State private var editing = false
@@ -3174,7 +3303,7 @@ private struct SessionHeaderTitle: View {
                 titleLabel
             }
         }
-        .font(compact ? .title2.weight(.semibold) : .system(size: 24, weight: .semibold))
+        .frame(maxWidth: Theme.SessionTabs.titleWidth, alignment: .leading)
         .alert("Rename Session?", isPresented: $confirming) {
             Button("Cancel", role: .cancel) {}
             Button("Rename") {
@@ -3191,9 +3320,7 @@ private struct SessionHeaderTitle: View {
     }
 
     private var titleLabel: some View {
-        Text(title).lineLimit(compact ? 1 : 2)
-            .frame(maxWidth: compact ? Theme.Evaluation.sessionTitleWidth : nil, alignment: .leading)
-            .help(title)
+        Text(title).lineLimit(1)
     }
 
     private func beginEditing() {
@@ -3472,17 +3599,15 @@ private struct WorkbenchStatusLayout: Layout {
         }
         let top = ProposedViewSize(width: width, height: nil)
         let status = subviews[0].sizeThatFits(top)
-        let divider = subviews[1].sizeThatFits(top).height
-        let reserved = status.height + divider
-        let content = subviews[2].sizeThatFits(ProposedViewSize(width: width, height: height.map { max(0, $0 - reserved) }))
+        let reserved = status.height
+        let content = subviews[1].sizeThatFits(ProposedViewSize(width: width, height: height.map { max(0, $0 - reserved) }))
         return CGSize(width: max(status.width, content.width), height: reserved + content.height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let top = ProposedViewSize(width: bounds.width, height: nil)
         let status = subviews[0].sizeThatFits(top).height
-        let divider = subviews[1].sizeThatFits(top).height
-        let heights = [status, divider, max(0, bounds.height - status - divider)]
+        let heights = [status, max(0, bounds.height - status)]
         var y = bounds.minY
         for (subview, height) in zip(subviews, heights) {
             subview.place(at: CGPoint(x: bounds.midX, y: y), anchor: .top,

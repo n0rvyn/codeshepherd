@@ -795,7 +795,7 @@ final class Workspace: ObservableObject {
         didSet {
             if page == .work {
                 markSelectedSessionRead()
-                if oldValue != page { recordSelectedSessionVisit() }
+                if oldValue != page { openSelectedTab() }
             }
             if page != .insights, traceFocus != nil { traceFocus = nil }
             if page != .workflows, workflowFocus != nil { workflowFocus = nil }
@@ -840,7 +840,7 @@ final class Workspace: ObservableObject {
                 selectedRuleHit = saved?.rule
                 if page == .work {
                     markSelectedSessionRead()
-                    recordSelectedSessionVisit()
+                    openSelectedTab()
                 }
                 scheduleCacheWrite()
             }
@@ -872,10 +872,8 @@ final class Workspace: ObservableObject {
         }
     }
     private var sessionDestinations: [String: SessionDestination] = [:]
-    private var sessionVisits: [String: Date] = [:]
-    private var sessionSwitchOrder: [String]?
+    @Published private(set) var openSessionIDs: [String] = []
     private var sessionSwitchLoad: Task<Void, Never>?
-    private let sessionSwitchInterval: TimeInterval = 60 * 60
     private var sessionViewStates: [String: SessionViewState] = [:]
 
     func sessionViewState(for id: String) -> SessionViewState {
@@ -2735,6 +2733,7 @@ final class Workspace: ObservableObject {
             let page = try await configurationSessions(archived: true, cursor: cursor)
             if page.sessions.contains(where: { $0.id == id }) {
                 guard archived else { throw AgentConfigurationError.savedValueUnavailable }
+                closeSessionTab(id)
                 sessions.removeValue(forKey: id)
                 subscribed.remove(id)
                 return
@@ -2796,6 +2795,7 @@ final class Workspace: ObservableObject {
                       !turns.values.contains(where: { $0.thread == id }),
                       !requests.values.contains(where: { $0.thread == id }),
                       !sessions.values.contains(where: { $0.parent == id }) else { continue }
+                closeSessionTab(id)
                 hiddenCachedSessions[id] = sessions.removeValue(forKey: id)
                 if selectedSession == id { selectedSession = nil; selectedRequest = nil; selectedActivity = nil }
                 if error == message { error = nil }
@@ -2813,7 +2813,7 @@ final class Workspace: ObservableObject {
 
     private func select(_ session: String, activity: Activity?, failedTurn: TurnSpan? = nil) async {
         let root = root(for: session)
-        if selectedSession == root, page == .work { recordSelectedSessionVisit() }
+        if selectedSession == root, page == .work { openSelectedTab() }
         let openFailure = showSession(root, activity: activity, failedTurn: failedTurn)
         await loadSelectedSession(root, openFailure: openFailure)
     }
@@ -2844,50 +2844,39 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func recordSelectedSessionVisit(now: Date = .now) {
-        guard sessionSwitchOrder == nil, let selectedSession else { return }
-        recordSessionVisit(selectedSession, at: now)
+    private func openSelectedTab() {
+        guard let id = selectedSession, sessions[id] != nil, !openSessionIDs.contains(id) else { return }
+        openSessionIDs.append(id)
     }
 
-    func recordSessionVisit(_ thread: String, at now: Date = .now) {
-        let id = root(for: thread)
-        guard let session = sessions[id], session.parent == nil, !session.isGuardianReview else { return }
-        sessionVisits[id] = now
+    func switchSessionTab(backward: Bool) {
+        guard openSessionIDs.count > 1, let current = selectedSession,
+              let index = openSessionIDs.firstIndex(of: current) else { return }
+        let count = openSessionIDs.count
+        activateSessionTab(openSessionIDs[(index + (backward ? -1 : 1) + count) % count])
     }
 
-    @discardableResult
-    func switchRecentSession(backward: Bool, now: Date = .now) -> Bool {
-        let current = selectedSession
-        if sessionSwitchOrder == nil {
-            if let current { recordSessionVisit(current, at: now) }
-            let cutoff = now.addingTimeInterval(-sessionSwitchInterval)
-            sessionVisits = sessionVisits.filter { $0.value >= cutoff && sessions[$0.key] != nil }
-            let recent = sessionVisits.filter { $0.key != current }
-                .sorted { ($0.value, $0.key) > ($1.value, $1.key) }.map(\.key)
-            sessionSwitchOrder = (current.map { [$0] } ?? []) + recent
-        }
-        let order = (sessionSwitchOrder ?? []).filter { sessions[$0] != nil }
-        guard let first = order.first else { return false }
-        let target: String
-        if let current, let index = order.firstIndex(of: current) {
-            guard order.count > 1 else { return false }
-            target = order[(index + (backward ? -1 : 1) + order.count) % order.count]
+    func closeSessionTab(_ id: String) {
+        guard let index = openSessionIDs.firstIndex(of: id) else { return }
+        openSessionIDs.remove(at: index)
+        guard selectedSession == id else { return }
+        if openSessionIDs.isEmpty {
+            sessionSwitchLoad?.cancel()
+            selectedSession = nil
         } else {
-            target = backward ? order.last ?? first : first
+            activateSessionTab(openSessionIDs[min(index, openSessionIDs.count - 1)])
         }
-        _ = showSession(target)
+    }
+
+    func activateSessionTab(_ target: String) {
+        guard openSessionIDs.contains(target), sessions[target] != nil else { return }
+        // Archive notifications can remove the active tab while another page is open.
+        selectedSession = target
         sessionSwitchLoad?.cancel()
         sessionSwitchLoad = Task { [weak self] in
             guard let self, self.selectedSession == target, !Task.isCancelled else { return }
             await self.loadSelectedSession(target)
         }
-        return true
-    }
-
-    func finishRecentSessionSwitch(now: Date = .now) {
-        guard sessionSwitchOrder != nil else { return }
-        sessionSwitchOrder = nil
-        recordSelectedSessionVisit(now: now)
     }
 
     func selectTask(_ session: String, failedTurn: TurnSpan?) async {
@@ -4013,12 +4002,10 @@ final class Workspace: ObservableObject {
                          slashSelections: [CodexSlashCommand] = [], workflowMessage: UUID? = nil) async throws {
         if text.hasPrefix("!") {
             try await runChatShellCommand(String(text.dropFirst()), thread: thread, directory: sessions[thread]?.cwd ?? "")
-            recordSessionVisit(thread)
             return
         }
         if case .sendNow(let turn) = action {
             try await sendClaudeQueueNow(text, thread: thread, originalTurn: turn, workflowMessage: workflowMessage)
-            recordSessionVisit(thread)
             return
         }
         if action == .queue, sessions[thread]?.claudeManaged == true, ClaudeCode.available {
@@ -4029,7 +4016,6 @@ final class Workspace: ObservableObject {
             claudeMessageQueues[thread, default: []].append(message)
             clearWorkflowMessage(message.id, thread: thread)
             if wasEmpty, liveTurns[thread] == nil { sendNextQueuedClaudeMessage(for: thread) }
-            recordSessionVisit(thread)
             return
         }
         guard sessionChatAction(for: thread) == action else {
@@ -4044,7 +4030,6 @@ final class Workspace: ObservableObject {
         if startsGoal {
             try await startCodexGoal(argument, thread: thread)
             if let workflowMessage { clearWorkflowMessage(workflowMessage, thread: thread) }
-            recordSessionVisit(thread)
             return
         }
         switch action {
@@ -4060,7 +4045,6 @@ final class Workspace: ObservableObject {
         case .queue, .sendNow:
             throw RPCError.rejected("This Claude Code session cannot accept the message.")
         }
-        recordSessionVisit(thread)
     }
 
     func removeQueuedClaudeMessage(_ id: UUID, from thread: String) {
@@ -4561,6 +4545,7 @@ final class Workspace: ObservableObject {
             pane = .workflow
             return true
         } catch {
+            closeSessionTab(thread)
             sessions.removeValue(forKey: thread)
             self.error = error.localizedDescription
             return false
@@ -5072,6 +5057,7 @@ final class Workspace: ObservableObject {
         if titleJobs.contains(id) { return true }
         guard record["ephemeral"] as? Bool == true, record.string("threadSource") == "thread_title" else { return false }
         titleJobs.insert(id)
+        closeSessionTab(id)
         let saved = sessions.removeValue(forKey: id)
         if restoredSessionIDs.contains(id), let saved { hiddenCachedSessions[id] = saved }
         dirtyHistory.remove(id)
@@ -5321,6 +5307,7 @@ final class Workspace: ObservableObject {
         case "thread/archived", "thread/deleted":
             if let thread = params.string("threadId") {
                 evidenceGrants.removeValue(forKey: thread)
+                closeSessionTab(thread)
                 sessions.removeValue(forKey: thread)
                 hiddenCachedSessions.removeValue(forKey: thread)
                 observedQuestionAnswers.removeValue(forKey: thread)

@@ -12,6 +12,21 @@ enum Theme {
         static let border = tint.opacity(0.55)
     }
 
+    enum SessionTabs {
+        static let surface = Color(nsColor: .textBackgroundColor)
+        static let strip = Color(nsColor: NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return NSColor.black.withAlphaComponent(dark ? 0.25 : 0.06)
+        })
+        static let line = Color(nsColor: .separatorColor)
+        static let height: CGFloat = 36
+        static let topInset: CGFloat = 6
+        static let inset: CGFloat = 12
+        static let titleWidth: CGFloat = 188
+        static let closeSize: CGFloat = 22
+        static let radius: CGFloat = 7
+    }
+
     enum Sidebar {
         static let background = Color(nsColor: .windowBackgroundColor)
         static let inset: CGFloat = 11
@@ -229,7 +244,6 @@ enum Theme {
 
         static let dashboardMinimumWidth = minimumDashboardWidth(attempts: SessionEvaluation.attemptLimit)
         static let dashboardMaximumWidth = dashboardMinimumWidth * wideLayoutScale
-        static let sessionTitleWidth = dashboardMaximumWidth * matrixShare
         static let taskPickerWidth = dashboardMaximumWidth * (intentShare + railShare)
 
         static func pass(in scheme: ColorScheme) -> Color {
