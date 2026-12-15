@@ -55,10 +55,26 @@ if ! awk -v budget=90 '
   failed=1
 fi
 run_check session-tabs "$evidence/session-tabs" session-tabs.log
+switch_logs=()
+for run in 1 2 3; do
+  output="$evidence/switch-tabs-$run"
+  mkdir -p "$output/home"
+  CFFIXED_USER_HOME="$output/home" CODEX_HOME="$output/home" \
+    run_check switch-tabs "$output" "switch-tabs-$run.log"
+  switch_logs+=("$output.log")
+done
+if ! python3 Tools/SessionSwitchGate.py "${switch_logs[@]}" 2>&1 | tee "$evidence/switch-tabs-budget.log"; then
+  failed=1
+fi
 run_check storage "$evidence" storage.log
 if (( failed )); then
   printf 'One or more release checks failed. Evidence: %s\n' "$evidence" >&2
   exit 1
+fi
+
+if [[ "${1:-}" == --performance-only ]]; then
+  printf 'Performance checks passed. Evidence: %s\n' "$evidence"
+  exit 0
 fi
 
 bash Tools/PrepareClaudeCode.sh

@@ -116,7 +116,7 @@ The first run of the release command stopped before app compilation when trial f
 
 ## Release check
 
-Run `bash Tools/Release.sh` from the repository. The script compiles the benchmark with the Xcode Release optimization settings, runs five fresh render processes, and verifies native interactions, layout, waterfall scrolling, Sessions tab clicks, and storage. A budget overrun, failed check, missing reading, or incomplete readback stops the release before Xcode builds the app. Keep the logs, render readings, and PNGs in the release directory under `.build/releases/`. Build and test development iterations separately.
+Run `bash Tools/Release.sh` from the repository. The script compiles the benchmark with the Xcode Release optimization settings, runs five fresh render processes, and verifies native interactions, layout, waterfall scrolling, Sessions pane clicks, [open session switching](#open-session-switch-release-gate), and storage. A budget overrun, failed check, missing reading, or incomplete readback stops the release before Xcode builds the app. Keep the logs, render readings, and PNGs in the release directory under `.build/releases/`. Run `bash Tools/Release.sh --performance-only` to stop after the same checks without packaging the app.
 
 Set `AGENTTRACTER_RELEASE_DERIVED_DATA` to an absolute path under `.build/` to reuse a dedicated Xcode cache. Xcode still builds the current source. The script keeps a copy of the measured executable and the verified app in the new release directory.
 
@@ -209,11 +209,58 @@ benchmark="$PWD/.build/performance/Xcode/Build/Products/Release/CodeShepherdPerf
 "$benchmark" interactions .build/performance/manual-interactions
 "$benchmark" storage .build/performance/manual-storage
 "$benchmark" session-switch .build/performance/manual-session-switch
+"$benchmark" switch-tabs .build/performance/manual-switch-tabs
+"$benchmark" switch-keys .build/performance/manual-switch-keys
 ```
 
 ### Switching sessions
 
-The native switch probe clicks a saved session with 3,600 activities across six lanes, returns to a one-activity session, and repeats with an activity Inspector open. Each trial starts with a fresh copy of the saved data. It reports click-to-selection, history readiness, and click-to-bitmap. This fixture reopens local history offline. The historical comparison below used the Conversation sidebar before the composer moved into Live activity.
+Use a fresh output directory for each run. All three commands open two tabs in the same offline fixture, a saved session with 3,600 activities across six lanes and a one-activity session. Each of five fresh workspaces starts with the long history unloaded. After the first visit, the probe alternates four times in each direction, then switches away from and back to an open Inspector. The last trial checks that the restored layout includes a new background activity. Both sessions have distinct unsent drafts.
+
+- `session-switch` clicks the sidebar row.
+- `switch-tabs` hit-tests the tab center and sends the native button action. Synthetic mouse tracking ended the offscreen process before it reported a switch, so this timing excludes mouse tracking.
+- `switch-keys` sends Control+Tab to the window.
+
+Times are cumulative from input. After model selection the probe waits for the outgoing tab to become an activation button, lays out the view, captures the strip, checks history, then captures the whole pane. The strip and pane times include bitmap drawing. They measure offscreen rendering, not display presentation. Read the final background-activity result as well as the exit status to detect incomplete runs.
+
+#### Open session tabs (#81, December 15)
+
+The shared Workflow toolbar stays mounted across session switches. The timeline and composer use session identity, and transient gesture state resets on each visit. An Intel macOS 15.8.3 sample placed 943 of 2,516 main-thread samples under the window layout observer during the keyboard replay. Three runs per build used Swift `-Onone`, Xcode 26.3 dependencies, a 1,420 × 850 point window at 2× and the same tab action. The run order was control, control, candidate, candidate, control, candidate. The table gives pooled medians.
+
+| Tab destination | Samples per build | Strip before → after | Pane before → after |
+| --- | ---: | ---: | ---: |
+| Long, first visit | 15 | 112.5 → 111.1 ms | 411.1 → 433.4 ms |
+| Long, repeat | 60 | 189.8 → 143.9 ms | 228.3 → 183.8 ms |
+| Short, repeat | 60 | 187.2 → 145.5 ms | 217.5 → 177.0 ms |
+| Long with Inspector | 15 | 246.2 → 212.7 ms | 286.7 → 257.3 ms |
+
+The first visit includes disk restore and showed no reliable improvement. With 20 repeat returns to the long session per build, Control+Tab measured 225.4 → 191.3 ms and sidebar clicks measured 294.2 → 216.1 ms. The sidebar control had concurrent compiler activity. Treat those single runs as directional. All tab trials restored the Inspector and drafts. Each final trial found 3,601 activities. Long-session captures matched byte for byte. The short-session clock labels and ticks reflect the fixture creation time. [Local measurements](../.build/81/results.log) · [CPU sample](../.build/81/profileKeys.txt.gz) · [Inspector](../.build/81/final1/repeat-long-with-inspector.png)
+
+#### Open session switch release gate
+
+On the reference Intel Mac, the release command runs `switch-tabs` in three separate Release processes with isolated homes. Each process must report the 2,840 × 1,700 bitmap, all 57 events in order, and completion after the final history check. The gate pools individual times across processes, including outliers. The limits use the optimized December 15 medians above plus 10%, rounded to the nearest 5 ms. The original calibration used `-Onone`. Release builds must stay within the same ceilings.
+
+| Destination | Samples | Median strip limit | Median pane limit |
+| --- | ---: | ---: | ---: |
+| Long, first visit | 15 | — | 475 ms |
+| Long, repeat | 60 | 160 ms | 200 ms |
+| Short, repeat | 60 | 160 ms | 195 ms |
+| Long with Inspector | 15 | — | 285 ms |
+
+A median equal to its limit passes. The return from the Inspector and background-update events are required for correctness. Sidebar clicks and Control+Tab remain comparison probes. The separate `session-tabs` command switches between Workflow, Changes, Review and Insight within one session.
+
+Read `switch-tabs-budget.log` beside the three raw logs and capture directories in the release evidence. To rescore a completed run, set `evidence` to its performance directory and use these commands.
+
+```sh
+python3 Tools/SessionSwitchGate.py "$evidence"/switch-tabs-{1,2,3}.log
+python3 -B -m unittest discover -s Tools -p test_session_switch_gate.py
+```
+
+On December 15, the [Release run](../.build/releases/release.jumZUl/performance/switch-tabs-budget.log) passed all six switch limits. The long and short strip medians were 146.5 and 148.0 ms. The corresponding pane medians were 185.4 and 180.1 ms. First visit measured 346.7 ms and Inspector return measured 240.3 ms. A [replay of the earlier timings](../.build/gate81/replay-slow.log) exceeded five limits and blocked packaging in an isolated script test. The full run also blocked packaging because [cold render](../.build/releases/release.jumZUl/performance/cold-render.log), [interactions](../.build/releases/release.jumZUl/performance/interactions.log) and [waterfall scroll](../.build/releases/release.jumZUl/performance/waterfall-scroll-budget.log) exceeded their separate budgets.
+
+#### Earlier sidebar comparison
+
+The historical comparison below used the Conversation sidebar before the composer moved into Live activity.
 
 Removing the duplicate identity modifier from Live activity rows lets SwiftUI use the existing identity supplied by `ForEach`. Two Debug runs per build, five trials per run, measured these median click-to-bitmap times on the reference Intel Mac.
 

@@ -739,7 +739,7 @@ struct WorkView: View {
                     tabs(session)
                     Divider()
                     sessionPane(session, shell: shell)
-                        .id(session.id)
+                        .id(workspace.pane == .workflow ? nil : session.id)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 if showsInspector {

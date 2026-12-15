@@ -52,8 +52,40 @@ struct WorkflowView: View {
     }
 
     @AppStorage(WorkflowView.orientationKey) private var orientation = Orientation.vertical
-    @State private var presentation = UUID()
-    @State private var hover = WorkflowBlockHover()
+    // Keep the toolbar mounted, but give each visit its own gesture and scroll state.
+    // Capture the box during update so a departing view cannot mutate the new visit.
+    @propertyWrapper
+    private struct VisitState<Value>: DynamicProperty {
+        private final class Storage {
+            weak var session: SessionViewState?
+            var box: SessionViewState.Value<Value>?
+        }
+
+        @Environment(\.sessionViewState) private var session
+        @State private var storage = Storage()
+        private let initial: () -> Value
+        private var current: SessionViewState.Value<Value>!
+
+        init(wrappedValue: @autoclosure @escaping () -> Value) {
+            initial = wrappedValue
+        }
+
+        mutating func update() {
+            if storage.box == nil || storage.session !== session {
+                storage.session = session
+                storage.box = SessionViewState.Value(initial())
+            }
+            current = storage.box
+        }
+
+        var wrappedValue: Value {
+            get { current.current }
+            nonmutating set { current.current = newValue }
+        }
+    }
+
+    @VisitState private var presentation = UUID()
+    @VisitState private var hover = WorkflowBlockHover()
     @ObservedObject var workspace: Workspace
     @ObservedObject var deliveryHistory: SessionEvaluationCoordinator.DeliveryHistory
     @Environment(\.sessionViewState) private var sessionViewState
@@ -75,26 +107,26 @@ struct WorkflowView: View {
     @SessionRemembered("workflow.expandedDeliveryCheck") private var expandedDeliveryCheck: String? = nil
     @SessionRemembered("workflow.vertical.expandedGroup") private var expandedGroup: String? = nil
     @SessionRemembered("workflow.vertical.atLatest") private var verticalAtLatest = true
-    @State private var verticalLaneOffset: CGFloat = 0
-    @State private var connectorGeometry = VerticalConnectorGeometry()
-    @State private var navigationState = VerticalNavigationState()
-    @State private var verticalJump: VerticalJump?
-    @State private var terminalScroll: UUID?
-    @State private var verticalRevealRange: DateInterval?
-    @State private var trackedSubmission: UUID?
-    @State private var followAfterJump = false
-    @State private var liveFollowHeld = false
-    @State private var pinnedCard: VerticalCardSelection?
-    @State private var returningCard: VerticalCardReturn?
+    @VisitState private var verticalLaneOffset: CGFloat = 0
+    @VisitState private var connectorGeometry = VerticalConnectorGeometry()
+    @VisitState private var navigationState = VerticalNavigationState()
+    @VisitState private var verticalJump: VerticalJump? = nil
+    @VisitState private var terminalScroll: UUID? = nil
+    @VisitState private var verticalRevealRange: DateInterval? = nil
+    @VisitState private var trackedSubmission: UUID? = nil
+    @VisitState private var followAfterJump = false
+    @VisitState private var liveFollowHeld = false
+    @VisitState private var pinnedCard: VerticalCardSelection? = nil
+    @VisitState private var returningCard: VerticalCardReturn? = nil
     @SessionRemembered("workflow.subagentsExpanded") private var subagentsExpanded = false
     @SessionRemembered("workflow.frozen") private var frozenRange = FrozenWorkflowRange()
-    @State private var related: Set<String> = []
-    @State private var rangeBrush = WorkflowRangeBrush()
+    @VisitState private var related: Set<String> = []
+    @VisitState private var rangeBrush = WorkflowRangeBrush()
     @SessionRemembered("workflow.inspectedRange") private var inspectedRange: DateInterval? = nil
     @SessionRemembered("workflow.lastReveal") private var lastReveal: UUID? = nil
     @AppStorage(WorkflowPalette.key) private var colorData = Data()
     @AppStorage(WorkflowSettingsView.followLiveKey) private var followLiveByDefault = true
-    @State private var pinch: MagnifyGesture.Value?
+    @VisitState private var pinch: MagnifyGesture.Value? = nil
     private let recentDuration: TimeInterval = 240
 
     private var frozen: DateInterval? {
@@ -113,16 +145,20 @@ struct WorkflowView: View {
 
     var body: some View {
         layoutCache.content(for: self)
-            .onChange(of: submittedMessage) {
-                terminalScroll = nil
-                guard orientation == .vertical else { return }
-                trackedSubmission = showsMyMessages && !hidden.contains(.messages) ? submittedMessage : nil
-                if let trackedSubmission {
-                    liveFollowHeld = true
-                    verticalJump = VerticalJump(.submitted(trackedSubmission))
-                } else if case .submitted = verticalJump?.destination {
-                    verticalJump = nil
-                }
+            .background {
+                Color.clear
+                    .onChange(of: submittedMessage) {
+                        terminalScroll = nil
+                        guard orientation == .vertical else { return }
+                        trackedSubmission = showsMyMessages && !hidden.contains(.messages) ? submittedMessage : nil
+                        if let trackedSubmission {
+                            liveFollowHeld = true
+                            verticalJump = VerticalJump(.submitted(trackedSubmission))
+                        } else if case .submitted = verticalJump?.destination {
+                            verticalJump = nil
+                        }
+                    }
+                    .id(root)
             }
     }
 
@@ -131,7 +167,7 @@ struct WorkflowView: View {
         if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                liveActivity(colors: WorkflowPalette.colors(from: colorData), includesActivities: false)
+                liveActivity(colors: WorkflowPalette.colors(from: colorData), includesActivities: false).id(root)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -186,88 +222,74 @@ struct WorkflowView: View {
                 }
                 Divider()
                 timeline(layout, full: full, latest: bounds.latest, live: live, colors: colors)
-            }
-            .onChange(of: live && following, initial: true) { wasFollowing, isFollowing in
-                if isFollowing {
-                    frozen = nil
-                } else if orientation == .vertical, wasFollowing, !live, following {
-                    // Completion can arrive in the same update as the last message.
-                    setRange(recentRange(in: full, duration: zoom?.duration ?? recentDuration), in: full, live: false)
-                    if verticalJump == nil || verticalJump?.destination == .follow {
-                        verticalJump = nil
-                        terminalScroll = UUID()
+                    .onChange(of: live && following, initial: true) { wasFollowing, isFollowing in
+                        if isFollowing {
+                            frozen = nil
+                        } else if orientation == .vertical, wasFollowing, !live, following {
+                            // Completion can arrive in the same update as the last message.
+                            setRange(recentRange(in: full, duration: zoom?.duration ?? recentDuration), in: full, live: false)
+                            if verticalJump == nil || verticalJump?.destination == .follow {
+                                verticalJump = nil
+                                terminalScroll = UUID()
+                            }
+                        } else if frozen == nil, zoom == nil {
+                            // The plotted range already uses this default. Remember it
+                            // without invalidating the first layout.
+                            frozenRange.seed(defaultRange(in: full))
+                        }
                     }
-                } else if frozen == nil, zoom == nil {
-                    // The plotted range already uses this default. Remember it
-                    // without invalidating the first layout.
-                    frozenRange.seed(defaultRange(in: full))
-                }
-            }
-            .onChange(of: bounds.latest) { previous, latest in
-                // A local command adds activity without starting a live agent turn.
-                guard orientation == .vertical, !live, following, verticalAtLatest, zoom == nil,
-                      let frozen, frozen.end >= previous, latest > frozen.end,
-                      workspace.chatShellCommands[root]?.last?.started == latest else { return }
-                self.frozen = recentRange(in: full, duration: recentDuration)
-            }
-            .onChange(of: root) {
-                verticalJump = nil
-                terminalScroll = nil
-                verticalRevealRange = nil
-                trackedSubmission = nil
-                followAfterJump = false
-                liveFollowHeld = false
-                navigationState.update(VerticalNavigation())
-                zoom = nil
-                frozen = defaultRange(in: full)
-                followOverride = nil
-                subagentsExpanded = false
-                inspectedRange = nil
-                rangeBrush.clear()
-            }
-            .onChange(of: workspace.focusedWorkflowTurn) {
-                if workspace.focusedWorkflowTurn != nil {
-                    inspectedRange = nil
-                }
-            }
-            .onChange(of: workspace.selectedWorkflowAgent, initial: true) { refreshRelations() }
-            .onChange(of: workspace.selectedActivity, initial: true) { refreshRelations() }
-            .onChange(of: workspace.workflowHandoffRevision) { refreshRelations() }
-            .onChange(of: workspace.workflowReveal, initial: true) {
-                guard let reveal = workspace.workflowReveal, lastReveal != reveal else { return }
-                lastReveal = reveal
-                let thread = workspace.activity?.thread ?? workspace.request?.thread
-                    ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread } ?? workspace.selectedWorkflowAgent
-                if let item = workspace.activity, let session = workspace.sessions[item.thread] {
-                    hidden.remove(WorkflowCategory(item: item, session: session))
-                }
-                if workspace.request != nil { hidden.remove(.requests) }
-                if let id = workspace.selectedActivity ?? workspace.selectedRequest {
-                    let spans = thread == root ? [layout.messages, layout.main] : [thread.flatMap { layout.agentSpans[$0] } ?? []]
-                    if let span = spans.lazy.compactMap({ $0.first { $0.id == id } }).first {
-                        let end = span.finish ?? (live && (span.current || span.waiting) ? full.end : span.start)
-                        let target = DateInterval(start: span.start, end: max(span.start, end))
-                        let next = WorkflowZoom.reveal(target, in: viewport, within: full)
-                        if next != viewport { setRange(next, in: full, live: live) }
+                    .onChange(of: bounds.latest) { previous, latest in
+                        // A local command adds activity without starting a live agent turn.
+                        guard orientation == .vertical, !live, following, verticalAtLatest, zoom == nil,
+                              let frozen, frozen.end >= previous, latest > frozen.end,
+                              workspace.chatShellCommands[root]?.last?.started == latest else { return }
+                        self.frozen = recentRange(in: full, duration: recentDuration)
                     }
-                } else if case .turn(let id) = workspace.workflowInspectorDestination,
-                          let turn = workspace.turns[id], let start = turn.started ?? turn.finished {
-                    let running = live && workspace.liveTurns[turn.thread] == id && workspace.runtimeConnected(for: turn.thread)
-                    let end = turn.finished ?? (running ? full.end : start)
-                    let target = DateInterval(start: start, end: max(start, end))
-                    let next = WorkflowZoom.reveal(target, in: viewport, within: full)
-                    if next != viewport { setRange(next, in: full, live: live) }
-                } else if let thread = workspace.selectedWorkflowAgent, thread != root {
-                    let date = workspace.turns.values.lazy.filter { $0.thread == thread }
-                        .compactMap { $0.started ?? $0.finished }.max() ?? layout.agentSpans[thread]?.last?.start
-                    if let date {
-                        let next = WorkflowZoom.reveal(DateInterval(start: date, duration: 0), in: viewport, within: full)
-                        if next != viewport { setRange(next, in: full, live: live) }
+                    .onChange(of: workspace.focusedWorkflowTurn) {
+                        if workspace.focusedWorkflowTurn != nil {
+                            inspectedRange = nil
+                        }
                     }
-                } else {
-                    zoom = nil
-                    frozen = defaultRange(in: full)
-                }
+                    .onChange(of: workspace.selectedWorkflowAgent, initial: true) { refreshRelations() }
+                    .onChange(of: workspace.selectedActivity, initial: true) { refreshRelations() }
+                    .onChange(of: workspace.workflowHandoffRevision) { refreshRelations() }
+                    .onChange(of: workspace.workflowReveal, initial: true) {
+                        guard let reveal = workspace.workflowReveal, lastReveal != reveal else { return }
+                        lastReveal = reveal
+                        let thread = workspace.activity?.thread ?? workspace.request?.thread
+                            ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread } ?? workspace.selectedWorkflowAgent
+                        if let item = workspace.activity, let session = workspace.sessions[item.thread] {
+                            hidden.remove(WorkflowCategory(item: item, session: session))
+                        }
+                        if workspace.request != nil { hidden.remove(.requests) }
+                        if let id = workspace.selectedActivity ?? workspace.selectedRequest {
+                            let spans = thread == root ? [layout.messages, layout.main] : [thread.flatMap { layout.agentSpans[$0] } ?? []]
+                            if let span = spans.lazy.compactMap({ $0.first { $0.id == id } }).first {
+                                let end = span.finish ?? (live && (span.current || span.waiting) ? full.end : span.start)
+                                let target = DateInterval(start: span.start, end: max(span.start, end))
+                                let next = WorkflowZoom.reveal(target, in: viewport, within: full)
+                                if next != viewport { setRange(next, in: full, live: live) }
+                            }
+                        } else if case .turn(let id) = workspace.workflowInspectorDestination,
+                                  let turn = workspace.turns[id], let start = turn.started ?? turn.finished {
+                            let running = live && workspace.liveTurns[turn.thread] == id && workspace.runtimeConnected(for: turn.thread)
+                            let end = turn.finished ?? (running ? full.end : start)
+                            let target = DateInterval(start: start, end: max(start, end))
+                            let next = WorkflowZoom.reveal(target, in: viewport, within: full)
+                            if next != viewport { setRange(next, in: full, live: live) }
+                        } else if let thread = workspace.selectedWorkflowAgent, thread != root {
+                            let date = workspace.turns.values.lazy.filter { $0.thread == thread }
+                                .compactMap { $0.started ?? $0.finished }.max() ?? layout.agentSpans[thread]?.last?.start
+                            if let date {
+                                let next = WorkflowZoom.reveal(DateInterval(start: date, duration: 0), in: viewport, within: full)
+                                if next != viewport { setRange(next, in: full, live: live) }
+                            }
+                        } else {
+                            zoom = nil
+                            frozen = defaultRange(in: full)
+                        }
+                    }
+                    .id(root)
             }
         }
     }

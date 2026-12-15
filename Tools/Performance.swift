@@ -38,9 +38,9 @@ struct Benchmark {
                 alarm(120)
                 do { try WorkflowPerformance.waterfallScroll(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
                 catch { print("Waterfall scroll check failed: \(error)"); exit(1) }
-            case "session-switch":
+            case "session-switch", "switch-tabs", "switch-keys":
                 alarm(90)
-                do { try await WorkflowPerformance.sessionSwitch(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
+                do { try await WorkflowPerformance.sessionSwitch(route: args[1], in: URL(fileURLWithPath: args[2], isDirectory: true)) }
                 catch { print("Session switch check failed: \(error)"); exit(1) }
             case "evaluation-turn":
                 alarm(120)
@@ -233,7 +233,7 @@ struct Benchmark {
     }
 
     static func usage() -> Never {
-        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory> | waterfall-scroll <artifact-directory> | session-tabs <artifact-directory> | session-switch <artifact-directory> | evaluation-turn <fixture-directory>]")
+        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory> | waterfall-scroll <artifact-directory> | session-tabs <artifact-directory> | session-switch <artifact-directory> | switch-tabs <artifact-directory> | switch-keys <artifact-directory> | evaluation-turn <fixture-directory>]")
         exit(2)
     }
 
