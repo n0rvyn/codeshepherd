@@ -1153,7 +1153,9 @@ final class SessionEvaluationCoordinator: ObservableObject {
         let target = value.evaluatorTarget
         let cwd = workspace?.sessions[session]?.cwd
         async let sourceAttachments = SessionEvaluationAttachment.load(reviewed, target: target)
-        async let outputImages = SessionEvaluationAttachment.outputImages(sessionEvidence, cwd: cwd, target: target)
+        let origin = value.origin.nativeID == session ? value.origin : nil
+        async let outputImages = SessionEvaluationAttachment.outputImages(sessionEvidence, cwd: cwd,
+                                                                          target: target, origin: origin)
         let attachments = await sourceAttachments + outputImages
         try Task.checkCancellation()
         let evidence = sessionEvidence + attachments.compactMap(\.evidence)

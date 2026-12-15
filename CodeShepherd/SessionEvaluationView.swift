@@ -343,7 +343,7 @@ struct SessionEvaluationView: View {
     @State private var confirmingReevaluation = false
     @State private var reviewedReevaluation: SessionEvaluation?
 
-    private struct Inspection: Identifiable {
+    struct Inspection: Identifiable {
         let id = UUID()
         let task: SessionEvaluation
         let attempt: SessionEvaluation.Attempt
@@ -1901,7 +1901,25 @@ struct SessionEvaluationView: View {
         .font(.callout)
     }
 
-    private func inspectionSheet(_ inspection: Inspection) -> some View {
+    @ViewBuilder
+    private func unknownDetails(_ result: SessionEvaluation.Result) -> some View {
+        let missing = (result.missingEvidence ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let check = result.correctiveFeedback?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !missing.isEmpty || !check.isEmpty {
+            Divider()
+            if !missing.isEmpty {
+                Text("Missing evidence").font(.callout.weight(.semibold)).foregroundStyle(verdictColor(.unknown))
+                Text(missing.joined(separator: "\n")).font(.callout).textSelection(.enabled)
+            }
+            if !check.isEmpty {
+                Text("Suggested check").font(.callout.weight(.semibold))
+                Text(check).font(.callout).textSelection(.enabled)
+            }
+        }
+    }
+
+    func inspectionSheet(_ inspection: Inspection) -> some View {
         let results = inspection.attempt.results.filter { inspection.criterion == nil || $0.criterion == inspection.criterion }
         let ids = Set(results.flatMap(\.evidence))
         let evidence = inspection.attempt.evidence.filter { inspection.criterion == nil || ids.contains($0.id) }
@@ -1954,6 +1972,7 @@ struct SessionEvaluationView: View {
                                             Text(method).font(.caption).foregroundStyle(.secondary)
                                         }
                                     }
+                                    if result.verdict == .unknown { unknownDetails(result) }
                                 }
                                 .padding(Design.rowInset)
                                 .background(.quaternary.opacity(Design.cardOpacity),

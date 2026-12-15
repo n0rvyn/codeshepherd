@@ -653,6 +653,68 @@ final class SessionEvaluationTests: XCTestCase {
         }
     }
 
+    func testGeneratedImagesAreBoundToOriginalCodexSession() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        let project = root.appending(path: "project")
+        let home = root.appending(path: ".codex")
+        let thread = UUID().uuidString.lowercased()
+        let other = UUID().uuidString.lowercased()
+        let images = home.appending(path: "generated_images")
+        let own = images.appending(path: thread)
+        let sibling = images.appending(path: other)
+        defer { try? files.removeItem(at: root) }
+        for folder in [project, own, sibling] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let png = try XCTUnwrap(Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNg+A8AAQIBAEK+vGgAAAAASUVORK5CYII="))
+        let image = own.appending(path: "exec-preview.png")
+        let unrelated = sibling.appending(path: "other.png")
+        let saved = project.appending(path: "Log screenshot.png")
+        for file in [image, unrelated, saved] { try png.write(to: file) }
+        try files.createSymbolicLink(at: own.appending(path: "alias.png"), withDestinationURL: unrelated)
+        let answer = """
+        ```text
+        \(image.path)
+        \(saved.path)
+        \(unrelated.path)
+        \(own.path)/alias.png
+        ```
+        \(image.path)
+        """
+        let reply = SessionEvaluation.Evidence(id: "reply", turn: "turn", kind: "agentMessage", title: "",
+            detail: answer, command: nil, exitCode: nil)
+        let target = try openAIResponsesTarget()
+        func collect(_ origin: SessionOrigin) async -> [SessionEvaluationAttachment.Input] {
+            await SessionEvaluationAttachment.outputImages([reply], cwd: project.path, target: target,
+                                                          origin: origin, codexHome: home)
+        }
+        let inputs = await collect(.local(.codex, id: thread))
+        XCTAssertEqual(inputs.compactMap { $0.evidence?.title }, ["exec-preview.png", "Log screenshot.png"])
+        XCTAssertEqual(inputs.map { $0.receipt.name }, ["exec-preview.png", "Log screenshot.png", "other.png", "alias.png"])
+        XCTAssertTrue(inputs.suffix(2).allSatisfy { $0.content == nil && $0.receipt.limitation != nil })
+        for origin in [SessionOrigin.local(.claudeCode, id: thread), .local(.codex, id: "../" + thread),
+                       .init(platform: .codex, connection: "socket:other", nativeID: thread)] {
+            let excluded = await collect(origin)
+            XCTAssertEqual(excluded.compactMap { $0.evidence?.title }, ["Log screenshot.png"])
+        }
+        let textOnly = EvaluationJudgeTarget(runtime: .codex, provider: "fixture",
+            endpoint: try XCTUnwrap(URL(string: "codeshepherd-runtime://codex")), acceptsImages: false)
+        let unsupported = await SessionEvaluationAttachment.outputImages([reply], cwd: project.path, target: textOnly,
+            origin: .local(.codex, id: thread), codexHome: home)
+        XCTAssertEqual(unsupported.count, 4)
+        XCTAssertTrue(unsupported.allSatisfy { $0.content == nil && $0.receipt.limitation != nil })
+        let redirected = UUID().uuidString.lowercased()
+        try files.createSymbolicLink(at: images.appending(path: redirected), withDestinationURL: sibling)
+        let link = SessionEvaluation.Evidence(id: "link", turn: "turn", kind: "agentMessage", title: "",
+            detail: "[Image](\(images.path)/\(redirected)/other.png)", command: nil, exitCode: nil)
+        let escaped = await SessionEvaluationAttachment.outputImages([link], cwd: project.path, target: target,
+            origin: .local(.codex, id: redirected), codexHome: home)
+        XCTAssertEqual(escaped.count, 1)
+        XCTAssertNil(escaped.first?.content)
+    }
+
     func testAssistantScreenshotsRespectProjectBoundaryAcrossTemporaryAliases() async throws {
         let files = FileManager.default
         let name = UUID().uuidString
@@ -879,6 +941,30 @@ final class SessionEvaluationTests: XCTestCase {
         let context = try XCTUnwrap(legacyRequest.objects("input").last?.string("content"))
         XCTAssertFalse(context.contains("verificationResults"))
         XCTAssertFalse(context.contains("{{verification_results}}"))
+    }
+
+    func testUnknownRequiresAnActionableAutomaticEvidenceCheck() throws {
+        var value = try makeTask()
+        value.automated = true
+        var attempt = SessionEvaluation.Attempt(version: 1, turn: "initial", automatic: true,
+            started: .now, ended: .now, evidence: [])
+        attempt.judgmentSchemaVersion = SessionEvaluation.judgmentSchemaVersion
+        attempt.results = [.init(criterion: criterion.id, verdict: .unknown, evidence: [],
+            rationale: "The check was not recorded.", missingEvidence: ["Exit status"],
+            correctiveFeedback: "Run the check and report its exit status.")]
+        value.autoFeedback = false
+        XCTAssertFalse(value.canRepair(attempt))
+        value.autoFeedback = true
+        XCTAssertTrue(value.canRepair(attempt))
+        var manual = SessionEvaluation.Attempt(version: 1, turn: "initial", automatic: false,
+            started: .now, ended: .now, evidence: [], results: attempt.results)
+        manual.judgmentSchemaVersion = attempt.judgmentSchemaVersion
+        XCTAssertFalse(value.canRepair(manual))
+        attempt.results[0].missingEvidence = ["  "]
+        XCTAssertFalse(value.canRepair(attempt))
+        attempt.results[0].missingEvidence = ["User approval"]
+        attempt.results[0].correctiveFeedback = nil
+        XCTAssertFalse(value.canRepair(attempt))
     }
 
     func testUnknownAndManualResultsDoNotTriggerRepair() throws {
