@@ -1991,16 +1991,30 @@ final class SessionEvaluationTests: XCTestCase {
 
     @MainActor
     func testAutomaticEvaluationWaitsForDeliveryAndResumesFeedbackInTheSameSession() async throws {
-        try await verifyFeedbackAfterPatchUpdate(toggleFeedback: false)
+        try await verifyFeedbackAfterPatchUpdate(.uninterrupted)
     }
 
     @MainActor
     func testDisabledFeedbackWaitsForReactivationAfterPatchUpdate() async throws {
-        try await verifyFeedbackAfterPatchUpdate(toggleFeedback: true)
+        try await verifyFeedbackAfterPatchUpdate(.feedbackOff)
     }
 
     @MainActor
-    private func verifyFeedbackAfterPatchUpdate(toggleFeedback: Bool) async throws {
+    func testDisablingEvaluationBlocksPendingFeedbackUntilBothSwitchesAreOn() async throws {
+        try await verifyFeedbackAfterPatchUpdate(.evaluationOff)
+    }
+
+    @MainActor
+    func testManualReevaluationWhileAutomationIsOffDoesNotSendFeedback() async throws {
+        try await verifyFeedbackAfterPatchUpdate(.manualWhileOff)
+    }
+
+    private enum FeedbackScenario {
+        case uninterrupted, feedbackOff, evaluationOff, manualWhileOff
+    }
+
+    @MainActor
+    private func verifyFeedbackAfterPatchUpdate(_ scenario: FeedbackScenario) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2117,7 +2131,7 @@ final class SessionEvaluationTests: XCTestCase {
                 } else {
                     var result = try XCTUnwrap(try JSONSerialization.jsonObject(
                         with: Data(self.evaluatorFixture(body, model: model).text.utf8)) as? JSONObject)
-                    if modelRequests == 3 {
+                    if modelRequests == 3 && scenario != .manualWhileOff {
                         let criterionID = try XCTUnwrap(context.objects("criteria").first?.string("id"))
                         result["results"] = [["criterion": criterionID, "verdict": "unknown", "evidence": [],
                             "rationale": "No fresh check output", "missingEvidence": ["Current exit status"],
@@ -2158,6 +2172,37 @@ final class SessionEvaluationTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(20))
             }
             XCTFail("Timed out: \(coordinator.error ?? coordinator.active("root")?.issue ?? "no issue recorded")")
+        }
+        func verifyOtherSessionGoal() async throws {
+            let beforeGoal = modelRequests
+            let now = floor(Date.now.timeIntervalSince1970)
+            let goalURL = directory.appending(path: "goal.json")
+            var goal: JSONObject = ["threadId": "other", "status": "active", "objective": "Finish the target",
+                                    "createdAt": now, "updatedAt": now]
+            try JSONSerialization.data(withJSONObject: goal).write(to: goalURL)
+            event("turn/started", ["threadId": "other", "turn": ["id": "goal-progress", "status": "inProgress",
+                                  "startedAt": now]])
+            end("goal-progress", session: "other", reply: "The goal is active.")
+            await coordinator.reconcile("other")
+            XCTAssertNil(coordinator.active("other"))
+            XCTAssertEqual(modelRequests, beforeGoal)
+            event("turn/started", ["threadId": "other", "turn": ["id": "goal-finish", "status": "inProgress",
+                                  "startedAt": now]])
+            end("goal-finish", session: "other", reply: "The goal is complete.")
+            XCTAssertEqual(workspace.latestEvaluationTurn("other", ignoring: []), "goal-finish")
+            await coordinator.reconcile("other")
+            goal["status"] = "complete"
+            try JSONSerialization.data(withJSONObject: goal).write(to: goalURL)
+            event("thread/goal/updated", ["threadId": "other", "goal": goal, "turnId": "goal-finish"])
+            try await waitUntil { coordinator.active("other")?.latestAttempt?.ended != nil }
+            XCTAssertEqual(modelRequests, beforeGoal + 2)
+            XCTAssertEqual(coordinator.deliveryHistory.checks["other"]?["goal-finish"]?.goalObjective, "Finish the target")
+            XCTAssertNil(coordinator.deliveryHistory.checks["other"]?["goal-finish"]?.checkTurn)
+            XCTAssertEqual(coordinator.active("other")?.terminals.map(\.turn), ["goal-progress", "goal-finish"])
+            XCTAssertTrue(coordinator.active("other")?.latestAttempt?.evidence.contains {
+                $0.kind == "goalStatus" && $0.turn == "goal-finish" && $0.detail == "Finish the target"
+            } == true)
+            XCTAssertTrue(coordinator.active("other")?.dispatches.isEmpty == true)
         }
         start("interrupted")
         try await coordinator.enableAutomaticEvaluation(coordinator.automationReview("root"))
@@ -2210,10 +2255,50 @@ final class SessionEvaluationTests: XCTestCase {
         let original = try XCTUnwrap(pending.terminals.last?.evidence.first { $0.kind == "fileChange" })
         XCTAssertNil(original.detail)
         XCTAssertEqual(pending.latestAttempt?.evidence.first { $0.id == original.id }?.detail, "+let target = 1")
-        if toggleFeedback { try await coordinator.setAutomaticFeedback("root", enabled: false) }
+        XCTAssertEqual(pending.latestAttempt?.results.first?.verdict, .fail)
+        switch scenario {
+        case .uninterrupted: break
+        case .feedbackOff:
+            try await coordinator.setAutomaticFeedback("root", enabled: false)
+        case .evaluationOff, .manualWhileOff:
+            try await coordinator.enableAutomaticEvaluation(coordinator.automationReview("other"))
+            try await coordinator.disableAutomaticEvaluation("root")
+            XCTAssertEqual(coordinator.automation("other")?.enabled, true)
+            XCTAssertEqual(coordinator.automation("root")?.enabled, false)
+            XCTAssertFalse(coordinator.feedbackEnabled("root"))
+        }
         event("serverRequest/resolved", ["threadId": "root", "requestId": "question"])
         event("serverRequest/resolved", ["threadId": "root", "requestId": "question"])
-        if toggleFeedback {
+        if scenario == .evaluationOff || scenario == .manualWhileOff {
+            try await waitUntil { !coordinator.working.contains("root") }
+            await coordinator.reconcile("root")
+            XCTAssertFalse(workspace.pending.contains { $0.thread == "root" })
+            XCTAssertEqual(modelRequests, 2)
+            XCTAssertTrue(coordinator.active("root")?.dispatches.isEmpty == true)
+            if scenario == .manualWhileOff {
+                try await coordinator.reEvaluate("root")
+                let task = try XCTUnwrap(coordinator.active("root"))
+                XCTAssertEqual(modelRequests, 3)
+                XCTAssertEqual(task.latestAttempt?.automatic, false)
+                XCTAssertEqual(task.latestAttempt?.results.first?.verdict, .fail)
+                XCTAssertNil(task.latestAttempt?.issue)
+                XCTAssertTrue(task.dispatches.isEmpty)
+                XCTAssertEqual(coordinator.automation("root")?.enabled, false)
+                start("while-off", text: "Check the target again.")
+                end("while-off", reply: "The requested check is delivered.")
+                try await waitUntil { !coordinator.working.contains("root") }
+                await coordinator.reconcile("root")
+                XCTAssertNil(coordinator.deliveryHistory.checks["root"]?["while-off"])
+                XCTAssertEqual(modelRequests, 3)
+                try await verifyOtherSessionGoal()
+                XCTAssertEqual(coordinator.active("root")?.attempts.count, 2)
+                XCTAssertTrue(coordinator.active("root")?.dispatches.isEmpty == true)
+                return
+            }
+            try await coordinator.enableAutomaticEvaluation(coordinator.automationReview("root"))
+            XCTAssertFalse(coordinator.feedbackEnabled("root"))
+        }
+        if scenario == .feedbackOff || scenario == .evaluationOff {
             await coordinator.reconcile("root")
             try await waitUntil { coordinator.active("root")?.autoFeedback == false }
             XCTAssertFalse(workspace.pending.contains { $0.thread == "root" })
@@ -2231,34 +2316,7 @@ final class SessionEvaluationTests: XCTestCase {
         XCTAssertEqual(actual.invocations.map(\.role), [.generator, .evaluator, .evaluator, .evaluator])
         XCTAssertEqual(actual.remainingRequests, 1)
         try await coordinator.enableAutomaticEvaluation(coordinator.automationReview("other"))
-        let now = floor(Date.now.timeIntervalSince1970)
-        let goalURL = directory.appending(path: "goal.json")
-        var goal: JSONObject = ["threadId": "other", "status": "active", "objective": "Finish the target",
-                                "createdAt": now, "updatedAt": now]
-        try JSONSerialization.data(withJSONObject: goal).write(to: goalURL)
-        event("turn/started", ["threadId": "other", "turn": ["id": "goal-progress", "status": "inProgress",
-                              "startedAt": now]])
-        end("goal-progress", session: "other", reply: "The goal is active.")
-        await coordinator.reconcile("other")
-        XCTAssertNil(coordinator.active("other"))
-        XCTAssertEqual(modelRequests, 4)
-        event("turn/started", ["threadId": "other", "turn": ["id": "goal-finish", "status": "inProgress",
-                              "startedAt": now]])
-        end("goal-finish", session: "other", reply: "The goal is complete.")
-        XCTAssertEqual(workspace.latestEvaluationTurn("other", ignoring: []), "goal-finish")
-        await coordinator.reconcile("other")
-        goal["status"] = "complete"
-        try JSONSerialization.data(withJSONObject: goal).write(to: goalURL)
-        event("thread/goal/updated", ["threadId": "other", "goal": goal, "turnId": "goal-finish"])
-        try await waitUntil { coordinator.active("other")?.latestAttempt?.ended != nil }
-        XCTAssertEqual(modelRequests, 6)
-        XCTAssertEqual(coordinator.deliveryHistory.checks["other"]?["goal-finish"]?.goalObjective, "Finish the target")
-        XCTAssertNil(coordinator.deliveryHistory.checks["other"]?["goal-finish"]?.checkTurn)
-        XCTAssertEqual(coordinator.active("other")?.terminals.map(\.turn), ["goal-progress", "goal-finish"])
-        XCTAssertTrue(coordinator.active("other")?.latestAttempt?.evidence.contains {
-            $0.kind == "goalStatus" && $0.turn == "goal-finish" && $0.detail == "Finish the target"
-        } == true)
-        XCTAssertTrue(coordinator.active("other")?.dispatches.isEmpty == true)
+        try await verifyOtherSessionGoal()
         try await coordinator.disableAutomaticEvaluation("root")
         XCTAssertEqual(coordinator.automation("other")?.enabled, true)
         XCTAssertEqual(coordinator.automation("root")?.enabled, false)
