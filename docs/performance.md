@@ -50,4 +50,3 @@ python3 -B -m unittest discover -s Tools -p test_session_switch_gate.py
 ```
 
 On December 15, the [Release run](../.build/releases/release.jumZUl/performance/switch-tabs-budget.log) passed all six switch limits. The long and short strip medians were 146.5 and 148.0 ms. The corresponding pane medians were 185.4 and 180.1 ms. First visit measured 346.7 ms and Inspector return measured 240.3 ms. A [replay of the earlier timings](../.build/gate81/replay-slow.log) exceeded five limits and blocked packaging in an isolated script test. The full run also blocked packaging because [cold render](../.build/releases/release.jumZUl/performance/cold-render.log), [interactions](../.build/releases/release.jumZUl/performance/interactions.log) and [waterfall scroll](../.build/releases/release.jumZUl/performance/waterfall-scroll-budget.log) exceeded their separate budgets.
-
