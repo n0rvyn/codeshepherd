@@ -264,7 +264,12 @@ struct WorkView: View {
             .background(Color(nsColor: .textBackgroundColor))
         }
         .contentShape(Rectangle())
-        .onDrop(of: [.fileURL], delegate: SessionFileDrop(workspace: workspace))
+        .overlay {
+            // Receive files ahead of TextEditor's path-only insertion without intercepting clicks.
+            Color.clear.contentShape(Rectangle())
+                .onDrop(of: [.fileURL], delegate: SessionFileDrop(workspace: workspace))
+                .allowsHitTesting(false)
+        }
         .overlayPreferenceValue(SessionTitleEditBounds.self) { edit in
             if let edit {
                 GeometryReader { proxy in
@@ -933,7 +938,7 @@ struct WorkView: View {
         let draft = SessionChatDraft.saved(in: workspace, thread: thread)
         let action = workspace.sessionChatAction(for: thread)
         func submit(_ action: Workspace.SessionChatAction) {
-            guard !draft.isSending else { return }
+            guard draft.canSubmit else { return }
             draft.isSending = true
             let input = draft.text
             let commands = draft.slashSelections
@@ -1502,7 +1507,6 @@ private struct NewSessionForm: View, Equatable {
             }
             .padding(Theme.Conversation.composerInset)
             .frame(minHeight: Theme.NewSession.editorHeight)
-            .onDrop(of: [UTType.fileURL], isTargeted: nil, perform: receiveFiles)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: Theme.Conversation.composerRadius))
             .overlay(RoundedRectangle(cornerRadius: Theme.Conversation.composerRadius).strokeBorder(.quaternary))
 
@@ -1525,6 +1529,11 @@ private struct NewSessionForm: View, Equatable {
         .disabled(preparing)
         .padding(Theme.NewSession.inset)
         .frame(width: Theme.NewSession.width)
+        .overlay {
+            Color.clear.contentShape(Rectangle())
+                .onDrop(of: [UTType.fileURL], isTargeted: nil, perform: receiveFiles)
+                .allowsHitTesting(false)
+        }
         .task {
             await Task.yield()
             editingPrompt = true
@@ -1551,9 +1560,11 @@ private struct NewSessionForm: View, Equatable {
 
     private func receiveFiles(_ providers: [NSItemProvider]) -> Bool {
         guard !providers.isEmpty, !preparing, !status.starting else { return false }
+        let expected = providers.count
         pendingDrops += 1
-        TemporaryScreenshot.loadFiles(providers) { files in
+        TemporaryScreenshot.loadFiles(providers, dragItems: NSPasteboard(name: .drag).pasteboardItems ?? []) { files in
             defer { pendingDrops -= 1 }
+            if files.count != expected { workspace.error = TemporaryScreenshot.dropError }
             guard !files.isEmpty else { return }
             screenshots.record(files)
             editablePrompt.wrappedValue = TemporaryScreenshot.appending(files, to: prompt)
@@ -1893,6 +1904,8 @@ final class SessionChatDraft: ObservableObject {
     @Published var text: String
     @Published var error: String?
     @Published fileprivate(set) var isSending = false
+    @Published private var pendingDrops = 0
+    var canSubmit: Bool { !isSending && pendingDrops == 0 }
     var slashSelections: [CodexSlashCommand] = []
     var droppedScreenshots: [String: URL] = [:]
     private var recalledMessages: [String] = []
@@ -1915,6 +1928,21 @@ final class SessionChatDraft: ObservableObject {
     func edit(_ value: String) {
         if value != text { clearRecall() }
         replaceText(value)
+    }
+
+    func receiveFiles(_ providers: [NSItemProvider], dragItems: [NSPasteboardItem] = []) {
+        let expected = providers.count
+        pendingDrops += 1
+        TemporaryScreenshot.loadFiles(providers, dragItems: dragItems) { files in
+            defer { self.pendingDrops -= 1 }
+            if !files.isEmpty {
+                for item in files {
+                    if let copy = item.screenshot { self.droppedScreenshots[item.path] = copy }
+                }
+                self.edit(TemporaryScreenshot.appending(files, to: self.text))
+            }
+            if files.count != expected { self.error = TemporaryScreenshot.dropError }
+        }
     }
 
     func recallMessage(older: Bool, history: () -> [String]) -> Bool {
@@ -1969,13 +1997,7 @@ private struct SessionFileDrop: DropDelegate {
         let providers = info.itemProviders(for: [.fileURL])
         guard !providers.isEmpty else { return false }
         let draft = SessionChatDraft.saved(in: workspace, thread: session.id)
-        TemporaryScreenshot.loadFiles(providers) { files in
-            guard !files.isEmpty else { return }
-            for item in files {
-                if let copy = item.screenshot { draft.droppedScreenshots[item.path] = copy }
-            }
-            draft.edit(TemporaryScreenshot.appending(files, to: draft.text))
-        }
+        draft.receiveFiles(providers, dragItems: NSPasteboard(name: .drag).pasteboardItems ?? [])
         return true
     }
 }
@@ -2004,34 +2026,74 @@ struct OpeningScreenshots {
 
 enum TemporaryScreenshot {
     typealias File = (path: String, screenshot: URL?)
+    static let dropError = String(localized: "Couldn’t read one or more file paths. Drop the missing files again.")
 
     static func appending(_ files: [File], to text: String) -> String {
         let separator = text.isEmpty || text.hasSuffix("\n") ? "" : "\n"
         return text + separator + files.map(\.path).joined(separator: "\n")
     }
 
-    @MainActor static func loadFiles(_ providers: [NSItemProvider], complete: @escaping @MainActor ([File]) -> Void) {
-        let files = providers.map { provider in
-            AsyncStream<File> { continuation in
-                let stage: @MainActor @Sendable (URL) -> Void = { url in
-                    TemporaryScreenshot.copyDropped(url, provider: provider) { copy in
-                        continuation.yield((url.path, copy))
-                        continuation.finish()
-                    }
+    private struct ImageData: Sendable {
+        let bytes: Data
+        let fileExtension: String
+    }
+
+    // A macOS screenshot can arrive with an empty SwiftUI provider. Read the URL and
+    // bytes from the same pasteboard item while the drag is active.
+    @MainActor private static func snapshot(_ item: NSPasteboardItem) -> (URL, ImageData?)? {
+        guard let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL else { return nil }
+        if matches(url.path) {
+            for type in item.types {
+                guard let ext = transferFormats[type.rawValue],
+                      let bytes = item.data(forType: type), !bytes.isEmpty else { continue }
+                return (url, ImageData(bytes: bytes, fileExtension: ext))
+            }
+        }
+        return (url, nil)
+    }
+
+    @MainActor private static func representation(_ provider: NSItemProvider, type: String) -> AsyncStream<Data> {
+        AsyncStream { stream in
+            _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                if let data, !data.isEmpty { stream.yield(data) }
+                stream.finish()
+            }
+        }
+    }
+
+    @MainActor static func loadFiles(_ providers: [NSItemProvider], dragItems: [NSPasteboardItem] = [],
+                                     complete: @escaping @MainActor ([File]) -> Void) {
+        let items = dragItems.compactMap(snapshot)
+        var images: [String: ImageData] = [:]
+        for (url, image) in items { images[url.path] = image }
+        // Only use positional fallback for a complete set. A partial set could associate
+        // the wrong file with an unreadable provider.
+        let files = providers.enumerated().map { index, provider -> Task<File?, Never> in
+            let fallback = items.count == providers.count ? items[index].0 : nil
+            let address = representation(provider, type: UTType.fileURL.identifier)
+            let format = provider.registeredTypeIdentifiers.first { transferFormats[$0] != nil }
+            let payload = format.map { representation(provider, type: $0) }
+            return Task.detached(priority: .utility) { [images] in
+                let data = await address.first { _ in true }
+                let provided = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                guard let url = provided ?? fallback, url.isFileURL else { return nil }
+                guard matches(url.path) else { return (url.path, nil) }
+                var source = images[url.path]
+                if source == nil, let format, let ext = transferFormats[format],
+                   let bytes = await payload?.first(where: { _ in true }) {
+                    source = ImageData(bytes: bytes, fileExtension: ext)
                 }
-                _ = provider.loadDataRepresentation(for: .fileURL) { data, _ in
-                    guard let data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else {
-                        continuation.finish()
-                        return
-                    }
-                    Task { @MainActor in stage(url) }
+                if let source {
+                    let name = url.deletingPathExtension().lastPathComponent + "." + source.fileExtension
+                    if let copy = try? stage(source.bytes, named: name) { return (url.path, copy) }
                 }
+                return (url.path, try? stage(Data(contentsOf: url), named: url.lastPathComponent))
             }
         }
         Task { @MainActor in
             var results: [File] = []
             for file in files {
-                for await item in file { results.append(item) }
+                if let item = await file.value { results.append(item) }
             }
             complete(results)
         }
@@ -2046,25 +2108,6 @@ enum TemporaryScreenshot {
 
     static func matches(_ path: String) -> Bool {
         path.range(of: "^\(pathPattern)$", options: [.regularExpression, .caseInsensitive]) != nil
-    }
-
-    static func copyDropped(_ original: URL, provider: NSItemProvider, complete: @escaping @Sendable (URL?) -> Void) {
-        guard matches(original.path) else {
-            complete(nil)
-            return
-        }
-        guard let identifier = provider.registeredTypeIdentifiers.first(where: { transferFormats[$0] != nil }),
-              let fileExtension = transferFormats[identifier] else {
-            Task.detached(priority: .utility) {
-                complete(try? stage(Data(contentsOf: original), named: original.lastPathComponent))
-            }
-            return
-        }
-        _ = provider.loadDataRepresentation(forTypeIdentifier: identifier) { data, _ in
-            let name = original.deletingPathExtension().lastPathComponent
-            let copy = data.flatMap { try? stage($0, named: name + "." + fileExtension) }
-            complete(copy ?? (try? stage(Data(contentsOf: original), named: original.lastPathComponent)))
-        }
     }
 
     static func submission(_ input: String, copies: [String: URL], droppedPaths: Set<String>? = nil) async throws -> String {
@@ -2170,11 +2213,11 @@ struct SessionChatComposer: View {
     @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
 
     private var canSend: Bool {
-        !draft.isSending && limitation == nil && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        draft.canSubmit && limitation == nil && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var canSendNow: Bool {
-        sendNow != nil && !draft.isSending && !sendsShellCommand && (canSend || hasQueuedMessages)
+        sendNow != nil && draft.canSubmit && !sendsShellCommand && (canSend || hasQueuedMessages)
     }
 
     private func handleSendNowShortcut(_ press: KeyPress) -> KeyPress.Result {

@@ -3093,6 +3093,44 @@ final class WorkspaceTests: XCTestCase {
 struct OpeningScreenshotTests {
     private let path = "/var/folders/fixture/drop/T/TemporaryItems/NSIRD_screencaptureui_test/Screen shot.png"
 
+    @Test @MainActor func screenshotThumbnailWithEmptyProviderRetainsPathAndBytes() async throws {
+        let item = NSPasteboardItem()
+        item.setString(URL(fileURLWithPath: path).absoluteString, forType: .fileURL)
+        let bytes = Data("floating screenshot".utf8)
+        item.setData(bytes, forType: .png)
+        let files = await withCheckedContinuation { continuation in
+            TemporaryScreenshot.loadFiles([NSItemProvider()], dragItems: [item]) {
+                continuation.resume(returning: $0)
+            }
+        }
+        let copy = try #require(files.first?.screenshot)
+        defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+        #expect(files.first?.path == path)
+        #expect(try Data(contentsOf: copy) == bytes)
+    }
+
+    @Test @MainActor func fileOnlyProviderUsesMatchingDragItemBeforeItExpires() async throws {
+        let url = URL(fileURLWithPath: path)
+        let provider = NSItemProvider(object: url as NSURL)
+        let bytes = Data("original screenshot".utf8)
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .fileURL)
+        item.setData(bytes, forType: .png)
+        let unrelated = NSPasteboardItem()
+        unrelated.setString(url.deletingLastPathComponent().appending(path: "Other.png").absoluteString, forType: .fileURL)
+        unrelated.setData(Data("different screenshot".utf8), forType: .png)
+        let files = await withCheckedContinuation { continuation in
+            TemporaryScreenshot.loadFiles([provider], dragItems: [unrelated, item]) {
+                continuation.resume(returning: $0)
+            }
+            item.setData(Data(), forType: .png)
+        }
+        let copy = try #require(files.first?.screenshot)
+        defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+        #expect(files.first?.path == path)
+        #expect(try Data(contentsOf: copy) == bytes)
+    }
+
     @Test @MainActor func providerBytesReplaceOnlyDroppedScreenshot() async throws {
         let provider = NSItemProvider()
         let url = URL(fileURLWithPath: path)
@@ -3171,6 +3209,57 @@ struct OpeningScreenshotTests {
 
 @MainActor
 struct MessageCompositionTests {
+    @Test func partialDropKeepsReadablePathsAndReportsFailure() async throws {
+        let draft = SessionChatDraft("Inspect")
+        let invalid = NSItemProvider()
+        invalid.registerDataRepresentation(forTypeIdentifier: "public.file-url", visibility: .all) { done in
+            done(Data("https://example.org/image.png".utf8), nil)
+            return nil
+        }
+        draft.receiveFiles([invalid, NSItemProvider(object: URL(fileURLWithPath: "/tmp/valid.png") as NSURL)])
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !draft.canSubmit, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(draft.canSubmit)
+        #expect(draft.text == "Inspect\n/tmp/valid.png")
+        #expect(draft.error == TemporaryScreenshot.dropError)
+    }
+
+    @Test func pendingDropsStayWithTheirOriginalDraft() async throws {
+        let draft = SessionChatDraft("Inspect")
+        let other = SessionChatDraft("Unaffected")
+        let gate = AsyncStream<Void>.makeStream()
+        let delayed = NSItemProvider()
+        let path = "/tmp/Image sample.png"
+        delayed.registerDataRepresentation(forTypeIdentifier: "public.file-url", visibility: .all) { done in
+            Task {
+                for await _ in gate.stream { break }
+                done(URL(fileURLWithPath: path).dataRepresentation, nil)
+            }
+            return nil
+        }
+        defer { gate.continuation.finish() }
+        draft.receiveFiles([delayed])
+        #expect(!draft.canSubmit)
+        #expect(other.canSubmit)
+        draft.edit("Inspect both")
+        draft.receiveFiles([NSItemProvider(object: URL(fileURLWithPath: "/tmp/example.txt") as NSURL)])
+        let deadline = ContinuousClock.now + .seconds(4)
+        while draft.text == "Inspect both", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(draft.text == "Inspect both\n/tmp/example.txt")
+        #expect(!draft.canSubmit)
+        gate.continuation.yield()
+        while !draft.canSubmit, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(draft.canSubmit)
+        #expect(draft.text == "Inspect both\n/tmp/example.txt\n" + path)
+        #expect(other.text == "Unaffected")
+    }
+
     @Test func markedTextSurvivesComposerRefresh() async throws {
         let draft = SessionChatDraft("去查")
         var sends = 0
