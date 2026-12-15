@@ -30,6 +30,7 @@ This is the source of truth for the card viewport in **Sessions → Workflow →
 
 ## Acceptance
 
+- For [#59](https://github.com/n0rvyn/codeshepherd/issues/59), follow a short Main agent message as the same item wraps. Grow the composer, select the latest card and expand it with the Inspector open. Verify the entire card fits above the composer when its height allows. Run `waterfall-navigation` with `CODESHEPHERD_VERIFY_COMPLETION_ONLY=1` and the isolated SessionChatFixture server.
 - In a populated waterfall, place a Hook after the latest message and start with both offscreen. Click each toolbar control and verify the exact destination by card identity and rendered bounds. Repeat with the Inspector open and check its selected card and pin position.
 - With a completed session and a composer tall enough to reproduce the reported clipping, verify that **Latest** reveals the complete final Hook card. Keep a path to the tail of a card taller than the viewport.
 - Deliver a final message and turn completion together while following with the Inspector open. Verify that the final card stays fully visible. Scroll until the card is partially visible and verify that **Latest** restores it.

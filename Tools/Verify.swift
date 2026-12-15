@@ -779,6 +779,59 @@ struct Verify {
             }
             try require(recoveredLiveTail, "Follow Live left the latest card clipped without a new activity.")
             snapshot("Follow-Live-Corrected-Existing-Tail")
+            let originalDraft = draft.text
+            let initialHeight = viewport.height
+            draft.edit("")
+            let grew = await wait(.seconds(2)) { viewport.height > initialHeight + 10 }
+            try require(grew, "Clearing the draft did not enlarge the card viewport.")
+            let shortDraftHeight = viewport.height
+            let message = "wrapping-tail"
+            let id = "\(thread)/\(turn)/\(message)"
+            var disclosure: CGRect?
+            WorkflowView.messageDisclosureTarget = (id, { disclosure = $0 })
+            defer { WorkflowView.messageDisclosureTarget = nil }
+            WorkflowView.verticalRenderedCardTarget = (fixedTargets.union([id]), recordRenderedCard)
+            workspace.consume(["method": "item/started", "params": ["threadId": thread, "turnId": turn,
+                "item": ["id": message, "type": "agentMessage", "phase": "final_answer", "text": "Export results"]]],
+                received: .now)
+            let shortVisible = await wait(.seconds(2)) { fullyVisible(id) && renderedInClip(id) }
+            try require(shortVisible, "The short message never reached the live viewport.")
+            let shortHeight = try requireValue(frames[id]?.height, "Missing short card height.")
+            item(message, "agentMessage", at: Date.now.timeIntervalSince(base),
+                 ["phase": "final_answer", "text": String(repeating: "Export results include the saved settings. ", count: 18)])
+            func checkTail(_ stage: String) async throws {
+                let visible = await wait(.seconds(2)) {
+                    (frames[id]?.height ?? 0) > shortHeight + 10 && fullyVisible(id) && renderedInClip(id)
+                }
+                try await Task.sleep(for: .milliseconds(160))
+                snapshot(stage)
+                print("\(stage) short height \(shortHeight), card \(String(describing: frames[id])), viewport \(viewport), rendered \(String(describing: renderedCards[id]))")
+                try require(visible && fullyVisible(id) && renderedInClip(id) && workspace.activity?.id == inspectorID,
+                            "\(stage) lost the wrapped message or Inspector.")
+            }
+            try await checkTail("Follow-Wrapped")
+            draft.edit(originalDraft)
+            let shrank = await wait(.seconds(2)) { viewport.height < shortDraftHeight - 10 }
+            try require(shrank, "Multiline input did not shrink the card viewport.")
+            try await checkTail("Follow-Tall-Composer")
+            let wrapped = try requireValue(renderedCards[id], "Missing wrapped card.")
+            try pressWorkflowControl(CGPoint(x: wrapped.midX, y: wrapped.minY + 12), in: window)
+            let selected = await wait(.seconds(2)) { workspace.activity?.id == id }
+            try require(selected, "Clicking the wrapped card did not select it.")
+            try click(disclosure)
+            try await Task.sleep(for: .milliseconds(600))
+            snapshot("Follow-Expanded")
+            let expanded = try requireValue(frames[id], "Expanded card disappeared.")
+            print("Expanded \(expanded), viewport \(viewport), rendered \(String(describing: renderedCards[id]))")
+            try require(expanded.height > wrapped.height && expanded.height < viewport.height,
+                        "Expected an expanded message that fits the viewport.")
+            try require(fullyVisible(id) && renderedInClip(id), "Expanding the selected live message clipped its bottom.")
+            try click(disclosure)
+            workspace.select(try requireValue(workspace.workflowActivity(inspectorID), "Inspector target missing."))
+            item("after-wrap", "commandExecution", at: Date.now.timeIntervalSince(base),
+                 ["status": "completed", "command": "printf done"])
+            let commandVisible = await wait(.seconds(2)) { fullyVisible("\(thread)/\(turn)/after-wrap") }
+            try require(commandVisible, "The command after the expanded message did not appear.")
             try await verifyCompletion(in: turn)
             print("Verified the completed tail, Latest availability while clipped, and native restoration of the full card.")
             return
