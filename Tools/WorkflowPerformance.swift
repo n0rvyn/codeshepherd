@@ -140,7 +140,8 @@ enum WorkflowPerformance {
         return workspace
     }
 
-    static func sessionSwitch(in directory: URL) async throws {
+    static func sessionSwitch(route: String, in directory: URL) async throws {
+        setlinebuf(stdout)
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let history = directory.appending(path: "Sessions", directoryHint: .isDirectory)
@@ -157,6 +158,7 @@ enum WorkflowPerformance {
         guard source.cacheError == nil else { throw Failure.sessionSwitch("fixture save") }
         defer {
             WorkView.sessionRowsTarget = nil
+            WorkView.openTabTarget = nil
             WorkflowView.filterTarget = nil
             WorkflowView.liveActivityRead = nil
             WorkflowView.measurement = nil
@@ -174,15 +176,44 @@ enum WorkflowPerformance {
                   ids.allSatisfy({ !workspace.hasActivities(in: $0) }) else {
                 throw Failure.sessionSwitch("cold destination already loaded")
             }
+            // Open both tabs without reading the long history until the first event.
+            workspace.selectedSession = dense
+            workspace.selectedSession = short
+            var tabs: [String: CGRect] = [:]
+            WorkView.openTabTarget = { tabs[$0] = $1 }
+            for id in [short, dense] {
+                SessionChatDraft.saved(in: workspace, thread: id).edit("Unsent " + id)
+            }
             let window = makeWindow(workspace)
             defer { window.close() }
+            window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
+            window.orderBack(nil)
+            try await Task.sleep(for: .milliseconds(30))
             _ = try render(window)
             guard let host = window.contentView else { throw Failure.eventTarget }
             let inset = window.frame.height - host.bounds.height
+            var captured = Set<String>()
             func select(_ target: String, phase: String, details: () -> Bool) async throws {
-                guard let location = rowLocations[target] else { throw Failure.sessionSwitch("missing row for " + phase) }
+                guard let tab = tabs[target], let row = rowLocations[target] else {
+                    throw Failure.sessionSwitch("missing target for " + phase)
+                }
+                let previous = workspace.selectedSession
                 let start = ContinuousClock.now
-                try mouseClick(window, at: CGPoint(x: location.x, y: location.y - inset))
+                switch route {
+                case "switch-tabs":
+                    let point = CGPoint(x: tab.midX, y: window.frame.height - tab.midY)
+                    guard let button = host.hitTest(point) as? NSButton,
+                          button.sendAction(button.action, to: button.target) else { throw Failure.eventTarget }
+                case "switch-keys":
+                    guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                        modifierFlags: .control, timestamp: ProcessInfo.processInfo.systemUptime,
+                        windowNumber: window.windowNumber, context: nil, characters: "\t",
+                        charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)
+                    else { throw Failure.eventConstruction }
+                    NSApp.sendEvent(event)
+                default:
+                    try mouseClick(window, at: CGPoint(x: row.x, y: row.y - inset))
+                }
                 func awaitState(_ predicate: () -> Bool) async throws -> Double {
                     while !predicate(), start.duration(to: .now) < .seconds(4) {
                         try await Task.sleep(for: .milliseconds(1))
@@ -191,12 +222,34 @@ enum WorkflowPerformance {
                     return Benchmark.milliseconds(start.duration(to: .now))
                 }
                 let selected = try await awaitState { workspace.selectedSession == target }
+                // The selected tab replaces its native activation button with a title editor.
+                // A synchronous model change alone can still capture the outgoing pane.
+                _ = try await awaitState {
+                    guard let previous, let frame = tabs[previous] else { return false }
+                    return host.hitTest(CGPoint(x: frame.midX, y: window.frame.height - frame.midY)) is NSButton
+                }
+                host.layoutSubtreeIfNeeded()
+                let laidOut = Benchmark.milliseconds(start.duration(to: .now))
+                let strip = host.convert(CGRect(x: 0, y: window.frame.height - tab.maxY,
+                                                width: host.bounds.width, height: tab.height), from: nil)
+                guard let highlight = host.bitmapImageRepForCachingDisplay(in: strip) else { throw Failure.render }
+                host.cacheDisplay(in: strip, to: highlight)
+                let highlighted = Benchmark.milliseconds(start.duration(to: .now))
                 let ready = try await awaitState(details)
                 let image = try render(window)
                 let usable = Benchmark.milliseconds(start.duration(to: .now))
-                print(String(format: "%@[%d] selected %.2f ms, data %.2f ms, bitmap %.2f ms",
-                             phase, trial + 1, selected, ready, usable))
-                if trial == 0 { try save(image, to: directory.appending(path: phase + ".png")) }
+                guard workspace.selected?.id == target, workspace.pane == .workflow,
+                      SessionChatDraft.saved(in: workspace, thread: target).text == "Unsent " + target
+                else { throw Failure.sessionSwitch("incorrect destination or draft") }
+                print(String(format: "%@[%d] selected %.2f ms, layout %.2f ms, strip %.2f ms, data %.2f ms, bitmap %.2f ms",
+                             phase, trial + 1, selected, laidOut, highlighted, ready, usable))
+                if trial == 0, captured.insert(phase).inserted {
+                    if phase == "first-long" {
+                        print("Session switch bitmap \(image.pixelsWide)x\(image.pixelsHigh)")
+                    }
+                    try save(highlight, to: directory.appending(path: phase + "-strip.png"))
+                    try save(image, to: directory.appending(path: phase + ".png"))
+                }
             }
             func historyComplete() -> Bool {
                 ids.reduce(0) { $0 + workspace.activities(in: $1).count } == 3_600
@@ -212,8 +265,10 @@ enum WorkflowPerformance {
             guard temporaryHistoryReads == 0 else {
                 throw Failure.sessionSwitch("Vertical Workflow mounted a temporary activity list during restore")
             }
-            try await select(short, phase: "repeat-short") { workspace.hasActivities(in: short) }
-            try await select(dense, phase: "repeat-long", details: historyComplete)
+            for _ in 0..<4 {
+                try await select(short, phase: "repeat-short") { workspace.hasActivities(in: short) }
+                try await select(dense, phase: "repeat-long", details: historyComplete)
+            }
             var toolbar: CGPoint?
             WorkflowView.filterTarget = { toolbar = $0 }
             workspace.objectWillChange.send()
@@ -252,6 +307,7 @@ enum WorkflowPerformance {
                 }
             }
         }
+        print("\(route) complete")
     }
 
     static func sessionTabs(in directory: URL) throws {
