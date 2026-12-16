@@ -12,6 +12,9 @@ This is the source of truth for the card viewport in **Sessions → Workflow →
 - Scrolling up to read older cards pauses Follow Live. Incoming activity leaves the reading position in place while following is paused. History and jump actions remain available after the session ends.
 - When older records are loaded into the waterfall, preserve the reading position within the scrollable bounds.
 - Filters and **Your messages** determine which cards are eligible for navigation. A jump can change the time range to reach its target while retaining those visibility settings.
+- The Live activity type, agent and text filters apply together to the chart and cards. **All** clears the type filter. Closing search clears the query.
+- Expand a shell command to read its output preview and exit code when recorded. **Show full output** opens the Inspector.
+- Answer pending questions in place or in the Inspector. Both use the same draft for the request. Keep the original request visible until the server confirms the reply.
 
 ## Jump controls
 
