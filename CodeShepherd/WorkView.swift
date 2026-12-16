@@ -729,7 +729,7 @@ struct WorkView: View {
             let shell = inspectedShells[session.id].flatMap { id in
                 inspectorSelection.isEmpty ? workspace.chatShellCommands[session.id]?.first { $0.id == id } : nil
             }
-            let showsInspector = workspace.pane == .workflow && (shell != nil || !inspectorSelection.isEmpty)
+            let showsInspector = workspace.pane == .workflow && workflowOrientation == .vertical && (shell != nil || !inspectorSelection.isEmpty)
             let cardID = shell?.id.uuidString ?? workspace.selectedActivity ?? workspace.selectedRequest
             let locateCard: (() -> Void)? = cardID.flatMap { id in
                 offscreenWorkflowCard == id ? { workflowCardToLocate = id } : nil
@@ -948,7 +948,7 @@ struct WorkView: View {
             let screenshots = draft.droppedScreenshots
             draft.edit("")
             let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pending = workflowOrientation == .vertical && !text.isEmpty && !input.hasPrefix("!")
+            let pending = !text.isEmpty && !input.hasPrefix("!")
                 ? workspace.beginWorkflowMessage(text, thread: thread) : nil
             if let pending { workflowMessage[thread] = pending }
             Task {
@@ -2161,7 +2161,7 @@ enum TemporaryScreenshot {
     }
 }
 
-private struct WorkflowShellInspector: View {
+struct WorkflowShellInspector: View {
     let command: SessionShellCommand
     let locateCard: (() -> Void)?
     let close: () -> Void

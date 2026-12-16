@@ -7,6 +7,9 @@ struct InspectorImagePreview: View {
     let path: String
     let directory: String?
     var caption: String? = nil
+    var inline = false
+    var showsCaption = true
+    @MainActor static var renderedInlineImage: ((URL, Bool) -> Void)?
     var openDocument: @MainActor (URL) async throws -> Void = { url in
         _ = try await InspectorImagePreview.openInPreview(url)
     }
@@ -26,11 +29,13 @@ struct InspectorImagePreview: View {
                         catch { openError = error.localizedDescription }
                     }
                 } label: {
+                    let aspect = CGFloat(thumbnail.width) / CGFloat(thumbnail.height)
                     Image(decorative: thumbnail, scale: 1)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: 220)
-                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                        .frame(maxWidth: inline ? min(640, 240 * aspect) : .infinity,
+                               maxHeight: inline ? nil : 220, alignment: inline ? .leading : .center)
+                        .background(.quaternary.opacity(inline ? 0 : 0.35), in: RoundedRectangle(cornerRadius: 8))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                         .contentShape(Rectangle())
                 }
@@ -45,8 +50,15 @@ struct InspectorImagePreview: View {
                 Label("Image unavailable", systemImage: "photo")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            Text(caption ?? path).font(.caption).foregroundStyle(.secondary)
-                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if inline {
+                if showsCaption || (!loading && thumbnail == nil) {
+                    Text(verbatim: caption ?? path).font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text(caption ?? path).font(.caption).foregroundStyle(.secondary)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
             if let openError {
                 Text(openError).font(.caption).foregroundStyle(.secondary)
             }
@@ -65,6 +77,7 @@ struct InspectorImagePreview: View {
             guard !Task.isCancelled else { return }
             thumbnail = result
             loading = false
+            if inline { Self.renderedInlineImage?(url, result != nil) }
         }
     }
 

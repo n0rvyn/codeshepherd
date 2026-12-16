@@ -168,6 +168,17 @@ struct WorkflowView: View {
     @AppStorage(WorkflowPalette.key) private var colorData = Data()
     @AppStorage(WorkflowSettingsView.followLiveKey) private var followLiveByDefault = true
     @VisitState private var pinch: MagnifyGesture.Value? = nil
+    @AppStorage("workflow.waterfallHeight") private var waterfallHeight = 150.0
+    @State private var resizingFrom: Double?
+    @VisitState private var hoveredRow: String? = nil
+    @VisitState private var feedJump: FeedJump? = nil
+    @SessionRemembered("workflow.pendingFocus") private var pendingFocus: String? = nil
+
+    private struct FeedJump: Equatable {
+        let nonce = UUID()
+        let id: String?
+    }
+
     private let recentDuration: TimeInterval = 240
 
     private var frozen: DateInterval? {
@@ -208,7 +219,10 @@ struct WorkflowView: View {
         if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                liveActivity(colors: WorkflowPalette.colors(from: colorData), includesActivities: false).id(root)
+                if orientation == .horizontal {
+                    horizontalFeed(layout, colors: WorkflowPalette.colors(from: colorData), live: false)
+                }
+                liveActivity(colors: WorkflowPalette.colors(from: colorData)).id(root)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -221,7 +235,7 @@ struct WorkflowView: View {
             let viewport = visibleRange(full, live: live)
             VStack(spacing: 0) {
                 HStack {
-                    if orientation == .vertical || full.duration > viewport.duration || zoom != nil || (live && !following) {
+                    Group {
                         VerticalNavigationReader(state: navigationState) { visibility in
                             navigation(full, viewport: viewport, live: live, visibility: visibility)
                         }
@@ -300,7 +314,7 @@ struct WorkflowView: View {
                     .onChange(of: workspace.workflowReveal, initial: true) {
                         guard let reveal = workspace.workflowReveal, lastReveal != reveal else { return }
                         lastReveal = reveal
-                        if orientation == .vertical { feedFilter = FeedFilter() }
+                        feedFilter = FeedFilter()
                         let thread = workspace.activity?.thread ?? workspace.request?.thread
                             ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread } ?? workspace.selectedWorkflowAgent
                         if let item = workspace.activity, let session = workspace.sessions[item.thread] {
@@ -383,7 +397,7 @@ struct WorkflowView: View {
         let jumpEnabled = visibility.hasMessage && !visibility.messageVisible
         let latestDisabled = orientation == .vertical
             ? !visibility.hasActivity || (visibility.activityVisible && (!live || following) && zoom == nil)
-            : viewport.end >= full.end && zoom == nil && (!live || following)
+            : false
         return HStack(spacing: 8) {
             Button {
                 let start = max(full.start, viewport.start.addingTimeInterval(-viewport.duration))
@@ -393,6 +407,7 @@ struct WorkflowView: View {
             }
             .disabled(viewport.start <= full.start)
             Button("Latest") {
+                if orientation == .horizontal { feedJump = FeedJump(id: nil) }
                 if orientation == .vertical {
                     verticalRevealRange = nil
                     trackedSubmission = nil
@@ -501,9 +516,22 @@ struct WorkflowView: View {
             ? AnyLayout(VerticalWorkflowLayout())
             : AnyLayout(VStackLayout(spacing: 0))
         return stack {
-            timelinePlot(layout, size: size, full: full, latest: latest, live: live, colors: colors)
-            liveActivity(colors: colors, includesActivities: layout.hasItems, paired: orientation == .vertical,
-                         arrivals: layout.arrivals)
+            if orientation == .horizontal {
+                let height = min(CGFloat(waterfallHeight), max(28, size.height - 210))
+                sessionNavigator(layout, full: full, live: live)
+                if height >= 128 {
+                    horizontalChart(layout, size: CGSize(width: size.width, height: height - 28),
+                                    domain: full, now: live ? latest : nil, colors: colors)
+                }
+                chartDivider
+                horizontalFeed(layout, colors: colors, live: live).id(root)
+            } else {
+                AnyView(GeometryReader { geometry in
+                    timelineChart(layout, size: geometry.size, domain: full, now: live ? latest : nil,
+                                  latestRecorded: latest, colors: colors)
+                })
+            }
+            if orientation == .vertical { liveActivity(colors: colors) }
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 AnyView(ScrollView {
                     Group {
@@ -537,33 +565,38 @@ struct WorkflowView: View {
                 .frame(height: max(100, min(236, size.height * 0.25)))
                 .padding(.horizontal, 12))
             }
-            if orientation == .horizontal {
-                Spacer(minLength: 0).layoutPriority(-1)
-            }
-            sessionNavigator(layout, full: full, live: live)
+            if orientation == .vertical {
+                sessionNavigator(layout, full: full, live: live)
+            } else { liveActivity(colors: colors) }
         }
     }
 
-    private func timelinePlot(_ layout: Layout, size: CGSize, full: DateInterval, latest: Date,
-                              live: Bool, colors: [WorkflowCategory: Color]) -> AnyView {
-        // Unfinished spans extend through recorded activity. Inspector clocks stay independent.
-        let liveEnd = live ? latest : nil
-        if orientation == .vertical {
-            return AnyView(GeometryReader { geometry in
-                timelineChart(layout, size: geometry.size, domain: full, now: liveEnd,
-                              latestRecorded: latest, colors: colors)
-            })
-        }
-        return AnyView(horizontalChart(layout, size: size, domain: full, now: liveEnd, colors: colors))
+    private func liveActivity(colors: [WorkflowCategory: Color]) -> AnyView {
+        AnyView(WorkflowFooter(workspace: workspace, root: root, colors: colors,
+                               composer: composer, showQuestions: orientation == .vertical)
+            .padding(.horizontal, 12).padding(.bottom, 8))
     }
 
-    private func liveActivity(colors: [WorkflowCategory: Color], includesActivities: Bool, paired: Bool = false,
-                              arrivals: WorkflowArrivals = .init()) -> AnyView {
-        AnyView(WorkflowLiveActivity(workspace: workspace, root: root, colors: colors,
-                             composer: composer, openShell: openShell, includesActivities: includesActivities, paired: paired, arrivals: arrivals,
-                             checks: deliveryHistory.checks[root] ?? [:], expandedDeliveryCheck: $expandedDeliveryCheck)
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8))
+    private var chartDivider: some View {
+        ZStack {
+            Divider()
+            Capsule().fill(.secondary.opacity(0.65)).frame(width: 40, height: 3)
+        }
+        .frame(height: 9).contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global).onChanged { value in
+            let start = resizingFrom ?? waterfallHeight
+            resizingFrom = start
+            let height = start + Double(value.translation.height)
+            waterfallHeight = height < 82 ? 28 : min(456, max(136, height.rounded()))
+        }.onEnded { _ in resizingFrom = nil })
+        .onTapGesture(count: 2) { waterfallHeight = 150 }
+        .onHover { inside in if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() } }
+        .help("Drag to resize the waterfall. Double-click to reset.")
+        .accessibilityElement().accessibilityLabel("Waterfall height")
+        .accessibilityAdjustableAction { direction in
+            waterfallHeight = direction == .increment ? (waterfallHeight < 150 ? 150 : 320)
+                : (waterfallHeight > 150 ? 150 : 28)
+        }
     }
 
     private enum VerticalDimensions {
@@ -974,7 +1007,7 @@ struct WorkflowView: View {
             .frame(minHeight: bottom, alignment: .topLeading)
         return AnyView(Group {
             VStack(spacing: 0) {
-                verticalActivityHeader(layout)
+                activityHeader(layout)
                     .onChange(of: filter) {
                         pinnedCard = nil
                         returningCard = nil
@@ -1503,13 +1536,27 @@ struct WorkflowView: View {
             }
     }
 
-    private func verticalActivityHeader(_ layout: Layout) -> some View {
+    private func activityHeader(_ layout: Layout, pending: [HumanRequest] = []) -> some View {
         HStack(spacing: 10) {
             ViewThatFits {
                 Label("Live activity", systemImage: "waveform").font(.caption.weight(.semibold))
                 Image(systemName: "waveform").accessibilityLabel("Live activity")
             }
-            if !layout.pendingThreads.isEmpty {
+            if orientation == .horizontal, let first = pending.first {
+                Button {
+                    let next = pending.firstIndex { $0.id == pendingFocus }.map { pending[($0 + 1) % pending.count] } ?? first
+                    pendingFocus = next.id
+                    workspace.selectWorkflowRequest(next)
+                    feedJump = FeedJump(id: next.id)
+                } label: {
+                    Text("Needs you · \(pending.count)").foregroundStyle(.orange).font(Feed.metadata.bold())
+                }.buttonStyle(.plain).fixedSize()
+                .help("Go to next pending request")
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                    Self.questionTarget?(first.id, frame)
+                    Self.feedControlTarget?("needs", frame)
+                }.id(first.id)
+            } else if !layout.pendingThreads.isEmpty {
                 Label("Needs you", systemImage: "clock").foregroundStyle(.orange).font(Feed.metadata)
             }
             Spacer(minLength: 0)
@@ -1535,8 +1582,10 @@ struct WorkflowView: View {
                         Text(layout.agentTitles[lane.id] ?? lane.title).tag(Optional(lane.id))
                     }
                 }
-                Divider()
-                WorkflowMessageFilter(isOn: $showsMyMessages)
+                if orientation == .vertical {
+                    Divider()
+                    WorkflowMessageFilter(isOn: $showsMyMessages)
+                }
             } label: {
                 Text(feedFilter.agent.map { $0 == root ? "Main agent" : layout.agentTitles[$0] ?? $0 } ?? "All agents")
                     .lineLimit(1)
@@ -2585,24 +2634,608 @@ struct WorkflowView: View {
         }
     }
 
+    private enum FeedEvent: Identifiable {
+        case activity(Span), shell(SessionShellCommand), group(Span, Int)
+
+        var id: String {
+            switch self {
+            case .activity(let span): span.id
+            case .group(let span, _): "batch/" + span.id
+            case .shell(let command): command.id.uuidString
+            }
+        }
+        var date: Date {
+            switch self {
+            case .activity(let span), .group(let span, _): span.start
+            case .shell(let command): command.started
+            }
+        }
+        var span: Span? {
+            if case .activity(let span) = self { return span }
+            return nil
+        }
+    }
+
+    @SessionRemembered("workflow.feed.openGroups") private var openGroups: Set<String> = []
+
+    // Only compress adjacent, successful events. A chart selection must remain addressable.
+    private static func displayedEvents(_ events: [FeedEvent], openGroups: Set<String>, selectedID: String?,
+                                        recovered: Set<String>) -> [FeedEvent] {
+        var result: [FeedEvent] = []
+        var i = 0
+        while i < events.count {
+            let first = events[i]
+            i += 1
+            guard let span = first.span, let item = span.item, !span.failed, !span.current, !recovered.contains(span.id),
+                  span.isRoutineHook || (item.kind == "commandExecution" && item.exitCode == 0) else {
+                result.append(first)
+                continue
+            }
+            let start = i - 1
+            while i < events.count, let next = events[i].span, !next.current, !next.failed, !recovered.contains(next.id),
+                  let other = next.item, other.kind == item.kind, other.thread == item.thread,
+                  other.turn == item.turn, next.isRoutineHook || other.exitCode == 0 { i += 1 }
+            if i == start + 1 { result.append(first); continue }
+            let group = FeedEvent.group(span, i - start)
+            result.append(group)
+            let members = events[start..<i]
+            if openGroups.contains(group.id) {
+                result.append(contentsOf: members)
+            } else if let selected = members.first(where: { $0.id == selectedID }) {
+                result.append(selected)
+            }
+        }
+        return result
+    }
+
+    @SessionRemembered("workflow.feed.unread") private var unread = 0
+    @SessionRemembered("workflow.activity.follow") private var followsFeed = true
+    @VisitState private var userScrolling = false
+
+    private struct FeedScope: Equatable {
+        let filter: FeedFilter
+        let hidden: Set<WorkflowCategory>
+        let showsMyMessages: Bool
+        let focus: String?
+        let selected: String?
+    }
+
+    private struct FeedSnapshot: Equatable {
+        let scope: FeedScope
+        let ids: [String]
+    }
+
+    private func horizontalFeed(_ layout: Layout, colors: [WorkflowCategory: Color], live: Bool) -> some View {
+        let pending = layout.waits.reversed().filter { $0.finished == nil }
+        let focus = pending.first { $0.id == pendingFocus }?.id
+        let filter = feedFilter
+        let shell = workspace.chatShellCommands[root] ?? []
+        let scope = FeedScope(filter: filter, hidden: hidden, showsMyMessages: showsMyMessages,
+                              focus: focus, selected: pending.isEmpty ? nil : workspace.selectedActivity)
+        let events = layout.filteredEvents(for: scope, pending: pending)
+        let commands = shell.filter { !hidden.contains(.tools) && filter.includes($0, root: root) }
+        let visible = commands.isEmpty ? events : (events + commands.map(FeedEvent.shell)).sorted { $0.date < $1.date }
+        let selected = workspace.selectedActivity ?? workspace.selectedRequest
+        let reply = visible.last { $0.span?.item?.kind == "agentMessage" }
+        return VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                activityHeader(layout, pending: pending)
+                if !visible.isEmpty, !followsFeed || (live && !following) {
+                    Button {
+                        if live { zoom = nil; frozen = nil; setFollowing(true) }
+                        feedJump = FeedJump(id: nil)
+                    } label: {
+                        Label(unread > 0 ? "\(unread) new" : "Latest", systemImage: "arrow.down")
+                    }
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { Self.jumpToLatestTarget?($0) }
+                    .controlSize(.small).fixedSize()
+                }
+                WorkflowMessageFilter(isOn: $showsMyMessages).fixedSize()
+                if let reply {
+                    Button {
+                        followsFeed = false
+                        feedJump = FeedJump(id: reply.id)
+                    } label: { Image(systemName: "text.bubble").frame(width: 24, height: 24) }
+                    .buttonStyle(.plain).help("Jump to latest agent reply")
+                    .accessibilityLabel("Jump to latest agent reply")
+                }
+            }
+            .padding(.horizontal, 8).frame(height: Feed.header)
+            Divider()
+            if workspace.workflowInspectorDestination != nil && selected == nil {
+                inlineDetails
+            }
+            feedScroll(visible, scope: scope, hasShell: !commands.isEmpty, layout: layout, colors: colors, live: live)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: feedFilter) { pendingFocus = nil }
+        .onChange(of: hidden) { pendingFocus = nil }
+        .onChange(of: pending.map(\.id)) {
+            if focus == nil, let previous = pendingFocus {
+                if workspace.selectedRequest == previous { workspace.clearInspectorSelection() }
+                pendingFocus = nil
+            }
+        }
+    }
+
+    private var inlineDetails: some View {
+        InspectorView(workspace: workspace, close: workspace.clearInspectorSelection, explain: explain)
+            .frame(height: 260)
+    }
+
+    private func activityFooter(_ item: Activity) -> some View {
+        let related = workspace.workflowRelatedActivity(to: .activity(item.id))
+        let nearby = workspace.workflowSelection.filter { $0 != .activity(item.id) && !related.contains($0) }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 12) {
+                if item.kind == "userMessage" {
+                    if let sent = item.started ?? item.finished ?? workspace.turns[item.turn]?.started {
+                        Text("Sent \(sent.formatted(date: .omitted, time: .standard))")
+                    }
+                } else {
+                    if let start = item.started { Text("Started \(start.formatted(date: .omitted, time: .standard))") }
+                    if let end = item.finished {
+                        let time = end.formatted(date: .omitted, time: .standard)
+                        Text(item.finishedWithTurn == true ? "Turn ended \(time)" : "Ended \(time)")
+                    }
+                    if item.kind == "agentMessage", let seconds = activityDuration(item) {
+                        Text(durationLabel(seconds))
+                    }
+                }
+                if let turn = workspace.turns[item.turn] {
+                    Button("View turn", systemImage: "arrow.turn.up.right") { workspace.revealWorkflowTurn(turn) }
+                }
+                if let explain {
+                    Button("Explain", systemImage: "sparkles") { explain(.activity(item.id)) }
+                        .background { WorkView.sessionInsightProbe("event-explain") }
+                }
+            }
+            .monospacedDigit()
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+            messageLinks("Related activity", related)
+            messageLinks("Nearby activity", nearby)
+        }
+        .font(Feed.metadata)
+        .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private func messageLinks(_ title: LocalizedStringKey, _ entries: [Workspace.WorkflowSelection]) -> some View {
+        if !entries.isEmpty {
+            DisclosureGroup(title) {
+                ForEach(entries, id: \.self) { entry in
+                    Button { workspace.locateWorkflowEntry(entry) } label: {
+                        switch entry {
+                        case .activity(let id): Text(verbatim: workspace.workflowActivity(id)?.title ?? id)
+                        case .request(let id): Text(verbatim: workspace.requests[id]?.title ?? id)
+                        }
+                    }.buttonStyle(.borderless).lineLimit(1)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func payloadContent(_ value: String, structured: Bool) -> some View {
+        if structured {
+            InspectorContent(raw: value, markdown: false, monospaced: true, framedCode: false)
+        } else {
+            Text(verbatim: value).font(Feed.commandFont).textSelection(.enabled)
+        }
+    }
+
+    private func payload(_ title: LocalizedStringKey, icon: String, value: String, structured: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Label(title, systemImage: icon).foregroundStyle(.secondary)
+                Spacer()
+                copyControl(value)
+            }
+            ViewThatFits(in: .vertical) {
+                payloadContent(value, structured: structured).fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    payloadContent(value, structured: structured)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxHeight: 220, alignment: .topLeading)
+        }
+        .font(Feed.metadata)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    @ViewBuilder
+    private func activityBody(_ item: Activity, span: Span) -> some View {
+        if span.isChatMessage {
+            if span.reviewSummary != nil, let raw = item.detail {
+                DisclosureGroup("Review data") { payload("Review", icon: "shield", value: raw, structured: true) }
+            }
+        } else if let path = item.detail, item.kind == "imageView" || item.kind == "imageGeneration" {
+            let cwd = workspace.sessions[item.thread]?.cwd
+            InspectorImagePreview(path: path, directory: cwd?.isEmpty == false ? cwd : workspace.sessions[root]?.cwd,
+                                  inline: true)
+        } else {
+            if let command = item.command, !command.isEmpty, command != span.feedTitle {
+                payload("Command", icon: "terminal", value: command)
+            }
+            if let input = item.diagnostics?.input, !input.isEmpty, input != item.command {
+                payload("Arguments", icon: "slider.horizontal.3", value: input, structured: true)
+            }
+            if let diagnostics = item.diagnostics {
+                ForEach(Array(diagnostics.messages.enumerated()), id: \.offset) { _, message in
+                    payload(LocalizedStringKey(message.kind.capitalized), icon: "info.circle", value: message.text)
+                }
+            }
+            let output = item.commandOutput ?? item.diagnostics?.output
+            if let output, !output.isEmpty {
+                payload("Output", icon: "text.alignleft", value: output, structured: true)
+            } else if item.failed && item.diagnostics?.messages.isEmpty != false && item.detail == nil {
+                Label("No diagnostic was saved.", systemImage: "info.circle").foregroundStyle(.secondary)
+            }
+            if let detail = item.detail, !detail.isEmpty, detail != item.command, detail != output,
+               detail != item.diagnostics?.input, detail != span.feedTitle {
+                if item.kind == "plan" {
+                    WorkflowMarkdownMessage(text: detail, fontSize: Feed.readingSize, reading: true)
+                } else {
+                    payload(span.isReviewInput ? "Review input" : item.kind == "hookRun" ? "Hook source" : "Details",
+                            icon: "doc.text", value: detail, structured: true)
+                }
+            }
+            if let paths = item.skillReadPaths {
+                payload("Files read", icon: "doc", value: paths.joined(separator: "\n"))
+            }
+            if let delegation = item.delegation {
+                ForEach(delegation.recipients) { recipient in
+                    HStack(spacing: 8) {
+                        Label(workspace.sessions[delegation.sender].map(workspace.workflowAgentTitle) ?? delegation.sender,
+                              systemImage: "person")
+                        Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                        Button(workspace.sessions[recipient.thread].map(workspace.workflowAgentTitle) ?? recipient.thread) {
+                            workspace.showWorkflowAgent(recipient.thread)
+                        }.disabled(workspace.sessions[recipient.thread] == nil)
+                        if let status = recipient.status { InspectorStatusBadge(status.capitalized) }
+                    }
+                    if let message = recipient.message { Text(verbatim: message).textSelection(.enabled) }
+                }
+            }
+            if let recovery = workspace.workflowCommandRecovery(for: item) {
+                let failed = recovery.failure.id == item.id
+                Button(failed ? "Show successful attempt" : "Show earlier failure", systemImage: "arrow.uturn.right") {
+                    workspace.locateWorkflowEntry(.activity(failed ? recovery.success.id : recovery.failure.id))
+                }
+            }
+            if !item.changes.isEmpty {
+                ForEach(Array(item.changes.enumerated()), id: \.offset) { _, change in
+                    if let path = change.string("path") {
+                        Label(path, systemImage: "doc").textSelection(.enabled)
+                    }
+                    if let diff = change.string("diff"), !diff.isEmpty {
+                        payload("Diff", icon: "plusminus", value: diff)
+                    }
+                }
+                Button("View changes", systemImage: "doc.text.magnifyingglass") { workspace.pane = .changes }
+            }
+        }
+    }
+
+    private func expandedActivity(_ item: Activity, span: Span) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            activityBody(item, span: span)
+            activityFooter(item)
+        }
+        .font(Feed.metadata).controlSize(.small)
+        .environment(\.sessionViewScope, "feed/" + item.id)
+    }
+
+    private func feedScroll(_ events: [FeedEvent], scope: FeedScope, hasShell: Bool, layout: Layout, colors: [WorkflowCategory: Color],
+                            live: Bool) -> some View {
+        let display = layout.display(events, scope: scope, groups: openGroups, selected: workspace.selectedActivity,
+                                     hasShell: hasShell)
+        let rows = display.rows
+        let tail = rows.last
+        let tracking = (!live || following) && followsFeed
+        let ids = display.ids
+        let submitted = submittedMessage.flatMap { id in events.last { $0.span?.item?.workflowMessageID == id } }
+        return ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(rows) { event in
+                        // One stable child per element keeps LazyVStack from resolving every
+                        // conditional row just to count the children in a long session.
+                        ActivityCell {
+                            feedRow(event, layout: layout, colors: colors)
+                                .modifier(WorkflowArrivalEffect(arrival: layout.arrivals[event.span?.activityIdentity ?? event.id],
+                                                                displacement: 4))
+                        }
+                        .background {
+                            if Self.liveActivityTarget?.id == event.id || Self.liveActivityFrameTarget?.id == event.id {
+                                Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                                    if Self.liveActivityTarget?.id == event.id {
+                                        Self.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
+                                    }
+                                    if Self.liveActivityFrameTarget?.id == event.id { Self.liveActivityFrameTarget?.locate(frame) }
+                                }
+                            }
+                        }
+                    }
+                }
+                .rememberSessionScroll("workflow-activity", when: !tracking && scope.focus == nil)
+            }
+            .accessibilityIdentifier("workflow-activity-scroll")
+            .task(id: root) {
+                // Lazy rows can change height between visits. Restore an open question by identity.
+                guard let id = scope.focus, id == workspace.selectedRequest else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                scroll.scrollTo(id, anchor: .center)
+            }
+            .modifier(ActivityInitialAnchor(followsLatest: tracking))
+            .defaultScrollAnchor(tracking ? .bottom : nil, for: .sizeChanges)
+            .overlay {
+                if events.isEmpty { Text("No matching activity").foregroundStyle(.secondary) }
+            }
+            .onScrollPhaseChange { _, phase in
+                userScrolling = phase == .interacting || phase == .decelerating
+            }
+            .onScrollGeometryChange(for: ActivityScrollMetrics.self, of: ActivityScrollMetrics.init) { old, new in
+                let wheel = new.viewport == old.viewport && new.contentHeight == old.contentHeight
+                if userScrolling || wheel, new.offset < old.offset - 1, !new.isNearLatest {
+                    followsFeed = false
+                    if live && following { setFollowing(false) }
+                }
+                if new.isNearLatest && userScrolling {
+                    followsFeed = true
+                    unread = 0
+                }
+                if tracking, !userScrolling, !new.isAtBottom, let tail,
+                   new.viewport != old.viewport || new.contentHeight != old.contentHeight {
+                    scroll.scrollTo(tail.id, anchor: .bottom)
+                }
+            }
+            .onChange(of: inspectedShellID) {
+                if let id = inspectedShellID { scroll.scrollTo(id.uuidString) }
+            }
+            .onChange(of: workspace.selectedActivity) {
+                if let id = workspace.selectedActivity { scroll.scrollTo(id) }
+                else if tracking, let tail { scroll.scrollTo(tail.id, anchor: .bottom) }
+            }
+            .onChange(of: FeedSnapshot(scope: scope, ids: ids)) { old, new in
+                if tracking, let tail { scroll.scrollTo(tail.id, anchor: .bottom) }
+                else if old.scope != new.scope { unread = 0 }
+                else if let last = old.ids.last, let index = new.ids.lastIndex(of: last) {
+                    unread += new.ids.count - index - 1
+                }
+            }
+            .onChange(of: submitted?.id) {
+                if let submitted { scroll.scrollTo(submitted.id, anchor: .bottom) }
+            }
+            .onChange(of: following) {
+                if following { feedJump = FeedJump(id: nil) }
+            }
+            .onChange(of: workspace.workflowReveal) {
+                if let id = workspace.selectedActivity ?? workspace.selectedRequest { feedJump = FeedJump(id: id) }
+            }
+            .onChange(of: feedJump) {
+                guard let jump = feedJump else { return }
+                followsFeed = jump.id == nil
+                if let id = jump.id { scroll.scrollTo(id, anchor: .center) }
+                else if let tail { unread = 0; scroll.scrollTo(tail.id, anchor: .bottom) }
+            }
+        }
+    }
+
+    private struct ActivityCell<Content: View>: View {
+        @ViewBuilder let content: () -> Content
+        var body: some View { VStack(spacing: 0, content: content) }
+    }
+
+    private func sourceColumn(_ span: Span, tint: Color) -> some View {
+        HStack(spacing: 9) {
+            Group {
+                if span.start != .distantPast {
+                    Text(span.start, format: .dateTime.hour().minute().second()).monospacedDigit()
+                } else { Color.clear.frame(height: 1) }
+            }.font(Feed.metadata).foregroundStyle(.secondary).frame(width: Feed.timestampWidth, alignment: .leading)
+            WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 16)
+            Text(bubbleSource(span)).font(Feed.sourceFont).lineLimit(1)
+                .foregroundStyle(span.waiting || span.failed || span.isChatMessage ? tint : .secondary)
+        }.frame(width: Feed.sourceWidth, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func feedRow(_ event: FeedEvent, layout: Layout, colors: [WorkflowCategory: Color]) -> some View {
+        switch event {
+        case .group(let span, let count):
+            let expanded = openGroups.contains(event.id)
+            Button {
+                if expanded { openGroups.remove(event.id) } else { openGroups.insert(event.id) }
+            } label: {
+                HStack(spacing: Feed.columnSpacing) {
+                    sourceColumn(span, tint: span.tint(colors))
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    Text(span.isRoutineHook ? "Hooks · \(count)" : "Commands · \(count)")
+                    Spacer()
+                }
+                .font(Feed.metadata).foregroundStyle(.secondary).padding(.vertical, 5)
+                .padding(.horizontal, Feed.inset + 8).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        case .shell(let command):
+            VStack(alignment: .leading, spacing: 4) {
+                Button { openShell?(command) } label: {
+                    HStack(spacing: Feed.columnSpacing) {
+                        HStack(spacing: 9) {
+                            Text(command.started, format: .dateTime.hour().minute().second())
+                                .monospacedDigit().frame(width: Feed.timestampWidth, alignment: .leading)
+                            Label("Local shell", systemImage: "terminal").font(Feed.sourceFont)
+                        }.frame(width: Feed.sourceWidth, alignment: .leading).foregroundStyle(.secondary)
+                        Text(verbatim: "! " + command.command).font(Feed.commandFont).lineLimit(inspectedShellID == command.id ? nil : 1)
+                        Spacer()
+                        if let result = command.result { Text(result.signal ? "Signal \(result.exitStatus)" : "Exit \(result.exitStatus)") }
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if inspectedShellID == command.id {
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let error = command.launchError {
+                            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red).textSelection(.enabled)
+                        } else if let result = command.result {
+                            if !result.output.isEmpty { payload("Output", icon: "terminal", value: result.output) }
+                            else { Label("No output", systemImage: "terminal").foregroundStyle(.secondary) }
+                        } else { ProgressView("Running").controlSize(.small) }
+                    }
+                    .padding(.leading, Feed.sourceWidth + Feed.columnSpacing)
+                    .onAppear { WorkView.shellInspectorTarget?(command) }
+                }
+            }.font(Feed.metadata).padding(.horizontal, Feed.inset + 8).padding(.vertical, 5)
+        case .activity(let span):
+            let selected = workspace.selectedActivity == span.id || workspace.selectedRequest == span.id
+            let measuring = Self.feedControlTarget != nil
+            let active = span.waiting || span.failed
+            let tint = span.waiting ? Color.orange : span.failed ? Color.red : span.tint(colors)
+            let inspect = {
+                if selected { workspace.clearInspectorSelection() }
+                else if let item = span.item { workspace.select(item) }
+                else if let request = span.request { workspace.selectWorkflowRequest(request) }
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .top, spacing: Feed.columnSpacing) {
+                    Button(action: inspect) {
+                        sourceColumn(span, tint: tint)
+                            .padding(.top, span.isReviewInput ? 0 : 1)
+                            .padding(.vertical, span.isReviewInput ? 0 : 4)
+                            .padding(.leading, Feed.inset).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("Show activity details")
+                        .padding(.vertical, span.isReviewInput ? 0 : -4)
+                    if let request = span.request, span.waiting {
+                        RequestDetails(workspace: workspace, request: request, inline: true)
+                            .environment(\.sessionViewScope, "request/" + request.id)
+                            .id(request.receipt)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if span.isChatMessage, let message = span.item?.detail {
+                        if let review = span.reviewSummary {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Button(action: inspect) {
+                                    Text(review.outcome).font(Feed.operationFont) +
+                                        Text("    " + review.context).font(Feed.metadata).foregroundColor(.secondary)
+                                }.buttonStyle(.plain)
+                                Text(verbatim: review.reason).font(Feed.readingFont)
+                                    .lineSpacing(Feed.readingLineSpacing).textSelection(.enabled)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        } else if message.contains("![") {
+                            InspectorMarkdownMessage(text: message, openDetails: inspect)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            WorkflowMarkdownMessage(text: message, sender: nil, suffix: span.item?.isSteeredUserMessage == true ? "Steered" : nil,
+                                                    fontSize: Feed.readingSize, openDetails: inspect,
+                                                    parsedMarkdown: span.plainUserLines, reading: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        Button(action: inspect) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if !selected, let failure = span.failureSummary {
+                                    Text(verbatim: failure).font(Feed.operationFont).lineLimit(2)
+                                }
+                                Text(verbatim: span.feedTitle)
+                                    .font(span.isReviewInput ? Feed.metadata : span.isCommandText ? Feed.commandFont : Feed.operationFont)
+                                    .foregroundStyle(span.isCommandText && !span.current ? Color.primary.opacity(0.84) : Color.primary)
+                                    .lineSpacing(2).lineLimit(selected ? nil : 2)
+                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        .onGeometryChange(for: CGRect.self) { measuring ? $0.frame(in: .global) : .zero } action: {
+                            Self.feedControlTarget?(span.item?.item ?? span.id, $0)
+                        }
+                    }
+                    if let request = span.request {
+                        Text(span.waiting ? request.waitLabel : request.closedLabel).foregroundStyle(tint).fixedSize()
+                    } else if span.failed {
+                        Text(span.item?.exitCode.map { "Exit \($0)" } ?? "Failed").foregroundStyle(.red)
+                    } else if span.current { Text("Running").foregroundStyle(.secondary) }
+                    else if let item = span.item, item.kind == "commandExecution",
+                            layout.recovered.contains(span.id) {
+                        Text("Recovered").foregroundStyle(.green)
+                    }
+                    if !span.waiting && !span.isChatMessage {
+                        Button(action: inspect) {
+                            Image(systemName: selected ? "chevron.up" : "chevron.down")
+                                .frame(width: 18, height: 16).contentShape(Rectangle())
+                        }.buttonStyle(.plain).foregroundStyle(.secondary)
+                            .accessibilityLabel(selected ? "Collapse details" : "Expand details")
+                    }
+                    if !(selected && span.isChatMessage), let elapsed = span.duration ?? span.finish.map({ $0.timeIntervalSince(span.start) }), elapsed > 0 {
+                        Text(duration(elapsed)).monospacedDigit().foregroundStyle(.secondary).frame(minWidth: 54, alignment: .trailing).fixedSize()
+                    }
+                }
+                .font(Feed.metadata).frame(minHeight: span.isReviewInput ? Feed.rowHeight : 18)
+                .overlay(alignment: .leading) {
+                    if active || span.isChatMessage {
+                        Rectangle().fill(tint).frame(width: 2)
+                            .padding(.leading, Feed.inset + Feed.timestampWidth + 3)
+                            .allowsHitTesting(false)
+                    }
+                }
+                if selected && !span.waiting {
+                    if let item = span.item {
+                        expandedActivity(item, span: span)
+                            .padding(.leading, Feed.readingInset)
+                    } else if let request = span.request {
+                        VStack(alignment: .leading, spacing: 6) {
+                            RequestDetails(workspace: workspace, request: request, inline: true)
+                                .environment(\.sessionViewScope, "request/" + request.id)
+                                .id(request.receipt)
+                            if let explain {
+                                Button("Explain", systemImage: "sparkles") { explain(.request(request.id)) }
+                                    .controlSize(.small)
+                            }
+                            messageLinks("Related activity", workspace.workflowRelatedActivity(to: .request(request.id)))
+                        }.padding(.leading, Feed.readingInset)
+                    }
+                }
+                if let check = deliveryCheck(for: span.item) {
+                    WorkflowDeliveryCheck(check: check, expandedTurn: $expandedDeliveryCheck)
+                }
+            }
+            .padding(.vertical, span.isReviewInput ? 0 : span.isChatMessage || active ? 6 : 5).padding(.trailing, Feed.inset)
+            .background(tint.opacity(hover.label?.id == span.id || selected ? 0.12 : active ? 0.055 : 0))
+            .onHover { inside in
+                if inside { hoveredRow = span.id } else if hoveredRow == span.id { hoveredRow = nil }
+            }
+            .contextMenu {
+                if let item = span.item, item.result == "queued" { queuedClaudeMessageActions(workspace, item: item) }
+            }
+            .padding(.horizontal, 8)
+        }
+    }
+
     private func horizontalChart(_ layout: Layout, size: CGSize, domain: DateInterval, now: Date?,
                                colors: [WorkflowCategory: Color]) -> some View {
-        let baseRows = subagentsExpanded ? layout.horizontalExpandedRows : layout.horizontalCollapsedRows
+        let baseRows = size.height >= 196 ? layout.horizontalExpandedRows : layout.horizontalCollapsedRows
         let plotWidth = max(1, size.width - Rows.headerWidth)
         let width = max(1, plotWidth - 20)
         let range = visibleRange(domain, live: now != nil, plotWidth: plotWidth)
         let tracks = projections(layout, rows: baseRows, range: range, width: width, now: now)
         let placements = tracks.map { blocks(for: $0, rows: baseRows, width: width) }
         let extraTracks = placements.map(\.overflow)
-        let rows = extraTracks.contains { $0 > 0 }
-            ? Rows(agents: layout.agentLanes, spans: layout.agentSpans, expanded: baseRows.expanded, extraTracks: extraTracks, vertical: false)
-            : baseRows
+        let rows = Rows(agents: layout.agentLanes, spans: layout.agentSpans, expanded: baseRows.expanded,
+                        extraTracks: extraTracks, vertical: false, available: size.height)
         let activityBlocks = placements.enumerated().map { plot, placement in
             let dy = rows.trackOrigin(plot)
-            return placement.blocks.map { $0.offsetBy(dy: dy) }
+            let height = plot < 2 ? rows.height(plot) : rows.agentHeights[plot - 2]
+            let usable = height - (plot == 1 ? 9 : 3)
+            let extent = placement.blocks.map { $0.rect.maxY }.max() ?? 1
+            let scale = min(1, usable / extent)
+            return placement.blocks.map { block in
+                var frame = block.rect
+                frame.origin.y = dy + (plot == 0 ? (height - 18) / 2 : frame.minY * scale)
+                frame.size.height = plot == 0 ? 18 : frame.height * scale
+                return PlotBlock(marks: block.marks, nearby: block.nearby, rect: frame,
+                                 message: block.message, primary: block.primary)
+            }
         }
-        let fullHeight = rows.total + 30
-        let chartHeight = min(fullHeight, max(0, size.height - 32), rows.origin(2) + 142)
+        let fullHeight = rows.total + (layout.untimed.isEmpty ? 0 : 30)
+        let chartHeight = size.height
         return ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 HStack(alignment: .top, spacing: 0) {
@@ -2633,14 +3266,14 @@ struct WorkflowView: View {
                 Button {
                     workspace.showWorkflowAgent(root, reveal: false)
                 } label: {
-                    Label("Main agent", systemImage: "sidebar.right").lineLimit(1)
+                    Label("Main agent", systemImage: "person").lineLimit(1)
                 }
                 .buttonStyle(.plain)
                 .sessionControlHover()
                 .accessibilityHint("Show agent timing")
             }
             if rows.showsAgents {
-                DisclosureGroup(isExpanded: $subagentsExpanded) {
+                DisclosureGroup(isExpanded: Binding(get: { rows.expanded }, set: { waterfallHeight = $0 ? 320 : 150 })) {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(layout.agentLanes) { lane in
                             let title = layout.agentTitles[lane.id] ?? lane.title
@@ -2711,7 +3344,7 @@ struct WorkflowView: View {
                       width: CGFloat, tracks: [Projection], activityBlocks: [[PlotBlock]],
                       colors: [WorkflowCategory: Color]) -> some View {
         GeometryReader { geometry in
-            let untimed = layout.untimed.filter { !hidden.contains($0.category) }
+            let untimed = layout.untimed.filter { !hidden.contains($0.category) && feedFilter.includes($0) }
             let selectionFrame = inspectedRange?.intersection(with: range).map { marked in
                 CGRect(x: 10 + width * marked.start.timeIntervalSince(range.start) / range.duration,
                        y: 0, width: width * marked.duration / range.duration, height: rows.total)
@@ -2975,6 +3608,8 @@ struct WorkflowView: View {
             ? .dateTime.hour().minute().second().secondFraction(.fractional(3))
             : step < 60 ? .dateTime.hour().minute().second()
             : range.duration >= 86400 ? .dateTime.month().day().hour().minute() : .dateTime.hour().minute()
+        var previousEnd = -CGFloat.infinity
+        var latestStart = CGFloat.infinity
         func tick(_ at: Double, text: String, color: Color) {
             let x = 10 + width * (at - start) / range.duration
             context.fill(Path(CGRect(x: x, y: rows.ruler - 5, width: 1, height: rows.total - rows.ruler + 5)),
@@ -2983,14 +3618,19 @@ struct WorkflowView: View {
                 .foregroundStyle(color))
             let half = label.measure(in: CGSize(width: 240, height: 20)).width / 2
             let labelX = min(width + 16 - half, max(4 + half, x))
+            if color == .blue {
+                latestStart = labelX - half
+            } else {
+                guard labelX - half >= previousEnd + 10, labelX + half <= latestStart - 10 else { return }
+                previousEnd = labelX + half
+            }
             context.draw(label, at: CGPoint(x: labelX, y: rows.ruler / 2), anchor: .center)
         }
         let showsLatest = now == range.end
-        for at in stride(from: first, through: end, by: step) {
-            if showsLatest, (end - at) / range.duration * width < 72 { continue }
+        if showsLatest { tick(end, text: Date(timeIntervalSince1970: end).formatted(format), color: .blue) }
+        for at in stride(from: first, through: end, by: step) where !showsLatest || at < end {
             tick(at, text: Date(timeIntervalSince1970: at).formatted(format), color: .secondary)
         }
-        if showsLatest { tick(end, text: Date(timeIntervalSince1970: end).formatted(format), color: .blue) }
     }
 
     private func draw(_ track: Projection, in context: GraphicsContext, rows: Rows) {
@@ -3001,7 +3641,7 @@ struct WorkflowView: View {
             let tint = workspace.workflowInspectorDestination == .turn(turn.id) ? Color.blue
                 : turn.longest ? Color.indigo : Color.indigo.opacity(turn.running ? 0.94 : 0.62)
             context.fill(Path(roundedRect: bar, cornerRadius: 2), with: .color(tint))
-            guard track.id < 2 else { continue }
+            guard track.id < 2, rows.vertical else { continue }
             let label = context.resolve(Text(turnDurationLabel(turn))
                 .font(.caption2.weight(turn.longest ? .semibold : .regular).monospacedDigit())
                 .foregroundStyle(turn.longest ? Color.primary : Color.secondary))
@@ -3061,7 +3701,7 @@ struct WorkflowView: View {
                               summary: Bool) -> some View {
         let span = block.primary.span
         let selected = block.marks.contains { $0.span.id == workspace.selectedActivity || $0.span.id == workspace.selectedRequest }
-        let linked = block.marks.contains { related.contains($0.span.id) }
+        let linked = block.marks.contains { related.contains($0.span.id) || hoveredRow == $0.span.id }
         let recovered = block.marks.contains { $0.span.id == recovery?.success.id }
         let waitingOn = span.item?.delegation.flatMap { $0.tool == .wait ? $0.recipients.count : nil }
         let tint = span.tint(colors)
@@ -3080,7 +3720,7 @@ struct WorkflowView: View {
         let title = block.marks.count == 1 ? span.overviewName
             : WorkflowOverviewLabel.summarize(block.marks.map { $0.span.groupLabel })
         let width = block.rect.width
-        let sustained = !block.message && width >= WorkflowMark.labeledWidth
+        let sustained = !block.message && block.rect.height >= 12 && width >= WorkflowMark.labeledWidth
         let operationName = sustained && block.marks.count == 1 && width >= WorkflowMark.operationNameWidth
             ? span.operationName : nil
         let showsStatusIcon = sustained && width >= 44 && status != nil
@@ -3156,7 +3796,7 @@ struct WorkflowView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(accessibleName)
         .accessibilityValue(block.primary.elapsed.map(duration) ?? "")
-        .accessibilityHint("Open in Inspector")
+        .accessibilityHint("Show in Live activity")
         return blockContext(control, block: block)
     }
 
@@ -3180,7 +3820,11 @@ struct WorkflowView: View {
             setRange(DateInterval(start: start, duration: viewport.duration), in: full, live: live)
         }
         return HStack(spacing: 10) {
-            Text("Full session").font(.caption.weight(.semibold))
+            if orientation == .horizontal {
+                Button { waterfallHeight = waterfallHeight < 128 ? 150 : 28 } label: {
+                    Label("Full session", systemImage: waterfallHeight < 128 ? "chevron.right" : "chevron.down")
+                }.buttonStyle(.plain).font(.caption.weight(.semibold))
+            } else { Text("Full session").font(.caption.weight(.semibold)) }
             GeometryReader { geometry in
                 let width = max(1, geometry.size.width)
                 Canvas { context, _ in
@@ -3194,6 +3838,15 @@ struct WorkflowView: View {
                             let rect = CGRect(x: x(start), y: lane.depth == 0 ? 10 : 14,
                                               width: max(2, x(end) - x(start)), height: 3)
                             context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(.indigo.opacity(0.65)))
+                        }
+                    }
+                    if orientation == .horizontal {
+                        for span in layout.overview where !hidden.contains(span.category) {
+                            let start = x(span.start)
+                            let end = x(span.finish ?? span.start)
+                            let y: CGFloat = span.item?.kind == "userMessage" ? 3 : span.thread == root ? 8 : 14
+                            let bar = CGRect(x: start, y: y, width: max(2, end - start), height: 3)
+                            context.fill(Path(bar), with: .color(span.failed ? .red : span.category.defaultColor))
                         }
                     }
                     let rect = CGRect(x: x(viewport.start), y: 1, width: max(5, x(viewport.end) - x(viewport.start)), height: 18)
@@ -3214,7 +3867,19 @@ struct WorkflowView: View {
                 }
                 .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 4))
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 3).onChanged { move(to: $0.location.x / width) })
+                .gesture(DragGesture(minimumDistance: 3).onChanged {
+                    if orientation == .vertical { move(to: $0.location.x / width) }
+                }.onEnded { value in
+                    guard orientation == .horizontal else { return }
+                    let a = max(0, min(width, min(value.startLocation.x, value.location.x)))
+                    let b = max(0, min(width, max(value.startLocation.x, value.location.x)))
+                    guard b - a >= 3 else { return }
+                    setRange(DateInterval(start: full.start.addingTimeInterval(full.duration * a / width),
+                                          duration: full.duration * (b - a) / width), in: full, live: live)
+                })
+                .simultaneousGesture(TapGesture(count: 2).onEnded {
+                    if orientation == .horizontal { setRange(full, in: full, live: live) }
+                })
                 .simultaneousGesture(SpatialTapGesture().onEnded { move(to: $0.location.x / width) })
             }
             .frame(height: 20)
@@ -3225,8 +3890,11 @@ struct WorkflowView: View {
                 let delta = direction == .increment ? viewport.duration : -viewport.duration
                 move(to: (viewport.start.timeIntervalSince(full.start) + viewport.duration / 2 + delta) / full.duration)
             }
+            if orientation == .horizontal {
+                Text(duration(full.duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
         }
-        .padding(.horizontal, 12).padding(.vertical, 6)
+        .padding(.horizontal, 12).padding(.vertical, orientation == .horizontal ? 4 : 6)
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.42))
         .overlay(alignment: .top) { Divider() }
     }
@@ -3313,17 +3981,19 @@ struct WorkflowView: View {
         var total: CGFloat { (agentOrigins.last ?? origin(2)) + (agentHeights.last ?? 0) }
 
         init(agents: [Lane], spans: [String: [Span]], expanded: Bool,
-             extraTracks: [Int] = [], vertical: Bool = true) {
+             extraTracks: [Int] = [], vertical: Bool = true, available: CGFloat = 122) {
             self.expanded = expanded
             self.vertical = vertical
-            ruler = vertical ? 0 : 32
-            messageHeight = vertical ? 86 : 54
-            mainHeight = 112 + CGFloat(extraTracks.isEmpty ? 0 : extraTracks[1]) * Self.trackPitch
+            ruler = vertical ? 0 : 22
+            messageHeight = vertical ? 86 : (expanded ? 32 : 24)
+            let overflow = CGFloat(extraTracks.isEmpty ? 0 : extraTracks[1]) * Self.trackPitch
+            mainHeight = vertical ? 112 + overflow : expanded ? 70 + overflow
+                : max(32, available - ruler - messageHeight - (agents.isEmpty ? 0 : Self.subagentHeading))
             let subagentStart = ruler + messageHeight + mainHeight
             if !expanded {
                 agentPlots = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, 2) })
                 let overflow = extraTracks.count > 2 ? extraTracks[2] : 0
-                agentHeights = agents.isEmpty ? [] : [(vertical ? 94 : Self.subagentHeading) + CGFloat(overflow) * Self.trackPitch]
+                agentHeights = agents.isEmpty ? [] : [vertical ? 94 + CGFloat(overflow) * Self.trackPitch : Self.subagentHeading]
                 agentOrigins = agents.isEmpty ? [] : [subagentStart]
                 agentTrackCounts = []
                 return
@@ -3353,7 +4023,7 @@ struct WorkflowView: View {
         func height(for thread: String) -> CGFloat { agentPlots[thread].map { agentHeights[$0 - 2] } ?? 0 }
         func trackOrigin(_ plot: Int) -> CGFloat { plot < 2 ? origin(plot) : agentOrigins[plot - 2] }
         func turnRail(_ plot: Int) -> CGFloat {
-            if plot < 2 { return origin(plot) + height(plot) - 16 }
+            if plot < 2 { return origin(plot) + height(plot) - (vertical ? 16 : 6) }
             return trackOrigin(plot) + agentHeights[plot - 2] - 5
         }
     }
@@ -3408,7 +4078,7 @@ struct WorkflowView: View {
 
     private func projections(_ layout: Layout, rows: Rows, range: DateInterval, width: CGFloat, now: Date?) -> [Projection] {
         let hidden = self.hidden
-        let filter = orientation == .vertical ? feedFilter : FeedFilter()
+        let filter = feedFilter
         let showsMyMessages = self.showsMyMessages
         func x(_ date: Date) -> CGFloat {
             10 + width * min(1, max(0, date.timeIntervalSince(range.start) / range.duration))
@@ -3606,6 +4276,7 @@ struct WorkflowView: View {
             return nil
         }
         guard let preferred, let primary = selection(preferred) else { return }
+        if orientation == .horizontal { feedJump = FeedJump(id: preferred.id) }
         workspace.selectWorkflowBlock(primary, nearby: spans.compactMap(selection))
     }
 
@@ -3724,6 +4395,72 @@ struct WorkflowView: View {
         lazy var horizontalCollapsedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: false, vertical: false)
         lazy var combinedAgentSpans = WorkflowView.orderByTime(agentLanes.flatMap { agentSpans[$0.id] ?? [] },
                                                                date: \.start, by: <)
+        lazy var overview = lanes.flatMap(\.spans).filter { $0.start != .distantPast }
+        lazy var feed = WorkflowView.orderByTime(lanes.flatMap(\.spans), date: \.start, by: <,
+                                                 breakingTies: { $0.id < $1.id }).map(FeedEvent.activity)
+        // A retry is scoped to the same command, thread and turn. Resolve candidates
+        // once per immutable layout, never by scanning the turn while drawing each row.
+        lazy var recovered: Set<String> = {
+            struct Key: Hashable {
+                let thread, turn, command: String
+            }
+            var buckets: [Key: [Span]] = [:]
+            for event in feed {
+                guard let span = event.span, let item = span.item, item.kind == "commandExecution",
+                      let command = item.command, !command.isEmpty, item.finishedWithTurn != true else { continue }
+                buckets[Key(thread: item.thread, turn: item.turn, command: command), default: []].append(span)
+            }
+            var result = Set<String>()
+            for bucket in buckets.values where bucket.count > 1 && bucket.contains(where: { $0.failed }) {
+                let items = bucket.compactMap(\.item)
+                for span in bucket where !span.failed {
+                    if let item = span.item, WorkflowCommandRecovery.matching(item, in: items)?.success.id == item.id {
+                        result.insert(span.id)
+                    }
+                }
+            }
+            return result
+        }()
+
+        struct Display {
+            let rows: [FeedEvent]
+            let ids: [String]
+        }
+        private var cachedDisplay: (scope: FeedScope, groups: Set<String>, selected: String?, display: Display)?
+        func display(_ events: [FeedEvent], scope: FeedScope, groups: Set<String>, selected: String?,
+                     hasShell: Bool) -> Display {
+            if !hasShell, let cachedDisplay, cachedDisplay.scope == scope,
+               cachedDisplay.groups == groups, cachedDisplay.selected == selected { return cachedDisplay.display }
+            let rows = scope.filter.search.isEmpty
+                ? WorkflowView.displayedEvents(events, openGroups: groups, selectedID: selected, recovered: recovered)
+                : events
+            let display = Display(rows: rows, ids: events.map { $0.span?.activityIdentity ?? $0.id })
+            if !hasShell { cachedDisplay = (scope, groups, selected, display) }
+            return display
+        }
+
+        private var filteredFeed: (scope: FeedScope, events: [FeedEvent])?
+        func filteredEvents(for scope: FeedScope, pending: [HumanRequest]) -> [FeedEvent] {
+            if let filteredFeed, filteredFeed.scope == scope { return filteredFeed.events }
+            WorkflowView.liveActivityRead?()
+            let duplicates = Set(pending.compactMap { request -> String? in
+                guard let item = request.item, let turn = request.turn, !request.questions.isEmpty else { return nil }
+                return request.thread + "/" + turn + "/" + item
+            })
+            let events = feed.filter { event in
+                guard let span = event.span else { return false }
+                if duplicates.contains(span.id), span.item?.kind == "agentMessage",
+                   pending.contains(where: { request in
+                       request.item == span.item?.item && request.thread == span.thread &&
+                           request.questions.contains { $0.string("question") == span.item?.detail }
+                   }), scope.selected != span.id, scope.filter.kind == .all, scope.filter.search.isEmpty { return false }
+                return span.id == scope.focus || (!scope.hidden.contains(span.category) && scope.filter.includes(span)
+                    && (scope.showsMyMessages || span.item?.kind != "userMessage" || span.isReviewInput))
+            }
+            filteredFeed = (scope, events)
+            return events
+        }
+
         lazy var messageIndex = SpanIndex(messages)
         lazy var mainIndex = SpanIndex(main)
         lazy var combinedAgentIndex = SpanIndex(combinedAgentSpans)
@@ -4080,6 +4817,52 @@ struct WorkflowView: View {
                 return description.isEmpty ? String(localized: "Image") : description
             }
         }
+
+        // Full Markdown treats a single newline as a space. Keep intentional line
+        // breaks in plain prompts without flattening tables, lists or fenced code.
+        lazy var plainUserLines: AttributedString? = {
+            guard let item, item.kind == "userMessage", let text = item.detail, text.contains("\n"),
+                  !text.contains("|"), !text.contains("```"),
+                  !text.split(separator: "\n").contains(where: {
+                      $0.hasPrefix("#") || $0.hasPrefix(">") || $0.hasPrefix("- ") || $0.hasPrefix("* ")
+                      || $0.hasPrefix("+ ") || $0.first?.isNumber == true
+                  }) else { return nil }
+            return try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+        }()
+
+        var isCommandText: Bool {
+            guard let item, let command = item.command else { return false }
+            return item.title == command || item.title == "Run command"
+        }
+
+        var feedTitle: String {
+            guard isCommandText, let command = item?.command else { return request?.title ?? operationName }
+            let preview = String(command.prefix(480))
+            let words = preview.split(separator: " ", maxSplits: 2)
+            if words.count == 3, let shell = words[0].split(separator: "/").last,
+               ["sh", "zsh", "bash", "fish"].contains(shell), ["-c", "-lc", "-ic"].contains(words[1]),
+               let quote = words[2].first, quote == "'" || quote == "\"" {
+                let body = words[2].dropFirst()
+                return String(body.last == quote ? body.dropLast() : body)
+            }
+            return preview
+        }
+
+        var failureSummary: String? {
+            guard failed, let output = item?.commandOutput, !output.isEmpty else { return nil }
+            let lines = output.suffix(2048).split(whereSeparator: \.isNewline)
+            let line = lines.last(where: { $0.localizedCaseInsensitiveContains("error") || $0.localizedCaseInsensitiveContains("failed") }) ?? lines.last
+            return line.map { String($0.prefix(220)) }
+        }
+
+        // Keep unstructured and unfamiliar responses intact. Details still expose the original.
+        lazy var reviewSummary: (outcome: String, context: String, reason: String)? = {
+            guard category == .guardian, item?.kind == "agentMessage", let raw = item?.detail,
+                  let fields = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: String],
+                  fields.count == 4, let outcome = fields["outcome"], let risk = fields["risk_level"],
+                  let auth = fields["user_authorization"], let reason = fields["rationale"] else { return nil }
+            return (outcome.capitalized, "Risk · " + risk + "    Authorization · " + auth, reason)
+        }()
 
         var operationName: String {
             cached(\.operationName) {
@@ -5099,6 +5882,17 @@ private struct WorkflowBlockHoverLabel: View {
     }
 }
 
+private func activityDuration(_ item: Activity) -> TimeInterval? {
+    if let duration = item.reportedDuration { return duration }
+    guard item.finishedWithTurn != true, let start = item.started, let finish = item.finished else { return nil }
+    return max(0, finish.timeIntervalSince(start))
+}
+
+private func durationLabel(_ seconds: TimeInterval) -> String {
+    seconds < 1 ? "\(Int((seconds * 1000).rounded())) ms"
+        : seconds.formatted(.number.precision(.fractionLength(0...3))) + " s"
+}
+
 struct InspectorView: View {
     @MainActor static var interactionTarget: ((InspectorTarget, CGPoint) -> Void)?
     @MainActor static var locateCardVisibility: ((Bool) -> Void)?
@@ -5692,17 +6486,6 @@ private struct InspectorPages: View {
         InspectorStatusBadge.appearance(item.statusLabel ?? "", failed: item.failed || (item.exitCode ?? 0) != 0)
     }
 
-    private func activityDuration(_ item: Activity) -> TimeInterval? {
-        if let duration = item.reportedDuration { return duration }
-        guard item.finishedWithTurn != true, let start = item.started, let finish = item.finished else { return nil }
-        return max(0, finish.timeIntervalSince(start))
-    }
-
-    private func durationLabel(_ seconds: TimeInterval) -> String {
-        seconds < 1 ? "\(Int((seconds * 1000).rounded())) ms"
-            : seconds.formatted(.number.precision(.fractionLength(0...3))) + " s"
-    }
-
     @ViewBuilder
     private func activitySummary(_ item: Activity) -> some View {
         if item.kind != "userMessage" {
@@ -6060,17 +6843,22 @@ private struct WorkflowQuestions: View {
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
     let inline: Bool
+    var compact = false
     @SessionRemembered("request.selected") private var selected: [String: String] = [:]
     @SessionRemembered("request.multiple") private var multiple: [String: Set<String>] = [:]
     @SessionRemembered("request.custom") private var custom: [String: String] = [:]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            let visible = request.finished == nil ? request.unansweredQuestions : request.questions
+        let visible = request.finished == nil ? request.unansweredQuestions : request.questions
+        let single = compact && visible.count == 1 && visible.first?.objects("options").count == 1
+            && visible.first?["isOther"] as? Bool != true
+        let layout = single ? AnyLayout(HStackLayout(spacing: 10))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: compact ? 5 : 13))
+        return layout {
             ForEach(visible, id: \.formattedJSON) { question in
                 if let id = question.string("id") {
                     Text(question.string("question") ?? "Question")
-                        .font(inline ? .system(size: 17, weight: .semibold) : .headline)
+                        .font(compact ? Theme.LiveActivity.readingFont : inline ? .system(size: 17, weight: .semibold) : .headline)
                         .fixedSize(horizontal: false, vertical: true)
                     let options = question.objects("options")
                     if inline {
@@ -6125,7 +6913,8 @@ private struct WorkflowQuestions: View {
                             .allowsHitTesting(false)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: inline ? .trailing : .leading)
+                    .fixedSize(horizontal: single, vertical: false)
+                    .frame(maxWidth: single ? nil : .infinity, alignment: inline ? .trailing : .leading)
             }
         }.disabled(request.finished != nil || !workspace.canReply(to: request))
     }
@@ -6144,15 +6933,15 @@ private struct WorkflowQuestions: View {
                     } label: {
                         HStack(spacing: 10) {
                             choiceIcon(checked, multi)
-                            Text(label).font(Theme.LiveActivity.body)
-                            Spacer(minLength: 0)
+                            Text(label).font(compact ? Theme.LiveActivity.operationFont : Theme.LiveActivity.body)
+                            if !compact { Spacer(minLength: 0) }
                             if let detail = option.string("description"), !detail.isEmpty {
                                 Text(detail).font(.callout).foregroundStyle(.secondary)
                             }
                         }
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 10)
-                        .frame(minHeight: Theme.LiveActivity.optionHeight)
+                        .frame(minHeight: compact ? 26 : Theme.LiveActivity.optionHeight)
                         .background(Color.accentColor.opacity(checked ? 0.16 : 0), in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                     }
@@ -6185,7 +6974,7 @@ private struct WorkflowQuestions: View {
                     .textFieldStyle(.roundedBorder)
                 }
                 .padding(.horizontal, 10)
-                .frame(minHeight: Theme.LiveActivity.optionHeight)
+                .frame(minHeight: compact ? 26 : Theme.LiveActivity.optionHeight)
             }
         }
     }
@@ -6224,6 +7013,7 @@ struct RequestDetails: View {
     @MainActor static var computerUseActionTarget: ((UUID, HumanRequest.ComputerUseChoice, CGRect) -> Void)?
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
+    var inline = false
     @SessionRemembered("request.elicitation") private var elicitationJSON = "{}"
     @State private var showingGuidance = false
     @State private var loadingRecommendation = false
@@ -6244,41 +7034,60 @@ struct RequestDetails: View {
     private var prefersCancel: Bool { recommendation?.suggestedAction == .cancel }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: inline ? 8 : 14) {
+            let simpleApproval = inline && request.method == "item/commandExecution/requestApproval"
+                && request.questions.isEmpty && request.finished == nil && !request.isEmptyMCPApproval
             let session = workspace.sessions[request.thread]
             let sessionTitle = workspace.page == .approvals ? session?.alias ?? session?.title : session?.titleForLane
-            InspectorHeading(request.title, icon: request.computerUseApp != nil ? "macwindow" :
-                                request.host == nil ? "person.crop.circle.badge.questionmark" : "globe",
-                             tint: WorkflowCategory.requests.defaultColor,
-                             subtitle: sessionTitle ?? "Codex agent")
-            TimelineView(.periodic(from: .now, by: 1)) { time in
-                let duration = max(0, (request.finished ?? time.date).timeIntervalSince(request.started))
-                let elapsed = Duration.seconds(duration).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated))
-                let state = request.finished == nil ? "Waiting" : request.closedLabel
-                let caption = request.finished == nil ? "Waiting " : state + " after "
-                InspectorStatusBadge(request.expired ? state : caption + elapsed, state: state)
+            if !inline {
+                InspectorHeading(request.title, icon: request.computerUseApp != nil ? "macwindow" :
+                                    request.host == nil ? "person.crop.circle.badge.questionmark" : "globe",
+                                 tint: WorkflowCategory.requests.defaultColor,
+                                 subtitle: sessionTitle ?? "Codex agent")
+                TimelineView(.periodic(from: .now, by: 1)) { time in
+                    let duration = max(0, (request.finished ?? time.date).timeIntervalSince(request.started))
+                    let elapsed = Duration.seconds(duration).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated))
+                    let state = request.finished == nil ? "Waiting" : request.closedLabel
+                    let caption = request.finished == nil ? "Waiting " : state + " after "
+                    InspectorStatusBadge(request.expired ? state : caption + elapsed, state: state)
+                }
+                if let turn = request.turn, let status = workspace.turnStatus(turn, thread: request.thread) {
+                    LabeledContent("Turn status", value: status)
+                }
+                if request.finished != nil {
+                    Button("Open Session") { Task { await workspace.select(request.thread) } }
+                }
+                Divider()
             }
-            if let turn = request.turn, let status = workspace.turnStatus(turn, thread: request.thread) {
-                LabeledContent("Turn status", value: status)
-            }
-            if request.finished != nil {
-                Button("Open Session") { Task { await workspace.select(request.thread) } }
-            }
-            Divider()
             if let host = request.host {
                 LabeledContent("Host") { Text(host).font(.system(.callout, design: .monospaced)).textSelection(.enabled) }
             }
             if let app = request.computerUseApp {
                 LabeledContent("App", value: app)
             }
-            if request.questions.isEmpty && !request.computerUseChoices.contains(.cancel) {
+            if request.questions.isEmpty && !simpleApproval && !request.computerUseChoices.contains(.cancel) {
                 LabeledContent("Scope", value: request.method == "item/permissions/requestApproval" ? "This turn" : "This request")
             }
             if let reason = request.data.string("reason"), !reason.isEmpty {
                 Text("Request reason").font(.subheadline).foregroundStyle(.secondary)
                 Text(reason).textSelection(.enabled)
             }
-            if let details = request.details, !details.isEmpty { InspectorContent(raw: details, markdown: false, monospaced: true) }
+            if simpleApproval {
+                let command = Text(verbatim: request.details ?? request.title)
+                    .font(Theme.LiveActivity.commandFont).lineSpacing(2).textSelection(.enabled)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) {
+                        command.fixedSize()
+                        approvalButtons.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        command.fixedSize(horizontal: false, vertical: true)
+                        approvalButtons
+                    }
+                }
+            } else if let details = request.details, !details.isEmpty {
+                InspectorContent(raw: details, markdown: false, monospaced: true)
+            }
             if request.method == "item/fileChange/requestApproval" {
                 let changes = workspace.activity(for: request)?.changes ?? []
                 if changes.isEmpty {
@@ -6293,33 +7102,18 @@ struct RequestDetails: View {
                     }
                 }
             }
-            if let turn = request.turn {
-                let messages = workspace.activities(in: request.thread)
-                    .filter { $0.turn == turn && ["userMessage", "plan"].contains($0.kind) }
-                    .sorted { $0.timelineDate < $1.timelineDate }
-                if !messages.isEmpty {
-                    DisclosureGroup("Turn Context", isExpanded: $turnContextOpen) {
-                        ForEach(messages) { message in
-                            if let detail = message.detail, !detail.isEmpty {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(message.title).font(.caption.bold()).foregroundStyle(.secondary)
-                                    Text(EvaluationPrivacy.redact(detail)).textSelection(.enabled)
-                                }.padding(.vertical, 5)
-                            }
-                        }
-                    }
-                }
-            }
+            if !inline { turnContext(simpleApproval: false) }
             if !request.questions.isEmpty {
-                WorkflowQuestions(workspace: workspace, request: request, inline: false)
+                WorkflowQuestions(workspace: workspace, request: request, inline: inline, compact: inline)
             } else if request.isEmptyMCPApproval {
                 computerUseApproval
             } else if request.method == "mcpServer/elicitation/request" {
                 elicitation
-            } else if request.finished == nil {
+            } else if request.finished == nil && !simpleApproval {
                 decisionSuggestion
                 approvalButtons
             }
+            if inline { turnContext(simpleApproval: simpleApproval) }
             if workspace.page == .approvals && request.finished == nil {
                 Button("Open Session") { workspace.selectWorkflowRequest(request) }
                     .buttonStyle(.link)
@@ -6337,6 +7131,31 @@ struct RequestDetails: View {
             loadingRecommendation = true
             defer { loadingRecommendation = false }
             await workspace.requestApprovalRecommendation(for: request)
+        }
+    }
+
+    @ViewBuilder private func turnContext(simpleApproval: Bool) -> some View {
+        if let turn = request.turn {
+            let messages = workspace.activities(in: request.thread, turn: turn)
+                .filter { ["userMessage", "plan"].contains($0.kind) }
+                .sorted { $0.timelineDate < $1.timelineDate }
+            if !messages.isEmpty {
+                HStack(alignment: .top, spacing: 14) {
+                    if simpleApproval { Text("This request").foregroundStyle(.secondary) }
+                    DisclosureGroup("Turn Context", isExpanded: $turnContextOpen) {
+                        ForEach(messages) { message in
+                            if let detail = message.detail, !detail.isEmpty {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(message.title).font(.caption.bold()).foregroundStyle(.secondary)
+                                    Text(EvaluationPrivacy.redact(detail)).textSelection(.enabled)
+                                }.padding(.vertical, 5)
+                            }
+                        }
+                    }
+                }.font(inline ? Theme.LiveActivity.metadata : nil)
+            } else if simpleApproval {
+                Text("This request").font(Theme.LiveActivity.metadata).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -6427,14 +7246,15 @@ struct RequestDetails: View {
 
     private var approvalButtons: some View {
         let decisions = request.approvalDecisions
-        return VStack(alignment: .leading, spacing: 8) {
+        let layout = inline ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+        return layout {
             HStack {
                 if decisions.contains("decline") || decisions.contains("cancel") {
                     let decline = decisions.contains("decline")
                     let button = Button {
                         workspace.reply(request, result: decline ? request.decision(accept: false) : ["decision": "cancel"])
                     } label: {
-                        Text(decline ? "Decline" : "Cancel").frame(maxWidth: .infinity)
+                        Text(decline ? "Decline" : "Cancel").frame(maxWidth: inline ? nil : .infinity)
                     }
                     if (decline && prefersDecline) || (!decline && prefersCancel) { button.buttonStyle(PrimaryButtonStyle()) }
                     else { button.buttonStyle(.bordered) }
@@ -6442,18 +7262,19 @@ struct RequestDetails: View {
                 if decisions.contains("accept") {
                     let button = Button { workspace.reply(request, result: request.decision(accept: true)) } label: {
                         Text(request.method == "item/permissions/requestApproval" ? "Grant for this turn" : "Approve once")
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: inline ? nil : .infinity)
                     }
                     if prefersDecline || prefersCancel { button.buttonStyle(.bordered) }
+                    else if inline { button.buttonStyle(PrimaryButtonStyle()) }
                     else { button.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.return, modifiers: .command) }
                 }
             }
             if request.platform.supports(.declineWithGuidance), decisions.contains("decline"), let turn = request.turn,
                workspace.liveTurns[request.thread] == turn {
-                Button("Decline with Guidance…") { showingGuidance = true }
-                    .keyboardShortcut(.delete, modifiers: .command)
+                let guidance = Button("Decline with Guidance…") { showingGuidance = true }
+                if inline { guidance } else { guidance.keyboardShortcut(.delete, modifiers: .command) }
             }
-        }.controlSize(.large)
+        }.controlSize(inline ? .regular : .large)
     }
 
     private var guidanceSheet: some View {
@@ -7125,224 +7946,20 @@ private struct WorkflowArrivalEffect: ViewModifier {
     }
 }
 
-private struct WorkflowLiveActivity: View {
+private struct WorkflowFooter: View {
     @ObservedObject var workspace: Workspace
     let root: String
     let colors: [WorkflowCategory: Color]
     let composer: SessionChatComposer?
-    let openShell: ((SessionShellCommand) -> Void)?
-    let includesActivities: Bool
-    var paired = false
-    let arrivals: WorkflowArrivals
-    let checks: [String: SessionEvaluation.DeliveryCheck]
-    @Binding var expandedDeliveryCheck: String?
-    @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
-    @SessionRemembered("workflow.activity.follow") private var followsLatest = true
-    @State private var activityContentHeight: CGFloat = 0
+    let showQuestions: Bool
     @ScaledMetric(relativeTo: .caption) private var rowHeight = Theme.LiveActivity.rowHeight
-    private let rowSpacing = Theme.LiveActivity.rowSpacing
-
-    private struct Entry: Identifiable {
-        let id: String
-        let date: Date
-        let title: () -> Text
-        let category: WorkflowCategory
-        let failed: Bool
-        var toolKind: WorkflowToolKind?
-        var userMessage = false
-        var message: String?
-        var sender: String?
-        var suffix: String?
-        var queued: Activity?
-        var deliveryCheck: SessionEvaluation.DeliveryCheck?
-        var activityIdentity: String?
-        let action: () -> Void
-    }
-
-    private var entries: [Entry] {
-        let sessions = workspace.lanes(root).map(\.session)
-        let byThread = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
-        // The empty Workflow can receive a history update before its parent replaces it.
-        // Let the parent's layout decide when to mount activity rows.
-        let activitySessions = includesActivities ? sessions : []
-        if includesActivities { WorkflowView.liveActivityRead?() }
-        let activities = activitySessions.flatMap { session in
-            let laneTitle = session.titleForLane
-            let items = workspace.workflowActivities(in: session.id)
-            let checkTurns = Set(items.lazy.filter { $0.deliveryCheckID != nil }.map(\.turn))
-            return items.compactMap { item -> Entry? in
-                if checkTurns.contains(item.turn), item.kind == "userMessage" || item.kind == "agentMessage" { return nil }
-                guard let date = item.finished ?? item.started,
-                      item.kind != "hookRun" || item.failed
-                        || item.diagnostics?.messages.contains(where: { $0.kind != "context" }) == true else { return nil }
-                let category = WorkflowCategory(item: item, session: session)
-                let failed = item.failed || (item.exitCode ?? 0) != 0
-                let isReviewInput = session.isGuardianReview && item.kind == "userMessage"
-                let isMessage = !isReviewInput && (item.kind == "agentMessage" || item.kind == "userMessage")
-                return Entry(id: item.id, date: date, title: {
-                    if isReviewInput { return Text("\(laneTitle) · Review input") }
-                    let text: String
-                    let keyword: String?
-                    if item.skillReadPaths == nil,
-                       let executable = item.command.flatMap(WorkflowOverviewLabel.executable) {
-                        text = "Run "
-                        keyword = executable
-                    } else if item.kind == "mcpToolCall" || item.kind == "dynamicToolCall" {
-                        if let server = item.toolServer, !server.isEmpty {
-                            text = server + " / "
-                        } else {
-                            text = ""
-                        }
-                        keyword = item.title
-                    } else {
-                        text = item.diagnosticTitle
-                        keyword = nil
-                    }
-                    let showState = failed || item.isRunning || item.kind == "hookRun" || item.isToolCall
-                        || item.kind == "skillRequest" || item.kind == "runtimeIssue"
-                    let status = item.isSteeredUserMessage ? "Steered" : showState ? item.statusLabel : nil
-                    let prefix = laneTitle + " · "
-                    guard keyword != nil || (failed && status != nil) else {
-                        return Text(verbatim: prefix + text + (status.map { " · " + $0 } ?? ""))
-                    }
-                    var label = AttributedString(prefix)
-                    label += AttributedString(text)
-                    if let keyword { label += Self.highlighted(keyword, color: .blue) }
-                    if let status {
-                        label += AttributedString(" · ")
-                        label += failed ? Self.highlighted(status, color: .red) : AttributedString(status)
-                    }
-                    return Text(label)
-                },
-                             category: category, failed: failed, toolKind: WorkflowToolKind(kind: item.kind, category: category),
-                             userMessage: !isReviewInput && item.kind == "userMessage",
-                             message: isMessage ? item.detail : nil,
-                             sender: item.claudeMessageQualifier.map { "You · " + $0 } ?? laneTitle,
-                             suffix: item.claudeMessageQualifier == nil && item.isSteeredUserMessage ? "Steered" : nil,
-                             queued: item.result == "queued" ? item : nil,
-                             deliveryCheck: session.id == root ? checks[item.turn].flatMap { $0.belongs(to: item) ? $0 : nil } : nil,
-                             activityIdentity: item.workflowMessageID?.uuidString ?? item.queuedMessageID?.uuidString) {
-                    if item.result != "queued" { workspace.select(item) }
-                }
-            }
-        }
-        let requests = workspace.requests.values.compactMap { request -> Entry? in
-            let date = request.finished ?? request.started
-            guard let session = byThread[request.thread] else { return nil }
-            let state = request.finished == nil ? request.waitLabel : request.closedLabel
-            return Entry(id: request.id, date: date,
-                         title: { Text(verbatim: session.titleForLane + " · " + state + " · " + request.title) },
-                         category: .requests, failed: false) { workspace.selectWorkflowRequest(request) }
-        }
-        let shell = workspace.chatShellCommands[root, default: []].map { command in
-            let failed = command.launchError != nil || (command.result?.exitStatus ?? 0) != 0
-            return Entry(id: command.id.uuidString, date: command.started,
-                         title: { Text(verbatim: "! " + command.command) }, category: .tools, failed: failed, toolKind: .shell) {
-                openShell?(command)
-            }
-        }
-        return (activities + requests + shell).sorted { ($0.date, $0.id) < ($1.date, $1.id) }
-    }
-
-    private static func highlighted(_ text: String, color: Color) -> AttributedString {
-        var label = AttributedString(text)
-        label.foregroundColor = color
-        label.font = .caption.weight(.semibold)
-        return label
-    }
 
     var body: some View {
-        let displayed = paired ? [] : entries
-        let visible = showsMyMessages ? displayed : displayed.filter { !$0.userMessage }
-        let latest = visible.last.map { LatestMessage(id: $0.id, text: $0.message, count: visible.count) }
-        let measuresJump = WorkflowView.jumpToLatestTarget != nil
         let measuresQuestions = WorkflowView.questionTarget != nil
         let questions = workspace.pending.filter {
-            $0.platform == .codex && !$0.unansweredQuestions.isEmpty && workspace.root(for: $0.thread) == root
+            showQuestions && $0.platform == .codex && !$0.unansweredQuestions.isEmpty && workspace.root(for: $0.thread) == root
         }
         VStack(alignment: .leading, spacing: 5) {
-            if !paired {
-            AnyView(HStack {
-                Label("Live activity", systemImage: "dot.radiowaves.left.and.right").font(.caption.weight(.semibold))
-                Spacer()
-                WorkflowMessageFilter(isOn: $showsMyMessages)
-            })
-            if visible.isEmpty {
-                Text("Waiting for activity").font(.caption).foregroundStyle(.secondary)
-            } else {
-                let rowCount = CGFloat(visible.count)
-                let compactHeight = rowCount * (rowHeight + rowSpacing) - rowSpacing
-                let minimumViewport = min(compactHeight, 3 * rowHeight + 2 * rowSpacing)
-                AnyView(ScrollViewReader { scroll in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: rowSpacing) {
-                            ForEach(visible) { entry in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    activityRow(entry)
-                                    if let check = entry.deliveryCheck {
-                                        WorkflowDeliveryCheck(check: check, expandedTurn: $expandedDeliveryCheck)
-                                            .padding(.leading, rowHeight + Theme.LiveActivity.columnSpacing)
-                                    }
-                                }
-                                    .modifier(WorkflowArrivalEffect(arrival: arrivals[entry.activityIdentity ?? entry.id], displacement: 4))
-                                    .background {
-                                        if WorkflowView.liveActivityTarget?.id == entry.id
-                                            || WorkflowView.liveActivityFrameTarget?.id == entry.id {
-                                            Color.clear.onGeometryChange(for: CGRect.self) {
-                                                $0.frame(in: .global)
-                                            } action: { frame in
-                                                if WorkflowView.liveActivityTarget?.id == entry.id {
-                                                    WorkflowView.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
-                                                }
-                                                if WorkflowView.liveActivityFrameTarget?.id == entry.id {
-                                                    WorkflowView.liveActivityFrameTarget?.locate(frame)
-                                                }
-                                            }
-                                            .allowsHitTesting(false)
-                                        }
-                                    }
-                            }
-                        }
-                        .rememberSessionScroll("workflow-activity", when: !followsLatest)
-                    }
-                    .modifier(ActivityInitialAnchor(followsLatest: followsLatest))
-                    .onScrollGeometryChange(for: ActivityScrollMetrics.self, of: ActivityScrollMetrics.init) { old, new in
-                        if compactHeight <= new.viewport.height, activityContentHeight != new.contentHeight {
-                            activityContentHeight = new.contentHeight
-                        }
-                        let expandedBelow = new.contentHeight > old.contentHeight && new.offset >= old.offset
-                        if (old.viewport != new.viewport || expandedBelow), old.contentHeight > 0, old.isAtBottom,
-                           followsLatest, !new.isAtBottom, let latest {
-                            scroll.scrollTo(latest.id, anchor: .bottom)
-                        } else if (new.isNearLatest || old.offset != new.offset), followsLatest != new.isNearLatest {
-                            followsLatest = new.isNearLatest
-                        }
-                    }
-                    .onChange(of: latest) {
-                        if followsLatest, let latest { scroll.scrollTo(latest.id, anchor: .bottom) }
-                    }
-                    .overlay(alignment: .bottomTrailing) {
-                        if !followsLatest {
-                            Button("Jump to latest message", systemImage: "arrow.down") {
-                                followsLatest = true
-                                if let latest { scroll.scrollTo(latest.id, anchor: .bottom) }
-                            }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.bordered)
-                            .help("Jump to latest message")
-                            .onGeometryChange(for: CGRect.self) {
-                                measuresJump ? $0.frame(in: .global) : .zero
-                            } action: { frame in
-                                if !frame.isEmpty { WorkflowView.jumpToLatestTarget?(frame) }
-                            }
-                            .padding(4)
-                        }
-                    }
-                    .frame(minHeight: minimumViewport, maxHeight: max(compactHeight, activityContentHeight))
-                    .accessibilityIdentifier("workflow-activity-scroll")
-                })
-            }
-            }
             ForEach(questions) { request in
                 Button {
                     guard let current = workspace.requests[request.id], current.receipt == request.receipt,
@@ -7388,57 +8005,6 @@ private struct WorkflowLiveActivity: View {
         .accessibilityIdentifier("workflow-live-activity")
     }
 
-    private struct LatestMessage: Equatable {
-        let id: String
-        let text: String?
-        let count: Int
-    }
-
-    @ViewBuilder
-    private func activityRow(_ entry: Entry) -> some View {
-        if let message = entry.message, !message.isEmpty {
-            HStack(alignment: .top, spacing: Theme.LiveActivity.columnSpacing) {
-                if entry.queued != nil { activityMarker(entry) }
-                else {
-                    Button(action: entry.action) { activityMarker(entry) }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Open message details")
-                }
-                WorkflowMarkdownMessage(text: message, sender: entry.sender, suffix: entry.suffix,
-                                        fontSize: NSFont.smallSystemFontSize, openDetails: entry.queued == nil ? entry.action : nil)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(minHeight: rowHeight, alignment: .top)
-            .contextMenu {
-                if let item = entry.queued { queuedClaudeMessageActions(workspace, item: item) }
-            }
-        } else {
-            Button(action: entry.action) {
-                HStack(alignment: .firstTextBaseline, spacing: Theme.LiveActivity.columnSpacing) {
-                    activityMarker(entry)
-                    entry.title().lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .frame(minHeight: rowHeight)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private func activityMarker(_ entry: Entry) -> some View {
-        HStack(spacing: Theme.LiveActivity.columnSpacing) {
-            Text(entry.date, format: .dateTime.hour().minute().second())
-                .monospacedDigit().foregroundStyle(.secondary)
-            WorkflowIcon.image(entry.toolKind?.icon ?? entry.category.icon)
-                .foregroundStyle(entry.failed ? .red : entry.toolKind?.tint(colors)
-                    ?? colors[entry.category, default: entry.category.defaultColor])
-                .accessibilityLabel(entry.toolKind?.title ?? entry.category.title)
-                .frame(width: rowHeight)
-        }
-        .frame(minHeight: rowHeight)
-        .fixedSize(horizontal: true, vertical: false)
-    }
 }
 
 @MainActor @ViewBuilder
@@ -7553,10 +8119,13 @@ private struct ActivityScrollMetrics: Equatable {
 
 private struct InspectorMarkdownMessage: View {
     let text: String
+    var openDetails: (() -> Void)? = nil
+    private var inline: Bool { openDetails != nil }
+    private var fontSize: CGFloat { inline ? Theme.LiveActivity.readingSize : NSFont.systemFontSize }
 
     private enum Content {
         case text(AttributedString)
-        case image(path: String, caption: String)
+        case image(path: String, caption: String, repeatsLabel: Bool)
     }
 
     private var content: [Content] {
@@ -7570,7 +8139,10 @@ private struct InspectorMarkdownMessage: View {
             if precedingText < run.range.lowerBound {
                 sections.append(.text(AttributedString(parsed[precedingText..<run.range.lowerBound])))
             }
-            sections.append(.image(path: url.path, caption: String(parsed[run.range].characters)))
+            let caption = String(parsed[run.range].characters)
+            let preceding = String(parsed[precedingText..<run.range.lowerBound].characters)
+            sections.append(.image(path: url.path, caption: caption,
+                                   repeatsLabel: preceding.trimmingCharacters(in: .whitespacesAndNewlines) == caption))
             precedingText = run.range.upperBound
         }
         guard !sections.isEmpty else { return [] }
@@ -7583,7 +8155,7 @@ private struct InspectorMarkdownMessage: View {
     var body: some View {
         let sections = content
         if sections.isEmpty {
-            WorkflowMarkdownMessage(text: text, fontSize: NSFont.systemFontSize)
+            WorkflowMarkdownMessage(text: text, fontSize: fontSize, openDetails: openDetails, reading: inline)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             VStack(alignment: .leading, spacing: 8) {
@@ -7591,10 +8163,11 @@ private struct InspectorMarkdownMessage: View {
                     switch section {
                     case .text(let markdown):
                         WorkflowMarkdownMessage(text: String(markdown.characters),
-                                                fontSize: NSFont.systemFontSize, parsedMarkdown: markdown)
+                                                fontSize: fontSize, openDetails: openDetails, parsedMarkdown: markdown, reading: inline)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                    case .image(let path, let caption):
-                        InspectorImagePreview(path: path, directory: nil, caption: caption.isEmpty ? nil : caption)
+                    case .image(let path, let caption, let repeatsLabel):
+                        InspectorImagePreview(path: path, directory: nil, caption: caption.isEmpty ? nil : caption,
+                                              inline: inline, showsCaption: !repeatsLabel)
                     }
                 }
             }
@@ -7609,6 +8182,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
     let fontSize: CGFloat
     var openDetails: (() -> Void)? = nil
     var parsedMarkdown: AttributedString? = nil
+    var reading = false
     @Environment(\.openURL) private var openURL
 
     func makeNSView(context: Context) -> MessageView {
@@ -7620,7 +8194,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
         view.openLink = { url in
             if !InspectorImagePreview.openLocalImageLink(url) { openURL(url) }
         }
-        view.update(text: text, sender: sender, suffix: suffix, fontSize: fontSize, parsedMarkdown: parsedMarkdown)
+        view.update(text: text, sender: sender, suffix: suffix, fontSize: fontSize, parsedMarkdown: parsedMarkdown, reading: reading)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView view: MessageView, context: Context) -> CGSize? {
@@ -7635,6 +8209,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             let suffix: String?
             let fontSize: CGFloat
             let parsedMarkdown: AttributedString?
+            let reading: Bool
         }
 
         private var content: Content?
@@ -7663,12 +8238,12 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
         required init?(coder: NSCoder) { nil }
 
         func update(text: String, sender: String?, suffix: String?, fontSize: CGFloat,
-                    parsedMarkdown: AttributedString? = nil) {
-            let next = Content(text: text, sender: sender, suffix: suffix, fontSize: fontSize, parsedMarkdown: parsedMarkdown)
+                    parsedMarkdown: AttributedString? = nil, reading: Bool = false) {
+            let next = Content(text: text, sender: sender, suffix: suffix, fontSize: fontSize, parsedMarkdown: parsedMarkdown, reading: reading)
             guard content != next else { return }
             content = next
             textStorage?.setAttributedString(WorkflowMarkdownMessage.render(text, sender: sender, suffix: suffix,
-                                                                            fontSize: fontSize, parsedMarkdown: parsedMarkdown))
+                                                                            fontSize: fontSize, parsedMarkdown: parsedMarkdown, reading: reading))
             invalidateIntrinsicContentSize()
         }
 
@@ -7717,7 +8292,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
     }
 
     private static func render(_ text: String, sender: String?, suffix: String?, fontSize: CGFloat,
-                               parsedMarkdown: AttributedString?) -> NSAttributedString {
+                               parsedMarkdown: AttributedString?, reading: Bool) -> NSAttributedString {
         let font = NSFont.systemFont(ofSize: fontSize)
         let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
         guard let parsed = parsedMarkdown ?? (try? AttributedString(markdown: text)), !parsed.characters.isEmpty else {
@@ -7732,7 +8307,8 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             guard block.length > 0 else { return }
             let components = blockIntent?.components ?? []
             let paragraph = NSMutableParagraphStyle()
-            paragraph.paragraphSpacing = fontSize * 0.45
+            paragraph.paragraphSpacing = reading ? 3 : fontSize * 0.45
+            if reading { paragraph.lineSpacing = Theme.LiveActivity.readingLineSpacing }
             var blockFont = font
             var listPrefix: String?
             var cell: Int?
@@ -7743,7 +8319,9 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             for component in components {
                 switch component.kind {
                 case .header(let level):
-                    blockFont = .systemFont(ofSize: fontSize * (level <= 2 ? 1.28 : 1.15), weight: .semibold)
+                    blockFont = reading
+                        ? .systemFont(ofSize: fontSize + (level <= 2 ? 1 : 0), weight: .medium)
+                        : .systemFont(ofSize: fontSize * (level <= 2 ? 1.28 : 1.15), weight: .semibold)
                 case .codeBlock:
                     blockFont = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
                     paragraph.headIndent = fontSize * 0.65
@@ -7761,7 +8339,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
                     let depth = components.filter { if case .listItem = $0.kind { return true }; return false }.count
                     paragraph.firstLineHeadIndent = CGFloat(depth - 1) * fontSize
                     paragraph.headIndent = CGFloat(depth) * fontSize
-                    paragraph.paragraphSpacing = fontSize * 0.2
+                    paragraph.paragraphSpacing = reading ? 2 : fontSize * 0.2
                 case .tableCell(let column): cell = column
                 case .tableHeaderRow: isTableHeader = true
                 case .tableRow(let index): row = index

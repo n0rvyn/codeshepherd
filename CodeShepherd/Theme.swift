@@ -274,6 +274,16 @@ enum Theme {
     }
 
     enum LiveActivity {
+        // Horizontal activity has a fixed source column and a flexible reading column.
+        static let sourceWidth: CGFloat = 212
+        static let timestampWidth: CGFloat = 70
+        static let readingLineSpacing: CGFloat = 2
+        static let readingSize: CGFloat = 14
+        static let readingFont = Font.system(size: readingSize, weight: .regular)
+        static let operationFont = Font.system(size: 13, weight: .regular)
+        static let sourceFont = Font.system(size: 12, weight: .regular)
+        static let commandFont = Font.system(size: 12, weight: .regular, design: .monospaced)
+        static let readingInset = inset + sourceWidth + columnSpacing
         static let heading = Font.system(size: 14, weight: .medium)
         static let metadata = Font.system(size: 12)
         static let bodySize: CGFloat = 15
