@@ -8,6 +8,7 @@ struct WorkflowView: View {
     @MainActor static var filterTarget: ((CGPoint) -> Void)?
     @MainActor static var followTarget: ((CGPoint) -> Void)?
     @MainActor static var interactionTarget: (item: String, locate: (CGPoint) -> Void)?
+    @MainActor static var feedControlTarget: ((String, CGRect) -> Void)?
     @MainActor static var verticalCardLayoutTarget: (([String: CGRect], CGRect) -> Void)?
     @MainActor static var verticalRenderedCardTarget: (ids: Set<String>, locate: (String, CGRect) -> Void)?
     @MainActor static var verticalCardReturnFinished: ((String) -> Void)?
@@ -98,6 +99,46 @@ struct WorkflowView: View {
     var explain: ((Workspace.WorkflowSelection) -> Void)?
     @Binding var cardToLocate: String?
     var submittedMessage: UUID? = nil
+    private typealias Feed = Theme.LiveActivity
+    private enum FeedKind: String, CaseIterable {
+        case all = "All", output = "Agent output", tools = "Tools", requests = "Requests"
+    }
+
+    private struct FeedFilter: Equatable {
+        var kind = FeedKind.all
+        var agent: String?
+        var search = ""
+
+        func includes(_ span: Span) -> Bool {
+            if let agent, agent != span.thread { return false }
+            switch kind {
+            case .all: break
+            case .output: guard span.item?.kind == "agentMessage" else { return false }
+            case .tools: guard span.toolKind != nil || span.category == .tools || span.category == .hooks else { return false }
+            case .requests: guard span.request != nil else { return false }
+            }
+            guard !search.isEmpty else { return true }
+            if span.name.localizedStandardContains(search) { return true }
+            if let request = span.request {
+                return request.questions.contains { $0.string("question")?.localizedStandardContains(search) == true }
+            }
+            guard let item = span.item else { return false }
+            return [item.title, item.command, item.detail, item.commandOutput].contains {
+                $0?.localizedStandardContains(search) == true
+            }
+        }
+
+        func includes(_ command: SessionShellCommand, root: String) -> Bool {
+            (agent == nil || agent == root) && (kind == .all || kind == .tools) &&
+                (search.isEmpty || command.command.localizedStandardContains(search)
+                    || command.result?.output.localizedStandardContains(search) == true)
+        }
+    }
+
+    @SessionRemembered("workflow.vertical.filter") private var feedFilter = FeedFilter()
+    @SessionRemembered("workflow.vertical.searchOpen") private var searchOpen = false
+    @SessionRemembered("workflow.vertical.command") private var expandedCommand: String? = nil
+    @VisitState private var questionHeights: [UUID: CGFloat] = [:]
     @SessionRemembered("workflow.zoom") private var zoom: DateInterval? = nil
     @SessionRemembered("workflow.hiddenCategories") private var hidden: Set<WorkflowCategory> = []
     @SessionRemembered("workflow.filtersOpen") private var showingFilters = false
@@ -150,7 +191,7 @@ struct WorkflowView: View {
                     .onChange(of: submittedMessage) {
                         terminalScroll = nil
                         guard orientation == .vertical else { return }
-                        trackedSubmission = showsMyMessages && !hidden.contains(.messages) ? submittedMessage : nil
+                        trackedSubmission = showsMyMessages && !hidden.contains(.messages) && feedFilter == FeedFilter() ? submittedMessage : nil
                         if let trackedSubmission {
                             liveFollowHeld = true
                             verticalJump = VerticalJump(.submitted(trackedSubmission))
@@ -240,7 +281,10 @@ struct WorkflowView: View {
                     }
                     .onChange(of: bounds.latest) { previous, latest in
                         // A local command adds activity without starting a live agent turn.
-                        guard orientation == .vertical, !live, following, verticalAtLatest, zoom == nil,
+                        // With a single timestamp there is no earlier history to preserve.
+                        // The scroll view can still report an offset for its bottom padding.
+                        guard orientation == .vertical, !live, following, zoom == nil,
+                              verticalAtLatest || bounds.start == previous,
                               let frozen, frozen.end >= previous, latest > frozen.end,
                               workspace.chatShellCommands[root]?.last?.started == latest else { return }
                         self.frozen = recentRange(in: full, duration: recentDuration)
@@ -256,6 +300,7 @@ struct WorkflowView: View {
                     .onChange(of: workspace.workflowReveal, initial: true) {
                         guard let reveal = workspace.workflowReveal, lastReveal != reveal else { return }
                         lastReveal = reveal
+                        if orientation == .vertical { feedFilter = FeedFilter() }
                         let thread = workspace.activity?.thread ?? workspace.request?.thread
                             ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread } ?? workspace.selectedWorkflowAgent
                         if let item = workspace.activity, let session = workspace.sessions[item.thread] {
@@ -525,9 +570,9 @@ struct WorkflowView: View {
         static let ruler: CGFloat = 68
         static let connector: CGFloat = 46
         static let header: CGFloat = 29
-        static let previewFontSize: CGFloat = 11
+        static let previewFontSize: CGFloat = Theme.LiveActivity.bodySize
         static let previewLines = 4
-        static let previewInset: CGFloat = 38
+        static let previewInset: CGFloat = 44
         static let scrollbarGutter: CGFloat = 16
     }
 
@@ -849,17 +894,23 @@ struct WorkflowView: View {
         let chartWidth = min(baseRows.total + VerticalDimensions.ruler, max(150, size.width * 0.45))
         let connector = VerticalDimensions.connector
         let cardWidth = max(1, size.width - chartWidth - connector - 18 - VerticalDimensions.scrollbarGutter)
-        let untimed = layout.untimed.filter { !hidden.contains($0.category) }
-        let viewportLength = max(1, size.height - (untimed.isEmpty ? 75 : 95))
-        let commands = workspace.chatShellCommands[root, default: []]
-        let latestMessage = layout.latestChatMessages.filter(verticalEligible)
+        let filter = feedFilter
+        let filtering = filter != FeedFilter()
+        let untimed = layout.untimed.filter { !hidden.contains($0.category) && filter.includes($0) }
+        let chromeHeight: CGFloat = 36 + VerticalDimensions.header + (untimed.isEmpty ? 20 : 40)
+        let viewportLength = max(1, size.height - chromeHeight)
+        let commands = workspace.chatShellCommands[root, default: []].filter { filter.includes($0, root: root) }
+        let eligible = filtering ? layout.lanes.flatMap(\.spans).filter {
+            $0.start != .distantPast && verticalEligible($0) && filter.includes($0)
+        } : nil
+        let latestMessage = (eligible?.filter { $0.isChatMessage } ?? layout.latestChatMessages.filter(verticalEligible))
             .max { ($0.start, $0.id) < ($1.start, $1.id) }.map(VerticalDestination.init)
-        let activities = layout.latestCards.filter(verticalEligible).map(VerticalDestination.init)
+        let activities = (eligible ?? layout.latestCards.filter(verticalEligible)).map(VerticalDestination.init)
         let latestShell = hidden.contains(.tools) ? nil : commands.max { $0.started < $1.started }
         let latestActivity = (activities + (latestShell.map {
             [VerticalDestination(card: $0.id.uuidString, date: $0.started)]
         } ?? [])).max { ($0.date, $0.card) < ($1.date, $1.card) }
-        let submittedCard = trackedSubmission.flatMap { id in layout.messages.last { $0.item?.workflowMessageID == id } }
+        let submittedCard = trackedSubmission.flatMap { id in layout.messages.last { $0.item?.workflowMessageID == id && filter.includes($0) } }
         let jumpDestination: VerticalDestination? = switch verticalJump?.destination {
         case .activity, .follow: latestActivity
         case .message: latestMessage
@@ -898,7 +949,7 @@ struct WorkflowView: View {
         let bubbles = scale == 1 ? initialBubbles : positionBubbles(allBlocks, shell: shell, range: range,
                                                                      length: length, width: cardWidth)
         let bottom = max(length + 20, bubbles.last.map { $0.top + $0.height + 4 } ?? 0)
-        let maximumHeight = viewportLength + (untimed.isEmpty ? 75 : 95)
+        let maximumHeight = viewportLength + chromeHeight
         let locateTarget = cardToLocate == inspectedCardID ? cardToLocate : nil
         let mainTurnID = workspace.selectedTurn
         let destination = workspace.workflowInspectorDestination
@@ -923,7 +974,15 @@ struct WorkflowView: View {
             .frame(minHeight: bottom, alignment: .topLeading)
         return AnyView(Group {
             VStack(spacing: 0) {
-                verticalActivityHeader(chartWidth: chartWidth)
+                verticalActivityHeader(layout)
+                    .onChange(of: filter) {
+                        pinnedCard = nil
+                        returningCard = nil
+                        verticalJump = nil
+                        trackedSubmission = nil
+                        liveFollowHeld = false
+                        if now != nil, following, latestActivity != nil { followVerticalActivity() }
+                    }
                 HStack(spacing: 0) {
                     pinnedLaneHeaders(layout, rows: rows, width: chartWidth, colors: colors)
                     Spacer(minLength: 0)
@@ -1209,6 +1268,7 @@ struct WorkflowView: View {
                     }
                     .onChange(of: locateTarget) {
                         guard let locateTarget, cardRow(locateTarget, in: bubbles) == nil else { return }
+                        feedFilter = FeedFilter()
                         let date: Date?
                         if let command = commands.first(where: { $0.id.uuidString == locateTarget }) {
                             hidden.remove(.tools)
@@ -1443,14 +1503,57 @@ struct WorkflowView: View {
             }
     }
 
-    private func verticalActivityHeader(chartWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Color.clear.frame(width: chartWidth + VerticalDimensions.connector)
-            Label("Live activity", systemImage: "dot.radiowaves.left.and.right").font(.caption.weight(.semibold))
-            Spacer()
-            WorkflowMessageFilter(isOn: $showsMyMessages)
+    private func verticalActivityHeader(_ layout: Layout) -> some View {
+        HStack(spacing: 10) {
+            ViewThatFits {
+                Label("Live activity", systemImage: "waveform").font(Feed.heading)
+                Image(systemName: "waveform").accessibilityLabel("Live activity")
+            }
+            if !layout.pendingThreads.isEmpty {
+                Label("Needs you", systemImage: "clock").foregroundStyle(.orange).font(Feed.metadata)
+            }
+            Spacer(minLength: 0)
+            if searchOpen {
+                TextField("Find activity", text: $feedFilter.search)
+                    .textFieldStyle(.roundedBorder).frame(maxWidth: 170)
+            }
+            ViewThatFits {
+                Picker("Activity", selection: $feedFilter.kind) {
+                    ForEach(FeedKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                Menu(feedFilter.kind.rawValue) {
+                    Picker("Activity", selection: $feedFilter.kind) {
+                        ForEach(FeedKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                }.fixedSize()
+            }
+            Menu {
+                Picker("Agent", selection: $feedFilter.agent) {
+                    Text("All agents").tag(String?.none)
+                    Text("Main agent").tag(Optional(root))
+                    ForEach(layout.agentLanes, id: \.id) { lane in
+                        Text(layout.agentTitles[lane.id] ?? lane.title).tag(Optional(lane.id))
+                    }
+                }
+                Divider()
+                WorkflowMessageFilter(isOn: $showsMyMessages)
+            } label: {
+                Text(feedFilter.agent.map { $0 == root ? "Main agent" : layout.agentTitles[$0] ?? $0 } ?? "All agents")
+                    .lineLimit(1)
+            }.frame(maxWidth: 126)
+            Button {
+                searchOpen.toggle()
+                if !searchOpen { feedFilter.search = "" }
+            } label: {
+                Image(systemName: searchOpen ? "xmark.circle" : "magnifyingglass").frame(width: 24, height: 24)
+            }.buttonStyle(.plain).help(searchOpen ? "Clear search" : "Find activity")
         }
-        .frame(height: 24)
+        .controlSize(.small)
+        .padding(.horizontal, 8)
+        .frame(height: 36)
+        .onChange(of: layout.threads) {
+            if let id = feedFilter.agent, !layout.threads.contains(id) { feedFilter.agent = nil }
+        }
     }
 
     private func verticalLaneBoard(_ layout: Layout, tracks: [Projection], chartBlocks: [[PlotBlock]], rows: Rows,
@@ -1523,8 +1626,9 @@ struct WorkflowView: View {
     private func adjacentActivityRange(_ layout: Layout, shell: [SessionShellCommand], range: DateInterval,
                                        domain: DateInterval, delta: CGFloat, length: CGFloat) -> DateInterval? {
         let earlier = delta > 0
+        let filter = feedFilter
         let spans = layout.lanes.lazy.flatMap(\.spans).filter {
-            $0.start != .distantPast && !hidden.contains($0.category) &&
+            filter.includes($0) && $0.start != .distantPast && !hidden.contains($0.category) &&
                 (showsMyMessages || $0.item?.kind != "userMessage" || $0.isReviewInput)
         }
         func nearest<S: Sequence>(_ dates: S, to candidate: Date? = nil) -> Date? where S.Element == Date {
@@ -1570,13 +1674,16 @@ struct WorkflowView: View {
         while first < items.count {
             let item = items[first]
             var end = first + 1
-            while end < items.count, items[end].entry.type == item.entry.type { end += 1 }
+            if item.block?.primary.span.waiting != true {
+                while end < items.count, items[end].block?.primary.span.waiting != true,
+                      items[end].entry.type == item.entry.type { end += 1 }
+            }
             if end == first + 1 {
                 rows.append(item)
             } else {
                 let id = "group/" + item.id
                 let isExpanded = expandedGroup == id
-                let headerHeight: CGFloat = 32
+                let headerHeight = Feed.header
                 var childTop = headerHeight + 3
                 let children = items[first..<end].map { child in
                     let positioned = child.placed(at: childTop)
@@ -1603,11 +1710,19 @@ struct WorkflowView: View {
         let checkHeight = deliveryCheck(for: block.primary.span.item).map {
             WorkflowDeliveryCheck.height($0, width: width - 24, expanded: expandedDeliveryCheck == $0.originalTurn) + 4
         } ?? 0
+        if let request = block.primary.span.request, request.finished == nil, !request.unansweredQuestions.isEmpty {
+            return Bubble(entry: entry, anchor: anchor, top: 0,
+                          height: questionHeights[request.receipt] ?? 220, headerHeight: Feed.header)
+        }
+        if expandedCommand == entry.id, block.primary.span.item?.command != nil {
+            return Bubble(entry: entry, anchor: anchor, top: 0,
+                          height: Feed.header + 146 + checkHeight, headerHeight: Feed.header)
+        }
         if expanded == entry.id, let message = messageText(block) {
             let height = layoutCache.expandedBubbleHeight(message: message, width: width) {
-                WorkflowMarkdownMessage.contentHeight(message, width: max(1, width - 20))
+                WorkflowMarkdownMessage.contentHeight(message, width: max(1, width - VerticalDimensions.previewInset))
             }
-            return Bubble(entry: entry, anchor: anchor, top: 0, height: 24 + height + 8 + checkHeight, headerHeight: 24)
+            return Bubble(entry: entry, anchor: anchor, top: 0, height: Feed.header + height + 14 + checkHeight, headerHeight: Feed.header)
         }
         let title = bubbleTitle(block)
         let header = layoutCache.bubbleHeaderHeight(title: title, width: width) {
@@ -2097,7 +2212,11 @@ struct WorkflowView: View {
                               recovery: WorkflowCommandRecovery?, inspect: @escaping () -> Void) -> some View {
         switch bubble.entry {
         case .block(let block):
-            verticalBubble(block, bubble: bubble, colors: colors, recovery: recovery, inspect: inspect)
+            if let request = block.primary.span.request, request.finished == nil, !request.unansweredQuestions.isEmpty {
+                inlineQuestion(request, span: block.primary.span, inspect: inspect)
+            } else {
+                verticalBubble(block, bubble: bubble, colors: colors, recovery: recovery, inspect: inspect)
+            }
         case .shell(let command):
             shellBubble(command, colors: colors, inspect: inspect)
         case .group(let id, let children, let title, let expanded):
@@ -2112,10 +2231,17 @@ struct WorkflowView: View {
                             .rotationEffect(.degrees(expanded ? 90 : 0))
                             .font(.caption2.weight(.semibold))
                             .frame(width: 14)
-                        Text(title).font(.caption.weight(.medium))
+                        if let first = children.first?.block?.primary.span {
+                            WorkflowIcon.image(first.typeIcon).foregroundStyle(first.tint(colors))
+                        }
+                        Text(title).font(Feed.heading)
                         Text("· " + children.count.formatted())
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            .font(Feed.metadata.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
+                        if let date = children.first?.block?.primary.span.start {
+                            Text(date, format: .dateTime.hour().minute().second())
+                                .font(Feed.metadata.monospacedDigit()).foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.horizontal, 8)
                     .frame(width: width, height: bubble.headerHeight)
@@ -2124,12 +2250,8 @@ struct WorkflowView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel((expanded ? "Collapse " : "Expand ") + title)
                 .accessibilityValue(children.count.formatted())
-                .background(.secondary.opacity(0.085), in: RoundedRectangle(cornerRadius: 6))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(.primary.opacity(active ? 0.48 : 0.14), lineWidth: active ? 1.2 : 1)
-                        .allowsHitTesting(false)
-                }
+                .background(Color.accentColor.opacity(active ? 0.12 : 0))
+                .overlay(alignment: .bottom) { Divider() }
                 .onGeometryChange(for: CGRect.self) {
                     measuresDisclosure ? $0.frame(in: .global) : .zero
                 } action: { frame in
@@ -2218,8 +2340,7 @@ struct WorkflowView: View {
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 5)
             .frame(minHeight: 22)
-            .background(.secondary.opacity(0.12), in: Capsule())
-            .contentShape(Capsule())
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(expanded ? "Collapse" : "Read message")
@@ -2231,26 +2352,87 @@ struct WorkflowView: View {
             return request.finished == nil ? request.waitLabel + " · " + request.title : request.title
         }
         guard let message = messageText(block) else { return span.operationName }
-        guard span.item?.kind == "agentMessage", message.contains("!["),
-              let markdown = try? AttributedString(markdown: message, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)),
-              markdown.runs.contains(where: { $0.imageURL != nil }) else { return message }
-        let summary = markdown.runs.compactMap { run in
-            run.imageURL == nil ? String(markdown[run.range].characters) : nil
-        }.joined().split(whereSeparator: \.isNewline).joined(separator: "\n")
-        if !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return summary }
-        let description = String(markdown.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-        return description.isEmpty ? String(localized: "Image") : description
+        return span.item?.kind == "agentMessage" ? span.agentPreview(message) : message
     }
 
     private func bubbleHeaderHeight(_ title: String, width: CGFloat) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: VerticalDimensions.previewFontSize, weight: .medium)
+        let font = NSFont.systemFont(ofSize: VerticalDimensions.previewFontSize)
         let layoutLine = font.ascender - font.descender + font.leading
         let limit = CGFloat(VerticalDimensions.previewLines)
         let size = (title as NSString).boundingRect(
             with: CGSize(width: max(1, width - VerticalDimensions.previewInset), height: ceil(layoutLine) * limit),
             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
         let lines = min(limit, max(1, (size.height / layoutLine).rounded()))
-        return 24 + lines * (ceil(layoutLine) + 2)
+        return Feed.header + 10 + lines * (ceil(layoutLine) + 4)
+    }
+
+    private func inlineQuestion(_ request: HumanRequest, span: Span, inspect: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: inspect) {
+                HStack(spacing: 10) {
+                    Image(systemName: "questionmark.circle").font(.title3).foregroundStyle(.orange)
+                    Text(bubbleSource(span)).font(Feed.heading)
+                    Text("Question").foregroundStyle(.orange)
+                    Spacer()
+                    Text(span.start, format: .dateTime.hour().minute().second()).monospacedDigit().foregroundStyle(.secondary)
+                }.contentShape(Rectangle())
+            }
+            .font(Feed.metadata).buttonStyle(.plain)
+            WorkflowQuestions(workspace: workspace, request: request, inline: true)
+                .environment(\.sessionViewScope, "request/" + request.id)
+            if workspace.awaitingAcknowledgement.contains(request.id) {
+                Label("Waiting for \(request.platform.title) to confirm", systemImage: "clock").font(Feed.metadata)
+            }
+        }
+        .padding(.horizontal, Feed.inset).padding(.vertical, 12)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .leading) { Rectangle().fill(.orange).frame(width: 3) }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.secondary.opacity(0.24)) }
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { height in
+            if questionHeights[request.receipt] != height { questionHeights[request.receipt] = height }
+        }
+    }
+
+    private func copyControl(_ value: String) -> some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc").frame(width: 24, height: 24)
+        }
+        .buttonStyle(.plain).help("Copy").accessibilityLabel("Copy")
+    }
+
+    private func commandPreview(_ command: String, output: String?, exit: Int?, inspect: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(command).lineLimit(1).textSelection(.enabled)
+                Spacer(minLength: 4)
+                copyControl(command)
+            }
+            .padding(.horizontal, 12).frame(height: 32)
+            .background(.secondary.opacity(0.09))
+            Divider()
+            Text(output.map { String($0.prefix(1200)) } ?? "Output unavailable")
+                .lineLimit(3).lineSpacing(3).textSelection(.enabled)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            Divider()
+            HStack {
+                if let exit {
+                    Text("Exit \(exit)").foregroundStyle(exit == 0 ? Color.secondary : Color.red)
+                }
+                Spacer()
+                Button("Show full output", action: inspect).buttonStyle(.link)
+            }
+            .font(Feed.metadata).padding(.horizontal, 12).frame(height: 29)
+        }
+        .font(Feed.code)
+        .frame(height: 136)
+        .background(Color(nsColor: .textBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
+        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(.secondary.opacity(0.25)) }
     }
 
     private func verticalBubble(_ block: PlotBlock, bubble: Bubble, colors: [WorkflowCategory: Color],
@@ -2264,6 +2446,9 @@ struct WorkflowView: View {
         let status = span.item?.result == "queued" ? nil : span.failed ? "Failed" : recovered ? "Recovered"
             : span.request.map { $0.finished == nil ? nil : $0.closedLabel } ?? span.item?.statusLabel
         let message = messageText(block)
+        let command = span.item?.command
+        let measuring = Self.feedControlTarget != nil
+        let commandOpen = command != nil && expandedCommand == id
         let expanded = expandedBubble == id && message != nil
         let title = bubbleTitle(block)
         let cardTargetID = Self.cardTarget?.id
@@ -2277,11 +2462,32 @@ struct WorkflowView: View {
         let card = VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
+                    if message != nil {
+                        expandBubbleButton(id)
+                            .onGeometryChange(for: CGRect.self) { measuresDisclosure ? $0.frame(in: .global) : .zero } action: {
+                                if !$0.isEmpty { Self.messageDisclosureTarget?.locate($0) }
+                            }
+                    } else if command != nil {
+                        Button { expandedCommand = commandOpen ? nil : id } label: {
+                            Image(systemName: "chevron.right").rotationEffect(.degrees(commandOpen ? 90 : 0))
+                                .frame(width: 20, height: 24).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onGeometryChange(for: CGRect.self) { measuring ? $0.frame(in: .global) : .zero } action: {
+                            Self.feedControlTarget?(span.item?.item ?? id, $0)
+                        }
+                        .accessibilityLabel(commandOpen ? "Collapse command" : "Expand command")
+                    }
                     Button(action: showDetails) {
                         HStack(spacing: 8) {
                             WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 14)
-                            Text(bubbleSource(span))
-                                .lineLimit(1)
+                            Text(command != nil ? "Shell command" : bubbleSource(span))
+                                .font(Feed.heading).foregroundStyle(.primary).lineLimit(1)
+                            if let source = span.source, command != nil {
+                                Text(source).lineLimit(1)
+                            } else if span.item?.messagePhase == "final_answer" {
+                                Text("Final reply").lineLimit(1)
+                            }
                             Spacer(minLength: 0)
                             let timing = mark.elapsed.flatMap { $0 > 0 ? duration($0) : nil }
                             Text([status, timing].compactMap { $0 }.joined(separator: " · "))
@@ -2290,23 +2496,21 @@ struct WorkflowView: View {
                             Text(span.start, format: .dateTime.hour().minute().second()).monospacedDigit()
                                 .fixedSize()
                         }
-                        .frame(maxWidth: .infinity, minHeight: 22)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: Feed.header)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityHidden(true)
-                    if message != nil {
-                        expandBubbleButton(id)
-                            .onGeometryChange(for: CGRect.self) { measuresDisclosure ? $0.frame(in: .global) : .zero } action: {
-                                if !$0.isEmpty { Self.messageDisclosureTarget?.locate($0) }
-                            }
-                    }
+                    .accessibilityHidden(!expanded && !commandOpen)
+                    if let message { copyControl(message) }
                 }
-                .font(.caption2).foregroundStyle(.secondary)
-                if !expanded {
+                .font(Feed.metadata).foregroundStyle(.secondary)
+                .frame(height: Feed.header)
+                if !expanded && !commandOpen {
                     Button(action: showDetails) {
                         Text(title)
-                            .font(.system(size: VerticalDimensions.previewFontSize, weight: .medium))
+                            .font(Feed.body)
+                            .lineSpacing(4)
                             .lineLimit(VerticalDimensions.previewLines)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             .padding(.leading, 22)
@@ -2325,29 +2529,28 @@ struct WorkflowView: View {
                 }
             }
             .frame(height: bubble.headerHeight, alignment: .topLeading)
-            if expanded, let message {
-                Divider()
+            if commandOpen, let command {
+                commandPreview(command, output: span.item?.commandOutput ?? span.item?.diagnostics?.output,
+                               exit: span.item?.exitCode, inspect: showDetails)
+                    .padding(.leading, 22)
+            } else if expanded, let message {
                 WorkflowMarkdownMessage(text: message,
                                         suffix: span.item?.claudeMessageQualifier == nil && span.item?.isSteeredUserMessage == true
                                             ? "Steered" : nil,
-                                        fontSize: NSFont.smallSystemFontSize, openDetails: showDetails)
+                                        fontSize: Feed.bodySize, openDetails: showDetails)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 4)
+                .padding(.leading, 22)
                 .onGeometryChange(for: CGRect.self) { measuresExpanded ? $0.frame(in: .global) : .zero } action: {
                     if !$0.isEmpty { Self.expandedMessageTarget?.locate($0) }
                 }
             }
         }
         .font(.caption)
-        .padding(.horizontal, 8)
-        .background(span.category == .messages || span.failed || span.request != nil
-                    ? tint.opacity(0.12) : Color.secondary.opacity(0.085),
-                    in: RoundedRectangle(cornerRadius: 6))
-        .overlay {
-            let border = span.failed || span.waiting ? tint.opacity(0.62) : Color.secondary.opacity(0.22)
-            RoundedRectangle(cornerRadius: 6).strokeBorder(focus ? Color.primary.opacity(0.53) : border, lineWidth: focus ? 1.2 : 1)
-                .allowsHitTesting(false)
-        }
+        .padding(.horizontal, 11)
+        .padding(.bottom, commandOpen ? 10 : expanded ? 14 : 0)
+        .background(focus ? Color.accentColor.opacity(0.12)
+                    : span.failed || span.waiting ? tint.opacity(0.09) : Color.clear)
+        .overlay(alignment: .bottom) { Divider() }
         return VStack(alignment: .leading, spacing: 4) {
             card
             if let check = deliveryCheck(for: span.item) {
@@ -3195,6 +3398,7 @@ struct WorkflowView: View {
 
     private func projections(_ layout: Layout, rows: Rows, range: DateInterval, width: CGFloat, now: Date?) -> [Projection] {
         let hidden = self.hidden
+        let filter = orientation == .vertical ? feedFilter : FeedFilter()
         let showsMyMessages = self.showsMyMessages
         func x(_ date: Date) -> CGFloat {
             10 + width * min(1, max(0, date.timeIntervalSince(range.start) / range.duration))
@@ -3203,7 +3407,7 @@ struct WorkflowView: View {
             let visible = spans.candidates(in: range).compactMap { span -> PositionedSpan? in
                 let finish = span.finish ?? (span.current || span.waiting ? now : nil)
                 guard (finish ?? span.start) >= range.start,
-                      !hidden.contains(span.category),
+                      !hidden.contains(span.category), filter.includes(span),
                       showsMyMessages || span.item?.kind != "userMessage" || span.isReviewInput else { return nil }
                 let elapsed = finish.flatMap { end in
                     span.item != nil && span.item?.started == nil ? nil : max(0, end.timeIntervalSince(span.start))
@@ -3475,11 +3679,7 @@ struct WorkflowView: View {
             uniquingKeysWith: min)
         lazy var longestMainTurn = WorkflowLongestTurn.longest(in: lanes.first { !$0.isUser && $0.depth == 0 }?.turns ?? [])
         lazy var latestCards: [Span] = latestSpans { $0.record != nil || $0.request != nil }
-        lazy var latestChatMessages: [Span] = latestSpans { span in
-            guard let record = span.record, record.activity.kind == "userMessage" || record.activity.kind == "agentMessage",
-                  !span.isReviewInput, let text = record.activity.detail else { return false }
-            return !text.isEmpty
-        }
+        lazy var latestChatMessages: [Span] = latestSpans { $0.isChatMessage }
 
         private func latestSpans(where isCandidate: (Span) -> Bool) -> [Span] {
             struct Source: Hashable {
@@ -3610,6 +3810,7 @@ struct WorkflowView: View {
             let receipt: UUID
             let finished: Date?
             let resolvedByServer: Bool
+            let answeredQuestionIDs: Set<String>
             let endedWithTurn: Bool?
             let expired: Bool
 
@@ -3617,6 +3818,7 @@ struct WorkflowView: View {
                 receipt = request.receipt
                 finished = request.finished
                 resolvedByServer = request.resolvedByServer
+                answeredQuestionIDs = request.answeredQuestionIDs
                 endedWithTurn = request.endedWithTurn
                 expired = request.expired
             }
@@ -3800,6 +4002,11 @@ struct WorkflowView: View {
         var activityIdentity: String {
             record?.activity.workflowMessageID?.uuidString ?? id
         }
+        var isChatMessage: Bool {
+            guard let item, item.kind == "userMessage" || item.kind == "agentMessage",
+                  !isReviewInput, let text = item.detail else { return false }
+            return !text.isEmpty
+        }
         var isReviewInput: Bool { category == .guardian && record?.activity.kind == "userMessage" }
         var thread: String? { record?.activity.thread ?? requestRecord?.request.thread }
         var duration: TimeInterval? { record?.activity.reportedDuration }
@@ -3829,6 +4036,7 @@ struct WorkflowView: View {
 
         // Keep text storage off historical spans until a view needs a label.
         private final class Labels {
+            var agentPreview: String?
             var operationName: String?
             var name: String?
             var overviewLabel: WorkflowOverviewLabel?
@@ -3844,6 +4052,23 @@ struct WorkflowView: View {
             let value = make()
             labels[keyPath: key] = value
             return value
+        }
+
+        func agentPreview(_ message: String) -> String {
+            cached(\.agentPreview) {
+                guard message.contains("](") || message.contains("**") || message.contains("`"),
+                      let parsed = try? AttributedString(markdown: message, options: .init(
+                        interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return message }
+                guard parsed.runs.contains(where: { $0.imageURL != nil }) else {
+                    return String(parsed.characters)
+                }
+                let summary = parsed.runs.compactMap { run in
+                    run.imageURL == nil ? String(parsed[run.range].characters) : nil
+                }.joined().split(whereSeparator: \.isNewline).joined(separator: "\n")
+                if !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return summary }
+                let description = String(parsed.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                return description.isEmpty ? String(localized: "Image") : description
+            }
         }
 
         var operationName: String {
@@ -5821,14 +6046,174 @@ private struct InspectorLinkSurface: ViewModifier {
     }
 }
 
+private struct WorkflowQuestions: View {
+    @ObservedObject var workspace: Workspace
+    let request: HumanRequest
+    let inline: Bool
+    @SessionRemembered("request.selected") private var selected: [String: String] = [:]
+    @SessionRemembered("request.multiple") private var multiple: [String: Set<String>] = [:]
+    @SessionRemembered("request.custom") private var custom: [String: String] = [:]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            let visible = request.finished == nil ? request.unansweredQuestions : request.questions
+            ForEach(visible, id: \.formattedJSON) { question in
+                if let id = question.string("id") {
+                    Text(question.string("question") ?? "Question")
+                        .font(inline ? .system(size: 17, weight: .semibold) : .headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    let options = question.objects("options")
+                    if inline {
+                        inlineOptions(question, id: id, options: options)
+                    } else if isMultiple(question), !options.isEmpty {
+                        ForEach(options, id: \.formattedJSON) { option in
+                            if let label = option.string("label") {
+                                Toggle(label, isOn: Binding(
+                                    get: { multiple[id]?.contains(label) == true },
+                                    set: { enabled in
+                                        if enabled { multiple[id, default: []].insert(label) }
+                                        else { multiple[id]?.remove(label) }
+                                    }
+                                )).toggleStyle(.checkbox)
+                            }
+                        }
+                    } else if !options.isEmpty {
+                        Picker("Answer", selection: Binding(
+                            get: { selected[id] ?? "" }, set: { selected[id] = $0 }
+                        )) {
+                            Text("Select an option").tag("")
+                            ForEach(options, id: \.formattedJSON) { option in
+                                if let label = option.string("label") {
+                                    Text(label).tag(label)
+                                }
+                            }
+                            if question["isOther"] as? Bool == true { Text("Other").tag("__custom__") }
+                        }.labelsHidden()
+                        if let description = options.first(where: { $0.string("label") == selected[id] })?.string("description") {
+                            Text(description).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    if !inline && (options.isEmpty || selected[id] == "__custom__") {
+                        let binding = Binding(get: { custom[id] ?? "" }, set: { custom[id] = $0 })
+                        if question["isSecret"] as? Bool == true {
+                            SecureField("Your answer", text: binding).textFieldStyle(.roundedBorder)
+                        } else {
+                            TextField("Your answer", text: binding).textFieldStyle(.roundedBorder)
+                        }
+                    }
+                }
+            }
+            if request.finished == nil {
+                Button("Send answer") { workspace.reply(request, result: request.response(selections: answers)) }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(answers.count != request.unansweredQuestions.count)
+                    .background {
+                        if RequestDetails.sendAnswerTarget != nil {
+                            Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                                RequestDetails.sendAnswerTarget?(request.id, frame)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: inline ? .trailing : .leading)
+            }
+        }.disabled(request.finished != nil || !workspace.canReply(to: request))
+    }
+
+    private func inlineOptions(_ question: JSONObject, id: String, options: [JSONObject]) -> some View {
+        let measuring = WorkflowView.feedControlTarget != nil
+        let multi = isMultiple(question)
+        return VStack(alignment: .leading, spacing: 2) {
+            ForEach(options, id: \.formattedJSON) { option in
+                if let label = option.string("label") {
+                    let checked = multi ? multiple[id]?.contains(label) == true : selected[id] == label
+                    Button {
+                        if multi {
+                            if checked { multiple[id]?.remove(label) } else { multiple[id, default: []].insert(label) }
+                        } else { selected[id] = label }
+                    } label: {
+                        HStack(spacing: 10) {
+                            choiceIcon(checked, multi)
+                            Text(label).font(Theme.LiveActivity.body)
+                            Spacer(minLength: 0)
+                            if let detail = option.string("description"), !detail.isEmpty {
+                                Text(detail).font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: Theme.LiveActivity.optionHeight)
+                        .background(Color.accentColor.opacity(checked ? 0.16 : 0), in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onGeometryChange(for: CGRect.self) { measuring ? $0.frame(in: .global) : .zero } action: {
+                        WorkflowView.feedControlTarget?(label, $0)
+                    }
+                    .accessibilityAddTraits(checked ? .isSelected : [])
+                }
+            }
+            if options.isEmpty || (!multi && question["isOther"] as? Bool == true) {
+                HStack(spacing: 10) {
+                    if !options.isEmpty {
+                        Button { selected[id] = "__custom__" } label: {
+                            HStack { choiceIcon(selected[id] == "__custom__", false); Text("Other") }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    let binding = Binding(get: { custom[id] ?? "" }, set: {
+                        custom[id] = $0
+                        selected[id] = "__custom__"
+                    })
+                    Group {
+                        if question["isSecret"] as? Bool == true {
+                            SecureField("Your answer", text: binding)
+                        } else {
+                            TextField("Your answer", text: binding)
+                        }
+                    }
+                    .textFieldStyle(.roundedBorder)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: Theme.LiveActivity.optionHeight)
+            }
+        }
+    }
+
+    private func choiceIcon(_ checked: Bool, _ multiple: Bool) -> some View {
+        Image(systemName: multiple ? (checked ? "checkmark.square.fill" : "square")
+              : (checked ? "largecircle.fill.circle" : "circle"))
+            .font(.system(size: 16))
+            .foregroundStyle(checked ? Color.accentColor : Color.secondary)
+            .accessibilityHidden(true)
+    }
+
+    private func isMultiple(_ question: JSONObject) -> Bool {
+        request.platform.supports(.multipleAnswers) && question["multiSelect"] as? Bool == true
+    }
+
+    private var answers: [String: [String]] {
+        var result: [String: [String]] = [:]
+        for question in request.unansweredQuestions {
+            guard let id = question.string("id") else { continue }
+            let options = question.objects("options")
+            if isMultiple(question), !options.isEmpty {
+                let values = options.compactMap { $0.string("label") }.filter { multiple[id]?.contains($0) == true }
+                if !values.isEmpty { result[id] = values }
+            } else {
+                let value = selected[id] == "__custom__" || options.isEmpty ? custom[id] : selected[id]
+                if let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result[id] = [value] }
+            }
+        }
+        return result
+    }
+}
+
 struct RequestDetails: View {
     @MainActor static var sendAnswerTarget: ((String, CGRect) -> Void)?
     @MainActor static var computerUseActionTarget: ((UUID, HumanRequest.ComputerUseChoice, CGRect) -> Void)?
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
-    @SessionRemembered("request.selected") private var selected: [String: String] = [:]
-    @SessionRemembered("request.multiple") private var multiple: [String: Set<String>] = [:]
-    @SessionRemembered("request.custom") private var custom: [String: String] = [:]
     @SessionRemembered("request.elicitation") private var elicitationJSON = "{}"
     @State private var showingGuidance = false
     @State private var loadingRecommendation = false
@@ -5916,7 +6301,7 @@ struct RequestDetails: View {
                 }
             }
             if !request.questions.isEmpty {
-                questions
+                WorkflowQuestions(workspace: workspace, request: request, inline: false)
             } else if request.isEmptyMCPApproval {
                 computerUseApproval
             } else if request.method == "mcpServer/elicitation/request" {
@@ -6080,87 +6465,6 @@ struct RequestDetails: View {
                           !workspace.canReply(to: request) || workspace.liveTurns[request.thread] != request.turn)
             }
         }.padding(20).frame(width: 430)
-    }
-
-    private var questions: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            let visible = request.finished == nil ? request.unansweredQuestions : request.questions
-            ForEach(visible, id: \.formattedJSON) { question in
-                if let id = question.string("id") {
-                    Text(question.string("question") ?? "Question").font(.headline)
-                    let options = question.objects("options")
-                    if isMultiple(question), !options.isEmpty {
-                        ForEach(options, id: \.formattedJSON) { option in
-                            if let label = option.string("label") {
-                                Toggle(label, isOn: Binding(
-                                    get: { multiple[id]?.contains(label) == true },
-                                    set: { enabled in
-                                        if enabled { multiple[id, default: []].insert(label) }
-                                        else { multiple[id]?.remove(label) }
-                                    }
-                                )).toggleStyle(.checkbox)
-                            }
-                        }
-                    } else if !options.isEmpty {
-                        Picker("Answer", selection: Binding(
-                            get: { selected[id] ?? "" }, set: { selected[id] = $0 }
-                        )) {
-                            Text("Select an option").tag("")
-                            ForEach(options, id: \.formattedJSON) { option in
-                                if let label = option.string("label") {
-                                    Text(label).tag(label)
-                                }
-                            }
-                            if question["isOther"] as? Bool == true { Text("Other").tag("__custom__") }
-                        }.labelsHidden()
-                        if let description = options.first(where: { $0.string("label") == selected[id] })?.string("description") {
-                            Text(description).font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    }
-                    if options.isEmpty || selected[id] == "__custom__" {
-                        let binding = Binding(get: { custom[id] ?? "" }, set: { custom[id] = $0 })
-                        if question["isSecret"] as? Bool == true {
-                            SecureField("Your answer", text: binding).textFieldStyle(.roundedBorder)
-                        } else {
-                            TextField("Your answer", text: binding).textFieldStyle(.roundedBorder)
-                        }
-                    }
-                }
-            }
-            if request.finished == nil {
-                Button("Send answer") { workspace.reply(request, result: request.response(selections: answers)) }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .disabled(answers.count != request.unansweredQuestions.count)
-                    .background {
-                        if Self.sendAnswerTarget != nil {
-                            Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-                                Self.sendAnswerTarget?(request.id, frame)
-                            }
-                            .allowsHitTesting(false)
-                        }
-                    }
-            }
-        }.disabled(request.finished != nil)
-    }
-
-    private func isMultiple(_ question: JSONObject) -> Bool {
-        request.platform.supports(.multipleAnswers) && question["multiSelect"] as? Bool == true
-    }
-
-    private var answers: [String: [String]] {
-        var result: [String: [String]] = [:]
-        for question in request.unansweredQuestions {
-            guard let id = question.string("id") else { continue }
-            let options = question.objects("options")
-            if isMultiple(question), !options.isEmpty {
-                let values = options.compactMap { $0.string("label") }.filter { multiple[id]?.contains($0) == true }
-                if !values.isEmpty { result[id] = values }
-            } else {
-                let value = selected[id] == "__custom__" || options.isEmpty ? custom[id] : selected[id]
-                if let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result[id] = [value] }
-            }
-        }
-        return result
     }
 
     private var elicitation: some View {
@@ -7398,7 +7702,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
 
     static func contentHeight(_ text: String, width: CGFloat) -> CGFloat {
         let view = MessageView()
-        view.update(text: text, sender: nil, suffix: nil, fontSize: NSFont.smallSystemFontSize)
+        view.update(text: text, sender: nil, suffix: nil, fontSize: Theme.LiveActivity.bodySize)
         return view.height(for: width)
     }
 
@@ -7418,6 +7722,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             guard block.length > 0 else { return }
             let components = blockIntent?.components ?? []
             let paragraph = NSMutableParagraphStyle()
+            if fontSize == Theme.LiveActivity.bodySize { paragraph.lineSpacing = 4 }
             paragraph.paragraphSpacing = fontSize * 0.45
             var blockFont = font
             var listPrefix: String?
