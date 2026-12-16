@@ -1016,7 +1016,7 @@ extension Verify {
     }
 
     @MainActor
-    static func renderSessionEvaluation(at directory: URL) async throws {
+    static func renderSessionEvaluation(at directory: URL, header: Bool = false) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let store = OperationsStore(directory: directory)
@@ -1025,6 +1025,7 @@ extension Verify {
         let coordinator = SessionEvaluationCoordinator(workspace: workspace, store: store)
         workspace.sessionEvaluation = coordinator
         let saved = try await store.sessionEvaluations()
+        try require(!header || saved.isEmpty, "Use a fresh directory for the automation header fixture.")
         if let existing = saved.first(where: { !$0.archived }) {
             try require(workspace.sessions[existing.session] != nil, "The saved evaluation's session cache is unavailable.")
             await workspace.startSessionEvaluation()
@@ -1071,6 +1072,10 @@ extension Verify {
                 started: .now.addingTimeInterval(Double(index - 3) * 60), ended: .now, evidence: [evidence], results: results)
             task.attempts.append(attempt)
         }
+        if header {
+            try await verifyAutomationHeader(workspace, store: store, fixture: task, at: directory)
+            return
+        }
         task.attempts.append(.init(version: 1, turn: "third", automatic: true, started: .now, evidence: []))
         if try await store.sessionEvaluations(session: session).isEmpty {
             _ = try await store.createSessionEvaluation(task, replacing: nil)
@@ -1092,6 +1097,101 @@ extension Verify {
             window.close()
         }
         try await captureEvaluation(workspace, session: session, at: directory)
+    }
+
+    @MainActor
+    private static func verifyAutomationHeader(_ workspace: Workspace, store: OperationsStore,
+                                               fixture: SessionEvaluation, at directory: URL) async throws {
+        var task = fixture
+        let coordinator = workspace.sessionEvaluation
+        let session = task.session
+        task.completed = true
+        try await store.saveSessionEvaluationAutomation(.init(session: session, origin: task.origin,
+            profiles: [task.generator, task.evaluator], targets: [.generator: task.generatorTarget, .evaluator: task.evaluatorTarget],
+            enabledSince: task.started))
+        _ = try await store.createSessionEvaluation(task, replacing: nil)
+        await workspace.startSessionEvaluation()
+        await workspace.select(session)
+        try require(coordinator.automation(session)?.enabled == true && coordinator.active(session)?.completed == true,
+                    "Missing passed automation fixture.")
+        for width in [1420, 1050] {
+            for scheme in [ColorScheme.dark, .light] {
+                workspace.pane = .workflow
+                var frames: [String: CGRect] = [:]
+                let view = WorkView(workspace: workspace)
+                    .environment(\.automationTarget, { frames[$0] = $1 })
+                let window = makeRenderWindow(view, size: CGSize(width: width, height: 780), scheme: scheme)
+                defer { window.close() }
+                try await Task.sleep(for: .milliseconds(350))
+                capture(window, path: directory.appending(path: "header-\(width)-\(scheme).png").path)
+                let left = try requireValue(frames["Evaluation passed"], "Missing Evaluation Passed")
+                let right = try requireValue(frames["menu"], "Missing Automation")
+                let fork = try requireValue(frames["fork"], "Missing Fork")
+                try require(fork.height == 24 && fork.midY == right.midY && right.height == 24 &&
+                            fork.minX - right.maxX == 8, "Automation and Fork do not match")
+                print("Header \(width) \(scheme): \(left), \(right)")
+                try require(left.maxX <= right.minX && right.maxX <= CGFloat(width) &&
+                            left.minX > 0 && left.midY == right.midY && left.height == right.height,
+                            "Automation controls overlap, clip or are misaligned.")
+                if width == 1050 && scheme == .dark {
+                    let passed = task.attempts.removeLast()
+                    task.completed = false
+                    for state in ["Evaluation failed", "Evaluation paused", "Preparing feedback", "Evaluation passed"] {
+                        task.paused = state == "Evaluation paused"
+                        task.dispatches = []
+                        if state == "Preparing feedback" {
+                            task.dispatches = [.init(attempt: task.attempts[0].id, version: 1,
+                                prompt: "Retry", started: .now, state: .reserved)]
+                        }
+                        if state == "Evaluation passed" {
+                            task.attempts.append(passed)
+                            task.completed = true
+                        }
+                        frames[state] = nil
+                        task = try await store.saveSessionEvaluation(task)
+                        try await coordinator.reload(session)
+                        let updated = await wait(.seconds(2)) { frames[state] != nil }
+                        try require(updated && frames[state] == left && frames["menu"] == right &&
+                                    frames["fork"] == fork, "Header moved or missed \(state)")
+                        capture(window, path: directory.appending(path: "\(state).png").path)
+                    }
+                }
+                let settings = try requireValue(coordinator.automation(session), "Missing settings")
+                try await coordinator.disableAutomaticEvaluation(session)
+                let off = await wait(.seconds(2)) { frames["off"] != nil }
+                capture(window, path: directory.appending(path: "off-\(width)-\(scheme).png").path)
+                try require(off && frames["off"] == right && frames["fork"] == fork,
+                            "Automation or Fork moved when disabled: \(String(describing: frames["off"]))")
+                frames["Evaluation passed"] = nil
+                try await store.saveSessionEvaluationAutomation(settings)
+                await coordinator.start()
+                let restored = await wait(.seconds(2)) { frames["Evaluation passed"] == left }
+                try require(restored, "Evaluation did not return to its original position")
+                try pressWorkflowControl(CGPoint(x: left.midX, y: left.midY), in: window)
+                let opened = await wait(.seconds(2)) { workspace.pane == .evaluation }
+                try require(opened && workspace.selectedSession == session, "Wrong Evaluation destination")
+                try await Task.sleep(for: .milliseconds(250))
+                capture(window, path: directory.appending(path: "details-\(width)-\(scheme).png").path)
+                workspace.pane = .workflow
+                try await Task.sleep(for: .milliseconds(250))
+                if width == 1050 && scheme == .light {
+                    workspace.consume(["method": "turn/started", "params": ["threadId": session,
+                        "turn": ["id": "running", "status": "inProgress"]]])
+                    let running = await wait(.seconds(2)) { frames["steer"] != nil && frames["stop"] != nil }
+                    capture(window, path: directory.appending(path: "running.png").path)
+                    let actions = ["menu", "steer", "stop"].compactMap { frames[$0] }
+                    try require(running && actions.count == 3 && actions.allSatisfy {
+                        $0.height == 24 && $0.midY == actions[0].midY
+                    }, "Running controls do not match.")
+                }
+                window.setFrameOrigin(NSPoint(x: -12000, y: -12000))
+                window.orderBack(nil)
+                let menu = try requireValue(frames["menu"], "Missing Automation in Workflow")
+                try pressWorkflowControl(CGPoint(x: menu.midX, y: menu.midY), in: window)
+                let visible = await wait(.seconds(2)) { frames["options"]?.width ?? 0 > 0 }
+                try require(visible, "Automation settings did not open")
+            }
+        }
     }
 
     @MainActor

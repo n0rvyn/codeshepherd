@@ -61,6 +61,9 @@ struct Verify {
             guard args.count == 3, ["codex", "claude"].contains(args[1]) else { exit(2) }
             try await verifySessionEvaluationLive(claude: args[1] == "claude",
                                                   at: URL(fileURLWithPath: args[2], isDirectory: true))
+        case "session-automation-header":
+            guard args.count == 2 else { exit(2) }
+            try await renderSessionEvaluation(at: URL(fileURLWithPath: args[1], isDirectory: true), header: true)
         case "session-evaluation-render":
             guard args.count == 2 else { exit(2) }
             try await renderSessionEvaluation(at: URL(fileURLWithPath: args[1], isDirectory: true))
@@ -5128,7 +5131,7 @@ struct Verify {
     }
 
     @MainActor
-    private static func pressWorkflowControl(_ point: CGPoint, in window: NSWindow) throws {
+    static func pressWorkflowControl(_ point: CGPoint, in window: NSWindow) throws {
         let host = try requireValue(window.contentView, "Missing native Workflow host.")
         let titleBarHeight = window.frame.height - host.bounds.height
         let location = CGPoint(x: point.x, y: host.bounds.height - point.y + titleBarHeight)
