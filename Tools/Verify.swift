@@ -122,9 +122,9 @@ struct Verify {
         case "workflow-message-connectors":
             guard args.count == 2 else { exit(2) }
             try await verifyWorkflowMessageConnectors(at: URL(fileURLWithPath: args[1], isDirectory: true))
-        case "session-chat", "live-activity":
+        case "session-chat", "live-activity", "compact-activity":
             guard args.count == 2 else { exit(2) }
-            try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true), live: args[0] == "live-activity")
+            try await verifySessionChat(directory: URL(fileURLWithPath: args[1], isDirectory: true), live: args[0] != "session-chat", compact: args[0] == "compact-activity")
         case "new-session-recall":
             guard args.count == 2 else { exit(2) }
             try await verifyNewSessionRecall(directory: URL(fileURLWithPath: args[1], isDirectory: true))
@@ -183,7 +183,7 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             try await history(id: args[1], forkSession: args[0] == "history")
         default:
-            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | workflow-message-images <output-directory> <png> | waterfall-render <fixture-directory> | vertical-workflow-render <fixture-directory> | waterfall-navigation <output-directory> | workflow-stability <output-directory> | workflow-event-refresh <output-directory> <horizontal|vertical> | live-activity <fixture-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | workflow-message-images <output-directory> <png> | waterfall-render <fixture-directory> | vertical-workflow-render <fixture-directory> | waterfall-navigation <output-directory> | workflow-stability <output-directory> | workflow-event-refresh <output-directory> <horizontal|vertical> | compact-activity <fixture-directory> | live-activity <fixture-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
         }
     }
@@ -1350,12 +1350,12 @@ struct Verify {
     }
 
     @MainActor
-    static func verifySessionChat(directory: URL, historyOnly: Bool = false, live: Bool = false) async throws {
+    static func verifySessionChat(directory: URL, historyOnly: Bool = false, live: Bool = false, compact: Bool = false) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let executable = try requireValue(ProcessInfo.processInfo.environment["AGENTTRACTER_CODEX"],
                                           "The isolated chat test requires the fixture executable.")
-        UserDefaults.standard.setVolatileDomain(["workflow.orientation": live ? "vertical" : "horizontal", "codexExecutable": executable],
+        UserDefaults.standard.setVolatileDomain(["workflow.orientation": live && !compact ? "vertical" : "horizontal", "codexExecutable": executable],
                                                 forName: UserDefaults.argumentDomain)
         defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
         let rpc = RPC()
@@ -1399,6 +1399,9 @@ struct Verify {
                 return
             }
             let draft = SessionChatDraft.saved(in: workspace, thread: thread)
+            // The message event can precede the RPC response that releases the send button.
+            let ready = await wait(.seconds(3)) { draft.canSubmit }
+            try require(ready, "The previous submission did not release the Workflow composer.")
             draft.edit(text)
             let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 780), scheme: .dark)
             defer { window.close() }
@@ -1409,7 +1412,7 @@ struct Verify {
                 characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
                 "Could not construct Workflow send shortcut.")
             if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
-            let sent = await wait(.seconds(3)) { draft.text.isEmpty && observed(text) }
+            let sent = await wait(.seconds(3)) { draft.text.isEmpty && observed(text) && draft.canSubmit }
             try require(sent, draft.error ?? "The visible composer did not deliver the message.")
         }
         try require(workspace.sessionChatAction(for: thread) == .send, "The idle session should start a turn.")
@@ -1463,6 +1466,27 @@ struct Verify {
             }
             try await Task.sleep(for: .milliseconds(500))
             capture(window, path: directory.appending(path: "activity.png").path)
+            if compact {
+                try await choose(2)
+                try require(controls["needs"] != nil, "Filtering tools hid the pending request entry.")
+                capture(window, path: directory.appending(path: "tools.png").path)
+                controls["Debug"] = nil
+                try await click("needs")
+                try require(workspace.selectedRequest == request.id, "Needs you selected another request.")
+                try await click("Debug")
+                capture(window, path: directory.appending(path: "inline.png").path)
+                try await click("send")
+                let resolved = await wait(.seconds(3)) {
+                    workspace.requests[request.id]?.resolvedByServer == true && !workspace.awaitingAcknowledgement.contains(request.id)
+                }
+                try require(resolved, workspace.error ?? "The filtered request was not acknowledged.")
+                try await choose(0)
+                try await click("build")
+                try require(workspace.activity?.item == "build", "The command opened the wrong record.")
+                capture(window, path: directory.appending(path: "output.png").path)
+                print("Verified pending request across Tools filter, inline answer, acknowledgement and command selection.")
+                return
+            }
             let count = cards.count
             try await choose(3)
             capture(window, path: directory.appending(path: "requests.png").path)
@@ -1522,51 +1546,63 @@ struct Verify {
             try require(received, workspace.error ?? "The fixture did not confirm the exact question reply.")
         }
         let runningQuestion = try question("live-question", options: [])
-        var toolbar: CGPoint?
         var questionFrames: [String: CGRect] = [:]
         var sendAnswerFrame: CGRect?
         RequestDetails.sendAnswerTarget = { id, frame in
             if id == runningQuestion.id { sendAnswerFrame = frame }
         }
-        WorkflowView.filterTarget = { toolbar = $0 }
         WorkflowView.questionTarget = { questionFrames[$0] = $1 }
         defer {
-            WorkflowView.filterTarget = nil
             WorkflowView.questionTarget = nil
             RequestDetails.sendAnswerTarget = nil
         }
         let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1500, height: 800), scheme: .dark)
         defer { window.close() }
-        let toolbarReady = await wait(.seconds(2)) { toolbar != nil && questionFrames[runningQuestion.id] != nil }
+        let toolbarReady = await wait(.seconds(2)) { questionFrames[runningQuestion.id] != nil }
         try require(toolbarReady, "The pending question did not appear next to the composer.")
-        let originalToolbar = try requireValue(toolbar, "Missing Workflow toolbar.")
         let frame = try requireValue(questionFrames[runningQuestion.id], "Missing question entry in Live activity.")
         let host = try requireValue(window.contentView, "Missing native host.")
+        // Other offscreen windows can still publish global toolbar frames. Measure this window directly.
+        let initialWidth = try requireValue(activityViewport(in: host)?.bounds.width, "Missing activity viewport.")
+        func fullWidth() -> Bool {
+            host.layoutSubtreeIfNeeded()
+            return abs((activityViewport(in: host)?.bounds.width ?? 0) - initialWidth) < 2
+        }
         let draftState = workspace.sessionViewState(for: thread)
             .value("workflow.draft", initial: SessionChatDraft()).current
         draftState.edit("Draft preserved while answering")
+        let draftRendered = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return messageEditor(in: host)?.string == "Draft preserved while answering"
+        }
+        try require(draftRendered, "The draft was not visible before opening the question.")
         let previousReveal = workspace.workflowReveal
         try pressWorkflowControl(CGPoint(x: frame.midX, y: frame.midY), in: window)
-        let inspectorOpened = await wait(.seconds(2)) {
-            workspace.page == .work && workspace.selectedRequest == runningQuestion.id &&
-                (toolbar?.x ?? originalToolbar.x) < originalToolbar.x - 200
-        }
-        try require(inspectorOpened, "Live activity did not open the exact question in its session inspector.")
-        try require(workspace.workflowReveal == previousReveal, "Opening a question unexpectedly moved the timeline.")
-        try require(messageEditor(in: host)?.string == "Draft preserved while answering",
-                    "Opening the question inspector hid the composer or lost its draft.")
-        await workspace.select("second-session")
-        await workspace.select(thread)
-        let inspectorRestored = await wait(.seconds(2)) {
-            workspace.selectedRequest == runningQuestion.id && (toolbar?.x ?? originalToolbar.x) < originalToolbar.x - 200
-        }
-        try require(inspectorRestored, "Returning to the original session did not restore its open question inspector.")
-        capture(window, path: directory.appending(path: "Async-Question.png").path)
-        questionFrames.removeAll()
         func answerField(in view: NSView) -> NSTextField? {
             if let field = view as? NSTextField, field.placeholderString == "Your answer" { return field }
             return view.subviews.lazy.compactMap { answerField(in: $0) }.first
         }
+        let inlineOpened = await wait(.seconds(2)) {
+            workspace.page == .work && workspace.selectedRequest == runningQuestion.id &&
+                fullWidth() && sendAnswerFrame != nil && answerField(in: host) != nil
+        }
+        try require(inlineOpened, "Live activity did not reveal the exact inline question at full width.")
+        try require(workspace.workflowReveal == previousReveal, "Opening a question unexpectedly moved the timeline.")
+        try require(messageEditor(in: host)?.string == "Draft preserved while answering",
+                    "Opening the inline question hid the composer or lost its draft.")
+        await workspace.select("second-session")
+        let switched = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return workspace.selectedSession == "second-session" && activityViewport(in: host) == nil
+        }
+        try require(switched, "The original answer field remained visible in the second session.")
+        await workspace.select(thread)
+        let questionRestored = await wait(.seconds(2)) {
+            workspace.selectedRequest == runningQuestion.id && fullWidth() && answerField(in: host) != nil
+        }
+        try require(questionRestored, "Returning to the original session did not restore its inline question.")
+        capture(window, path: directory.appending(path: "Async-Question.png").path)
+        questionFrames.removeAll()
         let field = try requireValue(answerField(in: host), "Missing the native answer field.")
         try require(window.makeFirstResponder(field), "Could not focus the answer field.")
         for character in "Debug" {
@@ -1592,21 +1628,13 @@ struct Verify {
         capture(window, path: directory.appending(path: "Async-Question-Ready-to-Send.png").path)
         let sendFrame = try requireValue(sendAnswerFrame, "Missing the Send answer button.")
         workspace.error = nil
-        // The inspector slides horizontally. Resolve the shared leading edge in the native view.
         let fieldFrame = field.convert(field.bounds, to: nil)
-        let location = CGPoint(x: fieldFrame.minX + sendFrame.width / 2,
-                               y: window.frame.height - sendFrame.midY)
+        // The inline action is trailing-aligned below this field. A global frame can
+        // come from another session window, so use its size and this field’s local position.
+        let location = CGPoint(x: fieldFrame.maxX - sendFrame.width / 2, y: fieldFrame.minY - sendFrame.height / 2 - 5)
         let target = try requireValue(host.hitTest(location), "No view at the Send answer button.")
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = try requireValue(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0),
-                "Could not create a mouse event for Send answer.")
-            // An offscreen SwiftUI control needs the view hit as well as the window gesture event.
-            if type == .leftMouseDown { target.mouseDown(with: event) }
-            else { target.mouseUp(with: event) }
-            window.sendEvent(event)
-        }
+        try require(!(target is NSTextField), "The answer button overlapped the text field.")
+        try pressWorkflowControl(CGPoint(x: location.x, y: window.frame.height - location.y), in: window)
         let submitted = await wait(.seconds(1)) {
             workspace.awaitingAcknowledgement.contains(runningQuestion.id)
                 || workspace.requests[runningQuestion.id]?.finished != nil
@@ -1617,7 +1645,7 @@ struct Verify {
         workspace.clearInspectorSelection()
         let inspectorClosed = await wait(.seconds(2)) {
             host.layoutSubtreeIfNeeded()
-            return workspace.selectedRequest == nil && (toolbar?.x ?? 0) >= originalToolbar.x - 2
+            return workspace.selectedRequest == nil && fullWidth()
         }
         try require(inspectorClosed, "The completed question did not close before the idle check.")
         let idleQuestion = try question("idle-question")
@@ -1980,7 +2008,7 @@ struct Verify {
             let result = try requireValue(command.result, command.launchError ?? "Shell did not finish.")
             let expected = URL(fileURLWithPath: session.cwd, isDirectory: true).resolvingSymlinksInPath().path
             try require(result.exitStatus == 7 && result.output == expected + "\nshell stdout\nshell stderr\n",
-                        "The shell working folder, output, or exit status did not match.")
+                        "The shell working folder, output, or exit status did not match. Expected \(expected), got \(result.output.debugDescription) with exit \(result.exitStatus).")
             try require(workspace.liveTurns[thread] == originalTurn && workspace.activities(in: thread).count == originalCount,
                         "Shell output or command text appeared in agent history.")
             let reopened = Workspace(telemetry: TelemetryStore(persistence: false), cache: cache)
@@ -2134,6 +2162,11 @@ struct Verify {
         workspace.consume(["method": "turn/completed", "params": [
             "threadId": other, "turn": ["id": "second-completion", "status": "completed"]
         ]])
+        // The preceding typing probe deliberately scrolled into history. This probe checks
+        // the default before a manual override, then verifies restoration after scrolling.
+        let state = workspace.sessionViewState(for: thread)
+        state.value("/workflow.follow", initial: Bool?.none).current = nil
+        state.value("/workflow.activity.follow", initial: true).current = true
         let defaults = try requireValue(UserDefaults(suiteName: "CodeShepherd.SessionProbe." + UUID().uuidString),
                                         "Could not isolate Workflow preferences.")
         let key = WorkflowSettingsView.followLiveKey
@@ -2328,11 +2361,17 @@ struct Verify {
             capture(window, path: directory.appending(path: "Workflow-Scroll-Failure.png").path)
             throw RPCError.rejected("Jump to latest message did not resume following. Target height \(height), viewport \(scroll.contentView.bounds), document \(String(describing: scroll.documentView?.bounds)), following \(follow.current).")
         }
+        // Lazy row estimates can increase document height before the new batch arrives.
+        // Wait for the last appended row in the viewport before clicking a moving target.
+        var newestRow: CGPoint?
+        WorkflowView.liveActivityTarget = (thread + "/scroll-turn/90", { newestRow = $0 })
         append(86...90)
         let followed = await wait(.seconds(2)) {
-            atBottom() && (scroll.documentView?.bounds.height ?? 0) > height
+            guard atBottom(), (scroll.documentView?.bounds.height ?? 0) > height, let newestRow else { return false }
+            let clip = scroll.contentView
+            return clip.convert(clip.bounds, to: nil).contains(CGPoint(x: newestRow.x, y: window.frame.height - newestRow.y))
         }
-        try require(followed, "The feed did not continue following new activity.")
+        try require(followed, "The feed did not continue following new activity. Viewport \(scroll.contentView.bounds), document \(String(describing: scroll.documentView?.bounds)), old height \(height), follow \(follow.current).")
         let reviewInput = try requireValue(reviewInputFrame, "Live activity did not show Guardian review input.")
         try require(reviewResult != nil && reviewInput.height <= Theme.LiveActivity.rowHeight + 1,
                     "Live activity must show both the Guardian result and a compact review input row.")
@@ -2414,13 +2453,22 @@ struct Verify {
             let isRenderedMessage = (view as? NSTextView)?.string.contains("The final line should be visible.") == true
             return (isRenderedMessage ? 1 : 0) + view.subviews.reduce(0) { $0 + messageViews(in: $1) }
         }
-        let inspectorRendered = await wait(.seconds(2)) {
+        let expanded = await wait(.seconds(2)) {
             host.layoutSubtreeIfNeeded()
-            return messageViews(in: host) >= 2
+            guard let current = userRow else { return false }
+            let added = current.height - row.height
+            return added > 0 && added < 60 && messageViews(in: host) == 1
         }
-        try require(inspectorRendered, "The Inspector did not render the Markdown message.")
+        try require(expanded, "Message details must fit below the original Markdown without repeating it.")
         capture(window, path: directory.appending(path: "Workflow-Latest.png").path)
-        print("Verified the last message, native Markdown table, and opening its Inspector.")
+        let openRow = try requireValue(userRow, "Missing expanded message.")
+        try pressWorkflowControl(CGPoint(x: openRow.minX + 10, y: openRow.minY + Theme.LiveActivity.rowHeight / 2), in: window)
+        let collapsed = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return workspace.selectedActivity == nil && abs((userRow?.height ?? 0) - row.height) < 1
+        }
+        try require(collapsed, "Clicking the message again did not collapse its details.")
+        print("Verified the last message, native Markdown table, and compact message details.")
     }
 
     @MainActor
@@ -2677,12 +2725,17 @@ struct Verify {
 
         var card: CGRect?
         var mark: CGPoint?
+        var messageRow: CGRect?
+        var inlineImages: [String: Bool] = [:]
+        InspectorImagePreview.renderedInlineImage = { inlineImages[$0.lastPathComponent] = $1 }
         let defaults = UserDefaults.standard
         let originalOrientation = defaults.object(forKey: "workflow.orientation")
         defer {
             defaults.set(originalOrientation, forKey: "workflow.orientation")
             WorkflowView.cardTarget = nil
             WorkflowView.interactionTarget = nil
+            WorkflowView.liveActivityFrameTarget = nil
+            InspectorImagePreview.renderedInlineImage = nil
         }
         for orientation in ["vertical", "horizontal"] {
             defaults.set(orientation, forKey: "workflow.orientation")
@@ -2691,6 +2744,7 @@ struct Verify {
             mark = nil
             WorkflowView.cardTarget = (id, { frame, _ in card = frame })
             WorkflowView.interactionTarget = (item, { mark = $0 })
+            WorkflowView.liveActivityFrameTarget = (id, { messageRow = $0 })
             let window = makeRenderWindow(WorkView(workspace: workspace),
                                           size: CGSize(width: 1200, height: 730), scheme: .dark)
             defer { window.close() }
@@ -2699,6 +2753,16 @@ struct Verify {
                 orientation == "vertical" ? card != nil : mark != nil
             }
             try require(visible, "The assistant message did not render in \(orientation) Workflow.")
+            if orientation == "horizontal" {
+                let rendered = await wait(.seconds(3)) {
+                    host.layoutSubtreeIfNeeded()
+                    return inlineImages[sample.lastPathComponent] == true && inlineImages["Missing.png"] == false
+                }
+                try require(rendered, "The feed did not load the image and detect the missing preview before selection.")
+                try await Task.sleep(for: .milliseconds(350))
+                host.layoutSubtreeIfNeeded()
+            }
+            let initialHeight = messageRow?.height ?? 0
             capture(window, path: directory.appending(path: "Workflow-\(orientation)-before.png").path)
             if orientation == "vertical" {
                 let frame = try requireValue(card, "The assistant card has no frame.")
@@ -2708,12 +2772,16 @@ struct Verify {
                 try pressWorkflowControl(point, in: window)
             }
             let opened = await wait(.seconds(3)) { workspace.activity?.id == id }
-            try require(opened, "Selecting the assistant message in \(orientation) Workflow did not open Inspector.")
+            try require(opened, "Selecting the assistant message in \(orientation) Workflow failed.")
             host.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(400))
+            if orientation == "horizontal" {
+                let added = (messageRow?.height ?? 0) - initialHeight
+                try require(added > 0 && added < 60, "The image message should add one action row. Height change: \(added).")
+            }
             capture(window, path: directory.appending(path: "Workflow-\(orientation)-inspector.png").path)
         }
-        print("Verified assistant message selection in Vertical and Horizontal Workflow. Captured Inspector image previews.")
+        print("Verified Vertical Inspector and Horizontal inline image previews.")
     }
 
     @MainActor
