@@ -570,9 +570,9 @@ struct WorkflowView: View {
         static let ruler: CGFloat = 68
         static let connector: CGFloat = 46
         static let header: CGFloat = 29
-        static let previewFontSize: CGFloat = Theme.LiveActivity.bodySize
+        static let previewFontSize: CGFloat = 11
         static let previewLines = 4
-        static let previewInset: CGFloat = 44
+        static let previewInset: CGFloat = 38
         static let scrollbarGutter: CGFloat = 16
     }
 
@@ -897,7 +897,7 @@ struct WorkflowView: View {
         let filter = feedFilter
         let filtering = filter != FeedFilter()
         let untimed = layout.untimed.filter { !hidden.contains($0.category) && filter.includes($0) }
-        let chromeHeight: CGFloat = 36 + VerticalDimensions.header + (untimed.isEmpty ? 20 : 40)
+        let chromeHeight: CGFloat = untimed.isEmpty ? 75 : 95
         let viewportLength = max(1, size.height - chromeHeight)
         let commands = workspace.chatShellCommands[root, default: []].filter { filter.includes($0, root: root) }
         let eligible = filtering ? layout.lanes.flatMap(\.spans).filter {
@@ -1506,7 +1506,7 @@ struct WorkflowView: View {
     private func verticalActivityHeader(_ layout: Layout) -> some View {
         HStack(spacing: 10) {
             ViewThatFits {
-                Label("Live activity", systemImage: "waveform").font(Feed.heading)
+                Label("Live activity", systemImage: "waveform").font(.caption.weight(.semibold))
                 Image(systemName: "waveform").accessibilityLabel("Live activity")
             }
             if !layout.pendingThreads.isEmpty {
@@ -1550,7 +1550,7 @@ struct WorkflowView: View {
         }
         .controlSize(.small)
         .padding(.horizontal, 8)
-        .frame(height: 36)
+        .frame(height: 24)
         .onChange(of: layout.threads) {
             if let id = feedFilter.agent, !layout.threads.contains(id) { feedFilter.agent = nil }
         }
@@ -1683,7 +1683,7 @@ struct WorkflowView: View {
             } else {
                 let id = "group/" + item.id
                 let isExpanded = expandedGroup == id
-                let headerHeight = Feed.header
+                let headerHeight: CGFloat = 32
                 var childTop = headerHeight + 3
                 let children = items[first..<end].map { child in
                     let positioned = child.placed(at: childTop)
@@ -1716,13 +1716,13 @@ struct WorkflowView: View {
         }
         if expandedCommand == entry.id, block.primary.span.item?.command != nil {
             return Bubble(entry: entry, anchor: anchor, top: 0,
-                          height: Feed.header + 146 + checkHeight, headerHeight: Feed.header)
+                          height: 24 + 146 + checkHeight, headerHeight: 24)
         }
         if expanded == entry.id, let message = messageText(block) {
             let height = layoutCache.expandedBubbleHeight(message: message, width: width) {
-                WorkflowMarkdownMessage.contentHeight(message, width: max(1, width - VerticalDimensions.previewInset))
+                WorkflowMarkdownMessage.contentHeight(message, width: max(1, width - 20))
             }
-            return Bubble(entry: entry, anchor: anchor, top: 0, height: Feed.header + height + 14 + checkHeight, headerHeight: Feed.header)
+            return Bubble(entry: entry, anchor: anchor, top: 0, height: 24 + height + 8 + checkHeight, headerHeight: 24)
         }
         let title = bubbleTitle(block)
         let header = layoutCache.bubbleHeaderHeight(title: title, width: width) {
@@ -2234,13 +2234,13 @@ struct WorkflowView: View {
                         if let first = children.first?.block?.primary.span {
                             WorkflowIcon.image(first.typeIcon).foregroundStyle(first.tint(colors))
                         }
-                        Text(title).font(Feed.heading)
+                        Text(title).font(.caption.weight(.medium))
                         Text("· " + children.count.formatted())
-                            .font(Feed.metadata.monospacedDigit()).foregroundStyle(.secondary)
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
                         if let date = children.first?.block?.primary.span.start {
                             Text(date, format: .dateTime.hour().minute().second())
-                                .font(Feed.metadata.monospacedDigit()).foregroundStyle(.secondary)
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                     }
                     .padding(.horizontal, 8)
@@ -2250,8 +2250,12 @@ struct WorkflowView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel((expanded ? "Collapse " : "Expand ") + title)
                 .accessibilityValue(children.count.formatted())
-                .background(Color.accentColor.opacity(active ? 0.12 : 0))
-                .overlay(alignment: .bottom) { Divider() }
+                .background(.secondary.opacity(0.085), in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(.primary.opacity(active ? 0.48 : 0.14), lineWidth: active ? 1.2 : 1)
+                        .allowsHitTesting(false)
+                }
                 .onGeometryChange(for: CGRect.self) {
                     measuresDisclosure ? $0.frame(in: .global) : .zero
                 } action: { frame in
@@ -2340,7 +2344,8 @@ struct WorkflowView: View {
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 5)
             .frame(minHeight: 22)
-            .contentShape(Rectangle())
+            .background(.secondary.opacity(0.12), in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(expanded ? "Collapse" : "Read message")
@@ -2356,14 +2361,14 @@ struct WorkflowView: View {
     }
 
     private func bubbleHeaderHeight(_ title: String, width: CGFloat) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: VerticalDimensions.previewFontSize)
+        let font = NSFont.systemFont(ofSize: VerticalDimensions.previewFontSize, weight: .medium)
         let layoutLine = font.ascender - font.descender + font.leading
         let limit = CGFloat(VerticalDimensions.previewLines)
         let size = (title as NSString).boundingRect(
             with: CGSize(width: max(1, width - VerticalDimensions.previewInset), height: ceil(layoutLine) * limit),
             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
         let lines = min(limit, max(1, (size.height / layoutLine).rounded()))
-        return Feed.header + 10 + lines * (ceil(layoutLine) + 4)
+        return 24 + lines * (ceil(layoutLine) + 2)
     }
 
     private func inlineQuestion(_ request: HumanRequest, span: Span, inspect: @escaping () -> Void) -> some View {
@@ -2400,7 +2405,7 @@ struct WorkflowView: View {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(value, forType: .string)
         } label: {
-            Image(systemName: "doc.on.doc").frame(width: 24, height: 24)
+            Image(systemName: "doc.on.doc").frame(width: 22, height: 22)
         }
         .buttonStyle(.plain).help("Copy").accessibilityLabel("Copy")
     }
@@ -2462,27 +2467,11 @@ struct WorkflowView: View {
         let card = VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
-                    if message != nil {
-                        expandBubbleButton(id)
-                            .onGeometryChange(for: CGRect.self) { measuresDisclosure ? $0.frame(in: .global) : .zero } action: {
-                                if !$0.isEmpty { Self.messageDisclosureTarget?.locate($0) }
-                            }
-                    } else if command != nil {
-                        Button { expandedCommand = commandOpen ? nil : id } label: {
-                            Image(systemName: "chevron.right").rotationEffect(.degrees(commandOpen ? 90 : 0))
-                                .frame(width: 20, height: 24).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .onGeometryChange(for: CGRect.self) { measuring ? $0.frame(in: .global) : .zero } action: {
-                            Self.feedControlTarget?(span.item?.item ?? id, $0)
-                        }
-                        .accessibilityLabel(commandOpen ? "Collapse command" : "Expand command")
-                    }
                     Button(action: showDetails) {
                         HStack(spacing: 8) {
                             WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 14)
                             Text(command != nil ? "Shell command" : bubbleSource(span))
-                                .font(Feed.heading).foregroundStyle(.primary).lineLimit(1)
+                                .lineLimit(1)
                             if let source = span.source, command != nil {
                                 Text(source).lineLimit(1)
                             } else if span.item?.messagePhase == "final_answer" {
@@ -2496,21 +2485,37 @@ struct WorkflowView: View {
                             Text(span.start, format: .dateTime.hour().minute().second()).monospacedDigit()
                                 .fixedSize()
                         }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: Feed.header)
+                        .frame(maxWidth: .infinity, minHeight: 22)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityHidden(!expanded && !commandOpen)
                     if let message { copyControl(message) }
+                    if message != nil {
+                        expandBubbleButton(id)
+                            .onGeometryChange(for: CGRect.self) { measuresDisclosure ? $0.frame(in: .global) : .zero } action: {
+                                if !$0.isEmpty { Self.messageDisclosureTarget?.locate($0) }
+                            }
+                    } else if command != nil {
+                        Button { expandedCommand = commandOpen ? nil : id } label: {
+                            Image(systemName: "chevron.right").rotationEffect(.degrees(commandOpen ? 90 : 0))
+                                .font(.caption2.weight(.semibold))
+                                .frame(width: 20, height: 22)
+                                .background(.secondary.opacity(0.12), in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .onGeometryChange(for: CGRect.self) { measuring ? $0.frame(in: .global) : .zero } action: {
+                            Self.feedControlTarget?(span.item?.item ?? id, $0)
+                        }
+                        .accessibilityLabel(commandOpen ? "Collapse command" : "Expand command")
+                    }
                 }
-                .font(Feed.metadata).foregroundStyle(.secondary)
-                .frame(height: Feed.header)
+                .font(.caption2).foregroundStyle(.secondary)
                 if !expanded && !commandOpen {
                     Button(action: showDetails) {
                         Text(title)
-                            .font(Feed.body)
-                            .lineSpacing(4)
+                            .font(.system(size: VerticalDimensions.previewFontSize, weight: .medium))
                             .lineLimit(VerticalDimensions.previewLines)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             .padding(.leading, 22)
@@ -2532,25 +2537,30 @@ struct WorkflowView: View {
             if commandOpen, let command {
                 commandPreview(command, output: span.item?.commandOutput ?? span.item?.diagnostics?.output,
                                exit: span.item?.exitCode, inspect: showDetails)
-                    .padding(.leading, 22)
+                    .padding(.bottom, 10)
             } else if expanded, let message {
+                Divider()
                 WorkflowMarkdownMessage(text: message,
                                         suffix: span.item?.claudeMessageQualifier == nil && span.item?.isSteeredUserMessage == true
                                             ? "Steered" : nil,
-                                        fontSize: Feed.bodySize, openDetails: showDetails)
+                                        fontSize: NSFont.smallSystemFontSize, openDetails: showDetails)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 22)
+                .padding(.top, 4)
                 .onGeometryChange(for: CGRect.self) { measuresExpanded ? $0.frame(in: .global) : .zero } action: {
                     if !$0.isEmpty { Self.expandedMessageTarget?.locate($0) }
                 }
             }
         }
         .font(.caption)
-        .padding(.horizontal, 11)
-        .padding(.bottom, commandOpen ? 10 : expanded ? 14 : 0)
-        .background(focus ? Color.accentColor.opacity(0.12)
-                    : span.failed || span.waiting ? tint.opacity(0.09) : Color.clear)
-        .overlay(alignment: .bottom) { Divider() }
+        .padding(.horizontal, 8)
+        .background(span.category == .messages || span.failed || span.request != nil
+                    ? tint.opacity(0.12) : Color.secondary.opacity(0.085),
+                    in: RoundedRectangle(cornerRadius: 6))
+        .overlay {
+            let border = span.failed || span.waiting ? tint.opacity(0.62) : Color.secondary.opacity(0.22)
+            RoundedRectangle(cornerRadius: 6).strokeBorder(focus ? Color.primary.opacity(0.53) : border, lineWidth: focus ? 1.2 : 1)
+                .allowsHitTesting(false)
+        }
         return VStack(alignment: .leading, spacing: 4) {
             card
             if let check = deliveryCheck(for: span.item) {
@@ -7702,7 +7712,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
 
     static func contentHeight(_ text: String, width: CGFloat) -> CGFloat {
         let view = MessageView()
-        view.update(text: text, sender: nil, suffix: nil, fontSize: Theme.LiveActivity.bodySize)
+        view.update(text: text, sender: nil, suffix: nil, fontSize: NSFont.smallSystemFontSize)
         return view.height(for: width)
     }
 
@@ -7722,7 +7732,6 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             guard block.length > 0 else { return }
             let components = blockIntent?.components ?? []
             let paragraph = NSMutableParagraphStyle()
-            if fontSize == Theme.LiveActivity.bodySize { paragraph.lineSpacing = 4 }
             paragraph.paragraphSpacing = fontSize * 0.45
             var blockFont = font
             var listPrefix: String?

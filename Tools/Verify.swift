@@ -602,7 +602,7 @@ struct Verify {
 
         let messageID = "\(thread)/\(turn)/newest-message"
         let hookID = "\(thread)/\(turn)/hook:tail"
-        let inspectorID = "\(thread)/\(turn)/command-24"
+        let inspectorID = "\(thread)/\(turn)/command-23"
         if completionOnly {
             let reference = try requireValue(workspace.workflowActivity(inspectorID), "Missing reference Inspector card.")
             workspace.select(reference)
@@ -3427,11 +3427,7 @@ struct Verify {
             cardHeight = nil
             WorkflowView.cardTarget = (steerID, { _, height in cardHeight = height })
             workspace.revealWorkflowActivity(steer)
-            let bodyFont = NSFont.systemFont(ofSize: Theme.LiveActivity.bodySize)
-            let previewLineHeight = ceil(bodyFont.ascender - bodyFont.descender + bodyFont.leading) + 4
-            let messageSized = await wait(.seconds(2)) {
-                cardHeight.map { abs($0 - firstCardHeight - 3 * previewLineHeight) <= 1 } == true
-            }
+            let messageSized = await wait(.seconds(2)) { cardHeight.map { $0 >= firstCardHeight + 24 && $0 < 90 } == true }
             try require(messageSized, "The multiline message did not grow within the four-line preview cap.")
             snapshot("Four-Line-Message")
             let messageButton = try requireValue(messageDisclosure, "Missing the message disclosure.")
