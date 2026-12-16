@@ -563,6 +563,15 @@ struct Verify {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         let completionOnly = ProcessInfo.processInfo.environment["CODESHEPHERD_VERIFY_COMPLETION_ONLY"] == "1"
         let composerOnly = ProcessInfo.processInfo.environment["CODESHEPHERD_VERIFY_COMPOSER_ONLY"] == "1"
+        let search = ProcessInfo.processInfo.environment["CODESHEPHERD_VERIFY_SEARCH"]
+        if let search {
+            #if DEBUG
+            try require(composerOnly && ["waterfall", "history"].contains(search),
+                        "Use the composer-only fixture with waterfall or history.")
+            #else
+            throw RPCError.rejected("Search verification requires a Debug build.")
+            #endif
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         UserDefaults.standard.setVolatileDomain([
             "workflow.orientation": "vertical", CommandPaletteShortcutSettings.enterSendsChatKey: true,
@@ -579,6 +588,9 @@ struct Verify {
         defer { rpc.close() }
         await workspace.select(thread)
         if composerOnly { await workspace.subscribe(thread) }
+        #if DEBUG
+        if let search { WorkflowView.setVerificationSearch(search, in: workspace.sessionViewState(for: thread)) }
+        #endif
 
         let turn = "waterfall-history"
         let base = Date.now.addingTimeInterval(-500)
@@ -589,13 +601,13 @@ struct Verify {
                               received: base.addingTimeInterval(offset))
         }
         for index in 0..<26 {
-            let offset = 260 + Double(index) * 9
+            let offset = search == nil ? 260 + Double(index) * 9 : 440 + Double(index) * 2
             item("context-\(index)", "agentMessage", at: offset,
                  ["phase": "commentary", "text": "Waterfall history \(index)"])
             item("command-\(index)", "commandExecution", at: offset + 1,
-                 ["status": "completed", "command": "printf fixture-\(index)"])
+                 ["status": "completed", "command": "printf waterfall-history-\(index)"])
         }
-        item("newest-message", "agentMessage", at: 492, ["text": "Latest message before the Hook."])
+        item("newest-message", "agentMessage", at: 492, ["text": "Latest waterfall history message before the Hook."])
         workspace.consume(["method": "hook/completed", "params": ["threadId": thread, "turnId": turn,
             "run": ["id": "tail", "eventName": "preToolUse", "status": "completed", "durationMs": 20]]],
             received: base.addingTimeInterval(495))
@@ -911,10 +923,29 @@ struct Verify {
         func visiblePending() -> Bool {
             workspace.workflowActivities(in: thread).contains { $0.detail == accepted && $0.result == "pending" && fullyVisible($0.id) }
         }
+        if search == "history" {
+            var sawPending = false
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while ContinuousClock.now < deadline {
+                try require(abs(viewport.minY - originalPosition) < 2 && !visiblePending(),
+                            "An excluded pending message interrupted reading.")
+                sawPending = sawPending || workspace.workflowActivities(in: thread).contains {
+                    $0.detail == accepted && $0.result == "pending"
+                }
+                if !draft.isSending { break }
+                try await Task.sleep(for: .milliseconds(16))
+            }
+            try require(sawPending && !draft.isSending && abs(viewport.minY - originalPosition) < 2
+                        && workspace.activities(in: thread).contains { $0.detail == accepted && !fullyVisible($0.id) },
+                        "An excluded message moved the viewport or failed to send.")
+            snapshot("Excluded-Message")
+            return
+        }
         let renderingDeadline = started.advanced(by: .seconds(1))
         while !visiblePending(), ContinuousClock.now < renderingDeadline {
             try await Task.sleep(for: .milliseconds(16))
         }
+        if !visiblePending() { snapshot("Pending-Out-Of-View") }
         try require(visiblePending() && editor.string.isEmpty && !workspace.activities(in: thread).contains { $0.detail == accepted },
                     "Before acknowledgement, the pending message must be visible and the native editor must be empty. Error: \(draft.error ?? "none").")
         try require((followState.current ?? false) == wasFollowing, "Return changed Follow Live.")
@@ -974,11 +1005,17 @@ struct Verify {
         try require(failure, "Rejecting the message did not preserve the original draft and remove the pending card.")
         if composerOnly {
             snapshot("Rejected-Draft-Retained")
+            if search != nil { try await goUp() }
             draft.edit(accepted)
             try pressComposerReturn(in: window)
             try require(draft.text.isEmpty, "The newly submitted identical draft did not clear immediately.")
             let nextDraft = "Write another message while the previous one is sending"
             draft.edit(nextDraft)
+            if search != nil {
+                let visible = await wait(.seconds(1)) { visiblePending() }
+                try require(visible, "A matching mid-turn submission was not brought into view.")
+                snapshot("Steer-Before-Acknowledgement")
+            }
             let resent = await wait(.seconds(3)) {
                 !draft.isSending && workspace.activities(in: thread).filter { $0.detail == accepted }.count == 2
             }
