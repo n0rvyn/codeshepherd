@@ -178,6 +178,12 @@ AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" session-chat .bu
 # Check double Return with delayed replies, then with an isolated Codex CLI and loopback provider.
 CODESHEPHERD_VERIFY_COMPOSER_ONLY=1 AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" \
   "$verify" waterfall-navigation .build/composer-return
+# Check matching and excluded submissions while reading older cards in Vertical.
+for query in waterfall history; do
+  CODESHEPHERD_VERIFY_SEARCH="$query" CODESHEPHERD_VERIFY_COMPOSER_ONLY=1 \
+    AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" \
+    "$verify" waterfall-navigation ".build/composer-search-$query" || break
+done
 CODESHEPHERD_VERIFY_DOUBLE_RETURN=1 python3 Tools/ConnectionRecoveryFixture.py "$verify" "$verify" managed
 # Use a previous verifier as the first argument to check cache migration.
 python3 Tools/ConnectionRecoveryFixture.py "$verify" "$verify" managed

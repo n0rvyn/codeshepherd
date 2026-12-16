@@ -137,6 +137,13 @@ struct WorkflowView: View {
 
     @SessionRemembered("workflow.vertical.filter") private var feedFilter = FeedFilter()
     @SessionRemembered("workflow.vertical.searchOpen") private var searchOpen = false
+
+    #if DEBUG
+    static func setVerificationSearch(_ query: String, in state: SessionViewState) {
+        state.value("/workflow.vertical.searchOpen", initial: false).current = true
+        state.value("/workflow.vertical.filter", initial: FeedFilter()).current.search = query
+    }
+    #endif
     @SessionRemembered("workflow.vertical.command") private var expandedCommand: String? = nil
     @VisitState private var questionHeights: [UUID: CGFloat] = [:]
     @SessionRemembered("workflow.zoom") private var zoom: DateInterval? = nil
@@ -197,12 +204,16 @@ struct WorkflowView: View {
 
     var body: some View {
         layoutCache.content(for: self)
+    }
+
+    private func presentedContent(_ layout: Layout) -> some View {
+        content(layout)
             .background {
                 Color.clear
                     .onChange(of: submittedMessage) {
                         terminalScroll = nil
                         guard orientation == .vertical else { return }
-                        trackedSubmission = showsMyMessages && !hidden.contains(.messages) && feedFilter == FeedFilter() ? submittedMessage : nil
+                        trackedSubmission = visibleSubmission(submittedMessage, in: layout)?.item?.workflowMessageID
                         if let trackedSubmission {
                             liveFollowHeld = true
                             verticalJump = VerticalJump(.submitted(trackedSubmission))
@@ -943,7 +954,7 @@ struct WorkflowView: View {
         let latestActivity = (activities + (latestShell.map {
             [VerticalDestination(card: $0.id.uuidString, date: $0.started)]
         } ?? [])).max { ($0.date, $0.card) < ($1.date, $1.card) }
-        let submittedCard = trackedSubmission.flatMap { id in layout.messages.last { $0.item?.workflowMessageID == id && filter.includes($0) } }
+        let submittedCard = visibleSubmission(trackedSubmission, in: layout)
         let jumpDestination: VerticalDestination? = switch verticalJump?.destination {
         case .activity, .follow: latestActivity
         case .message: latestMessage
@@ -1356,6 +1367,12 @@ struct WorkflowView: View {
 
     private func cardRow(_ id: String, in rows: [Bubble]) -> Bubble? {
         rows.first { $0.id == id } ?? rows.first { $0.items.contains { $0.id == id } }
+    }
+
+    private func visibleSubmission(_ id: UUID?, in layout: Layout) -> Span? {
+        guard let id, let message = layout.messages.last(where: { $0.item?.workflowMessageID == id }),
+              verticalEligible(message), feedFilter.includes(message) else { return nil }
+        return message
     }
 
     private func verticalEligible(_ span: Span) -> Bool {
@@ -4644,7 +4661,7 @@ struct WorkflowView: View {
             presentation = view.presentation
             orientation = view.orientation
             latestShellID = shell?.id
-            return view.content(layout)
+            return view.presentedContent(layout)
         }
 
         private func layout(for view: WorkflowView) -> Layout {
