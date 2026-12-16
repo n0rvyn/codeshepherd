@@ -68,7 +68,9 @@ The resulting bundle is at `.build/Xcode/Build/Products/Debug/CodeShepherd.app`.
 
 Configure **Specification Generator** and **Evaluator** in **Settings → Evaluation Profiles**. Each profile can select a Codex or Claude Code runtime or a Responses connection. Manage those connections under **Settings → Runtime** and **Settings → API Configuration**. The profiles reuse saved authentication. A profile test sends a small fixture using the selected connection.
 
-In **Sessions**, open **Automation** beside **Fork**. Turn on **Auto Evaluation** and review the two model destinations. When the main agent delivers the task, CodeShepherd generates success criteria from the user’s request and checks them against recorded evidence. An interrupted turn does not start an evaluation. Unclear requirements and source attachments that need approval open a review in **Evaluation**.
+In **Sessions**, open **Automation** in the session header. Turn on **Auto Evaluation** and review the two model destinations. **Automation On** means automation is enabled. Click the status on the left, such as **Evaluation passed** or **Feedback sent**, to open that session’s **Evaluation** details. The Automation menu remains available in the details view and when automation is off.
+
+When the main agent delivers the task, CodeShepherd generates success criteria from the user’s request and checks them against recorded evidence. An interrupted turn does not start an evaluation. Unclear requirements and source attachments that need approval open a review in **Evaluation**.
 
 For a Codex Goal, the check starts when Codex reports the goal complete. In an ordinary Codex conversation, CodeShepherd checks delivery in a temporary side conversation using history through the completed turn. The **Automation** row under the reply shows the status and expands to show the check and its answer. Only a confirmed delivery starts specification generation. The check uses a model request. Its question and answer stay out of the original conversation. If the side check fails or a newer turn starts, the result cannot trigger evaluation. For app-managed Claude Code conversations, Auto Evaluation uses the live SDK’s side question (the equivalent of `/btw`) after the foreground reply. The question uses the same runtime and consumes an additional model request. It creates no message or fork. A failed check leaves delivery unconfirmed.
 
@@ -96,6 +98,7 @@ Build the `CodeShepherdVerify` scheme and use these probes with new, project-loc
 
 ```sh
 "$verify" session-evaluation-render .build/evaluation-renders
+"$verify" session-automation-header "$(mktemp -d .build/automation-header.XXXXXX)"
 python3 Tools/SessionEvaluationFixture.py "$verify" attachments .build/evaluation-attachments
 python3 Tools/SessionEvaluationFixture.py "$verify" opening-goal .build/evaluation-opening-goal
 python3 Tools/SessionEvaluationFixture.py "$verify" codex .build/evaluation-codex

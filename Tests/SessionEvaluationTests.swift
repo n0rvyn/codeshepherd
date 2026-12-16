@@ -562,6 +562,44 @@ final class SessionEvaluationTests: XCTestCase {
         return value
     }
 
+    func testAutomationHeaderTracksEvaluationAndFeedback() throws {
+        var task = try makeTask()
+        func status(generating: Bool = false, judging: Bool = false) -> SessionAutomationStatus {
+            .init(task: task, generating: generating, judging: judging, feedbackEnabled: true)
+        }
+        XCTAssertEqual(status(), .waiting)
+        XCTAssertEqual(status(generating: true), .generating)
+        XCTAssertEqual(status(judging: true), .checking)
+        task.issue = "Review destination"
+        XCTAssertEqual(status(), .needsReview)
+        task.issue = nil
+        var attempt = SessionEvaluation.Attempt(version: 1, turn: "initial", automatic: true,
+            started: .now, ended: .now, evidence: [])
+        attempt.results = [.init(criterion: criterion.id, verdict: .fail, evidence: [], rationale: "Failed")]
+        task.attempts = [attempt]
+        XCTAssertEqual(status(), .failed)
+        task.dispatches = [.init(attempt: attempt.id, version: 1, prompt: "Retry", started: .now, state: .reserved)]
+        XCTAssertEqual(status(), .preparingFeedback)
+        task.issue = "Waiting for input"
+        XCTAssertEqual(status(), .feedbackWaiting)
+        XCTAssertEqual(status().label.value, "Feedback waiting")
+        task.issue = nil
+        task.paused = true
+        XCTAssertEqual(status(), .paused)
+        task.paused = false
+        task.dispatches[0].state = .sending
+        XCTAssertEqual(status(), .sendingFeedback)
+        task.dispatches[0].state = .uncertain
+        XCTAssertEqual(status(), .needsReview)
+        for state in [SessionEvaluation.Dispatch.State.accepted, .confirmed] {
+            task.dispatches[0].state = state
+            XCTAssertEqual(status(), .feedbackSent)
+        }
+        task.completed = true
+        XCTAssertEqual(status(), .passed)
+        XCTAssertEqual(status().label.value, "Evaluation passed")
+    }
+
     func testImmutableRecordVersionsAndOptimisticOwnershipSurviveReopen() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

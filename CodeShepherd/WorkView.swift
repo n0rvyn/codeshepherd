@@ -831,10 +831,10 @@ struct WorkView: View {
                         workspace.revealSessionIssue(session.id)
                     }
                     .labelStyle(.iconOnly)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(SessionActionStyle())
                     .foregroundStyle(.orange)
                     .help("Show session error")
-                    .sessionControlHover()
+                    .sessionActionSurface()
                     .background {
                         if Self.sessionIssueTarget != nil {
                             GeometryReader { proxy in
@@ -898,8 +898,9 @@ struct WorkView: View {
                         workspace.pane = .workflow
                         composerFocus = (session.id, UUID())
                     }
-                        .buttonStyle(.bordered)
-                        .sessionControlHover()
+                        .buttonStyle(SessionActionStyle())
+                        .sessionActionSurface()
+                        .background { AutomationProbe(key: "steer") }
                 }
                 Button { confirmStop = true } label: {
                     Label {
@@ -909,8 +910,9 @@ struct WorkView: View {
                     }
                 }
                     .accessibilityValue(isRunning ? Text("Session running") : Text(""))
-                    .buttonStyle(PrimaryButtonStyle())
-                    .sessionControlHover()
+                    .buttonStyle(SessionActionStyle())
+                    .sessionActionSurface()
+                    .background { AutomationProbe(key: "stop") }
                     .background {
                         if Self.stopButtonTarget != nil {
                             Color.clear.onChange(of: isRunning, initial: true) {
@@ -921,8 +923,9 @@ struct WorkView: View {
             } else {
                 if workspace.supports(.fork, for: session.id) {
                     Button("Fork", systemImage: "arrow.branch") { Task { await workspace.fork(session.id) } }
-                        .buttonStyle(.bordered)
-                        .sessionControlHover()
+                        .buttonStyle(SessionActionStyle())
+                        .sessionActionSurface()
+                        .background { AutomationProbe(key: "fork") }
                 }
             }
         }
@@ -2999,6 +3002,25 @@ private struct SessionTitleEditBounds: PreferenceKey {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var automationTarget: ((String, CGRect) -> Void)? = nil
+}
+
+private struct AutomationProbe: View {
+    @Environment(\.automationTarget) private var report
+    let key: String
+
+    var body: some View {
+        if let report {
+            Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                report(key, frame)
+            }
+            .id(key)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
 private struct SessionAutomationControl: View {
     @ObservedObject var coordinator: SessionEvaluationCoordinator
     let workspace: Workspace
@@ -3014,25 +3036,35 @@ private struct SessionAutomationControl: View {
     private var feedbackEnabled: Bool { coordinator.feedbackEnabled(session) }
     private var task: SessionEvaluation? { coordinator.active(session) }
 
+    private typealias Style = Theme.SessionAction
+
     var body: some View {
-        HStack(spacing: 8) {
-            if workspace.pane != .evaluation {
+        let enabled = evaluationEnabled || feedbackEnabled
+        HStack(spacing: 0) {
+            if enabled && workspace.pane != .evaluation {
                 AutomationStatus(coordinator: coordinator, sidebarStatus: coordinator.sidebarStatus,
                     session: session, open: { workspace.pane = .evaluation })
+                Divider().frame(height: 16)
             }
             Button {
                 presented.toggle()
             } label: {
-                HStack(spacing: 5) {
-                    Label("Automation", systemImage: "checklist")
+                HStack(spacing: Style.spacing) {
+                    Text("Automation")
+                    Text(enabled ? "On" : "Off")
+                        .frame(minWidth: 21)
+                        .foregroundStyle(enabled ? Color(nsColor: .linkColor) : Color.secondary)
                     Image(systemName: "chevron.down")
                         .font(.caption2.weight(.semibold))
                         .accessibilityHidden(true)
                 }
             }
-            .buttonStyle(.bordered)
-            .sessionControlHover()
+            .buttonStyle(SessionActionStyle())
+            .background { AutomationProbe(key: enabled ? "menu" : "off") }
             .accessibilityIdentifier("session-automation")
+            .accessibilityLabel("Automation")
+            .accessibilityValue(Text(enabled ? "On" : "Off"))
+            .help("Open automation settings")
             .popover(isPresented: $presented, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(review == nil ? "Automation" : "Review Evaluation Destinations").font(.headline)
@@ -3047,12 +3079,14 @@ private struct SessionAutomationControl: View {
                 }
                 .padding(13)
                 .frame(width: review == nil ? 248 : 320)
+                .background { AutomationProbe(key: "options") }
                 .background(Color(nsColor: .windowBackgroundColor))
             }
             .onChange(of: presented) {
                 if !presented { review = nil; error = nil }
             }
         }
+        .sessionActionSurface()
     }
 
     private var options: some View {
@@ -3130,38 +3164,78 @@ private struct SessionAutomationControl: View {
     }
 }
 
+enum SessionAutomationStatus {
+    case waiting, generating, checking, paused, needsReview, failed, passed
+    case preparingFeedback, feedbackWaiting, sendingFeedback, feedbackSent
+
+    init(task: SessionEvaluation?, generating: Bool, judging: Bool, feedbackEnabled: Bool) {
+        if generating { self = .generating; return }
+        if judging { self = .checking; return }
+        guard let task else { self = .waiting; return }
+        if task.completed { self = .passed; return }
+        if task.paused { self = .paused; return }
+        if task.destinationReviewRequired == true || task.needsSpecificationConfirmation ||
+            task.specification?.question != nil {
+            self = .needsReview
+            return
+        }
+        switch task.pendingRepair?.state {
+        case .reserved: self = task.issue == nil ? .preparingFeedback : .feedbackWaiting
+        case .sending: self = .sendingFeedback
+        case .accepted, .confirmed: self = .feedbackSent
+        case .uncertain: self = .needsReview
+        case .rejected, nil:
+            if task.issue != nil {
+                let waiting = feedbackEnabled && task.latestAttempt.map({ task.canRepair($0) }) == true
+                self = waiting ? .feedbackWaiting : .needsReview
+            } else if task.latestAttempt?.results.contains(where: { $0.verdict == .fail }) == true {
+                self = .failed
+            } else { self = .waiting }
+        }
+    }
+
+    var label: (value: String, icon: String, tint: Color) {
+        switch self {
+        case .waiting: ("Waiting for delivery", "clock.fill", .secondary)
+        case .generating: ("Generating criteria", "ellipsis.circle.fill", .cyan)
+        case .checking: ("Evaluating", "ellipsis.circle.fill", .cyan)
+        case .paused: ("Evaluation paused", "pause.circle.fill", .orange)
+        case .needsReview: ("Needs review", "exclamationmark.circle.fill", .orange)
+        case .failed: ("Evaluation failed", "xmark.circle.fill", .red)
+        case .passed: ("Evaluation passed", "checkmark.circle.fill", .green)
+        case .preparingFeedback: ("Preparing feedback", "ellipsis.circle.fill", .cyan)
+        case .feedbackWaiting: ("Feedback waiting", "clock.fill", .orange)
+        case .sendingFeedback: ("Sending feedback", "arrow.up.circle.fill", .cyan)
+        case .feedbackSent: ("Feedback sent", "arrow.right.circle.fill", .cyan)
+        }
+    }
+}
+
 private struct AutomationStatus: View {
     @ObservedObject var coordinator: SessionEvaluationCoordinator
     @ObservedObject var sidebarStatus: SessionEvaluationCoordinator.SidebarStatus
     let session: String
     let open: () -> Void
 
-    private var title: String? {
-        let task = coordinator.active(session)
-        guard coordinator.automation(session)?.enabled == true || coordinator.feedbackEnabled(session) else { return nil }
-        if sidebarStatus.generatingSpecification.contains(session) { return "Generating criteria" }
-        if sidebarStatus.judging.contains(session) { return "Checking criteria" }
-        if task?.pendingRepair?.state == .reserved { return task?.issue == nil ? "Preparing feedback" : "Feedback waiting" }
-        if task?.pendingRepair?.state == .confirmed || task?.pendingRepair?.state == .accepted { return "Follow-up sent" }
-        if let task, let attempt = task.latestAttempt, task.issue != nil,
-           coordinator.feedbackEnabled(session), task.canRepair(attempt) { return "Feedback waiting" }
-        if task?.issue != nil || task?.needsSpecificationConfirmation == true || task?.specification?.question != nil {
-            return "Needs review"
-        }
-        if task?.paused == true { return "Paused" }
-        if task?.completed != true, task?.latestAttempt?.results.contains(where: { $0.verdict == .fail }) == true {
-            return "Check failed"
-        }
-        return task?.completed == true ? "Passed" : "Waiting for delivery"
-    }
-
     var body: some View {
-        if let title {
-            Button(title, action: open)
-                .buttonStyle(.link)
-                .font(.caption)
-                .help("Open this session’s Evaluation")
+        let label = SessionAutomationStatus(task: coordinator.active(session),
+            generating: sidebarStatus.generatingSpecification.contains(session),
+            judging: sidebarStatus.judging.contains(session),
+            feedbackEnabled: coordinator.feedbackEnabled(session)).label
+        Button(action: open) {
+            HStack(spacing: Theme.SessionAction.spacing) {
+                Image(systemName: label.icon)
+                    .foregroundStyle(label.tint)
+                    .accessibilityHidden(true)
+                Text(label.value)
+            }
+            .frame(width: Theme.SessionAction.statusWidth, alignment: .leading)
         }
+        .buttonStyle(SessionActionStyle())
+        .background { AutomationProbe(key: label.value) }
+        .accessibilityIdentifier("session-evaluation-status")
+        .accessibilityLabel(Text(label.value))
+        .help("Open this session’s Evaluation")
     }
 }
 

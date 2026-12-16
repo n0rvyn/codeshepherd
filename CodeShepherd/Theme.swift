@@ -12,6 +12,14 @@ enum Theme {
         static let border = tint.opacity(0.55)
     }
 
+    enum SessionAction {
+        static let height: CGFloat = 24
+        static let radius: CGFloat = 5
+        static let inset: CGFloat = 8
+        static let statusWidth: CGFloat = 147
+        static let spacing: CGFloat = 5
+    }
+
     enum SessionTabs {
         static let surface = Color(nsColor: .textBackgroundColor)
         static let strip = Color(nsColor: NSColor(name: nil) { appearance in
@@ -431,6 +439,16 @@ struct FullWidthDisclosureGroupStyle: DisclosureGroupStyle {
 }
 
 extension View {
+    func sessionActionSurface() -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.SessionAction.radius, style: .continuous)
+        return self
+            .background {
+                shape.fill(Color(nsColor: .controlColor))
+                    .shadow(color: .black.opacity(0.14), radius: 1, y: 1)
+            }
+            .overlay { shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5).allowsHitTesting(false) }
+    }
+
     func sessionControlHover() -> some View { modifier(SessionControlHover()) }
 }
 
@@ -449,5 +467,25 @@ private struct SessionControlHover: ViewModifier {
                 }
             }
             .onHover { hovered = $0 }
+    }
+}
+
+struct SessionActionStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body)
+            .lineLimit(1)
+            .padding(.horizontal, Theme.SessionAction.inset)
+            .frame(height: Theme.SessionAction.height)
+            .contentShape(Rectangle())
+            .background {
+                if configuration.isPressed {
+                    RoundedRectangle(cornerRadius: Theme.SessionAction.radius).fill(.primary.opacity(0.12))
+                }
+            }
+            .opacity(enabled ? 1 : 0.45)
+            .sessionControlHover()
     }
 }
