@@ -1,6 +1,6 @@
-# Vertical Waterfall interaction rules
+# Archived Vertical Waterfall interaction rules
 
-This is the source of truth for the card viewport in **Sessions → Workflow → Vertical**. The rules define the intended behavior for [issue #64](https://github.com/n0rvyn/codeshepherd/issues/64) and future changes to this view.
+Workflow now uses a horizontal timeline with an activity list. These historical rules for [issue #64](https://github.com/n0rvyn/codeshepherd/issues/64) describe the retired layout.
 
 ## Reading and following activity
 

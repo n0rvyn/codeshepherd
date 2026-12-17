@@ -1,6 +1,10 @@
 # Performance baseline
 
 Run `bash Tools/Release.sh` on the reference Intel Mac with macOS 15.8.3 and Xcode 26.3 (17C529). Keep the fixture, window size and optimization settings fixed. The release script saves its logs and renders under `.build/releases/`.
+## Horizontal Workflow verification
+
+The scroll replay now targets the native Live activity list below the chart. Range drags follow the horizontal axis. Tab switches verify that the selected activity reopens inline. The existing report keys containing `inspector` refer to this selection. Fixture size, trial counts and budgets are unchanged. Historical timings below used a different layout and do not establish a horizontal baseline.
+
 
 The cold Workflow fixture uses 3,600 activities across a session and five subagents. The five-process median must be at or below 350 ms. Every trial must finish under 500 ms and stay under 100 MiB of peak memory. The release command also checks Workflow interactions, bidirectional waterfall scrolling, session tab switching, saved-session restore and SQLite telemetry. The benchmark code defines and enforces the detailed budgets. Budget overruns, failed checks, and missing measurements stop the build before app packaging.
 

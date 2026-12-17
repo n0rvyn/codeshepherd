@@ -181,11 +181,8 @@ struct WorkView: View {
     @State private var showingLaunchProfiles = false
     @State private var launchProfilesAfterPalette = false
     @State private var inspectedShells: [String: UUID] = [:]
-    @State private var offscreenWorkflowCard: String?
-    @State private var workflowCardToLocate: String?
     @State private var composerFocus: (thread: String, request: UUID)?
     @State private var workflowMessage: [String: UUID] = [:]
-    @AppStorage(WorkflowView.orientationKey) private var workflowOrientation = WorkflowView.Orientation.vertical
     @State private var directory = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var confirmStop = false
     @State private var showReviewSheet = false
@@ -729,43 +726,14 @@ struct WorkView: View {
             let shell = inspectedShells[session.id].flatMap { id in
                 inspectorSelection.isEmpty ? workspace.chatShellCommands[session.id]?.first { $0.id == id } : nil
             }
-            let showsInspector = workspace.pane == .workflow && workflowOrientation == .vertical && (shell != nil || !inspectorSelection.isEmpty)
-            let cardID = shell?.id.uuidString ?? workspace.selectedActivity ?? workspace.selectedRequest
-            let locateCard: (() -> Void)? = cardID.flatMap { id in
-                offscreenWorkflowCard == id ? { workflowCardToLocate = id } : nil
+            WorkbenchSessionLayout(fillsWorkflow: workspace.pane == .workflow) {
+                header(session)
+                tabs(session)
+                Divider()
+                sessionPane(session, shell: shell)
+                    .id(workspace.pane == .workflow ? nil : session.id)
             }
-            let detailLayout = showsInspector ? AnyLayout(WorkbenchSidebarLayout(
-                sidebar: .inspector,
-                minimumFillPaneWidth: WorkbenchSidebarLayout.inspectorPreferred))
-                : AnyLayout(HStackLayout(spacing: 0))
-            detailLayout {
-                WorkbenchSessionLayout(fillsWorkflow: workspace.pane == .workflow) {
-                    header(session)
-                    tabs(session)
-                    Divider()
-                    sessionPane(session, shell: shell)
-                        .id(workspace.pane == .workflow ? nil : session.id)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                if showsInspector {
-                    Divider()
-                    Group {
-                        if let shell {
-                            WorkflowShellInspector(command: shell, locateCard: locateCard) {
-                                inspectedShells.removeValue(forKey: session.id)
-                            }
-                        } else {
-                            InspectorView(workspace: workspace, close: workspace.clearInspectorSelection,
-                                          explain: explainEvent, locateCard: locateCard)
-                        }
-                    }
-                    .frame(minWidth: WorkbenchSidebarLayout.inspectorMinimum,
-                           idealWidth: WorkbenchSidebarLayout.inspectorPreferred,
-                           maxWidth: WorkbenchSidebarLayout.inspectorPreferred)
-                    .id(session.id)
-                }
-            }
-            .onPreferenceChange(WorkflowView.OffscreenCard.self) { offscreenWorkflowCard = $0 }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .environment(\.sessionViewState, workspace.sessionViewState(for: session.id))
         } else {
             ContentUnavailableView {
@@ -790,7 +758,7 @@ struct WorkView: View {
                 }
                 workspace.clearInspectorSelection()
                 inspectedShells[session.id] = command.id
-            }, explain: explainEvent, cardToLocate: $workflowCardToLocate, submittedMessage: workflowMessage[session.id]))
+            }, explain: explainEvent, submittedMessage: workflowMessage[session.id]))
         case .changes: AnyView(changes(session.id))
         case .review: AnyView(review(session.id))
         case .insight:
@@ -2158,41 +2126,6 @@ enum TemporaryScreenshot {
         let copy = directory.appending(path: name)
         try data.write(to: copy, options: .atomic)
         return copy
-    }
-}
-
-struct WorkflowShellInspector: View {
-    let command: SessionShellCommand
-    let locateCard: (() -> Void)?
-    let close: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Inspector.pageSpacing) {
-            HStack {
-                Label("Local shell", systemImage: "terminal").font(Theme.Inspector.titleFont)
-                Spacer()
-                if let locateCard { WorkflowLocateCardButton(action: locateCard) }
-                Button("Close shell output", systemImage: "xmark", action: close)
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-            }
-            Text(command.command).font(.body.monospaced()).textSelection(.enabled)
-            if let error = command.launchError {
-                Text(error).foregroundStyle(.red).textSelection(.enabled)
-            } else if let result = command.result {
-                Text(result.signal ? "Signal \(result.exitStatus)" : "Exit \(result.exitStatus)")
-                    .foregroundStyle(.secondary)
-                ScrollView {
-                    Text(verbatim: result.output).font(.body.monospaced()).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            } else {
-                ProgressView("Running")
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(Theme.Inspector.pagePadding)
-        .onAppear { WorkView.shellInspectorTarget?(command) }
     }
 }
 

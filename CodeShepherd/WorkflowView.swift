@@ -4,22 +4,11 @@ import SwiftUI
 
 struct WorkflowView: View {
     @MainActor static var measurement: ((Measurement) -> Void)?
-    @MainActor static var layoutPickerTarget: ((CGRect) -> Void)?
     @MainActor static var filterTarget: ((CGPoint) -> Void)?
     @MainActor static var followTarget: ((CGPoint) -> Void)?
     @MainActor static var interactionTarget: (item: String, locate: (CGPoint) -> Void)?
     @MainActor static var feedControlTarget: ((String, CGRect) -> Void)?
-    @MainActor static var verticalCardLayoutTarget: (([String: CGRect], CGRect) -> Void)?
-    @MainActor static var verticalRenderedCardTarget: (ids: Set<String>, locate: (String, CGRect) -> Void)?
-    @MainActor static var verticalCardReturnFinished: ((String) -> Void)?
-    @MainActor static var connectorMotionTarget: ((CGFloat?) -> Void)?
-    @MainActor static var connectorEndpointsTarget: (([(id: String, source: CGPoint, end: CGPoint)]) -> Void)?
-    @MainActor static var messageDisclosureTarget: (id: String, locate: (CGRect) -> Void)?
-    @MainActor static var expandedMessageTarget: (id: String, locate: (CGRect) -> Void)?
     @MainActor static var deliveryCheckTarget: ((CGRect, Bool) -> Void)?
-    @MainActor static var groupDisclosureTarget: (id: String, locate: (CGRect) -> Void)?
-    @MainActor static var cardTarget: (id: String, locate: (CGRect, CGFloat) -> Void)?
-    @MainActor static var connectorTarget: (id: String, locate: (CGPoint, CGPoint, CGFloat) -> Void)?
     @MainActor static var plotBlockFrames: (([String: CGRect]) -> Void)?
     @MainActor static var renderedInspectorFocus: ((Workspace.WorkflowInspectorDestination?) -> Void)?
     @MainActor static var navigatorRange: ((DateInterval, Bool) -> Void)?
@@ -30,6 +19,7 @@ struct WorkflowView: View {
     @MainActor static var jumpToLatestTarget: ((CGRect) -> Void)?
     @MainActor static var latestActivityTarget: ((CGRect) -> Void)?
     @MainActor static var liveActivityRead: (() -> Void)?
+    @MainActor static var inlineDetailTarget: ((String) -> Void)?
     @MainActor static var liveActivityTarget: (id: String, locate: (CGPoint) -> Void)?
     @MainActor static var liveActivityFrameTarget: (id: String, locate: (CGRect) -> Void)?
     @MainActor static var subagentsTarget: ((Bool, CGPoint) -> Void)?
@@ -43,16 +33,6 @@ struct WorkflowView: View {
         case rangeDetail
     }
 
-    static let orientationKey = "workflow.orientation"
-
-    enum Orientation: String, CaseIterable {
-        case horizontal
-        case vertical
-
-        var title: LocalizedStringKey { self == .horizontal ? "Horizontal" : "Vertical" }
-    }
-
-    @AppStorage(WorkflowView.orientationKey) private var orientation = Orientation.vertical
     // Keep the toolbar mounted, but give each visit its own gesture and scroll state.
     // Capture the box during update so a departing view cannot mutate the new visit.
     @propertyWrapper
@@ -97,7 +77,6 @@ struct WorkflowView: View {
     var inspectedShellID: UUID?
     var openShell: ((SessionShellCommand) -> Void)?
     var explain: ((Workspace.WorkflowSelection) -> Void)?
-    @Binding var cardToLocate: String?
     var submittedMessage: UUID? = nil
     private typealias Feed = Theme.LiveActivity
     private enum FeedKind: String, CaseIterable {
@@ -135,38 +114,23 @@ struct WorkflowView: View {
         }
     }
 
-    @SessionRemembered("workflow.vertical.filter") private var feedFilter = FeedFilter()
-    @SessionRemembered("workflow.vertical.searchOpen") private var searchOpen = false
+    @SessionRemembered("workflow.feed.filter") private var feedFilter = FeedFilter()
+    @SessionRemembered("workflow.feed.searchOpen") private var searchOpen = false
 
     #if DEBUG
     static func setVerificationSearch(_ query: String, in state: SessionViewState) {
-        state.value("/workflow.vertical.searchOpen", initial: false).current = true
-        state.value("/workflow.vertical.filter", initial: FeedFilter()).current.search = query
+        state.value("/workflow.feed.searchOpen", initial: false).current = true
+        state.value("/workflow.feed.filter", initial: FeedFilter()).current.search = query
     }
     #endif
-    @SessionRemembered("workflow.vertical.command") private var expandedCommand: String? = nil
-    @VisitState private var questionHeights: [UUID: CGFloat] = [:]
+    @MainActor static var pendingFrameTarget: ((String, CGRect) -> Void)?
+
     @SessionRemembered("workflow.zoom") private var zoom: DateInterval? = nil
     @SessionRemembered("workflow.hiddenCategories") private var hidden: Set<WorkflowCategory> = []
     @SessionRemembered("workflow.filtersOpen") private var showingFilters = false
     @SessionRemembered("workflow.follow") private var followOverride: Bool? = nil
     @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
-    @SessionRemembered("workflow.vertical.expandedBubble") private var expandedBubble: String? = nil
     @SessionRemembered("workflow.expandedDeliveryCheck") private var expandedDeliveryCheck: String? = nil
-    @SessionRemembered("workflow.vertical.expandedGroup") private var expandedGroup: String? = nil
-    @SessionRemembered("workflow.vertical.atLatest") private var verticalAtLatest = true
-    @VisitState private var verticalLaneOffset: CGFloat = 0
-    @VisitState private var connectorGeometry = VerticalConnectorGeometry()
-    @VisitState private var navigationState = VerticalNavigationState()
-    @VisitState private var verticalJump: VerticalJump? = nil
-    @VisitState private var terminalScroll: UUID? = nil
-    @VisitState private var verticalRevealRange: DateInterval? = nil
-    @VisitState private var trackedSubmission: UUID? = nil
-    @VisitState private var followAfterJump = false
-    @VisitState private var liveFollowHeld = false
-    @VisitState private var pinnedCard: VerticalCardSelection? = nil
-    @VisitState private var returningCard: VerticalCardReturn? = nil
-    @SessionRemembered("workflow.subagentsExpanded") private var subagentsExpanded = false
     @SessionRemembered("workflow.frozen") private var frozenRange = FrozenWorkflowRange()
     @VisitState private var related: Set<String> = []
     @VisitState private var rangeBrush = WorkflowRangeBrush()
@@ -199,30 +163,10 @@ struct WorkflowView: View {
 
     private func setFollowing(_ value: Bool) {
         followOverride = value
-        if value { liveFollowHeld = false }
     }
 
     var body: some View {
         layoutCache.content(for: self)
-    }
-
-    private func presentedContent(_ layout: Layout) -> some View {
-        content(layout)
-            .background {
-                Color.clear
-                    .onChange(of: submittedMessage) {
-                        terminalScroll = nil
-                        guard orientation == .vertical else { return }
-                        trackedSubmission = visibleSubmission(submittedMessage, in: layout)?.item?.workflowMessageID
-                        if let trackedSubmission {
-                            liveFollowHeld = true
-                            verticalJump = VerticalJump(.submitted(trackedSubmission))
-                        } else if case .submitted = verticalJump?.destination {
-                            verticalJump = nil
-                        }
-                    }
-                    .id(root)
-            }
     }
 
     @ViewBuilder
@@ -230,10 +174,8 @@ struct WorkflowView: View {
         if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                if orientation == .horizontal {
-                    horizontalFeed(layout, colors: WorkflowPalette.colors(from: colorData), live: false)
-                }
-                liveActivity(colors: WorkflowPalette.colors(from: colorData)).id(root)
+                horizontalFeed(layout, colors: WorkflowPalette.colors(from: colorData), live: false)
+                liveActivity().id(root)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -246,17 +188,12 @@ struct WorkflowView: View {
             let viewport = visibleRange(full, live: live)
             VStack(spacing: 0) {
                 HStack {
-                    Group {
-                        VerticalNavigationReader(state: navigationState) { visibility in
-                            navigation(full, viewport: viewport, live: live, visibility: visibility)
-                        }
-                    }
+                    navigation(full, viewport: viewport, live: live)
                     Spacer()
                     ViewThatFits(in: .horizontal) {
                         blockLegend(colors).fixedSize()
                         Color.clear.frame(width: 0, height: 0)
                     }
-                    layoutPicker
                     Button {
                         showingFilters.toggle()
                     } label: {
@@ -288,31 +225,14 @@ struct WorkflowView: View {
                 }
                 Divider()
                 timeline(layout, full: full, latest: bounds.latest, live: live, colors: colors)
-                    .onChange(of: live && following, initial: true) { wasFollowing, isFollowing in
+                    .onChange(of: live && following, initial: true) { _, isFollowing in
                         if isFollowing {
                             frozen = nil
-                        } else if orientation == .vertical, wasFollowing, !live, following {
-                            // Completion can arrive in the same update as the last message.
-                            setRange(recentRange(in: full, duration: zoom?.duration ?? recentDuration), in: full, live: false)
-                            if verticalJump == nil || verticalJump?.destination == .follow {
-                                verticalJump = nil
-                                terminalScroll = UUID()
-                            }
                         } else if frozen == nil, zoom == nil {
                             // The plotted range already uses this default. Remember it
                             // without invalidating the first layout.
                             frozenRange.seed(defaultRange(in: full))
                         }
-                    }
-                    .onChange(of: bounds.latest) { previous, latest in
-                        // A local command adds activity without starting a live agent turn.
-                        // With a single timestamp there is no earlier history to preserve.
-                        // The scroll view can still report an offset for its bottom padding.
-                        guard orientation == .vertical, !live, following, zoom == nil,
-                              verticalAtLatest || bounds.start == previous,
-                              let frozen, frozen.end >= previous, latest > frozen.end,
-                              workspace.chatShellCommands[root]?.last?.started == latest else { return }
-                        self.frozen = recentRange(in: full, duration: recentDuration)
                     }
                     .onChange(of: workspace.focusedWorkflowTurn) {
                         if workspace.focusedWorkflowTurn != nil {
@@ -401,14 +321,8 @@ struct WorkflowView: View {
         .font(.caption).foregroundStyle(.secondary)
     }
 
-    private func navigation(_ full: DateInterval, viewport: DateInterval, live: Bool,
-                            visibility: VerticalNavigation) -> some View {
+    private func navigation(_ full: DateInterval, viewport: DateInterval, live: Bool) -> some View {
         let measuresLatest = Self.latestActivityTarget != nil
-        let measuresJump = Self.jumpToLatestTarget != nil
-        let jumpEnabled = visibility.hasMessage && !visibility.messageVisible
-        let latestDisabled = orientation == .vertical
-            ? !visibility.hasActivity || (visibility.activityVisible && (!live || following) && zoom == nil)
-            : false
         return HStack(spacing: 8) {
             Button {
                 let start = max(full.start, viewport.start.addingTimeInterval(-viewport.duration))
@@ -418,19 +332,7 @@ struct WorkflowView: View {
             }
             .disabled(viewport.start <= full.start)
             Button("Latest") {
-                if orientation == .horizontal { feedJump = FeedJump(id: nil) }
-                if orientation == .vertical {
-                    verticalRevealRange = nil
-                    trackedSubmission = nil
-                    if live {
-                        verticalJump = VerticalJump(.activity)
-                    } else {
-                        verticalJump = nil
-                        connectorGeometry.scrollToBottom()
-                        connectorGeometry.correctScrollToBottom()
-                        if viewport != recentRange(in: full, duration: recentDuration) { terminalScroll = UUID() }
-                    }
-                }
+                feedJump = FeedJump(id: nil)
                 if live {
                     zoom = nil
                     frozen = nil
@@ -439,49 +341,13 @@ struct WorkflowView: View {
                     setRange(recentRange(in: full, duration: recentDuration), in: full, live: live)
                 }
             }
-            .disabled(latestDisabled)
             .onGeometryChange(for: CGRect.self) { proxy in
-                measuresLatest && !latestDisabled ? proxy.frame(in: .global) : .zero
+                measuresLatest ? proxy.frame(in: .global) : .zero
             } action: { frame in
                 if measuresLatest { Self.latestActivityTarget?(frame) }
             }
-            if orientation == .vertical {
-                Button("Jump to latest message", systemImage: "arrow.down") {
-                    terminalScroll = nil
-                    trackedSubmission = nil
-                    liveFollowHeld = true
-                    verticalJump = VerticalJump(.message)
-                }
-                .fixedSize()
-                .disabled(!jumpEnabled)
-                .onGeometryChange(for: CGRect.self) { proxy in
-                    measuresJump && jumpEnabled ? proxy.frame(in: .global) : .zero
-                } action: { frame in
-                    if measuresJump { Self.jumpToLatestTarget?(frame) }
-                }
-            }
         }
         .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private var layoutPicker: some View {
-        let measure = Self.layoutPickerTarget != nil
-        return Picker("Timeline layout", selection: $orientation) {
-            ForEach(Orientation.allCases, id: \.self) { item in
-                Text(item.title).tag(item)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .fixedSize()
-        .accessibilityIdentifier("workflow-layout-picker")
-        .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: {
-            if !$0.isEmpty { Self.layoutPickerTarget?($0) }
-        }
-        .onChange(of: orientation) {
-            rangeBrush.clear()
-            hover.label = nil
-        }
     }
 
     private func filters(_ colors: [WorkflowCategory: Color]) -> some View {
@@ -523,26 +389,15 @@ struct WorkflowView: View {
     private func timelineContent(_ layout: Layout, size: CGSize,
                                  full: DateInterval, latest: Date, live: Bool,
                                  colors: [WorkflowCategory: Color]) -> some View {
-        let stack = orientation == .vertical
-            ? AnyLayout(VerticalWorkflowLayout())
-            : AnyLayout(VStackLayout(spacing: 0))
-        return stack {
-            if orientation == .horizontal {
-                let height = min(CGFloat(waterfallHeight), max(28, size.height - 210))
-                sessionNavigator(layout, full: full, live: live)
-                if height >= 128 {
-                    horizontalChart(layout, size: CGSize(width: size.width, height: height - 28),
-                                    domain: full, now: live ? latest : nil, colors: colors)
-                }
-                chartDivider
-                horizontalFeed(layout, colors: colors, live: live).id(root)
-            } else {
-                AnyView(GeometryReader { geometry in
-                    timelineChart(layout, size: geometry.size, domain: full, now: live ? latest : nil,
-                                  latestRecorded: latest, colors: colors)
-                })
+        VStack(spacing: 0) {
+            let height = min(CGFloat(waterfallHeight), max(28, size.height - 210))
+            sessionNavigator(layout, full: full, live: live)
+            if height >= 128 {
+                horizontalChart(layout, size: CGSize(width: size.width, height: height - 28),
+                                domain: full, now: live ? latest : nil, colors: colors)
             }
-            if orientation == .vertical { liveActivity(colors: colors) }
+            chartDivider
+            horizontalFeed(layout, colors: colors, live: live).id(root)
             if inspectedRange != nil || workspace.focusedWorkflowTurn != nil {
                 AnyView(ScrollView {
                     Group {
@@ -576,15 +431,13 @@ struct WorkflowView: View {
                 .frame(height: max(100, min(236, size.height * 0.25)))
                 .padding(.horizontal, 12))
             }
-            if orientation == .vertical {
-                sessionNavigator(layout, full: full, live: live)
-            } else { liveActivity(colors: colors) }
+            liveActivity()
         }
     }
 
-    private func liveActivity(colors: [WorkflowCategory: Color]) -> AnyView {
-        AnyView(WorkflowFooter(workspace: workspace, root: root, colors: colors,
-                               composer: composer, showQuestions: orientation == .vertical)
+    private func liveActivity() -> AnyView {
+        AnyView(WorkflowFooter(workspace: workspace, root: root,
+                               composer: composer)
             .padding(.horizontal, 12).padding(.bottom, 8))
     }
 
@@ -610,135 +463,6 @@ struct WorkflowView: View {
         }
     }
 
-    private enum VerticalDimensions {
-        static let ruler: CGFloat = 68
-        static let connector: CGFloat = 46
-        static let header: CGFloat = 29
-        static let previewFontSize: CGFloat = 11
-        static let previewLines = 4
-        static let previewInset: CGFloat = 38
-        static let scrollbarGutter: CGFloat = 16
-    }
-
-    private struct ConnectorProbe: Equatable {
-        let midpoint: CGPoint
-        let endpoint: CGPoint
-        let sourceY: CGFloat
-    }
-
-    @Observable fileprivate final class VerticalConnectorGeometry {
-        var viewport: CGRect = .zero
-        var viewportTop: CGFloat = 0
-        var contentHeight: CGFloat = 0
-        @ObservationIgnored var scrollPosition: Binding<ScrollPosition>?
-        @ObservationIgnored weak var nativeScrollView: NSScrollView?
-        @ObservationIgnored private var jumpResolution: VerticalJumpResolution?
-
-        func recordJumpResolution(_ resolution: VerticalJumpResolution?) {
-            jumpResolution = resolution
-        }
-
-        func stillResolving(_ resolution: VerticalJumpResolution) -> Bool {
-            jumpResolution == resolution
-        }
-
-        func scrollTo(y: CGFloat) {
-            scrollPosition?.wrappedValue.scrollTo(y: y)
-        }
-
-        func scrollToBottom() {
-            scrollPosition?.wrappedValue.scrollTo(edge: .bottom)
-        }
-
-        func correctScrollToBottom() {
-            guard let scroll = nativeScrollView, let document = scroll.documentView else { return }
-            correctScrollOffset(to: document.bounds.maxY - scroll.contentView.bounds.height)
-        }
-
-        func correctScrollOffset(to y: CGFloat) {
-            guard let scroll = nativeScrollView, scroll.contentView.isFlipped else { return }
-            let clip = scroll.contentView
-            var proposed = clip.bounds
-            proposed.origin.y = y
-            let target = clip.constrainBoundsRect(proposed).origin
-            if abs(clip.bounds.minY - target.y) > 1 {
-                clip.scroll(to: target)
-                scroll.reflectScrolledClipView(clip)
-            }
-            // Programmatic scrolling has already moved the native clip view.
-            updateViewport(clip.bounds)
-        }
-
-        var hasNativeViewport: Bool {
-            nativeScrollView?.window != nil && nativeScrollView?.contentView.isFlipped == true
-        }
-
-        func updateViewport(_ rect: CGRect) {
-            if viewport != rect { viewport = rect }
-        }
-    }
-
-    private struct VerticalScrollBinding: ViewModifier {
-        let geometry: VerticalConnectorGeometry
-        @State private var position = ScrollPosition()
-
-        func body(content: Content) -> some View {
-            // ScrollView writes its position during layout. Keep those writes in local
-            // SwiftUI state so they do not invalidate the observable viewport geometry.
-            content.scrollPosition($position)
-                .onAppear { geometry.scrollPosition = $position }
-                .onDisappear { geometry.scrollPosition = nil }
-        }
-    }
-
-    private struct VerticalCardSelection {
-        let card: Bubble
-        var windowY: CGFloat?
-        let latestActivity: Date
-    }
-
-    private struct VerticalCardReturn: Identifiable {
-        let id = UUID()
-        let card: Bubble
-        let steps: [CGFloat]
-        var step: CGFloat
-    }
-
-    struct OffscreenCard: PreferenceKey {
-        static let defaultValue: String? = nil
-
-        static func reduce(value: inout String?, nextValue: () -> String?) {
-            value = nextValue() ?? value
-        }
-    }
-
-    private struct VerticalCardFrames: Equatable {
-        let frames: [String: CGRect]
-        let viewport: CGRect
-    }
-
-    fileprivate struct VerticalNavigation: Equatable {
-        var hasActivity = false
-        var activityVisible = false
-        var hasMessage = false
-        var messageVisible = false
-    }
-
-    @Observable fileprivate final class VerticalNavigationState {
-        private(set) var visibility = VerticalNavigation()
-
-        func update(_ visibility: VerticalNavigation) {
-            if self.visibility != visibility { self.visibility = visibility }
-        }
-    }
-
-    private struct VerticalNavigationReader<Content: View>: View {
-        let state: VerticalNavigationState
-        @ViewBuilder let content: (VerticalNavigation) -> Content
-
-        var body: some View { content(state.visibility) }
-    }
-
     @MainActor @Observable fileprivate final class FrozenWorkflowRange {
         @ObservationIgnored private var range: DateInterval?
 
@@ -757,809 +481,13 @@ struct WorkflowView: View {
         }
     }
 
-    private struct VerticalScrollSnapshot: Equatable {
-        let geometry: ScrollGeometry
-        let latestCard: String?
-    }
-
-    private struct VerticalJump: Equatable {
-        enum Destination: Equatable { case activity, follow, message, submitted(UUID) }
-
-        let destination: Destination
-        let id = UUID()
-
-        init(_ destination: Destination) { self.destination = destination }
-    }
-
-    fileprivate struct VerticalJumpResolution: Equatable {
-        enum Action: Equatable { case expand(String), scroll(CGFloat, contentHeight: CGFloat), finish }
-
-        let id: UUID
-        let action: Action
-        let revealedRange: DateInterval?
-    }
-
-    private struct VerticalDestination: Equatable {
-        let card: String
-        let date: Date
-
-        init(card: String, date: Date) { self.card = card; self.date = date }
-        init(_ span: Span) { self.init(card: span.id, date: span.start) }
-    }
-
-    private var inspectedCardID: String? {
-        switch workspace.workflowInspectorDestination {
-        case .activity(let id), .request(let id): id
-        case nil: inspectedShellID?.uuidString
-        default: nil
-        }
-    }
-
-    private struct VerticalConnectorReader<Content: View>: View {
-        let geometry: VerticalConnectorGeometry
-        @ViewBuilder let content: (CGRect) -> Content
-
-        var body: some View { content(geometry.viewport) }
-    }
-
-    private struct ConnectorRoute {
-        let block: PlotBlock
-        let source: CGPoint
-        let end: CGPoint
-        let bendX: CGFloat
-
-        var middleY: CGFloat { (source.y + end.y) / 2 }
-        var middleX: CGFloat { (bendX + end.x) / 2 }
-    }
-
-    private struct ConnectorShape: Shape {
-        let sourceX: CGFloat
-        let bendX: CGFloat
-        let middleX: CGFloat
-        let endX: CGFloat
-        var endY: CGFloat
-        let animatesEnd: Bool
-        var deflection: CGFloat
-        let sourceY: CGFloat
-
-        init(route: ConnectorRoute, deflection: CGFloat, animatesEnd: Bool = false) {
-            sourceX = route.source.x
-            bendX = route.bendX
-            middleX = route.middleX
-            endX = route.end.x
-            endY = route.end.y
-            self.animatesEnd = animatesEnd
-            self.deflection = deflection
-            sourceY = route.source.y
-        }
-
-        var animatableData: AnimatablePair<CGFloat, CGFloat> {
-            get { AnimatablePair(deflection, animatesEnd ? endY : 0) }
-            set {
-                deflection = newValue.first
-                if animatesEnd { endY = newValue.second }
-            }
-        }
-
-        func path(in rect: CGRect) -> Path {
-            let end = CGPoint(x: endX, y: endY)
-            var path = Path()
-            path.move(to: CGPoint(x: sourceX, y: sourceY))
-            path.addLine(to: CGPoint(x: bendX, y: sourceY))
-            path.addCurve(to: end,
-                control1: CGPoint(x: middleX, y: sourceY + deflection),
-                control2: CGPoint(x: middleX, y: end.y + deflection))
-            return path
-        }
-    }
-
-    private struct Bubble: Identifiable {
-        indirect enum Entry {
-            case block(PlotBlock)
-            case shell(SessionShellCommand)
-            case group(id: String, children: [Bubble], title: String, expanded: Bool)
-
-            var id: String {
-                switch self {
-                case .block(let block): block.id
-                case .shell(let command): command.id.uuidString
-                case .group(let id, _, _, _): id
-                }
-            }
-
-            var type: GroupType {
-                switch self {
-                case .block(let block):
-                    let span = block.primary.span
-                    let kind = span.request?.method ?? span.item?.kind ?? span.id
-                    return .activity(span.category, kind, span.item?.messagePhase)
-                case .shell: return .shell
-                case .group(let id, _, _, _): return .summary(id)
-                }
-            }
-
-            var groupTitle: String {
-                switch self {
-                case .block(let block):
-                    let span = block.primary.span
-                    switch span.item?.kind {
-                    case "hookRun": return "Hooks"
-                    case "commandExecution": return "Commands"
-                    default: return span.overviewLabel.plural.capitalized
-                    }
-                case .shell: return "Shell Commands"
-                case .group(_, _, let title, _): return title
-                }
-            }
-        }
-
-        enum GroupType: Equatable {
-            case activity(WorkflowCategory, String, String?)
-            case shell
-            case summary(String)
-        }
-
-        let entry: Entry
-        var id: String { entry.id }
-        var activityIdentity: String {
-            if case .block(let block) = entry { return block.activityIdentity }
-            return id
-        }
-        func arrival(in arrivals: WorkflowArrivals) -> ContinuousClock.Instant? {
-            if case .group(_, let children, _, _) = entry {
-                return children.lazy.compactMap { $0.arrival(in: arrivals) }.first
-            }
-            return arrivals[activityIdentity]
-        }
-
-        let anchor: CGFloat
-        let top: CGFloat
-        let height: CGFloat
-        let headerHeight: CGFloat
-
-        func placed(at top: CGFloat) -> Self {
-            Self(entry: entry, anchor: anchor, top: top, height: height, headerHeight: headerHeight)
-        }
-
-        var block: PlotBlock? {
-            if case .block(let block) = entry { return block }
-            return nil
-        }
-
-        var items: [Self] {
-            if case .group(_, let children, _, _) = entry { return children }
-            return [self]
-        }
-    }
-
-    private func timelineChart(_ layout: Layout, size: CGSize, domain: DateInterval, now: Date?,
-                               latestRecorded: Date, colors: [WorkflowCategory: Color]) -> AnyView {
-        let baseRows = subagentsExpanded ? layout.expandedRows : layout.collapsedRows
-        let chartWidth = min(baseRows.total + VerticalDimensions.ruler, max(150, size.width * 0.45))
-        let connector = VerticalDimensions.connector
-        let cardWidth = max(1, size.width - chartWidth - connector - 18 - VerticalDimensions.scrollbarGutter)
-        let filter = feedFilter
-        let filtering = filter != FeedFilter()
-        let untimed = layout.untimed.filter { !hidden.contains($0.category) && filter.includes($0) }
-        let chromeHeight: CGFloat = untimed.isEmpty ? 75 : 95
-        let viewportLength = max(1, size.height - chromeHeight)
-        let commands = workspace.chatShellCommands[root, default: []].filter { filter.includes($0, root: root) }
-        let eligible = filtering ? layout.lanes.flatMap(\.spans).filter {
-            $0.start != .distantPast && verticalEligible($0) && filter.includes($0)
-        } : nil
-        let latestMessage = (eligible?.filter { $0.isChatMessage } ?? layout.latestChatMessages.filter(verticalEligible))
-            .max { ($0.start, $0.id) < ($1.start, $1.id) }.map(VerticalDestination.init)
-        let activities = (eligible ?? layout.latestCards.filter(verticalEligible)).map(VerticalDestination.init)
-        let latestShell = hidden.contains(.tools) ? nil : commands.max { $0.started < $1.started }
-        let latestActivity = (activities + (latestShell.map {
-            [VerticalDestination(card: $0.id.uuidString, date: $0.started)]
-        } ?? [])).max { ($0.date, $0.card) < ($1.date, $1.card) }
-        let submittedCard = visibleSubmission(trackedSubmission, in: layout)
-        let jumpDestination: VerticalDestination? = switch verticalJump?.destination {
-        case .activity, .follow: latestActivity
-        case .message: latestMessage
-        case .submitted: submittedCard.map(VerticalDestination.init)
-        case nil: nil
-        }
-        let base = visibleRange(domain, live: now != nil, plotWidth: viewportLength + 20)
-        let revealedRange = jumpDestination.flatMap { target -> DateInterval? in
-            guard !base.contains(target.date) else { return nil }
-            let point = DateInterval(start: target.date, duration: 0)
-            return WorkflowZoom.reveal(point, in: base, within: domain)
-        }
-        let range = revealedRange ?? base
-        let nominalTracks = projections(layout, rows: baseRows, range: range, width: viewportLength, now: now)
-        let placements = nominalTracks.map { blocks(for: $0, rows: baseRows, width: viewportLength) }
-        let extraTracks = placements.map { $0.overflow }
-        let rows = extraTracks.contains { $0 > 0 }
-            ? Rows(agents: layout.agentLanes, spans: layout.agentSpans, expanded: baseRows.expanded, extraTracks: extraTracks)
-            : baseRows
-        let nominalBlocks: [[PlotBlock]] = placements.enumerated().map { plot, placement in
-            placement.blocks.map { $0.offsetBy(dy: rows.trackOrigin(plot)) }
-        }
-        let shell = commands.filter { range.contains($0.started) && !hidden.contains(.tools) }
-        let recovery = workspace.activity.flatMap(workspace.workflowCommandRecovery)
-        let orderedNominalBlocks = orderedBlocks(nominalBlocks)
-        let initialBubbles = positionBubbles(orderedNominalBlocks, shell: shell, range: range,
-                                            length: viewportLength, width: cardWidth)
-        // Keep grouping tied to the viewport. Stretch the shared time scale only
-        // when the cards need extra room, without growing point markers.
-        let packedHeight = initialBubbles.reduce(CGFloat(0)) { $0 + $1.height + 5 }
-        let length = max(viewportLength, packedHeight + 8)
-        let scale = length / viewportLength
-        let chartBlocks = scale == 1 ? nominalBlocks : nominalBlocks.map { $0.map { $0.stretched(by: scale) } }
-        let tracks = scale == 1 ? nominalTracks : nominalTracks.map { $0.stretched(by: scale) }
-        let allBlocks = scale == 1 ? orderedNominalBlocks : orderedBlocks(chartBlocks)
-        let bubbles = scale == 1 ? initialBubbles : positionBubbles(allBlocks, shell: shell, range: range,
-                                                                     length: length, width: cardWidth)
-        let bottom = max(length + 20, bubbles.last.map { $0.top + $0.height + 4 } ?? 0)
-        let maximumHeight = viewportLength + chromeHeight
-        let locateTarget = cardToLocate == inspectedCardID ? cardToLocate : nil
-        let mainTurnID = workspace.selectedTurn
-        let destination = workspace.workflowInspectorDestination
-        let reveal = workspace.workflowReveal
-        let revealsLane = inspectedAgentThread.map { $0 != root } ?? false
-        if let report = Self.plotBlockFrames {
-            report(Dictionary(allBlocks.compactMap { block in
-                block.primary.span.item.map { ($0.item, verticalRect(block.rect)) }
-            }, uniquingKeysWith: { first, _ in first }))
-        }
-        if let report = Self.renderedInspectorFocus {
-            switch destination {
-            case .activity(let id), .request(let id):
-                report(allBlocks.contains { $0.marks.contains { $0.span.id == id } } || untimed.contains { $0.id == id } ? destination : nil)
-            default: report(destination)
-            }
-        }
-        let laneBoard = verticalLaneBoard(layout, tracks: tracks, chartBlocks: chartBlocks, rows: rows,
-                                          length: length, chartWidth: chartWidth, domain: domain, range: range,
-                                          now: now, colors: colors, recovery: recovery, untimed: untimed)
-            .frame(width: chartWidth, alignment: .topLeading)
-            .frame(minHeight: bottom, alignment: .topLeading)
-        return AnyView(Group {
-            VStack(spacing: 0) {
-                activityHeader(layout)
-                    .onChange(of: filter) {
-                        pinnedCard = nil
-                        returningCard = nil
-                        verticalJump = nil
-                        trackedSubmission = nil
-                        liveFollowHeld = false
-                        if now != nil, following, latestActivity != nil { followVerticalActivity() }
-                    }
-                HStack(spacing: 0) {
-                    pinnedLaneHeaders(layout, rows: rows, width: chartWidth, colors: colors)
-                    Spacer(minLength: 0)
-                }
-                ScrollView(.vertical) {
-                    VerticalConnectorReader(geometry: connectorGeometry) { viewport in
-                        let natural = cardRows(reorderBubbles(bubbles, viewport: viewport, length: length))
-                        let arranged = arrangeVerticalCards(natural, viewport: viewport, width: cardWidth,
-                                                           latestActivity: latestRecorded,
-                                                           followedCard: now != nil && following && !liveFollowHeld
-                                                               ? latestActivity?.card : nil)
-                        let height = max(bottom, (arranged.last.map { $0.top + $0.height } ?? 0) + 4)
-                        let activityRow = latestActivity.flatMap { cardRow($0.card, in: arranged) }
-                        let latestRow = now == nil && activityRow != nil ? arranged.last : activityRow
-                        let navigation = VerticalNavigation(
-                            hasActivity: latestActivity != nil,
-                            activityVisible: latestRow.map { verticalRowVisible($0, viewport: viewport) } ?? false,
-                            hasMessage: latestMessage != nil,
-                            messageVisible: verticalDestinationVisible(latestMessage, in: arranged, viewport: viewport,
-                                                                       exactCard: true))
-                        let latestIsTail = latestRow.map { $0.id == arranged.last?.id } ?? false
-                        let shouldResumeFollowing = now != nil && following && !liveFollowHeld
-                            && (verticalJump == nil || (verticalJump?.destination == .follow && latestIsTail))
-                            && navigation.hasActivity && !navigation.activityVisible
-                        let resolution = verticalJump.flatMap { jump -> VerticalJumpResolution? in
-                            guard let target = jumpDestination, !viewport.isEmpty else { return nil }
-                            let exactCard = jump.destination != .activity && jump.destination != .follow
-                            let destinationRow = exactCard ? cardRow(target.card, in: arranged) : latestRow
-                            guard let row = destinationRow else { return nil }
-                            if exactCard, case .group(let group, _, _, false) = row.entry {
-                                return VerticalJumpResolution(id: jump.id, action: .expand(group), revealedRange: revealedRange)
-                            }
-                            let centersMessage = jump.destination == .message && row.height < viewport.height
-                            let trailing = row.id == arranged.last?.id ? height + 5 : row.top + row.height + 4
-                            let offset = centersMessage
-                                ? min(row.top + (row.height - viewport.height) / 2, height + 5 - viewport.height)
-                                : min(row.top, trailing - viewport.height)
-                            let y = max(0, offset)
-                            if (!exactCard || row.id == target.card) && verticalRowVisible(row, viewport: viewport),
-                               !centersMessage || abs(viewport.minY - y) <= 1 {
-                                return VerticalJumpResolution(id: jump.id, action: .finish, revealedRange: revealedRange)
-                            }
-                            // Reapply the position if the document resizes before it reaches the requested card.
-                            return VerticalJumpResolution(id: jump.id, action: .scroll(y, contentHeight: connectorGeometry.contentHeight),
-                                                          revealedRange: revealedRange)
-                        }
-                        let inspected = inspectedCardID.flatMap { cardRow($0, in: arranged) }
-                        let offscreen = !viewport.isEmpty && inspectedCardID != nil && !(inspected.map {
-                            $0.id == inspectedCardID && $0.top < viewport.maxY && $0.top + $0.height > viewport.minY
-                        } ?? false)
-                        let locateRow = locateTarget.flatMap { cardRow($0, in: arranged) }
-                        let locateGroup: String? = if case .group(let group, _, _, false) = locateRow?.entry {
-                            group
-                        } else { nil }
-                        let locateY = locateGroup == nil ? locateRow.map {
-                            max(0, $0.top + $0.height / 2 - viewport.height / 2)
-                        } : nil
-                        let visible = visibleBubbles(arranged, viewport: viewport, fallback: viewportLength)
-                        let probe = Self.verticalCardLayoutTarget.map { _ in
-                            verticalCardFrames(visible, viewport: viewport, x: chartWidth + VerticalDimensions.connector,
-                                               width: cardWidth)
-                        }
-                        AnyView(VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .top, spacing: 0) {
-                                laneBoard
-                                Group {
-                                    if arranged.isEmpty {
-                                        Text("No activity in this time range").font(.caption).foregroundStyle(.secondary)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    } else {
-                                        verticalBubbleList(visible, width: cardWidth, height: height,
-                                                           colors: colors, recovery: recovery, arrivals: layout.arrivals) { card in
-                                            inspectVerticalCard(card, natural: natural, viewport: viewport,
-                                                                arranged: arranged, latestActivity: latestRecorded)
-                                        }
-                                    }
-                                }
-                                .frame(width: cardWidth + VerticalDimensions.connector, alignment: .topLeading)
-                                .background(.quaternary.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
-                            }
-                            .overlay { verticalConnectors(visible, chartWidth: chartWidth, colors: colors,
-                                                           viewport: viewport, arrivals: layout.arrivals) }
-                            .contentShape(Rectangle())
-                            .simultaneousGesture(SpatialTapGesture().onEnded { tap in
-                                selectConnector(at: tap.location, bubbles: visible, plot: allBlocks, chartWidth: chartWidth)
-                            })
-                            Color.clear.frame(height: 1)
-                        }
-                        .onChange(of: probe, initial: true) {
-                            if let probe { Self.verticalCardLayoutTarget?(probe.frames, probe.viewport) }
-                        }
-                        .onChange(of: navigation, initial: true) {
-                            navigationState.update(navigation)
-                        }
-                        .task(id: shouldResumeFollowing) {
-                            guard shouldResumeFollowing else { return }
-                            // New activity can move a card while the scroll layout settles.
-                            await Task.yield()
-                            guard !Task.isCancelled, following, !liveFollowHeld,
-                                  verticalJump == nil || verticalJump?.destination == .follow else { return }
-                            if latestIsTail { connectorGeometry.correctScrollToBottom() }
-                            if verticalJump == nil { followVerticalActivity() }
-                        }
-                        .onChange(of: resolution, initial: true) {
-                            connectorGeometry.recordJumpResolution(resolution)
-                            guard let resolution, verticalJump?.id == resolution.id else { return }
-                            // A deliberate jump releases the position held during the Inspector resize.
-                            if verticalJump?.destination != .follow { pinnedCard?.windowY = nil }
-                            if let target = resolution.revealedRange {
-                                if now != nil && following { verticalRevealRange = target }
-                                else { setRange(target, in: domain, live: false) }
-                            }
-                            switch resolution.action {
-                            case .expand(let id): expandedGroup = id
-                            case .scroll(let y, _):
-                                connectorGeometry.scrollTo(y: y)
-                                if verticalJump?.destination != .follow {
-                                    connectorGeometry.correctScrollOffset(to: y)
-                                }
-                                Task { @MainActor in
-                                    try? await Task.sleep(for: .milliseconds(30))
-                                    guard verticalJump?.id == resolution.id,
-                                          connectorGeometry.stillResolving(resolution),
-                                          verticalJump?.destination != .follow || following else { return }
-                                    if verticalJump?.destination == .follow, latestIsTail {
-                                        connectorGeometry.correctScrollToBottom()
-                                    } else {
-                                        connectorGeometry.correctScrollOffset(to: y)
-                                    }
-                                }
-                            case .finish:
-                                if verticalJump?.destination == .follow {
-                                    verticalJump = nil
-                                } else {
-                                    Task { @MainActor in
-                                        // Keep the deliberate jump active through the scroll view's layout update.
-                                        try? await Task.sleep(for: .milliseconds(50))
-                                        guard verticalJump?.id == resolution.id,
-                                              connectorGeometry.stillResolving(resolution) else { return }
-                                        if case .submitted = verticalJump?.destination, submittedCard?.item?.result != "pending" {
-                                            trackedSubmission = nil
-                                        }
-                                        verticalJump = nil
-                                    }
-                                }
-                            }
-                        }
-                        .preference(key: OffscreenCard.self, value: offscreen ? inspectedCardID : nil)
-                        .onChange(of: locateGroup) {
-                            if let locateGroup { expandedGroup = locateGroup }
-                        }
-                        .onChange(of: locateY) {
-                            guard let locateY, let locateTarget, cardToLocate == locateTarget, !viewport.isEmpty else { return }
-                            withAnimation(.smooth(duration: 0.28)) {
-                                connectorGeometry.scrollTo(y: locateY)
-                            }
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(300))
-                                if cardToLocate == locateTarget {
-                                    connectorGeometry.correctScrollOffset(to: locateY)
-                                }
-                            }
-                        }
-                        .onChange(of: offscreen) {
-                            if !offscreen, cardToLocate == inspectedCardID { cardToLocate = nil }
-                        }
-                        .onChange(of: inspectedCardID) {
-                            if let pending = cardToLocate, pending != inspectedCardID { cardToLocate = nil }
-                            if let pin = pinnedCard, pin.card.id != inspectedCardID {
-                                if let shown = cardRow(pin.card.id, in: arranged) {
-                                    returnVerticalCard(shown, natural: natural, viewport: viewport)
-                                }
-                                pinnedCard = nil
-                            }
-                        })
-                    }
-                    .padding(.trailing, VerticalDimensions.scrollbarGutter)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background {
-                        WorkflowPanSurface(mode: .sharedVertical(chartWidth: chartWidth),
-                                           onScrollTowardHistory: {
-                            verticalJump = nil
-                            terminalScroll = nil
-                            trackedSubmission = nil
-                            followAfterJump = false
-                            pinnedCard = nil
-                            if verticalAtLatest { verticalAtLatest = false }
-                            if now != nil && following {
-                                setRange(range, in: domain, live: true)
-                            }
-                        }, onSharedScrollOffset: { offset in
-                            guard !connectorGeometry.viewport.isEmpty else { return }
-                            // Replace the pending SwiftUI target after the native wheel has moved the document.
-                            connectorGeometry.scrollTo(y: offset)
-                        }, onScrollView: { scroll in
-                            connectorGeometry.nativeScrollView = scroll
-                        }, onNativeViewportChange: { rect in
-                            connectorGeometry.updateViewport(rect)
-                        }) { delta in
-                            guard pinch == nil else { return false }
-                            guard let next = adjacentActivityRange(layout, shell: commands, range: range,
-                                                                  domain: domain, delta: delta, length: length)
-                            else { return false }
-                            setRange(next, in: domain, live: now != nil)
-                            Self.measurement?(.scrolledRange(next))
-                            return true
-                        }
-                        .allowsHitTesting(false)
-                    }
-                    .modifier(VerticalHistoryScrollMemory(atLatest: { verticalAtLatest }))
-                }
-                .frame(height: viewportLength + (untimed.isEmpty ? 20 : 40))
-                    .scrollIndicators((now != nil && following) || verticalJump != nil || terminalScroll != nil
-                                      ? .hidden : .automatic,
-                                      axes: .vertical)
-                    .modifier(VerticalScrollBinding(geometry: connectorGeometry))
-                    .accessibilityIdentifier("workflow-activity-scroll")
-                    .modifier(VerticalHistoryInitialAnchor(atLatest: { verticalAtLatest }))
-                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: {
-                        connectorGeometry.viewportTop = $0
-                    }
-                    .onScrollGeometryChange(for: VerticalScrollSnapshot.self) { scroll in
-                        VerticalScrollSnapshot(geometry: scroll, latestCard: latestActivity?.card)
-                    } action: { previous, current in
-                        if !connectorGeometry.hasNativeViewport {
-                            connectorGeometry.updateViewport(current.geometry.visibleRect)
-                        }
-                        let old = ActivityScrollMetrics(previous.geometry)
-                        let new = ActivityScrollMetrics(current.geometry)
-                        guard old != new || previous.latestCard != current.latestCard else { return }
-                        if connectorGeometry.contentHeight != new.contentHeight {
-                            connectorGeometry.contentHeight = new.contentHeight
-                        }
-                        if verticalJump == nil, terminalScroll == nil, cardToLocate == nil, now == nil || !following,
-                           previous.latestCard == current.latestCard,
-                           old.viewport == new.viewport, new.contentHeight != old.contentHeight,
-                           abs(new.offset - old.offset) > 1 {
-                            // Relaying out older cards must not move the current reading position.
-                            connectorGeometry.scrollTo(y: max(0, old.offset))
-                        } else if now != nil, following, verticalJump == nil, old.viewport != new.viewport,
-                                  old.isAtBottom, !new.isAtBottom {
-                            connectorGeometry.scrollToBottom()
-                        } else if verticalAtLatest != new.isAtBottom {
-                            verticalAtLatest = new.isAtBottom
-                        }
-                    }
-                    .task(id: terminalScroll) {
-                        guard now == nil, let request = terminalScroll else { return }
-                        connectorGeometry.scrollToBottom()
-                        // Allow the completed chart to install its new scroll document before correcting the offset.
-                        try? await Task.sleep(for: .milliseconds(80))
-                        guard !Task.isCancelled, terminalScroll == request else { return }
-                        connectorGeometry.correctScrollToBottom()
-                        terminalScroll = nil
-                    }
-                    .task(id: latestActivity) {
-                        guard now != nil, latestActivity != nil else { return }
-                        // Let the preceding card's arrival finish before issuing the next scroll.
-                        await Task.yield()
-                        if !Task.isCancelled, following { followVerticalActivity() }
-                    }
-                    .onChange(of: submittedCard?.id) {
-                        if let id = trackedSubmission, let submittedCard, submittedCard.item?.result != "pending" {
-                            verticalJump = VerticalJump(.submitted(id))
-                        }
-                    }
-                    .onChange(of: now != nil && following) { _, tracksActivity in
-                        if tracksActivity, latestActivity != nil { followVerticalActivity() }
-                        else { followAfterJump = false }
-                    }
-                    .onChange(of: verticalJump?.id) {
-                        guard verticalJump == nil, followAfterJump else { return }
-                        followAfterJump = false
-                        if now != nil, following, latestActivity != nil { followVerticalActivity() }
-                    }
-                    .onChange(of: reveal) {
-                        if revealsLane && !rows.expanded { subagentsExpanded = true }
-                        if let id = workspace.selectedActivity ?? workspace.selectedRequest,
-                           let bubble = reorderBubbles(bubbles, viewport: connectorGeometry.viewport, length: length)
-                            .first(where: { $0.items.contains { $0.id == id } }) {
-                            connectorGeometry.scrollTo(y: max(0, bubble.top + bubble.height / 2 - viewportLength / 2))
-                        }
-                    }
-                    .onChange(of: locateTarget) {
-                        guard let locateTarget, cardRow(locateTarget, in: bubbles) == nil else { return }
-                        feedFilter = FeedFilter()
-                        let date: Date?
-                        if let command = commands.first(where: { $0.id.uuidString == locateTarget }) {
-                            hidden.remove(.tools)
-                            date = command.started
-                        } else if let item = workspace.workflowActivity(locateTarget),
-                                  let session = workspace.sessions[item.thread] {
-                            hidden.remove(WorkflowCategory(item: item, session: session))
-                            if item.kind == "userMessage" { showsMyMessages = true }
-                            if item.thread != root { subagentsExpanded = true }
-                            date = item.started ?? item.finished
-                        } else if let request = workspace.requests[locateTarget] {
-                            hidden.remove(.requests)
-                            if request.thread != root { subagentsExpanded = true }
-                            date = request.started
-                        } else {
-                            date = nil
-                        }
-                        if let date, !range.contains(date) {
-                            setRange(WorkflowZoom.reveal(DateInterval(start: date, duration: 0), in: range, within: domain),
-                                     in: domain, live: now != nil)
-                        }
-                    }
-                    .task(id: returningCard?.id) { await animateVerticalReturn() }
-            }
-            .onChange(of: mainTurnID) { if mainTurnID != nil { expandedBubble = nil } }
-        }
-        .padding(.horizontal, 9)
-        .frame(height: maximumHeight))
-    }
-
-    private func cardRows(_ bubbles: [Bubble]) -> [Bubble] {
-        bubbles.flatMap { bubble in
-            guard case .group(_, let children, _, true) = bubble.entry else { return [bubble] }
-            let header = Bubble(entry: bubble.entry, anchor: bubble.anchor, top: bubble.top,
-                                height: bubble.headerHeight, headerHeight: bubble.headerHeight)
-            return [header] + children.map { $0.placed(at: bubble.top + $0.top) }
-        }
-    }
-
-    private func verticalCardFrames(_ cards: ArraySlice<Bubble>, viewport: CGRect, x: CGFloat,
-                                    width: CGFloat) -> VerticalCardFrames {
-        var frames: [String: CGRect] = [:]
-        for card in cards {
-            let frame = CGRect(x: x, y: card.top, width: width, height: card.height)
-            frames[card.id] = frame
-            if case .group(_, let children, _, false) = card.entry {
-                for child in children { frames[child.id] = frame }
-            }
-        }
-        return VerticalCardFrames(frames: frames, viewport: viewport)
-    }
-
-    private func cardRow(_ id: String, in rows: [Bubble]) -> Bubble? {
-        rows.first { $0.id == id } ?? rows.first { $0.items.contains { $0.id == id } }
-    }
-
-    private func visibleSubmission(_ id: UUID?, in layout: Layout) -> Span? {
-        guard let id, let message = layout.messages.last(where: { $0.item?.workflowMessageID == id }),
-              verticalEligible(message), feedFilter.includes(message) else { return nil }
-        return message
-    }
-
-    private func verticalEligible(_ span: Span) -> Bool {
-        !hidden.contains(span.category) && (showsMyMessages || span.item?.kind != "userMessage")
-    }
-
-    private func followVerticalActivity() {
-        liveFollowHeld = false
-        if let verticalJump, verticalJump.destination != .activity, verticalJump.destination != .follow {
-            followAfterJump = true
-        } else {
-            followAfterJump = false
-            verticalRevealRange = nil
-            verticalJump = VerticalJump(.follow)
-        }
-    }
-
-    private func verticalDestinationVisible(_ destination: VerticalDestination?, in rows: [Bubble], viewport: CGRect,
-                                            exactCard: Bool = false) -> Bool {
-        guard let destination, let row = cardRow(destination.card, in: rows), !viewport.isEmpty else { return false }
-        if exactCard && row.id != destination.card { return false }
-        return verticalRowVisible(row, viewport: viewport)
-    }
-
-    private func verticalRowVisible(_ row: Bubble, viewport: CGRect) -> Bool {
-        guard !viewport.isEmpty else { return false }
-        let end = min(row.top + row.height, row.top + viewport.height)
-        return row.top >= viewport.minY - 1 && end <= viewport.maxY + 1
-    }
-
-    private func arrangeVerticalCards(_ natural: [Bubble], viewport: CGRect, width: CGFloat,
-                                      latestActivity: Date, followedCard: String?) -> [Bubble] {
-        var rows = natural
-        if let returning = returningCard {
-            let card = natural.first { $0.id == returning.card.id }
-                ?? measuredBubble(returning.card.entry, anchor: returning.card.anchor, width: width)
-            if !rows.contains(where: { $0.id == card.id }) { extractCard(card.id, from: &rows) }
-            rows = placeVerticalCard(card.placed(at: returning.step), among: rows)
-        }
-        if let pin = pinnedCard, !viewport.isEmpty {
-            let row = cardRow(pin.card.id, in: rows)
-            let naturalTop = max(viewport.minY, row?.top ?? viewport.minY)
-            var top = naturalTop
-            if let windowY = pin.windowY {
-                let heldTop = max(viewport.minY, viewport.minY + windowY - connectorGeometry.viewportTop)
-                // Keep the position through the resize and let incoming activity move it toward the top.
-                top = pin.latestActivity == latestActivity && verticalJump == nil ? heldTop : min(heldTop, naturalTop)
-                // The Inspector anchor follows the viewport. Scrolling alone cannot reveal
-                // the bottom when the selected live tail grows below that anchor.
-                if pin.card.id == followedCard, let row, row.height <= viewport.height {
-                    top = min(top, viewport.maxY - row.height)
-                }
-            }
-            if row?.top != top {
-                let card = rows.first { $0.id == pin.card.id }
-                    ?? measuredBubble(pin.card.entry, anchor: pin.card.anchor, width: width)
-                extractCard(card.id, from: &rows)
-                rows = placeVerticalCard(card.placed(at: top), among: rows, pinsToTop: top == viewport.minY)
-            }
-        }
-        return rows
-    }
-
-    private func extractCard(_ cardID: String, from rows: inout [Bubble]) {
-        if let index = rows.firstIndex(where: { $0.id == cardID }) {
-            rows.remove(at: index)
-            return
-        }
-        for index in rows.indices {
-            let row = rows[index]
-            guard case .group(let id, let children, let title, false) = row.entry,
-                  children.contains(where: { $0.id == cardID }) else { continue }
-            let remaining = children.filter { $0.id != cardID }
-            guard !remaining.isEmpty else { rows.remove(at: index); return }
-            let entry = Bubble.Entry.group(id: id, children: remaining, title: title, expanded: false)
-            rows[index] = Bubble(entry: entry, anchor: row.anchor, top: row.top,
-                                 height: row.height, headerHeight: row.headerHeight)
-            return
-        }
-    }
-
-    private func placeVerticalCard(_ fixed: Bubble, among input: [Bubble], pinsToTop: Bool = false) -> [Bubble] {
-        let gap: CGFloat = 5
-        var rows = input
-        let origin = rows.firstIndex { $0.id == fixed.id }.map { rows.remove(at: $0) }
-        let middle = fixed.top + fixed.height / 2
-        // A card scrolling under the top pin must disappear above it. Moving
-        // those cards downward changes the tail every time the viewport moves.
-        let split = rows.firstIndex {
-            pinsToTop ? $0.top >= fixed.top + fixed.height + gap : $0.top + $0.height / 2 >= middle
-        } ?? rows.endIndex
-        var above = fixed.top - gap
-        for index in (0..<split).reversed() {
-            let row = rows[index]
-            let fill = origin.map { $0.top < row.top && row.top < fixed.top ? $0.height + gap : 0 } ?? 0
-            let top = min(row.top - fill, above - row.height)
-            rows[index] = row.placed(at: top)
-            above = top - gap
-        }
-        var below = fixed.top + fixed.height + gap
-        for index in split..<rows.endIndex {
-            let row = rows[index]
-            let fill = origin.map { $0.top > row.top && row.top > fixed.top ? $0.height + gap : 0 } ?? 0
-            let top = max(row.top + fill, below)
-            rows[index] = row.placed(at: top)
-            below = top + row.height + gap
-        }
-        rows.insert(fixed, at: split)
-        return rows
-    }
-
-    private func inspectVerticalCard(_ card: Bubble, natural: [Bubble], viewport: CGRect,
-                                     arranged: [Bubble], latestActivity: Date) {
-        if inspectedCardID != card.id {
-            if let id = pinnedCard?.card.id, let previous = cardRow(id, in: arranged) {
-                returnVerticalCard(previous, natural: natural, viewport: viewport)
-            }
-            if returningCard?.card.id == card.id { returningCard = nil }
-            pinnedCard = VerticalCardSelection(card: card,
-                                               windowY: connectorGeometry.viewportTop + card.top - viewport.minY,
-                                               latestActivity: latestActivity)
-        }
-        switch card.entry {
-        case .block(let block): selectVerticalBlock(block)
-        case .shell(let command): openShell?(command)
-        case .group: break
-        }
-    }
-
-    private func returnVerticalCard(_ card: Bubble, natural: [Bubble], viewport: CGRect) {
-        let row = cardRow(card.id, in: natural)
-        let start = card.top
-        let aboveViewport = viewport.minY - card.height
-        let destination = row?.top ?? aboveViewport
-        let finish = min(viewport.maxY, max(aboveViewport, destination))
-        guard start <= viewport.minY + 1, abs(finish - start) > 1 else {
-            Self.verticalCardReturnFinished?(card.id)
-            return
-        }
-        let interval = min(start, finish)...max(start, finish)
-        let neighbors = natural.lazy.filter { $0.id != row?.id && interval.contains($0.top) }
-            .map(\.top).filter { $0 != start && $0 != finish }
-        var steps = Array(neighbors)
-        if finish < start { steps.reverse() }
-        steps.append(finish)
-        returningCard = VerticalCardReturn(card: card, steps: steps, step: start)
-    }
-
-    private func animateVerticalReturn() async {
-        guard let returning = returningCard else { return }
-        for step in returning.steps {
-            guard !Task.isCancelled, returningCard?.id == returning.id else { return }
-            withAnimation(.easeInOut(duration: 0.12)) { returningCard?.step = step }
-            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-        }
-        if returningCard?.id == returning.id {
-            returningCard = nil
-            Self.verticalCardReturnFinished?(returning.card.id)
-        }
-    }
-
-    private func orderedBlocks(_ blocks: [[PlotBlock]]) -> [PlotBlock] {
-        blocks.joined().sorted {
-            ($0.primary.leading, $0.rect.minY, $0.id) < ($1.primary.leading, $1.rect.minY, $1.id)
-        }
-    }
-
-    private func pinnedLaneHeaders(_ layout: Layout, rows: Rows, width: CGFloat,
-                                   colors: [WorkflowCategory: Color]) -> some View {
-        verticalHeaders(layout, rows: rows, colors: colors)
-            .offset(x: -verticalLaneOffset)
-            .frame(width: width, height: VerticalDimensions.header, alignment: .leading)
-            .clipped()
-            .overlay(alignment: .leading) {
-                Text("Time").font(.caption2.weight(.semibold)).padding(.leading, 5)
-                    .frame(width: VerticalDimensions.ruler, height: VerticalDimensions.header, alignment: .leading)
-                    .background(Color(nsColor: .windowBackgroundColor))
-            }
-    }
-
     private func activityHeader(_ layout: Layout, pending: [HumanRequest] = []) -> some View {
         HStack(spacing: 10) {
             ViewThatFits {
                 Label("Live activity", systemImage: "waveform").font(.caption.weight(.semibold))
                 Image(systemName: "waveform").accessibilityLabel("Live activity")
             }
-            if orientation == .horizontal, let first = pending.first {
+            if let first = pending.first {
                 Button {
                     let next = pending.firstIndex { $0.id == pendingFocus }.map { pending[($0 + 1) % pending.count] } ?? first
                     pendingFocus = next.id
@@ -1599,10 +527,6 @@ struct WorkflowView: View {
                         Text(layout.agentTitles[lane.id] ?? lane.title).tag(Optional(lane.id))
                     }
                 }
-                if orientation == .vertical {
-                    Divider()
-                    WorkflowMessageFilter(isOn: $showsMyMessages)
-                }
             } label: {
                 Text(feedFilter.agent.map { $0 == root ? "Main agent" : layout.agentTitles[$0] ?? $0 } ?? "All agents")
                     .lineLimit(1)
@@ -1622,444 +546,10 @@ struct WorkflowView: View {
         }
     }
 
-    private func verticalLaneBoard(_ layout: Layout, tracks: [Projection], chartBlocks: [[PlotBlock]], rows: Rows,
-                                   length: CGFloat, chartWidth: CGFloat, domain: DateInterval, range: DateInterval,
-                                   now: Date?, colors: [WorkflowCategory: Color], recovery: WorkflowCommandRecovery?,
-                                   untimed: [Span]) -> AnyView {
-        let selectedThread = inspectedAgentThread
-        let revealsLane = selectedThread.map { $0 != root } ?? false
-        let reveal = workspace.workflowReveal
-        let lanesOverflow = rows.total + VerticalDimensions.ruler > chartWidth
-        // A category toggle can free the last overlapping track. Once this
-        // layout has needed a horizontal viewport, keep its plot mounted.
-        if lanesOverflow { layout.hasUsedLaneScroll = true }
-        let plot = AnyView(verticalPlot(tracks, blocks: chartBlocks, rows: rows, length: length,
-                                        domain: domain, range: range, now: now, colors: colors, recovery: recovery, layout: layout))
-        return AnyView(VStack(alignment: .leading, spacing: 1) {
-            Group {
-                if layout.hasUsedLaneScroll {
-                    ScrollViewReader { laneScroll in
-                        ScrollView(.horizontal) {
-                            plot
-                                .overlay(alignment: .topLeading) {
-                                    HStack(spacing: 0) {
-                                        Color.clear.frame(width: rows.origin(2) + VerticalDimensions.ruler).id(root)
-                                        if rows.expanded {
-                                            Color.clear.frame(width: Rows.subagentHeading)
-                                            ForEach(layout.agentLanes) { lane in
-                                                Color.clear.frame(width: rows.height(for: lane.id)).id(lane.id)
-                                            }
-                                        }
-                                    }
-                                    .frame(height: 1)
-                                    .allowsHitTesting(false)
-                                }
-                        }
-                        .scrollDisabled(!lanesOverflow)
-                        .scrollClipDisabled(!lanesOverflow)
-                        .onScrollGeometryChange(for: CGFloat.self) {
-                            max(0, $0.contentOffset.x + $0.contentInsets.leading)
-                        } action: { _, offset in verticalLaneOffset = lanesOverflow ? offset : 0 }
-                        .onChange(of: reveal) {
-                            if lanesOverflow, let selectedThread, !revealsLane || rows.expanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
-                        }
-                        .onChange(of: lanesOverflow && subagentsExpanded, initial: true) {
-                            if lanesOverflow, let selectedThread, subagentsExpanded { laneScroll.scrollTo(selectedThread, anchor: .center) }
-                        }
-                    }
-                } else {
-                    plot
-                }
-            }
-            .frame(width: chartWidth, height: length + 20, alignment: .topLeading)
-            .onChange(of: lanesOverflow) {
-                if !lanesOverflow, verticalLaneOffset != 0 { verticalLaneOffset = 0 }
-            }
-            .overlay(alignment: .topLeading) {
-                verticalRuler(length: length, domain: domain, range: range, now: now)
-            }
-            if !untimed.isEmpty {
-                Button {
-                    openBlock(untimed, preferred: untimed.first)
-                } label: {
-                    Label("Time not recorded (\(untimed.count))", systemImage: "clock.badge.questionmark")
-                }
-                .controlSize(.small)
-            }
-        })
-    }
-
-    private func adjacentActivityRange(_ layout: Layout, shell: [SessionShellCommand], range: DateInterval,
-                                       domain: DateInterval, delta: CGFloat, length: CGFloat) -> DateInterval? {
-        let earlier = delta > 0
-        let filter = feedFilter
-        let spans = layout.lanes.lazy.flatMap(\.spans).filter {
-            filter.includes($0) && $0.start != .distantPast && !hidden.contains($0.category) &&
-                (showsMyMessages || $0.item?.kind != "userMessage" || $0.isReviewInput)
-        }
-        func nearest<S: Sequence>(_ dates: S, to candidate: Date? = nil) -> Date? where S.Element == Date {
-            dates.reduce(candidate) { current, date in
-                if earlier {
-                    return date < range.start && (current.map { date > $0 } ?? true) ? date : current
-                }
-                return date > range.end && (current.map { date < $0 } ?? true) ? date : current
-            }
-        }
-        let activity = nearest(spans.lazy.compactMap(\.finish), to: nearest(spans.lazy.map(\.start)))
-        let target = hidden.contains(.tools) ? activity : nearest(shell.lazy.map(\.started), to: activity)
-        guard let nearest = target else { return nil }
-        let proposed = WorkflowZoom.pan(range, within: domain, delta: delta, width: length)
-        if proposed.contains(nearest) { return proposed }
-        // Cross an idle interval in one move, keeping the next recorded activity comfortably inside the window.
-        let inset = range.duration * 0.12
-        let start = earlier ? nearest.addingTimeInterval(-inset)
-            : nearest.addingTimeInterval(inset - range.duration)
-        return WorkflowZoom.pan(range, within: domain,
-                                delta: CGFloat(range.start.timeIntervalSince(start) / range.duration) * length,
-                                width: length)
-    }
-
-    private func positionBubbles(_ blocks: [PlotBlock], shell: [SessionShellCommand], range: DateInterval,
-                                 length: CGFloat, width: CGFloat) -> [Bubble] {
-        var entries: [(position: CGFloat, entry: Bubble.Entry)] = blocks.flatMap { block in
-            block.marks.map { mark in
-                let individual = PlotBlock(marks: [mark], nearby: block.nearby, rect: block.rect,
-                                           message: block.message, primary: mark)
-                return (mark.leading, .block(individual))
-            }
-        }
-        entries += shell.map { command in
-            let position = 10 + length * command.started.timeIntervalSince(range.start) / range.duration
-            return (position, .shell(command))
-        }
-        entries.sort { ($0.position, $0.entry.id) < ($1.position, $1.entry.id) }
-        let expanded = expandedBubble
-        let items = entries.map { measuredBubble($0.entry, anchor: $0.position, width: width, expanded: expanded) }
-        var rows: [Bubble] = []
-        var first = 0
-        while first < items.count {
-            let item = items[first]
-            var end = first + 1
-            if item.block?.primary.span.waiting != true {
-                while end < items.count, items[end].block?.primary.span.waiting != true,
-                      items[end].entry.type == item.entry.type { end += 1 }
-            }
-            if end == first + 1 {
-                rows.append(item)
-            } else {
-                let id = "group/" + item.id
-                let isExpanded = expandedGroup == id
-                let headerHeight: CGFloat = 32
-                var childTop = headerHeight + 3
-                let children = items[first..<end].map { child in
-                    let positioned = child.placed(at: childTop)
-                    childTop += child.height + 3
-                    return positioned
-                }
-                let entry = Bubble.Entry.group(id: id, children: children, title: item.entry.groupTitle, expanded: isExpanded)
-                rows.append(Bubble(entry: entry, anchor: item.anchor, top: 0,
-                                   height: isExpanded ? childTop : headerHeight, headerHeight: headerHeight))
-            }
-            first = end
-        }
-        return packBubbles(rows.map { (anchor: $0.anchor, bubble: $0) }, length: length)
-    }
-
-    private func measuredBubble(_ entry: Bubble.Entry, anchor: CGFloat, width: CGFloat) -> Bubble {
-        measuredBubble(entry, anchor: anchor, width: width, expanded: expandedBubble)
-    }
-
-    private func measuredBubble(_ entry: Bubble.Entry, anchor: CGFloat, width: CGFloat, expanded: String?) -> Bubble {
-        guard case .block(let block) = entry else {
-            return Bubble(entry: entry, anchor: anchor, top: 0, height: 36, headerHeight: 36)
-        }
-        let checkHeight = deliveryCheck(for: block.primary.span.item).map {
-            WorkflowDeliveryCheck.height($0, width: width - 24, expanded: expandedDeliveryCheck == $0.originalTurn) + 4
-        } ?? 0
-        if let request = block.primary.span.request, request.finished == nil, !request.unansweredQuestions.isEmpty {
-            return Bubble(entry: entry, anchor: anchor, top: 0,
-                          height: questionHeights[request.receipt] ?? 220, headerHeight: Feed.header)
-        }
-        if expandedCommand == entry.id, block.primary.span.item?.command != nil {
-            return Bubble(entry: entry, anchor: anchor, top: 0,
-                          height: 24 + 146 + checkHeight, headerHeight: 24)
-        }
-        if expanded == entry.id, let message = messageText(block) {
-            let height = layoutCache.expandedBubbleHeight(message: message, width: width) {
-                WorkflowMarkdownMessage.contentHeight(message, width: max(1, width - 20))
-            }
-            return Bubble(entry: entry, anchor: anchor, top: 0, height: 24 + height + 8 + checkHeight, headerHeight: 24)
-        }
-        let title = bubbleTitle(block)
-        let header = layoutCache.bubbleHeaderHeight(title: title, width: width) {
-            bubbleHeaderHeight(title, width: width)
-        }
-        return Bubble(entry: entry, anchor: anchor, top: 0, height: header + checkHeight, headerHeight: header)
-    }
-
     private func deliveryCheck(for item: Activity?) -> SessionEvaluation.DeliveryCheck? {
         guard let item, item.thread == root, let check = deliveryHistory.checks[root]?[item.turn],
               check.belongs(to: item) else { return nil }
         return check
-    }
-
-    private func packBubbles(_ items: [(anchor: CGFloat, bubble: Bubble)], length: CGFloat) -> [Bubble] {
-        var next: CGFloat = 2
-        var rows = items.map { (anchor, bubble) in
-            let top = max(next, anchor - bubble.headerHeight / 2)
-            next = top + bubble.height + 5
-            return bubble.placed(at: top)
-        }
-        let total = rows.reduce(CGFloat(0)) { $0 + $1.height + 5 }
-        if next > length + 20 && total + 2 <= length + 20 {
-            next = length + 20
-            for index in rows.indices.reversed() {
-                let row = rows[index]
-                let top = min(row.top, next - row.height - 5)
-                rows[index] = row.placed(at: top)
-                next = top
-            }
-        }
-        return rows
-    }
-
-    private func reorderBubbles(_ bubbles: [Bubble], viewport: CGRect, length: CGFloat) -> [Bubble] {
-        guard !viewport.isEmpty else { return bubbles }
-        var changedChildren = false
-        func anchor(of child: Bubble) -> CGFloat {
-            child.block.map { connectorSourceY($0, viewport: viewport) } ?? child.anchor
-        }
-        let anchors = bubbles.enumerated().map { index, bubble in
-            if case .group(let id, let children, let title, let expanded) = bubble.entry {
-                let positions = children.enumerated().map { ($0.offset, anchor(of: $0.element), $0.element) }
-                let top = positions.lazy.map { $0.1 }.min() ?? bubble.anchor
-                guard expanded else { return (anchor: top, index: index, bubble: bubble) }
-                let ordered = positions.sorted { ($0.1, $0.0) < ($1.1, $1.0) }
-                guard ordered.enumerated().contains(where: { $0.offset != $0.element.0 }) else {
-                    return (anchor: top, index: index, bubble: bubble)
-                }
-                changedChildren = true
-                var position = bubble.headerHeight + 3
-                let reordered = ordered.map { child in
-                    let card = child.2.placed(at: position)
-                    position += child.2.height + 3
-                    return card
-                }
-                let entry = Bubble.Entry.group(id: id, children: reordered, title: title, expanded: true)
-                let group = Bubble(entry: entry, anchor: bubble.anchor, top: bubble.top,
-                                   height: bubble.height, headerHeight: bubble.headerHeight)
-                return (anchor: top, index: index, bubble: group)
-            }
-            return (anchor: anchor(of: bubble), index: index, bubble: bubble)
-        }
-        let ordered = anchors.sorted { ($0.anchor, $0.index) < ($1.anchor, $1.index) }
-        guard ordered.enumerated().contains(where: { $0.offset != $0.element.index }) else {
-            return changedChildren ? anchors.map(\.bubble) : bubbles
-        }
-        // Reuse chronological slots, not moving the scroll extent when two connectors cross.
-        return packBubbles(zip(bubbles, ordered).map { slot, item in (slot.anchor, item.bubble) }, length: length)
-    }
-
-    private func shellBubble(_ command: SessionShellCommand, colors: [WorkflowCategory: Color],
-                             inspect: @escaping () -> Void) -> some View {
-        let failed = command.launchError != nil || (command.result?.exitStatus ?? 0) != 0
-        let tint = failed ? Color.red : colors[.tools, default: WorkflowCategory.tools.defaultColor]
-        return Button(action: inspect) {
-            HStack(spacing: 8) {
-                Image(systemName: "terminal").foregroundStyle(tint).frame(width: 14)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("You").font(.caption2).foregroundStyle(.secondary)
-                    Text("! " + command.command).font(.caption.weight(.medium)).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(command.started, format: .dateTime.hour().minute().second()).monospacedDigit()
-                    Text(failed ? "Failed" : command.result != nil ? "Completed" : "Running")
-                }
-                .font(.caption2).foregroundStyle(failed ? Color.red : .secondary)
-            }
-            .padding(.horizontal, 8).frame(minHeight: 36)
-            .background(.secondary.opacity(0.085), in: RoundedRectangle(cornerRadius: 6))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.22)).allowsHitTesting(false)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func verticalRect(_ rect: CGRect) -> CGRect {
-        CGRect(x: rect.minY + VerticalDimensions.ruler, y: rect.minX, width: rect.height, height: rect.width)
-    }
-
-    private func verticalHeaders(_ layout: Layout, rows: Rows, colors: [WorkflowCategory: Color]) -> some View {
-        HStack(spacing: 0) {
-            Color.clear.frame(width: VerticalDimensions.ruler)
-            Color.clear.frame(width: rows.ruler)
-            Text("Your messages").lineLimit(1).minimumScaleFactor(0.7).frame(width: rows.height(0))
-            Button("Main agent") { workspace.showWorkflowAgent(root, reveal: false) }
-                .buttonStyle(.plain).help("Show agent timing").frame(width: rows.height(1)).id(root)
-            if rows.showsAgents {
-                VStack(alignment: .leading, spacing: 0) {
-                    Button {
-                        subagentsExpanded.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Label("Subagents", systemImage: subagentsExpanded ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                            if rows.expanded {
-                                Text("\(layout.agentLanes.count) agents").font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .help(subagentsExpanded ? "Collapse subagents" : "Expand subagents")
-                    .background { subagentsProbe(allowsHitTesting: true) }
-                    if rows.expanded {
-                        HStack(spacing: 0) {
-                            Color.clear.frame(width: Rows.subagentHeading)
-                            ForEach(layout.agentLanes) { lane in
-                                let title = layout.agentTitles[lane.id] ?? lane.title
-                                let guardian = lane.session.isGuardianReview
-                                let name = guardian ? "Review" + title.dropFirst(lane.title.count) : title
-                                Button(name) { workspace.showWorkflowAgent(lane.id, reveal: false) }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(guardian ? colors[.guardian, default: WorkflowCategory.guardian.defaultColor] : .secondary)
-                                    .lineLimit(1).help(title).accessibilityLabel(title)
-                                    .frame(width: rows.height(for: lane.id)).id(lane.id)
-                            }
-                        }
-                    }
-                }
-                .frame(width: rows.total - rows.origin(2), alignment: rows.expanded ? .leading : .center)
-            }
-        }
-        .font(.caption2.weight(.semibold))
-        .frame(height: VerticalDimensions.header)
-        .background(.quaternary.opacity(0.15))
-        .overlay(alignment: .bottom) { Divider() }
-    }
-
-    private func verticalPlot(_ tracks: [Projection], blocks: [[PlotBlock]], rows: Rows, length: CGFloat,
-                              domain: DateInterval, range: DateInterval, now: Date?, colors: [WorkflowCategory: Color],
-                              recovery: WorkflowCommandRecovery?, layout: Layout) -> some View {
-        let width = rows.total + VerticalDimensions.ruler
-        let selectionFrame = inspectedRange?.intersection(with: range).map { selection in
-            CGRect(x: 0, y: 10 + length * selection.start.timeIntervalSince(range.start) / range.duration,
-                   width: width, height: length * selection.duration / range.duration)
-        }
-        return ZStack(alignment: .topLeading) {
-            Canvas { context, _ in
-                verticalAxis(in: context, tracks: tracks, rows: rows, range: range, length: length, now: now)
-                verticalRelations(in: context, blocks: blocks, rows: rows, recovery: recovery, colors: colors)
-            }
-            .accessibilityHidden(true)
-            ForEach(tracks) { track in
-                ForEach(blocks[track.id], id: \.activityIdentity) { block in
-                    let frame = verticalRect(block.rect)
-                    verticalMark(block, colors: colors, recovery: recovery)
-                        .frame(width: frame.width, height: frame.height)
-                        .animation(reduceMotion ? nil : WorkflowArrivalEffect.animation,
-                                   value: block.primary.span.finish)
-                        .animation(reduceMotion ? nil : WorkflowArrivalEffect.animation, value: block.primary.span.failed)
-                        .modifier(WorkflowArrivalEffect(arrival: layout.arrivals[block.activityIdentity]))
-                        .offset(x: frame.minX, y: frame.minY)
-                        .background(alignment: .topLeading) {
-                            if let test = Self.interactionTarget, test.item == block.primary.span.item?.item {
-                                GeometryReader { proxy in
-                                    let global = proxy.frame(in: .global)
-                                    Color.clear.onChange(of: global, initial: true) {
-                                        test.locate(CGPoint(x: global.minX + frame.midX, y: global.minY + frame.midY))
-                                    }
-                                }
-                                .allowsHitTesting(false)
-                            }
-                        }
-                }
-                ForEach(track.turns, id: \.id) { turn in
-                    if let record = workspace.turns[turn.id] {
-                        Button { workspace.revealWorkflowTurn(record, reveal: false) } label: {
-                            Color.clear.contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .frame(width: 12, height: max(8, turn.trailing - turn.leading))
-                        .offset(x: rows.turnRail(track.id) + VerticalDimensions.ruler - 4, y: turn.leading)
-                        .help(turn.label + " · " + turnDurationLabel(turn))
-                        .accessibilityLabel(turn.label + " turn").accessibilityValue(turnDurationLabel(turn))
-                    }
-                }
-            }
-        }
-        .frame(width: width, height: length + 20, alignment: .topLeading)
-        .overlay {
-            WorkflowBrushSurface(brush: rangeBrush, selectionFrame: selectionFrame)
-                .allowsHitTesting(false).accessibilityHidden(true)
-        }
-        .contentShape(Rectangle())
-        .modifier(plotMagnification(domain: domain, live: now != nil, length: length, axis: \.y))
-        .contextMenu { plotRangeMenu(range: range, domain: domain, live: now != nil) }
-
-    }
-
-    private func verticalRuler(length: CGFloat, domain: DateInterval, range: DateInterval,
-                               now: Date?) -> some View {
-        let measure = Self.timeRulerTarget != nil
-        return Canvas { context, _ in
-                drawVerticalTicks(in: context, width: VerticalDimensions.ruler, range: range,
-                                  length: length, now: now, labels: true)
-            }
-            .frame(width: VerticalDimensions.ruler, height: length + 20)
-            .contentShape(Rectangle())
-            .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: {
-                if !$0.isEmpty { Self.timeRulerTarget?($0) }
-            }
-            .gesture(DragGesture(minimumDistance: 4).onChanged {
-                rangeBrush.update(from: $0.startLocation.y, to: $0.location.y, width: length, viewport: range)
-            }.onEnded {
-                defer { rangeBrush.clear() }
-                guard let base = rangeBrush.viewport,
-                      let interval = WorkflowZoom.brush(from: $0.startLocation.y, to: $0.location.y, width: length, in: base) else { return }
-                inspect(interval, viewport: base, in: domain, live: now != nil)
-            })
-            .background {
-                WorkflowPanSurface { delta in
-                    guard pinch == nil, range.duration < domain.duration else { return false }
-                    let next = WorkflowZoom.pan(range, within: domain, delta: delta, width: length)
-                    guard next != range else { return false }
-                    setRange(next, in: domain, live: now != nil)
-                    return true
-                }
-                .allowsHitTesting(false)
-            }
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private func verticalAxis(in context: GraphicsContext, tracks: [Projection], rows: Rows, range: DateInterval,
-                              length: CGFloat, now: Date?) {
-        let chartWidth = rows.total + VerticalDimensions.ruler
-        for track in tracks {
-            let origin = rows.trackOrigin(track.id) + VerticalDimensions.ruler
-            let next = track.id + 1 < tracks.count ? rows.trackOrigin(track.id + 1) + VerticalDimensions.ruler : chartWidth
-            if track.id.isMultiple(of: 2) {
-                context.fill(Path(CGRect(x: origin, y: 0, width: next - origin, height: length + 20)),
-                             with: .color(.secondary.opacity(0.045)))
-            }
-            context.fill(Path(CGRect(x: origin, y: 0, width: 1, height: length + 20)), with: .color(.secondary.opacity(0.24)))
-        }
-        drawVerticalTicks(in: context, width: chartWidth, range: range, length: length, now: now, labels: false)
-        for track in tracks {
-            for turn in track.turns {
-                let selected = workspace.workflowInspectorDestination == .turn(turn.id)
-                let x = rows.turnRail(track.id) + VerticalDimensions.ruler
-                let frame = CGRect(x: x, y: turn.leading, width: turn.longest ? 5 : 4, height: max(3, turn.trailing - turn.leading))
-                context.fill(Path(roundedRect: frame, cornerRadius: 2),
-                             with: .color(selected ? .blue : .indigo.opacity(turn.running || turn.longest ? 1 : 0.65)))
-                if track.id == 1 && frame.height >= 20 {
-                    context.draw(Text(turnDurationLabel(turn)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary),
-                                 at: CGPoint(x: x - 4, y: frame.maxY - 6), anchor: .trailing)
-                }
-            }
-        }
     }
 
     private func tickStep(duration: TimeInterval, slots: CGFloat) -> TimeInterval {
@@ -2069,401 +559,9 @@ struct WorkflowView: View {
         return units.first { $0 >= target } ?? ceil(target / 86400) * 86400
     }
 
-    private func drawVerticalTicks(in context: GraphicsContext, width: CGFloat, range: DateInterval,
-                                   length: CGFloat, now: Date?, labels: Bool) {
-        let step = tickStep(duration: range.duration, slots: length / 80)
-        let start = range.start.timeIntervalSince1970
-        let end = range.end.timeIntervalSince1970
-        let format: Date.FormatStyle = step < 1 ? .dateTime.minute().second().secondFraction(.fractional(3))
-            : step < 60 ? .dateTime.hour().minute().second() : .dateTime.hour().minute()
-        let showsLatest = now == range.end
-        func tick(_ timestamp: Double, label: @autoclosure () -> String, tint: Color) {
-            let y = 10 + length * (timestamp - start) / range.duration
-            let tickX: CGFloat = labels ? width - 8 : 0
-            context.fill(Path(CGRect(x: tickX, y: y, width: width - tickX, height: 1)),
-                         with: .color(tint.opacity(tint == .blue ? 0.8 : 0.18)))
-            if labels {
-                context.draw(Text(label()).font(.system(size: 10, design: .monospaced)).foregroundStyle(tint),
-                             at: CGPoint(x: 5, y: y), anchor: .leading)
-            }
-        }
-        for time in stride(from: ceil(start / step) * step, through: end, by: step) {
-            if showsLatest && (end - time) * length / range.duration < 18 { continue }
-            tick(time, label: Date(timeIntervalSince1970: time).formatted(format), tint: .secondary)
-        }
-        if showsLatest { tick(end, label: Date(timeIntervalSince1970: end).formatted(format), tint: .blue) }
-    }
-
-    private func verticalRelations(in context: GraphicsContext, blocks: [[PlotBlock]], rows: Rows,
-                                   recovery: WorkflowCommandRecovery?, colors: [WorkflowCategory: Color]) {
-        func rect(_ id: String) -> CGRect? {
-            blocks.joined().first(where: { $0.marks.contains { $0.span.id == id } }).map { verticalRect($0.rect) }
-        }
-        let tint = colors[.agents, default: WorkflowCategory.agents.defaultColor]
-        if let item = workspace.activity, let handoff = item.delegation, handoff.tool == .wait,
-           let target = handoff.recipients.compactMap({ rows.agentPlots[$0.thread] }).min(), let wait = rect(item.id) {
-            let x = rows.turnRail(target) + VerticalDimensions.ruler
-            let y = wait.midY
-            var path = Path()
-            path.move(to: CGPoint(x: wait.maxX, y: y))
-            path.addLine(to: CGPoint(x: x, y: y))
-            context.stroke(path, with: .color(tint), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-            let names = handoff.recipients.map { recipient in
-                workspace.sessions[recipient.thread].map(workspace.workflowAgentTitle) ?? recipient.path ?? recipient.thread
-            }
-            let label = names.isEmpty ? "Waiting for subagent" : "Waiting on " + names.formatted(.list(type: .and))
-            context.draw(Text(label).font(.caption2.weight(.semibold)).foregroundStyle(tint),
-                         at: CGPoint(x: wait.maxX + 6, y: y - 7), anchor: .leading)
-        }
-        if let recovery, let failed = rect(recovery.failure.id), let success = rect(recovery.success.id), failed != success {
-            let from = CGPoint(x: failed.maxX, y: failed.maxY)
-            let to = CGPoint(x: success.maxX, y: success.minY)
-            var path = Path()
-            path.move(to: from)
-            path.addCurve(to: to, control1: CGPoint(x: from.x + 22, y: from.y + 10),
-                         control2: CGPoint(x: to.x + 22, y: to.y - 10))
-            context.stroke(path, with: .color(.green), style: StrokeStyle(lineWidth: 1.3, dash: [4, 3]))
-        }
-    }
-
-    private func visibleBubbles(_ bubbles: [Bubble], viewport: CGRect, fallback: CGFloat) -> ArraySlice<Bubble> {
-        let overscan = viewport.isEmpty ? fallback : viewport.height
-        let minY = viewport.minY - overscan
-        let maxY = viewport.maxY + overscan
-        func boundary(where included: (Bubble) -> Bool) -> Int {
-            var low = 0
-            var high = bubbles.count
-            while low < high {
-                let middle = low + (high - low) / 2
-                if included(bubbles[middle]) { high = middle }
-                else { low = middle + 1 }
-            }
-            return low
-        }
-        let first = boundary { $0.top + $0.height >= minY }
-        let end = boundary { $0.top > maxY }
-        return bubbles[first..<max(first, end)]
-    }
-
-    private func connectorSourceY(_ block: PlotBlock, viewport: CGRect) -> CGFloat {
-        let rect = verticalRect(block.rect)
-        let started = min(rect.maxY, max(rect.minY, block.primary.leading))
-        guard !block.message, rect.height > WorkflowMark.labeledWidth, !viewport.isEmpty else { return started }
-        let top = max(rect.minY, viewport.minY)
-        let bottom = min(rect.maxY, viewport.maxY)
-        guard top <= bottom else { return rect.maxY < viewport.minY ? rect.maxY : rect.minY }
-        return min(bottom, max(top, viewport.minY + viewport.height * 0.65))
-    }
-
-    private func connectorRoutes(_ bubbles: ArraySlice<Bubble>, chartWidth: CGFloat, viewport: CGRect) -> [ConnectorRoute] {
-        bubbles.flatMap { bubble -> [ConnectorRoute] in
-            if case .group(_, _, _, true) = bubble.entry { return [] }
-            return bubble.items.compactMap { item -> ConnectorRoute? in
-                guard let block = item.block, !block.rect.isEmpty else { return nil }
-                let rect = verticalRect(block.rect)
-                let x = min(chartWidth, max(VerticalDimensions.ruler, rect.maxX - verticalLaneOffset))
-                // Nearby messages can share a rounded marker. Its center is on the painted right edge.
-                let y = block.message ? rect.midY : connectorSourceY(block, viewport: viewport)
-                let targetY = bubble.top + min(18, bubble.headerHeight / 2)
-                return ConnectorRoute(block: block, source: CGPoint(x: x, y: y),
-                                      end: CGPoint(x: chartWidth + VerticalDimensions.connector, y: targetY),
-                                      bendX: chartWidth)
-            }
-        }
-    }
-
-    private func connectorDeflection(_ route: ConnectorRoute, selected: ConnectorRoute?) -> CGFloat {
-        guard let selected, selected.block.id != route.block.id else { return 0 }
-        let distance = route.middleY - selected.middleY
-        let proximity = max(0, 1 - abs(distance) / 34)
-        let goesUp = distance == 0 ? route.end.y < selected.end.y : distance < 0
-        return (goesUp ? -8 : 8) * proximity
-    }
-
-    private func verticalConnectors(_ bubbles: ArraySlice<Bubble>, chartWidth: CGFloat, colors: [WorkflowCategory: Color],
-                                    viewport: CGRect, arrivals: WorkflowArrivals) -> some View {
-        let routes = connectorRoutes(bubbles, chartWidth: chartWidth, viewport: viewport)
-        Self.connectorEndpointsTarget?(routes.map { ($0.block.id, $0.source, $0.end) })
-        let focused = routes.first { selected($0.block) }
-        let targetID = Self.connectorTarget?.id
-        let measured = routes.first { $0.block.id == targetID }
-        let measuredOffset = measured.map { connectorDeflection($0, selected: focused) } ?? 0
-        let drawnRoutes: [ConnectorRoute]
-        if viewport.isEmpty || focused != nil || returningCard != nil {
-            drawnRoutes = routes
-        } else {
-            // Leave room for the stroke and a deflection animation settling after deselection.
-            let drawingBounds = viewport.insetBy(dx: 0, dy: -9)
-            drawnRoutes = routes.filter {
-                min($0.source.y, $0.end.y) <= drawingBounds.maxY
-                    && max($0.source.y, $0.end.y) >= drawingBounds.minY
-            }
-        }
-        return ZStack {
-            ForEach(drawnRoutes, id: \.block.activityIdentity) { route in
-                let active = route.block.id == focused?.block.id
-                let deflection = connectorDeflection(route, selected: focused)
-                ConnectorShape(route: route, deflection: deflection, animatesEnd: returningCard != nil)
-                    .stroke(active ? Color.primary.opacity(0.57) : bubbleTint(route.block, colors: colors).opacity(0.42),
-                            style: StrokeStyle(lineWidth: active ? 1.4 : 1, lineCap: .round))
-                    .animation(.easeInOut(duration: 0.18), value: deflection)
-                    .modifier(WorkflowArrivalEffect(arrival: arrivals[route.block.activityIdentity]))
-                    .zIndex(active ? 1 : 0)
-            }
-        }
-        .allowsHitTesting(false).accessibilityHidden(true)
-        .onGeometryChange(for: ConnectorProbe?.self) { proxy in
-            guard let measured else { return nil }
-            let origin = proxy.frame(in: .global).origin
-            return ConnectorProbe(midpoint: CGPoint(x: origin.x + measured.middleX,
-                                                    y: origin.y + measured.middleY + measuredOffset * 0.75),
-                                  endpoint: CGPoint(x: origin.x + measured.end.x, y: origin.y + measured.end.y),
-                                  sourceY: measured.source.y)
-        } action: { probe in
-            if let probe { Self.connectorTarget?.locate(probe.midpoint, probe.endpoint, probe.sourceY) }
-        }
-        .onChange(of: measured?.source.y, initial: true) { _, sourceY in
-            Self.connectorMotionTarget?(sourceY)
-        }
-    }
-
-    private func selectConnector(at point: CGPoint, bubbles: ArraySlice<Bubble>, plot: [PlotBlock], chartWidth: CGFloat) {
-        guard point.x >= VerticalDimensions.ruler, point.x < chartWidth + VerticalDimensions.connector else { return }
-        if point.x < chartWidth, plot.contains(where: {
-            verticalRect($0.rect).offsetBy(dx: -verticalLaneOffset, dy: 0).contains(point)
-        }) { return }
-        let routes = connectorRoutes(bubbles, chartWidth: chartWidth, viewport: connectorGeometry.viewport)
-        let focused = routes.first { selected($0.block) }
-        var hit: PlotBlock?
-        var tolerance: CGFloat = 10
-        for route in routes {
-            let path = ConnectorShape(route: route, deflection: connectorDeflection(route, selected: focused)).path(in: .zero)
-            guard path.boundingRect.insetBy(dx: -5, dy: -5).contains(point) else { continue }
-            while tolerance > 0, path.strokedPath(StrokeStyle(lineWidth: tolerance, lineCap: .round)).contains(point) {
-                hit = route.block
-                tolerance -= 2
-            }
-        }
-        if let hit { selectVerticalBlock(hit) }
-    }
-
-    private func verticalBubbleList(_ bubbles: ArraySlice<Bubble>, width: CGFloat, height: CGFloat,
-                                    colors: [WorkflowCategory: Color], recovery: WorkflowCommandRecovery?,
-                                    arrivals: WorkflowArrivals, inspect: @escaping (Bubble) -> Void) -> some View {
-        ZStack(alignment: .topLeading) {
-            ForEach(bubbles, id: \.activityIdentity) { bubble in
-                let measureCard = Self.verticalRenderedCardTarget?.ids.contains(bubble.id) == true
-                verticalCard(bubble, width: width, colors: colors, recovery: recovery) { inspect(bubble) }
-                    .frame(width: width, height: bubble.height, alignment: .topLeading)
-                    .background {
-                        if measureCard {
-                            Color.clear.onGeometryChange(for: CGRect.self) {
-                                $0.frame(in: .global)
-                            } action: { frame in
-                                Self.verticalRenderedCardTarget?.locate(bubble.id, frame)
-                            }
-                        }
-                    }
-                    .modifier(WorkflowArrivalEffect(arrival: bubble.arrival(in: arrivals), displacement: 4))
-                    .offset(y: bubble.top)
-                    .zIndex(pinnedCard?.card.id == bubble.id ? 1 : 0)
-            }
-        }
-        .frame(width: width, height: height, alignment: .topLeading)
-        .padding(.leading, VerticalDimensions.connector)
-    }
-
-    @ViewBuilder
-    private func verticalCard(_ bubble: Bubble, width: CGFloat, colors: [WorkflowCategory: Color],
-                              recovery: WorkflowCommandRecovery?, inspect: @escaping () -> Void) -> some View {
-        switch bubble.entry {
-        case .block(let block):
-            if let request = block.primary.span.request, request.finished == nil, !request.unansweredQuestions.isEmpty {
-                inlineQuestion(request, span: block.primary.span, inspect: inspect)
-            } else {
-                verticalBubble(block, bubble: bubble, colors: colors, recovery: recovery, inspect: inspect)
-            }
-        case .shell(let command):
-            shellBubble(command, colors: colors, inspect: inspect)
-        case .group(let id, let children, let title, let expanded):
-            let active = children.contains { $0.block.map { selected($0) } ?? false }
-            let measuresDisclosure = Self.groupDisclosureTarget?.id == id
-            ZStack(alignment: .topLeading) {
-                Button {
-                    expandedGroup = expanded ? nil : id
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "chevron.right")
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                            .font(.caption2.weight(.semibold))
-                            .frame(width: 14)
-                        if let first = children.first?.block?.primary.span {
-                            WorkflowIcon.image(first.typeIcon).foregroundStyle(first.tint(colors))
-                        }
-                        Text(title).font(.caption.weight(.medium))
-                        Text("· " + children.count.formatted())
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        Spacer()
-                        if let date = children.first?.block?.primary.span.start {
-                            Text(date, format: .dateTime.hour().minute().second())
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .frame(width: width, height: bubble.headerHeight)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel((expanded ? "Collapse " : "Expand ") + title)
-                .accessibilityValue(children.count.formatted())
-                .background(.secondary.opacity(0.085), in: RoundedRectangle(cornerRadius: 6))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(.primary.opacity(active ? 0.48 : 0.14), lineWidth: active ? 1.2 : 1)
-                        .allowsHitTesting(false)
-                }
-                .onGeometryChange(for: CGRect.self) {
-                    measuresDisclosure ? $0.frame(in: .global) : .zero
-                } action: { frame in
-                    if !frame.isEmpty { Self.groupDisclosureTarget?.locate(frame) }
-                }
-            }
-        }
-    }
-
-    private func selected(_ block: PlotBlock) -> Bool {
-        block.marks.contains { selected($0.span) }
-    }
-
-    private func selected(_ span: Span) -> Bool {
-        span.id == workspace.selectedActivity || span.id == workspace.selectedRequest
-    }
-
-    private func selectVerticalBlock(_ block: PlotBlock) {
-        if selected(block) {
-            workspace.clearInspectorSelection()
-        } else {
-            openBlock(block.nearby, preferred: block.primary.span)
-        }
-    }
-
-    private func bubbleTint(_ block: PlotBlock, colors: [WorkflowCategory: Color]) -> Color {
-        let span = block.primary.span
-        return span.failed ? .red : span.tint(colors)
-    }
-
-    private func verticalMark(_ block: PlotBlock, colors: [WorkflowCategory: Color],
-                              recovery: WorkflowCommandRecovery?) -> some View {
-        let span = block.primary.span
-        let tint = span.tint(colors)
-        let focus = selected(block)
-        let status: Color? = span.failed ? .red : span.waiting ? .orange
-            : block.marks.contains { $0.span.id == recovery?.success.id } ? .green : nil
-        let linked = block.marks.contains { related.contains($0.span.id) }
-        let control = Button {
-            selectVerticalBlock(block)
-        } label: {
-            let shape = RoundedRectangle(cornerRadius: 3)
-            shape.fill(tint.opacity(block.rect.width > 24 && !block.message ? 0.19 : 0.8))
-                .overlay(alignment: .leading) {
-                    if block.rect.width > 24 && !block.message { Capsule().fill(tint).frame(width: 2) }
-                }
-                .overlay {
-                    if let status { shape.strokeBorder(status, lineWidth: 1.2) }
-                    if focus {
-                        shape.strokeBorder(Color.primary.opacity(0.56), lineWidth: 1.2).padding(-1)
-                    } else if linked {
-                        shape.strokeBorder(Color.blue, lineWidth: 1.5).padding(-2)
-                    }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(blockHelp(block))
-        .accessibilityLabel([span.toolKind?.title, span.overviewName].compactMap { $0 }.joined(separator: " · "))
-        .accessibilityValue(block.primary.elapsed.map(duration) ?? "")
-        .accessibilityHint("Open in Inspector")
-        return blockContext(control, block: block)
-    }
-
-    private func messageText(_ block: PlotBlock) -> String? {
-        guard block.marks.count == 1, !block.primary.span.isReviewInput, let item = block.primary.span.item,
-              item.kind == "userMessage" || item.kind == "agentMessage",
-              let detail = item.detail, !detail.isEmpty else { return nil }
-        return detail
-    }
-
     private func bubbleSource(_ span: Span) -> String {
         if let qualifier = span.item?.claudeMessageQualifier { return "You · " + qualifier }
         return span.source ?? (span.item?.kind == "userMessage" ? "You" : "Main agent")
-    }
-
-    private func expandBubbleButton(_ id: String) -> some View {
-        let expanded = expandedBubble == id
-        return Button {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
-                expandedBubble = expanded ? nil : id
-            }
-        } label: {
-            Image(systemName: "chevron.right")
-                .rotationEffect(.degrees(expanded ? 90 : 0))
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 5)
-            .frame(minHeight: 22)
-            .background(.secondary.opacity(0.12), in: Capsule())
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(expanded ? "Collapse" : "Read message")
-    }
-
-    private func bubbleTitle(_ block: PlotBlock) -> String {
-        let span = block.primary.span
-        if let request = span.request {
-            return request.finished == nil ? request.waitLabel + " · " + request.title : request.title
-        }
-        guard let message = messageText(block) else { return span.operationName }
-        return span.item?.kind == "agentMessage" ? span.agentPreview(message) : message
-    }
-
-    private func bubbleHeaderHeight(_ title: String, width: CGFloat) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: VerticalDimensions.previewFontSize, weight: .medium)
-        let layoutLine = font.ascender - font.descender + font.leading
-        let limit = CGFloat(VerticalDimensions.previewLines)
-        let size = (title as NSString).boundingRect(
-            with: CGSize(width: max(1, width - VerticalDimensions.previewInset), height: ceil(layoutLine) * limit),
-            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
-        let lines = min(limit, max(1, (size.height / layoutLine).rounded()))
-        return 24 + lines * (ceil(layoutLine) + 2)
-    }
-
-    private func inlineQuestion(_ request: HumanRequest, span: Span, inspect: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button(action: inspect) {
-                HStack(spacing: 10) {
-                    Image(systemName: "questionmark.circle").font(.title3).foregroundStyle(.orange)
-                    Text(bubbleSource(span)).font(Feed.heading)
-                    Text("Question").foregroundStyle(.orange)
-                    Spacer()
-                    Text(span.start, format: .dateTime.hour().minute().second()).monospacedDigit().foregroundStyle(.secondary)
-                }.contentShape(Rectangle())
-            }
-            .font(Feed.metadata).buttonStyle(.plain)
-            WorkflowQuestions(workspace: workspace, request: request, inline: true)
-                .environment(\.sessionViewScope, "request/" + request.id)
-            if workspace.awaitingAcknowledgement.contains(request.id) {
-                Label("Waiting for \(request.platform.title) to confirm", systemImage: "clock").font(Feed.metadata)
-            }
-        }
-        .padding(.horizontal, Feed.inset).padding(.vertical, 12)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .overlay(alignment: .leading) { Rectangle().fill(.orange).frame(width: 3) }
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.secondary.opacity(0.24)) }
-        .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { height in
-            if questionHeights[request.receipt] != height { questionHeights[request.receipt] = height }
-        }
     }
 
     private func copyControl(_ value: String) -> some View {
@@ -2474,181 +572,6 @@ struct WorkflowView: View {
             Image(systemName: "doc.on.doc").frame(width: 22, height: 22)
         }
         .buttonStyle(.plain).help("Copy").accessibilityLabel("Copy")
-    }
-
-    private func commandPreview(_ command: String, output: String?, exit: Int?, inspect: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(command).lineLimit(1).textSelection(.enabled)
-                Spacer(minLength: 4)
-                copyControl(command)
-            }
-            .padding(.horizontal, 12).frame(height: 32)
-            .background(.secondary.opacity(0.09))
-            Divider()
-            Text(output.map { String($0.prefix(1200)) } ?? "Output unavailable")
-                .lineLimit(3).lineSpacing(3).textSelection(.enabled)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-            Divider()
-            HStack {
-                if let exit {
-                    Text("Exit \(exit)").foregroundStyle(exit == 0 ? Color.secondary : Color.red)
-                }
-                Spacer()
-                Button("Show full output", action: inspect).buttonStyle(.link)
-            }
-            .font(Feed.metadata).padding(.horizontal, 12).frame(height: 29)
-        }
-        .font(Feed.code)
-        .frame(height: 136)
-        .background(Color(nsColor: .textBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
-        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(.secondary.opacity(0.25)) }
-    }
-
-    private func verticalBubble(_ block: PlotBlock, bubble: Bubble, colors: [WorkflowCategory: Color],
-                                recovery: WorkflowCommandRecovery?, inspect: @escaping () -> Void) -> some View {
-        let id = bubble.id
-        let mark = block.primary
-        let span = mark.span
-        let tint = bubbleTint(block, colors: colors)
-        let focus = selected(block)
-        let recovered = span.id == recovery?.success.id
-        let status = span.item?.result == "queued" ? nil : span.failed ? "Failed" : recovered ? "Recovered"
-            : span.request.map { $0.finished == nil ? nil : $0.closedLabel } ?? span.item?.statusLabel
-        let message = messageText(block)
-        let command = span.item?.command
-        let measuring = Self.feedControlTarget != nil
-        let commandOpen = command != nil && expandedCommand == id
-        let expanded = expandedBubble == id && message != nil
-        let title = bubbleTitle(block)
-        let cardTargetID = Self.cardTarget?.id
-        let measuresCard = span.id == cardTargetID
-        let measuresDisclosure = Self.messageDisclosureTarget?.id == id
-        let measuresExpanded = Self.expandedMessageTarget?.id == id
-        let showDetails = {
-            if span.item?.result == "queued" || span.item?.result == "pending" { expandedBubble = expanded ? nil : id }
-            else { inspect() }
-        }
-        let card = VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    Button(action: showDetails) {
-                        HStack(spacing: 8) {
-                            WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 14)
-                            Text(command != nil ? "Shell command" : bubbleSource(span))
-                                .lineLimit(1)
-                            if let source = span.source, command != nil {
-                                Text(source).lineLimit(1)
-                            } else if span.item?.messagePhase == "final_answer" {
-                                Text("Final reply").lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                            let timing = mark.elapsed.flatMap { $0 > 0 ? duration($0) : nil }
-                            Text([status, timing].compactMap { $0 }.joined(separator: " · "))
-                                .lineLimit(1)
-                                .foregroundStyle(span.failed || recovered ? tint : .secondary)
-                            Text(span.start, format: .dateTime.hour().minute().second()).monospacedDigit()
-                                .fixedSize()
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 22)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHidden(!expanded && !commandOpen)
-                    if let message { copyControl(message) }
-                    if message != nil {
-                        expandBubbleButton(id)
-                            .onGeometryChange(for: CGRect.self) { measuresDisclosure ? $0.frame(in: .global) : .zero } action: {
-                                if !$0.isEmpty { Self.messageDisclosureTarget?.locate($0) }
-                            }
-                    } else if command != nil {
-                        Button { expandedCommand = commandOpen ? nil : id } label: {
-                            Image(systemName: "chevron.right").rotationEffect(.degrees(commandOpen ? 90 : 0))
-                                .font(.caption2.weight(.semibold))
-                                .frame(width: 20, height: 22)
-                                .background(.secondary.opacity(0.12), in: Capsule())
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .onGeometryChange(for: CGRect.self) { measuring ? $0.frame(in: .global) : .zero } action: {
-                            Self.feedControlTarget?(span.item?.item ?? id, $0)
-                        }
-                        .accessibilityLabel(commandOpen ? "Collapse command" : "Expand command")
-                    }
-                }
-                .font(.caption2).foregroundStyle(.secondary)
-                if !expanded && !commandOpen {
-                    Button(action: showDetails) {
-                        Text(title)
-                            .font(.system(size: VerticalDimensions.previewFontSize, weight: .medium))
-                            .lineLimit(VerticalDimensions.previewLines)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                            .padding(.leading, 22)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(focus ? .isSelected : [])
-                    .accessibilityValue(span.item?.claudeMessageQualifier.map { "You · " + $0 } ?? "")
-                    .accessibilityHint(span.item?.result == "queued" ? "Expand message"
-                                       : focus ? "Close Inspector" : "Open in Inspector")
-                    .onGeometryChange(for: CGRect.self) {
-                        measuresCard ? $0.frame(in: .global) : .zero
-                    } action: { frame in
-                        if !frame.isEmpty { Self.cardTarget?.locate(frame, bubble.headerHeight) }
-                    }
-                }
-            }
-            .frame(height: bubble.headerHeight, alignment: .topLeading)
-            if commandOpen, let command {
-                commandPreview(command, output: span.item?.commandOutput ?? span.item?.diagnostics?.output,
-                               exit: span.item?.exitCode, inspect: showDetails)
-                    .padding(.bottom, 10)
-            } else if expanded, let message {
-                Divider()
-                WorkflowMarkdownMessage(text: message,
-                                        suffix: span.item?.claudeMessageQualifier == nil && span.item?.isSteeredUserMessage == true
-                                            ? "Steered" : nil,
-                                        fontSize: NSFont.smallSystemFontSize, openDetails: showDetails)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 4)
-                .onGeometryChange(for: CGRect.self) { measuresExpanded ? $0.frame(in: .global) : .zero } action: {
-                    if !$0.isEmpty { Self.expandedMessageTarget?.locate($0) }
-                }
-            }
-        }
-        .font(.caption)
-        .padding(.horizontal, 8)
-        .background(span.category == .messages || span.failed || span.request != nil
-                    ? tint.opacity(0.12) : Color.secondary.opacity(0.085),
-                    in: RoundedRectangle(cornerRadius: 6))
-        .overlay {
-            let border = span.failed || span.waiting ? tint.opacity(0.62) : Color.secondary.opacity(0.22)
-            RoundedRectangle(cornerRadius: 6).strokeBorder(focus ? Color.primary.opacity(0.53) : border, lineWidth: focus ? 1.2 : 1)
-                .allowsHitTesting(false)
-        }
-        return VStack(alignment: .leading, spacing: 4) {
-            card
-            if let check = deliveryCheck(for: span.item) {
-                WorkflowDeliveryCheck(check: check, expandedTurn: $expandedDeliveryCheck)
-                    .padding(.horizontal, 12)
-            }
-        }
-        .contextMenu {
-            if let item = span.item, item.result == "queued" {
-                queuedClaudeMessageActions(workspace, item: item)
-            }
-        }
-        .background(alignment: .topLeading) {
-            let tracksPoint = block.marks.contains { $0.span.id == Self.liveActivityTarget?.id }
-            let tracksFrame = block.marks.contains { $0.span.id == Self.liveActivityFrameTarget?.id }
-            if tracksPoint || tracksFrame {
-                Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-                    if tracksPoint { Self.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY)) }
-                    if tracksFrame { Self.liveActivityFrameTarget?.locate(frame) }
-                }
-            }
-        }
     }
 
     private enum FeedEvent: Identifiable {
@@ -2968,8 +891,10 @@ struct WorkflowView: View {
                                                                 displacement: 4))
                         }
                         .background {
-                            if Self.liveActivityTarget?.id == event.id || Self.liveActivityFrameTarget?.id == event.id {
+                            if Self.liveActivityTarget?.id == event.id || Self.liveActivityFrameTarget?.id == event.id ||
+                                (Self.pendingFrameTarget != nil && event.span?.item?.result == "pending") {
                                 Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                                    if event.span?.item?.result == "pending" { Self.pendingFrameTarget?(event.id, frame) }
                                     if Self.liveActivityTarget?.id == event.id {
                                         Self.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
                                     }
@@ -2983,10 +908,11 @@ struct WorkflowView: View {
             }
             .accessibilityIdentifier("workflow-activity-scroll")
             .task(id: root) {
-                // Lazy rows can change height between visits. Restore an open question by identity.
-                guard let id = scope.focus, id == workspace.selectedRequest else { return }
+                // Lazy rows can change height between visits. Restore the open detail by identity.
+                let selected = workspace.selectedActivity ?? workspace.selectedRequest
+                guard let id = selected, rows.contains(where: { $0.id == id }) else { return }
                 await Task.yield()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, selected == (workspace.selectedActivity ?? workspace.selectedRequest) else { return }
                 scroll.scrollTo(id, anchor: .center)
             }
             .modifier(ActivityInitialAnchor(followsLatest: tracking))
@@ -3196,6 +1122,9 @@ struct WorkflowView: View {
                 if selected && !span.waiting {
                     if let item = span.item {
                         expandedActivity(item, span: span)
+                            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                                if size.height > 0 { Self.inlineDetailTarget?(item.id) }
+                            }
                             .padding(.leading, Feed.readingInset)
                     } else if let request = span.request {
                         VStack(alignment: .leading, spacing: 6) {
@@ -3236,7 +1165,7 @@ struct WorkflowView: View {
         let placements = tracks.map { blocks(for: $0, rows: baseRows, width: width) }
         let extraTracks = placements.map(\.overflow)
         let rows = Rows(agents: layout.agentLanes, spans: layout.agentSpans, expanded: baseRows.expanded,
-                        extraTracks: extraTracks, vertical: false, available: size.height)
+                        extraTracks: extraTracks, available: size.height)
         let activityBlocks = placements.enumerated().map { plot, placement in
             let dy = rows.trackOrigin(plot)
             let height = plot < 2 ? rows.height(plot) : rows.agentHeights[plot - 2]
@@ -3323,7 +1252,7 @@ struct WorkflowView: View {
                     Text("Subagents")
                         .font(.subheadline.weight(.semibold))
                         .frame(height: Rows.subagentHeading - 2 * Theme.disclosureHeaderPadding)
-                        .background { subagentsProbe(allowsHitTesting: false) }
+                        .background { subagentsProbe(expanded: rows.expanded) }
                 }
                 .disclosureGroupStyle(Theme.timelineDisclosureGroup)
                 .padding(.horizontal, 12)
@@ -3335,16 +1264,16 @@ struct WorkflowView: View {
     }
 
     @ViewBuilder
-    private func subagentsProbe(allowsHitTesting: Bool) -> some View {
+    private func subagentsProbe(expanded: Bool) -> some View {
         if Self.subagentsTarget != nil {
             GeometryReader { proxy in
                 let frame = proxy.frame(in: .global)
                 let center = CGPoint(x: frame.midX, y: frame.midY)
                 Color.clear
-                    .onChange(of: frame, initial: true) { Self.subagentsTarget?(subagentsExpanded, center) }
-                    .onChange(of: subagentsExpanded) { Self.subagentsTarget?(subagentsExpanded, center) }
+                    .onChange(of: frame, initial: true) { Self.subagentsTarget?(expanded, center) }
+                    .onChange(of: expanded) { Self.subagentsTarget?(expanded, center) }
             }
-            .allowsHitTesting(allowsHitTesting)
+            .allowsHitTesting(false)
         }
     }
 
@@ -3366,8 +1295,12 @@ struct WorkflowView: View {
                 CGRect(x: 10 + width * marked.start.timeIntervalSince(range.start) / range.duration,
                        y: 0, width: width * marked.duration / range.duration, height: rows.total)
             }
+            let measuresPlot = Self.timeRulerTarget != nil
             plotContent(tracks, activityBlocks: activityBlocks, layout: layout, untimed: untimed, rows: rows, range: range,
                         width: width, now: now, colors: colors)
+            .onGeometryChange(for: CGRect.self) { measuresPlot ? $0.frame(in: .global) : .zero } action: {
+                if !$0.isEmpty { Self.timeRulerTarget?($0) }
+            }
             .contentShape(Rectangle())
             .overlay(alignment: .topLeading) {
                 WorkflowBrushSurface(brush: rangeBrush, selectionFrame: selectionFrame)
@@ -3376,7 +1309,7 @@ struct WorkflowView: View {
                     .accessibilityHidden(true)
             }
             .background {
-                WorkflowPanSurface(mode: .horizontalTime) { delta in
+                WorkflowPanSurface { delta in
                     guard pinch == nil, following || range.duration < domain.duration else { return false }
                     let next = WorkflowZoom.pan(range, within: domain, delta: delta, width: width)
                     setRange(next, in: domain, live: now != nil)
@@ -3387,7 +1320,7 @@ struct WorkflowView: View {
             .highPriorityGesture(DragGesture(minimumDistance: 4)
                 .onChanged { value in
                     guard value.startLocation.y >= rows.ruler, value.startLocation.y < rows.total else { return }
-                    rangeBrush.update(from: value.startLocation.x, to: value.location.x, width: width, viewport: range, vertical: false)
+                    rangeBrush.update(from: value.startLocation.x, to: value.location.x, width: width, viewport: range)
                 }
                 .onEnded { value in
                     defer { rangeBrush.clear() }
@@ -3658,13 +1591,6 @@ struct WorkflowView: View {
             let tint = workspace.workflowInspectorDestination == .turn(turn.id) ? Color.blue
                 : turn.longest ? Color.indigo : Color.indigo.opacity(turn.running ? 0.94 : 0.62)
             context.fill(Path(roundedRect: bar, cornerRadius: 2), with: .color(tint))
-            guard track.id < 2, rows.vertical else { continue }
-            let label = context.resolve(Text(turnDurationLabel(turn))
-                .font(.caption2.weight(turn.longest ? .semibold : .regular).monospacedDigit())
-                .foregroundStyle(turn.longest ? Color.primary : Color.secondary))
-            if label.measure(in: CGSize(width: 128, height: 16)).width + 10 < length {
-                context.draw(label, at: CGPoint(x: turn.trailing - 4, y: y + 10), anchor: .trailing)
-            }
         }
     }
 
@@ -3837,11 +1763,9 @@ struct WorkflowView: View {
             setRange(DateInterval(start: start, duration: viewport.duration), in: full, live: live)
         }
         return HStack(spacing: 10) {
-            if orientation == .horizontal {
-                Button { waterfallHeight = waterfallHeight < 128 ? 150 : 28 } label: {
-                    Label("Full session", systemImage: waterfallHeight < 128 ? "chevron.right" : "chevron.down")
-                }.buttonStyle(.plain).font(.caption.weight(.semibold))
-            } else { Text("Full session").font(.caption.weight(.semibold)) }
+            Button { waterfallHeight = waterfallHeight < 128 ? 150 : 28 } label: {
+                Label("Full session", systemImage: waterfallHeight < 128 ? "chevron.right" : "chevron.down")
+            }.buttonStyle(.plain).font(.caption.weight(.semibold))
             GeometryReader { geometry in
                 let width = max(1, geometry.size.width)
                 Canvas { context, _ in
@@ -3857,14 +1781,12 @@ struct WorkflowView: View {
                             context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(.indigo.opacity(0.65)))
                         }
                     }
-                    if orientation == .horizontal {
-                        for span in layout.overview where !hidden.contains(span.category) {
-                            let start = x(span.start)
-                            let end = x(span.finish ?? span.start)
-                            let y: CGFloat = span.item?.kind == "userMessage" ? 3 : span.thread == root ? 8 : 14
-                            let bar = CGRect(x: start, y: y, width: max(2, end - start), height: 3)
-                            context.fill(Path(bar), with: .color(span.failed ? .red : span.category.defaultColor))
-                        }
+                    for span in layout.overview where !hidden.contains(span.category) {
+                        let start = x(span.start)
+                        let end = x(span.finish ?? span.start)
+                        let y: CGFloat = span.item?.kind == "userMessage" ? 3 : span.thread == root ? 8 : 14
+                        let bar = CGRect(x: start, y: y, width: max(2, end - start), height: 3)
+                        context.fill(Path(bar), with: .color(span.failed ? .red : span.category.defaultColor))
                     }
                     let rect = CGRect(x: x(viewport.start), y: 1, width: max(5, x(viewport.end) - x(viewport.start)), height: 18)
                     let outline = Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 3)
@@ -3884,10 +1806,7 @@ struct WorkflowView: View {
                 }
                 .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 4))
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 3).onChanged {
-                    if orientation == .vertical { move(to: $0.location.x / width) }
-                }.onEnded { value in
-                    guard orientation == .horizontal else { return }
+                .gesture(DragGesture(minimumDistance: 3).onEnded { value in
                     let a = max(0, min(width, min(value.startLocation.x, value.location.x)))
                     let b = max(0, min(width, max(value.startLocation.x, value.location.x)))
                     guard b - a >= 3 else { return }
@@ -3895,7 +1814,7 @@ struct WorkflowView: View {
                                           duration: full.duration * (b - a) / width), in: full, live: live)
                 })
                 .simultaneousGesture(TapGesture(count: 2).onEnded {
-                    if orientation == .horizontal { setRange(full, in: full, live: live) }
+                    setRange(full, in: full, live: live)
                 })
                 .simultaneousGesture(SpatialTapGesture().onEnded { move(to: $0.location.x / width) })
             }
@@ -3907,11 +1826,9 @@ struct WorkflowView: View {
                 let delta = direction == .increment ? viewport.duration : -viewport.duration
                 move(to: (viewport.start.timeIntervalSince(full.start) + viewport.duration / 2 + delta) / full.duration)
             }
-            if orientation == .horizontal {
-                Text(duration(full.duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+            Text(duration(full.duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 12).padding(.vertical, orientation == .horizontal ? 4 : 6)
+        .padding(.horizontal, 12).padding(.vertical, 4)
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.42))
         .overlay(alignment: .top) { Divider() }
     }
@@ -3936,7 +1853,6 @@ struct WorkflowView: View {
 
     private func baseRange(_ full: DateInterval, live: Bool) -> DateInterval {
         if following && live {
-            if orientation == .vertical, let verticalRevealRange { return verticalRevealRange }
             return recentRange(in: full, duration: zoom?.duration ?? recentDuration)
         }
         return zoom ?? frozen ?? defaultRange(in: full)
@@ -3945,7 +1861,7 @@ struct WorkflowView: View {
     private func visibleRange(_ full: DateInterval, live: Bool, plotWidth: CGFloat? = nil) -> DateInterval {
         let base = baseRange(full, live: live)
         if let pinch {
-            let position = orientation == .vertical ? pinch.startAnchor.y : pinch.startAnchor.x
+            let position = pinch.startAnchor.x
             let anchor = plotWidth.map { timeAnchor(position, plotWidth: $0) } ?? position
             return WorkflowZoom.magnify(base, within: full, by: pinch.magnification, anchor: anchor)
         }
@@ -3976,7 +1892,6 @@ struct WorkflowView: View {
         zoom = range == defaultRange(in: domain) ? nil : range
         frozen = zoom == nil ? range : nil
         if live {
-            verticalRevealRange = nil
             setFollowing(false)
         }
     }
@@ -3988,7 +1903,6 @@ struct WorkflowView: View {
         let ruler: CGFloat
         private let messageHeight: CGFloat
         private let mainHeight: CGFloat
-        let vertical: Bool
         let agentPlots: [String: Int]
         let agentOrigins: [CGFloat]
         let agentHeights: [CGFloat]
@@ -3998,19 +1912,17 @@ struct WorkflowView: View {
         var total: CGFloat { (agentOrigins.last ?? origin(2)) + (agentHeights.last ?? 0) }
 
         init(agents: [Lane], spans: [String: [Span]], expanded: Bool,
-             extraTracks: [Int] = [], vertical: Bool = true, available: CGFloat = 122) {
+             extraTracks: [Int] = [], available: CGFloat = 122) {
             self.expanded = expanded
-            self.vertical = vertical
-            ruler = vertical ? 0 : 22
-            messageHeight = vertical ? 86 : (expanded ? 32 : 24)
+            ruler = 22
+            messageHeight = expanded ? 32 : 24
             let overflow = CGFloat(extraTracks.isEmpty ? 0 : extraTracks[1]) * Self.trackPitch
-            mainHeight = vertical ? 112 + overflow : expanded ? 70 + overflow
+            mainHeight = expanded ? 70 + overflow
                 : max(32, available - ruler - messageHeight - (agents.isEmpty ? 0 : Self.subagentHeading))
             let subagentStart = ruler + messageHeight + mainHeight
             if !expanded {
                 agentPlots = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, 2) })
-                let overflow = extraTracks.count > 2 ? extraTracks[2] : 0
-                agentHeights = agents.isEmpty ? [] : [vertical ? 94 + CGFloat(overflow) * Self.trackPitch : Self.subagentHeading]
+                agentHeights = agents.isEmpty ? [] : [Self.subagentHeading]
                 agentOrigins = agents.isEmpty ? [] : [subagentStart]
                 agentTrackCounts = []
                 return
@@ -4020,7 +1932,7 @@ struct WorkflowView: View {
                 let count = (spans[lane.id]?.lazy.map(\.track).max() ?? 0) + 1
                 return count + (extraTracks.isEmpty ? 0 : extraTracks[index + 2])
             }
-            agentHeights = agentTrackCounts.map { max(vertical ? 64 : 0, CGFloat($0) * Self.trackPitch + 9) }
+            agentHeights = agentTrackCounts.map { CGFloat($0) * Self.trackPitch + 9 }
             var next = subagentStart + Self.subagentHeading
             agentOrigins = agentHeights.map { height in
                 defer { next += height }
@@ -4040,7 +1952,7 @@ struct WorkflowView: View {
         func height(for thread: String) -> CGFloat { agentPlots[thread].map { agentHeights[$0 - 2] } ?? 0 }
         func trackOrigin(_ plot: Int) -> CGFloat { plot < 2 ? origin(plot) : agentOrigins[plot - 2] }
         func turnRail(_ plot: Int) -> CGFloat {
-            if plot < 2 { return origin(plot) + height(plot) - (vertical ? 16 : 6) }
+            if plot < 2 { return origin(plot) + height(plot) - 6 }
             return trackOrigin(plot) + agentHeights[plot - 2] - 5
         }
     }
@@ -4128,7 +2040,7 @@ struct WorkflowView: View {
             }
             var groups: [ActivityGroup] = []
             for mark in visible {
-                let gap: CGFloat = !rows.vertical && plot == 0 ? 100 : 12
+                let gap: CGFloat = plot == 0 ? 100 : 12
                 if let last = groups.indices.last, mark.leading - groups[last].leading < gap {
                     groups[last].entries.append(mark)
                 } else {
@@ -4220,7 +2132,7 @@ struct WorkflowView: View {
             for marks in compactTracks {
                 guard let first = marks.first else { continue }
                 let chosen = marks.first { $0.span.failed || $0.span.waiting } ?? first
-                let markerWidth: CGFloat = message && !rows.vertical ? max(8, min(94, width + 17 - first.leading)) : 8
+                let markerWidth: CGFloat = message ? max(8, min(94, width + 17 - first.leading)) : 8
                 let rect = CGRect(x: first.leading - 3, y: message ? 17 : slotY(chosen),
                                   width: markerWidth, height: message ? 20 : 16)
                 results.append(PlotBlock(marks: marks, nearby: nearby, rect: rect,
@@ -4293,7 +2205,7 @@ struct WorkflowView: View {
             return nil
         }
         guard let preferred, let primary = selection(preferred) else { return }
-        if orientation == .horizontal { feedJump = FeedJump(id: preferred.id) }
+        feedJump = FeedJump(id: preferred.id)
         workspace.selectWorkflowBlock(primary, nearby: spans.compactMap(selection))
     }
 
@@ -4371,30 +2283,10 @@ struct WorkflowView: View {
     @MainActor private final class Layout {
         lazy var agentTitles = WorkflowAgentTiming.agentTitles(lanes.filter { !$0.isUser }.map(\.session))
         var arrivals = WorkflowArrivals()
-        var hasUsedLaneScroll = false
         lazy var activityDates: [String: Date] = Dictionary(lanes.lazy.flatMap(\.spans)
             .filter { $0.start != .distantPast }.map { ($0.activityIdentity, $0.start) },
             uniquingKeysWith: min)
         lazy var longestMainTurn = WorkflowLongestTurn.longest(in: lanes.first { !$0.isUser && $0.depth == 0 }?.turns ?? [])
-        lazy var latestCards: [Span] = latestSpans { $0.record != nil || $0.request != nil }
-        lazy var latestChatMessages: [Span] = latestSpans { $0.isChatMessage }
-
-        private func latestSpans(where isCandidate: (Span) -> Bool) -> [Span] {
-            struct Source: Hashable {
-                let category: WorkflowCategory
-                let isUser: Bool
-            }
-            var latest: [Source: Span] = [:]
-            for lane in lanes {
-                for span in lane.spans {
-                    guard span.start != .distantPast, isCandidate(span) else { continue }
-                    let source = Source(category: span.category, isUser: span.record?.activity.kind == "userMessage")
-                    if let previous = latest[source], (previous.start, previous.id) >= (span.start, span.id) { continue }
-                    latest[source] = span
-                }
-            }
-            return Array(latest.values)
-        }
         let lanes: [Lane]
         let waits: [HumanRequest]
         let earliest: Date?
@@ -4406,10 +2298,8 @@ struct WorkflowView: View {
         let main: [Span]
         let agentLanes: [Lane]
         let agentSpans: [String: [Span]]
-        lazy var expandedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: true)
-        lazy var collapsedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: false)
-        lazy var horizontalExpandedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: true, vertical: false)
-        lazy var horizontalCollapsedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: false, vertical: false)
+        lazy var horizontalExpandedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: true)
+        lazy var horizontalCollapsedRows = Rows(agents: agentLanes, spans: agentSpans, expanded: false)
         lazy var combinedAgentSpans = WorkflowView.orderByTime(agentLanes.flatMap { agentSpans[$0.id] ?? [] },
                                                                date: \.start, by: <)
         lazy var overview = lanes.flatMap(\.spans).filter { $0.start != .distantPast }
@@ -4620,48 +2510,21 @@ struct WorkflowView: View {
         private var cached: Layout?
         private var latestShellID: UUID?
         private var presentation: UUID?
-        private var orientation: Orientation?
         private var spansByLane: [String: (version: SpanVersion, spans: [Span])] = [:]
-        private var headerWidth: CGFloat?
-        private let headerHeights = NSCache<NSString, NSNumber>()
-        private var expandedHeight: (message: String, width: CGFloat, height: CGFloat)?
-
-        fileprivate func bubbleHeaderHeight(title: String, width: CGFloat, measure: () -> CGFloat) -> CGFloat {
-            if headerWidth != width {
-                headerWidth = width
-                headerHeights.removeAllObjects()
-            }
-            let key = title as NSString
-            if let height = headerHeights.object(forKey: key) { return CGFloat(height.doubleValue) }
-            let height = measure()
-            headerHeights.setObject(NSNumber(value: Double(height)), forKey: key)
-            return height
-        }
-
-        fileprivate func expandedBubbleHeight(message: String, width: CGFloat, measure: () -> CGFloat) -> CGFloat {
-            if let expandedHeight, expandedHeight.message == message, expandedHeight.width == width {
-                return expandedHeight.height
-            }
-            let height = measure()
-            expandedHeight = (message, width, height)
-            return height
-        }
-
         fileprivate func content(for view: WorkflowView) -> some View {
             let samePresentation = workspace === view.workspace && root == view.root
-                && presentation == view.presentation && orientation == view.orientation
+                && presentation == view.presentation
             let layout = layout(for: view)
             let shell = view.workspace.chatShellCommands[view.root]?.last
             if !samePresentation {
-                // Restore history directly when opening the pane or changing orientation.
+                // Restore history directly when opening the pane.
                 layout.arrivals = WorkflowArrivals()
             } else if let shell, shell.id != latestShellID, shell.result == nil, shell.launchError == nil {
                 layout.arrivals.insert(shell.id.uuidString)
             }
             presentation = view.presentation
-            orientation = view.orientation
             latestShellID = shell?.id
-            return view.presentedContent(layout)
+            return view.content(layout)
         }
 
         private func layout(for view: WorkflowView) -> Layout {
@@ -4800,7 +2663,6 @@ struct WorkflowView: View {
 
         // Keep text storage off historical spans until a view needs a label.
         private final class Labels {
-            var agentPreview: String?
             var operationName: String?
             var name: String?
             var overviewLabel: WorkflowOverviewLabel?
@@ -4816,23 +2678,6 @@ struct WorkflowView: View {
             let value = make()
             labels[keyPath: key] = value
             return value
-        }
-
-        func agentPreview(_ message: String) -> String {
-            cached(\.agentPreview) {
-                guard message.contains("](") || message.contains("**") || message.contains("`"),
-                      let parsed = try? AttributedString(markdown: message, options: .init(
-                        interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return message }
-                guard parsed.runs.contains(where: { $0.imageURL != nil }) else {
-                    return String(parsed.characters)
-                }
-                let summary = parsed.runs.compactMap { run in
-                    run.imageURL == nil ? String(parsed[run.range].characters) : nil
-                }.joined().split(whereSeparator: \.isNewline).joined(separator: "\n")
-                if !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return summary }
-                let description = String(parsed.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                return description.isEmpty ? String(localized: "Image") : description
-            }
         }
 
         // Full Markdown treats a single newline as a space. Keep intentional line
@@ -5613,16 +3458,14 @@ private final class WorkflowRangeBrush {
     weak var selectionLayer: CALayer?
     private(set) var viewport: DateInterval?
 
-    func update(from first: CGFloat, to last: CGFloat, width: CGFloat, viewport: DateInterval, vertical: Bool = true) {
+    func update(from first: CGFloat, to last: CGFloat, width: CGFloat, viewport: DateInterval) {
         if self.viewport == nil { self.viewport = viewport }
         guard let layer, let parent = layer.superlayer else { return }
         let x1 = min(max(10, first), width + 10)
         let x2 = min(max(10, last), width + 10)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.frame = vertical
-            ? CGRect(x: 0, y: min(x1, x2), width: parent.bounds.width, height: abs(x2 - x1))
-            : CGRect(x: min(x1, x2), y: 0, width: abs(x2 - x1), height: parent.bounds.height)
+        layer.frame = CGRect(x: min(x1, x2), y: 0, width: abs(x2 - x1), height: parent.bounds.height)
         layer.isHidden = false
         selectionLayer?.isHidden = true
         CATransaction.commit()
@@ -5674,48 +3517,22 @@ private struct WorkflowBrushSurface: NSViewRepresentable {
 }
 
 struct WorkflowPanSurface: NSViewRepresentable {
-    enum Mode {
-        case verticalTime
-        case horizontalTime
-        case sharedVertical(chartWidth: CGFloat)
-    }
-
-    var mode: Mode = .verticalTime
-    var onScrollTowardHistory: (() -> Void)? = nil
-    var onSharedScrollOffset: ((CGFloat) -> Void)? = nil
-    var onScrollView: ((NSScrollView) -> Void)? = nil
-    var onNativeViewportChange: ((CGRect) -> Void)? = nil
     let onPan: (CGFloat) -> Bool
 
     func makeNSView(context: Context) -> PlotView { PlotView() }
 
     func updateNSView(_ view: PlotView, context: Context) {
         view.onPan = onPan
-        view.mode = mode
-        view.onScrollTowardHistory = onScrollTowardHistory
-        view.onSharedScrollOffset = onSharedScrollOffset
-        view.onScrollView = onScrollView
-        view.onNativeViewportChange = onNativeViewportChange
-        view.bindScrollView()
     }
 
     final class PlotView: NSView {
         var onPan: ((CGFloat) -> Bool)?
-        var onScrollTowardHistory: (() -> Void)?
-        var onSharedScrollOffset: ((CGFloat) -> Void)?
-        var onScrollView: ((NSScrollView) -> Void)?
-        var onNativeViewportChange: ((CGRect) -> Void)?
-        var mode: Mode = .verticalTime
         private var monitor: Any?
-        private weak var observedClip: NSClipView?
-        private var publishedViewport: CGRect?
-        private var viewportReadScheduled = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             stopMonitoring()
             guard window != nil else { return }
-            bindScrollView()
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self, let window = self.window, window === event.window else { return event }
                 let point = self.convert(event.locationInWindow, from: nil)
@@ -5723,94 +3540,16 @@ struct WorkflowPanSurface: NSViewRepresentable {
             }
         }
 
-        func bindScrollView() {
-            guard window != nil, let scroll = enclosingScrollView else {
-                stopObservingViewport()
-                return
-            }
-            onScrollView?(scroll)
-            let clip = scroll.contentView
-            guard onNativeViewportChange != nil, clip.isFlipped else {
-                stopObservingViewport()
-                return
-            }
-            if observedClip !== clip {
-                stopObservingViewport()
-                observedClip = clip
-                clip.postsBoundsChangedNotifications = true
-                clip.postsFrameChangedNotifications = true
-                NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged(_:)),
-                                                       name: NSView.boundsDidChangeNotification, object: clip)
-                NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged(_:)),
-                                                       name: NSView.frameDidChangeNotification, object: clip)
-            }
-            if publishedViewport != clip.bounds { scheduleViewportRead() }
-        }
-
-        @objc private func viewportChanged(_ notification: Notification) {
-            scheduleViewportRead()
-        }
-
-        private func scheduleViewportRead() {
-            guard !viewportReadScheduled else { return }
-            viewportReadScheduled = true
-            // Read after AppKit installs the update. Other layout callbacks can still carry the previous offset.
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.viewportReadScheduled = false
-                // A jump can publish an intermediate offset before a wheel event returns to the last reported one.
-                guard let clip = self.observedClip, !clip.bounds.isEmpty else { return }
-                self.publishedViewport = clip.bounds
-                self.onNativeViewportChange?(clip.bounds)
-            }
-        }
-
-        private func stopObservingViewport() {
-            if let observedClip {
-                NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: observedClip)
-                NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: observedClip)
-            }
-            observedClip = nil
-            publishedViewport = nil
-        }
-
         func route(_ event: NSEvent, at point: CGPoint) -> Bool {
             guard bounds.contains(point), visibleRect.contains(point) else { return false }
             let delta = event.scrollingDeltaY
-            switch mode {
-            case .verticalTime:
-                guard event.modifierFlags.contains(.option), abs(delta) > abs(event.scrollingDeltaX) else { return false }
-                return onPan?(-delta) ?? false
-            case .horizontalTime:
-                guard abs(event.scrollingDeltaX) > abs(delta) else { return false }
-                return onPan?(event.scrollingDeltaX) ?? false
-            case .sharedVertical:
-                guard !event.modifierFlags.contains(.option), abs(delta) > abs(event.scrollingDeltaX),
-                      let scroll = enclosingScrollView else { return false }
-                let clip = scroll.contentView
-                let bounds = clip.bounds
-                let direction: CGFloat = (delta > 0) == clip.isFlipped ? -1 : 1
-                let nextBounds = clip.constrainBoundsRect(bounds.offsetBy(dx: 0, dy: direction * max(1, bounds.height)))
-                let atEdge = abs(nextBounds.minY - bounds.minY) < 1
-                if atEdge {
-                    if onPan?(delta) == true { return true }
-                } else if delta > 0 {
-                    onScrollTowardHistory?()
-                }
-                // Preserve precise trackpad deltas, including momentum, and use line scrolling for a detented wheel.
-                let distance = abs(delta) * (event.hasPreciseScrollingDeltas ? 1 : max(1, scroll.verticalLineScroll))
-                let target = clip.constrainBoundsRect(bounds.offsetBy(dx: 0, dy: direction * distance))
-                clip.scroll(to: target.origin)
-                scroll.reflectScrolledClipView(clip)
-                if clip.isFlipped { onSharedScrollOffset?(clip.bounds.minY) }
-                return true
-            }
+            guard abs(event.scrollingDeltaX) > abs(delta) else { return false }
+            return onPan?(event.scrollingDeltaX) ?? false
         }
 
         func stopMonitoring() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
-            stopObservingViewport()
         }
     }
 
@@ -5912,14 +3651,12 @@ private func durationLabel(_ seconds: TimeInterval) -> String {
 
 struct InspectorView: View {
     @MainActor static var interactionTarget: ((InspectorTarget, CGPoint) -> Void)?
-    @MainActor static var locateCardVisibility: ((Bool) -> Void)?
     @ObservedObject var workspace: Workspace
     var close: (() -> Void)? = nil
     var explain: ((Workspace.WorkflowSelection) -> Void)? = nil
-    var locateCard: (() -> Void)? = nil
 
     enum InspectorTarget: Hashable {
-        case back, locateCard, hooks, activity(String), heading(String), turn, recovery, agentTurns, agentTurn(String)
+        case back, hooks, activity(String), heading(String), turn, recovery, agentTurns, agentTurn(String)
         case related(Workspace.WorkflowSelection), nearby(Workspace.WorkflowSelection)
     }
 
@@ -5939,21 +3676,8 @@ struct InspectorView: View {
     var body: some View {
         let entry = Entry(session: workspace.selectedSession, destination: workspace.workflowInspectorDestination,
                           block: workspace.workflowBlockSelectionID)
-        InspectorPages(workspace: workspace, entry: entry, close: close, explain: explain, locateCard: locateCard)
+        InspectorPages(workspace: workspace, entry: entry, close: close, explain: explain)
             .id(entry.source)
-            .onChange(of: locateCard != nil, initial: true) { Self.locateCardVisibility?(locateCard != nil) }
-    }
-}
-
-struct WorkflowLocateCardButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button("Locate in timeline", systemImage: "location.viewfinder", action: action)
-            .labelStyle(.iconOnly)
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("Locate in timeline")
     }
 }
 
@@ -5971,7 +3695,6 @@ private struct InspectorPages: View {
     let entry: InspectorView.Entry
     let close: (() -> Void)?
     let explain: ((Workspace.WorkflowSelection) -> Void)?
-    let locateCard: (() -> Void)?
     @SessionRemembered("inspector.path") private var path: [HistoryEntry] = []
     @SessionRemembered("inspector.source") private var rememberedSource: InspectorView.Entry.Source? = nil
     @State private var expectedEntry: InspectorView.Entry?
@@ -6102,10 +3825,6 @@ private struct InspectorPages: View {
                             .background { target(.back) }
                     }
                     Spacer()
-                    if let locateCard {
-                        WorkflowLocateCardButton(action: locateCard)
-                            .background { target(.locateCard) }
-                    }
                     Button("Close Inspector", systemImage: "xmark", action: close)
                         .labelStyle(.iconOnly)
                         .buttonStyle(.borderless)
@@ -7966,49 +5685,9 @@ private struct WorkflowArrivalEffect: ViewModifier {
 private struct WorkflowFooter: View {
     @ObservedObject var workspace: Workspace
     let root: String
-    let colors: [WorkflowCategory: Color]
     let composer: SessionChatComposer?
-    let showQuestions: Bool
-    @ScaledMetric(relativeTo: .caption) private var rowHeight = Theme.LiveActivity.rowHeight
-
     var body: some View {
-        let measuresQuestions = WorkflowView.questionTarget != nil
-        let questions = workspace.pending.filter {
-            showQuestions && $0.platform == .codex && !$0.unansweredQuestions.isEmpty && workspace.root(for: $0.thread) == root
-        }
         VStack(alignment: .leading, spacing: 5) {
-            ForEach(questions) { request in
-                Button {
-                    guard let current = workspace.requests[request.id], current.receipt == request.receipt,
-                          current.finished == nil else { return }
-                    workspace.selectWorkflowRequest(current)
-                } label: {
-                    HStack(spacing: Theme.LiveActivity.columnSpacing) {
-                        Image(systemName: "person.crop.circle.badge.questionmark")
-                            .foregroundStyle(colors[.requests, default: WorkflowCategory.requests.defaultColor])
-                            .frame(width: rowHeight)
-                            .accessibilityHidden(true)
-                        Text("Answer Question").fontWeight(.semibold)
-                        Text(request.unansweredQuestions.first?.string("question") ?? request.title)
-                            .foregroundStyle(.secondary).lineLimit(1)
-                        Spacer(minLength: 0)
-                        Image(systemName: "sidebar.right")
-                            .foregroundStyle(.secondary)
-                            .padding(.trailing, Theme.LiveActivity.actionInset)
-                            .accessibilityHidden(true)
-                    }
-                    .frame(minHeight: Theme.LiveActivity.controlHeight)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .sessionControlHover()
-                .accessibilityIdentifier("workflow-answer-" + request.id)
-                .onGeometryChange(for: CGRect.self) {
-                    measuresQuestions ? $0.frame(in: .global) : .zero
-                } action: { frame in
-                    if !frame.isEmpty { WorkflowView.questionTarget?(request.id, frame) }
-                }
-            }
             if let composer {
                 composer.task(id: root) {
                     do { try await workspace.loadChatShellCommands(for: root) }
@@ -8036,72 +5715,6 @@ private func queuedClaudeMessageActions(_ workspace: Workspace, item: Activity) 
         Button("Remove queued message", systemImage: "xmark") {
             workspace.removeQueuedClaudeMessage(id, from: item.thread)
         }
-    }
-}
-
-private struct VerticalWorkflowLayout: Layout {
-    private let stack = AnyLayout(VStackLayout(spacing: 0))
-
-    static var layoutProperties: LayoutProperties {
-        var properties = LayoutProperties()
-        properties.stackOrientation = .vertical
-        return properties
-    }
-
-    func makeCache(subviews: Subviews) -> AnyLayout.Cache {
-        stack.makeCache(subviews: subviews)
-    }
-
-    func updateCache(_ cache: inout AnyLayout.Cache, subviews: Subviews) {
-        stack.updateCache(&cache, subviews: subviews)
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) -> CGSize {
-        if let width = proposal.width, let height = proposal.height,
-           width.isFinite, height.isFinite, width > 0, height > 0 {
-            return CGSize(width: width, height: height)
-        }
-        return stack.sizeThatFits(proposal: proposal, subviews: subviews, cache: &cache)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout AnyLayout.Cache) {
-        guard let chart = subviews.first else { return }
-        let controls = subviews.dropFirst()
-        let width = ProposedViewSize(width: bounds.width, height: nil)
-        let heights = controls.map { $0.sizeThatFits(width).height }
-        let chartHeight = bounds.height - heights.reduce(0, +)
-        guard chartHeight > 0 else {
-            stack.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
-            return
-        }
-        // Only the chart expands. Give it the final size after measuring the
-        // composer and navigator, so their layout never sizes the chart provisionally.
-        chart.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top,
-                    proposal: ProposedViewSize(width: bounds.width, height: chartHeight))
-        var y = bounds.minY + chartHeight
-        for (control, height) in zip(controls, heights) {
-            control.place(at: CGPoint(x: bounds.midX, y: y), anchor: .top,
-                          proposal: ProposedViewSize(width: bounds.width, height: height))
-            y += height
-        }
-    }
-}
-
-// Defer the position read until the modifier body. Constructing a Binding
-// would read it during chart creation and subscribe the chart to scroll changes.
-private struct VerticalHistoryScrollMemory: ViewModifier {
-    let atLatest: () -> Bool
-
-    func body(content: Content) -> some View {
-        content.rememberSessionScroll("workflow-vertical", when: !atLatest())
-    }
-}
-
-private struct VerticalHistoryInitialAnchor: ViewModifier {
-    let atLatest: () -> Bool
-
-    func body(content: Content) -> some View {
-        content.modifier(ActivityInitialAnchor(followsLatest: atLatest()))
     }
 }
 
