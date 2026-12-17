@@ -1003,19 +1003,25 @@ struct Verify {
                 WorkflowView.feedControlTarget = nil
                 RequestDetails.sendAnswerTarget = nil
             }
-            let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 900), scheme: .dark)
-            defer { window.close() }
-            func choose(_ index: Int) async throws {
-                func find(in view: NSView) -> NSSegmentedControl? {
-                    if let control = view as? NSSegmentedControl, control.segmentCount == 4,
-                       control.label(forSegment: 3) == "Requests" { return control }
-                    return view.subviews.lazy.compactMap(find).first
-                }
-                let picker = try requireValue(window.contentView.flatMap(find), "Missing activity picker.")
-                picker.selectedSegment = index
-                try require(picker.sendAction(picker.action, to: picker.target), "Activity picker did not send an action.")
-                try await Task.sleep(for: .milliseconds(350))
+            WorkflowView.questionTarget = { id, frame in
+                if id == request.id { controls["needs"] = frame }
             }
+            WorkflowView.filterTarget = { controls["types"] = CGRect(origin: $0, size: .zero) }
+            WorkflowView.typeTarget = { controls[$0.title] = $1 }
+            WorkflowView.latestActivityTarget = { controls["latest"] = $0 }
+            defer {
+                WorkflowView.questionTarget = nil
+                WorkflowView.latestActivityTarget = nil
+                WorkflowView.filterTarget = nil
+                WorkflowView.typeTarget = nil
+            }
+            let narrow = ProcessInfo.processInfo.environment["CODESHEPHERD_VERIFY_NARROW"] == "1"
+            let defaults = UserDefaults(suiteName: "WorkflowProbe." + UUID().uuidString)!
+            defaults.setVolatileDomain(["workflow.waterfallHeight": 150.0], forName: UserDefaults.argumentDomain)
+            let window = makeRenderWindow(WorkView(workspace: workspace).defaultAppStorage(defaults),
+                                          size: narrow ? CGSize(width: 1080, height: 730) : CGSize(width: 1420, height: 900),
+                                          scheme: narrow ? .light : .dark)
+            defer { window.close() }
             func click(_ key: String) async throws {
                 let ready = await wait(.seconds(2)) { controls[key] != nil }
                 try require(ready, "Missing control " + key)
@@ -1025,8 +1031,12 @@ struct Verify {
             }
             try await Task.sleep(for: .milliseconds(500))
             capture(window, path: directory.appending(path: "activity.png").path)
-            try await choose(2)
-            try require(controls["needs"] != nil, "Filtering tools hid the pending request entry.")
+            try await click("types")
+            try await click("Requests")
+            try await click("Agent output")
+            capture(window, path: directory.appending(path: "types.png").path)
+            try await click("types")
+            try require(controls["needs"] != nil, "Filtering hid the sidebar request entry.")
             capture(window, path: directory.appending(path: "tools.png").path)
             controls["Debug"] = nil
             try await click("needs")
@@ -1038,11 +1048,27 @@ struct Verify {
                 workspace.requests[request.id]?.resolvedByServer == true && !workspace.awaitingAcknowledgement.contains(request.id)
             }
             try require(resolved, workspace.error ?? "The filtered request was not acknowledged.")
-            try await choose(0)
+            try await click("types")
+            try await click("Requests")
+            try await click("Agent output")
+            try await click("types")
             try await click("build")
             try require(workspace.activity?.item == "build", "The command opened the wrong record.")
             capture(window, path: directory.appending(path: "output.png").path)
-            print("Verified pending request across Tools filter, inline answer, acknowledgement and command selection.")
+            workspace.clearInspectorSelection()
+            complete(["type": "commandExecution", "id": "group-command", "command": "swift test",
+                      "status": "completed", "exitCode": 0])
+            complete(["type": "mcpToolCall", "id": "group-tool", "server": "fixture", "tool": "read",
+                      "status": "completed"])
+            let batch = "batch/" + thread + "/chat-live/group-command"
+            try await click("latest")
+            capture(window, path: directory.appending(path: "collapsed.png").path)
+            try await click(batch)
+            capture(window, path: directory.appending(path: "expanded.png").path)
+            try await click("group-tool")
+            try require(workspace.activity?.item == "group-tool", "The grouped tool did not open its own record.")
+            capture(window, path: directory.appending(path: "group.png").path)
+            print("Verified activity types, sidebar reveal, inline acknowledgement and grouped tool selection.")
             return
         }
         let followup = "Keep the verification scoped"
@@ -1095,7 +1121,7 @@ struct Verify {
         let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1500, height: 800), scheme: .dark)
         defer { window.close() }
         let toolbarReady = await wait(.seconds(2)) { questionFrames[runningQuestion.id] != nil }
-        try require(toolbarReady, "The pending question did not appear next to the composer.")
+        try require(toolbarReady, "The pending question did not appear in the sidebar.")
         let frame = try requireValue(questionFrames[runningQuestion.id], "Missing question entry in Live activity.")
         let host = try requireValue(window.contentView, "Missing native host.")
         // Other offscreen windows can still publish global toolbar frames. Measure this window directly.
@@ -1851,15 +1877,21 @@ struct Verify {
         ]], received: now.addingTimeInterval(-111))
         var filterFrame: CGRect?
         var jumpFrame: CGRect?
-        WorkflowView.messageFilterTarget = { filterFrame = $0 }
+        var typeButton: CGPoint?
+        WorkflowView.filterTarget = { typeButton = $0 }
+        WorkflowView.typeTarget = { if $0 == .user { filterFrame = $1 } }
         WorkflowView.jumpToLatestTarget = { jumpFrame = $0.isEmpty ? nil : $0 }
         defer {
-            WorkflowView.messageFilterTarget = nil
+            WorkflowView.filterTarget = nil
+            WorkflowView.typeTarget = nil
             WorkflowView.jumpToLatestTarget = nil
             WorkflowView.liveActivityFrameTarget = nil
             WorkflowView.liveActivityTarget = nil
         }
-        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1200, height: 730), scheme: .dark)
+        let defaults = UserDefaults(suiteName: "WorkflowScroll." + UUID().uuidString)!
+        defaults.setVolatileDomain(["workflow.waterfallHeight": 150.0], forName: UserDefaults.argumentDomain)
+        let window = makeRenderWindow(WorkView(workspace: workspace).defaultAppStorage(defaults),
+                                      size: CGSize(width: 1200, height: 730), scheme: .dark)
         defer {
             _ = window.makeFirstResponder(nil)
             window.close()
@@ -1909,10 +1941,35 @@ struct Verify {
         let reviewInput = try requireValue(reviewInputFrame, "Live activity did not show Guardian review input.")
         try require(reviewResult != nil && reviewInput.height <= Theme.LiveActivity.rowHeight + 1,
                     "Live activity must show both the Guardian result and a compact review input row.")
-        try pressSessionRow(CGPoint(x: reviewInput.midX, y: reviewInput.midY), in: window)
+        // Only click the live frame after lazy row positions settle.
+        let clip = scroll.contentView
+        let viewport = clip.convert(clip.bounds, to: nil)
+        let advance = min(scroll.contentView.bounds.minY, max(0, window.frame.height - reviewInput.midY - viewport.midY))
+        if advance > 0 { try scrollConversationTowardHistory(scroll, pixels: Int32(advance.rounded())) }
+        let reviewVisible = await wait(.seconds(3)) {
+            host.layoutSubtreeIfNeeded()
+            guard let frame = reviewInputFrame else { return false }
+            return viewport.contains(CGPoint(x: frame.midX, y: window.frame.height - frame.midY))
+        }
+        try require(reviewVisible, "Review outside viewport: \(String(describing: reviewInputFrame)), viewport \(viewport), offset \(clip.bounds), advance \(advance)")
+        let visibleInput = try requireValue(reviewInputFrame, "Missing visible review input.")
+        try pressSessionRow(CGPoint(x: visibleInput.minX + 46, y: visibleInput.midY), in: window)
         try require(workspace.activity?.detail == reviewContent, "The review input row did not open its full text.")
+        let openedReview = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return (reviewInputFrame?.height ?? 0) > visibleInput.height
+        }
+        try require(openedReview, "The inline Guardian review did not expand.")
         capture(window, path: directory.appending(path: "Guardian-Review-Input.png").path)
         workspace.clearInspectorSelection()
+        let closedReview = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return reviewInputFrame?.height == visibleInput.height
+        }
+        try require(closedReview, "The inline Guardian review did not collapse.")
+        if let jumpFrame {
+            try pressWorkflowControl(CGPoint(x: jumpFrame.midX, y: jumpFrame.midY), in: window)
+        }
         let returnedToFeed = await wait(.seconds(2)) { atBottom() && follow.current }
         try require(returnedToFeed, "Closing review input did not return to the latest activity.")
         let userID = thread + "/scroll-turn/mine"
@@ -1934,7 +1991,7 @@ struct Verify {
         }
         let userVisible = await wait(.seconds(2), for: wholeMessageVisible)
         capture(window, path: directory.appending(path: "Workflow-Long-Latest.png").path)
-        try require(userVisible, "Live activity clipped the latest message. Row: \(String(describing: userRow)), viewport: \(scroll.contentView.bounds).")
+        try require(userVisible, "Live activity clipped the latest message. Row: \(String(describing: userRow)), viewport: \(scroll.contentView.bounds), doc \(String(describing: scroll.documentView?.bounds)), following \(follow.current), clip \(clip.convert(clip.bounds, to: nil)), window \(window.frame.height).")
         func renderedMessage(in view: NSView) -> NSTextView? {
             if let text = view as? NSTextView, !text.isEditable,
                text.string.contains("The final line should be visible.") { return text }
@@ -1964,23 +2021,39 @@ struct Verify {
         try require(stayedVisible, "Expanding the composer cut off the latest message.")
         draft.edit("")
         let fullHeight = try requireValue(scroll.documentView, "Missing feed with the user message.").bounds.height
+        let menuPoint = try requireValue(typeButton, "Missing Activity types.")
+        try pressWorkflowControl(menuPoint, in: window)
+        let menuReady = await wait(.seconds(2)) { filterFrame != nil }
+        try require(menuReady, "Activity types did not open.")
         let filter = try requireValue(filterFrame, "The Your messages filter did not render.")
         try pressWorkflowControl(CGPoint(x: filter.minX + 6, y: filter.midY), in: window)
-        let showsMessages = workspace.sessionViewState(for: thread).value("/workflow.activity.myMessages", initial: true)
+        let hiddenTypes = workspace.sessionViewState(for: thread).value("/workflow.hiddenTypes", initial: Set<WorkflowActivityType>())
         let hidden = await wait(.seconds(2)) {
             host.layoutSubtreeIfNeeded()
-            return !showsMessages.current && (scroll.documentView?.bounds.height ?? fullHeight) <= fullHeight - 12
+            return hiddenTypes.current.contains(.user) && (scroll.documentView?.bounds.height ?? fullHeight) <= fullHeight - 12
         }
         try require(hidden, "Your messages did not filter the feed.")
         let hiddenFilter = try requireValue(filterFrame, "The Your messages filter disappeared.")
         try pressWorkflowControl(CGPoint(x: hiddenFilter.minX + 6, y: hiddenFilter.midY), in: window)
         let shownAgain = await wait(.seconds(2)) {
             host.layoutSubtreeIfNeeded()
-            return showsMessages.current && (scroll.documentView?.bounds.height ?? 0) >= fullHeight - 4
+            return !hiddenTypes.current.contains(.user) && (scroll.documentView?.bounds.height ?? 0) >= fullHeight - 4
         }
         try require(shownAgain, "The user's message did not return when the filter was enabled.")
+        try pressWorkflowControl(try requireValue(typeButton, "Missing Activity types."), in: window)
+        // Dismissing the overlay takes a run-loop turn before the feed receives clicks.
+        try await Task.sleep(for: .milliseconds(250))
+        let restored = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return wholeMessageVisible()
+        }
+        try require(restored, "The restored message did not return to the viewport.")
+        capture(window, path: directory.appending(path: "Workflow-Restored.png").path)
         let row = try requireValue(userRow, "Missing message row after enabling Your messages.")
-        try pressWorkflowControl(CGPoint(x: row.minX + 10, y: row.minY + Theme.LiveActivity.rowHeight / 2), in: window)
+        func clickMessageSource(_ bounds: CGRect) throws {
+            try pressSessionRow(CGPoint(x: bounds.minX + Theme.LiveActivity.inset + 30, y: bounds.minY + 18), in: window)
+        }
+        try clickMessageSource(row)
         try require(workspace.activity?.id == userID && workspace.activity?.detail == message,
                     "Opening a message did not select its full text.")
         func messageViews(in view: NSView) -> Int {
@@ -1996,7 +2069,7 @@ struct Verify {
         try require(expanded, "Message details must fit below the original Markdown without repeating it.")
         capture(window, path: directory.appending(path: "Workflow-Latest.png").path)
         let openRow = try requireValue(userRow, "Missing expanded message.")
-        try pressWorkflowControl(CGPoint(x: openRow.minX + 10, y: openRow.minY + Theme.LiveActivity.rowHeight / 2), in: window)
+        try clickMessageSource(openRow)
         let collapsed = await wait(.seconds(2)) {
             host.layoutSubtreeIfNeeded()
             return workspace.selectedActivity == nil && abs((userRow?.height ?? 0) - row.height) < 1
@@ -3665,7 +3738,7 @@ struct Verify {
         }
         let down = try event(.leftMouseDown)
         let up = try event(.leftMouseUp)
-        if target is NSButton || target is NSSegmentedControl {
+        if target is NSButton || target is NSSegmentedControl || target is NSTextView {
             NSApp.postEvent(up, atStart: true)
             target.mouseDown(with: down)
         } else {

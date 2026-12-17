@@ -63,6 +63,17 @@ struct SessionRemembered<Value>: DynamicProperty {
 @MainActor
 final class SessionScrollOffset {
     var point: CGPoint?
+    weak var viewport: NSClipView?
+
+    func scrollToBottom() {
+        guard let viewport, let scroll = viewport.enclosingScrollView,
+              let document = scroll.documentView else { return }
+        scroll.layoutSubtreeIfNeeded()
+        let bottom = document.frame.maxY - viewport.bounds.height
+        guard bottom > viewport.bounds.minY + 1 else { return }
+        viewport.scroll(to: CGPoint(x: viewport.bounds.minX, y: bottom))
+        scroll.reflectScrolledClipView(viewport)
+    }
 }
 
 // Place this marker inside the scroll content so it binds to the nearest scroll view.
@@ -109,6 +120,7 @@ private struct SessionScrollMemory: NSViewRepresentable {
             ready = false
             guard let nextClip else { return }
 
+            saved.viewport = nextClip
             nextClip.postsBoundsChangedNotifications = true
             NotificationCenter.default.addObserver(self, selector: #selector(storeOffset),
                                                    name: NSView.boundsDidChangeNotification, object: nextClip)
@@ -412,6 +424,7 @@ struct WorkView: View {
                             .font(.subheadline).foregroundStyle(.secondary)
                             .padding(.horizontal, 8).padding(.vertical, 7)
                     }
+                    let measuringQuestion = WorkflowView.questionTarget != nil
                     ForEach(pending) { request in
                         sideRow(workspace.sessions[request.thread]?.alias ??
                                 workspace.sessions[workspace.root(for: request.thread)]?.title ?? "Codex session",
@@ -420,6 +433,11 @@ struct WorkView: View {
                                 showArrow: true) {
                             if request.questions.isEmpty { workspace.select(request) }
                             else { workspace.selectWorkflowRequest(request) }
+                        }
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            measuringQuestion ? proxy.frame(in: .global) : .zero
+                        } action: { frame in
+                            if !frame.isEmpty { WorkflowView.questionTarget?(request.id, frame) }
                         }
                     }
                     ForEach(ruleHits.reversed()) { hit in

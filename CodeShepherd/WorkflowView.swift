@@ -15,7 +15,7 @@ struct WorkflowView: View {
     @MainActor static var arrivalAnimation: ((CGFloat) -> Void)?
     @MainActor static var timeRulerTarget: ((CGRect) -> Void)?
     @MainActor static var questionTarget: ((String, CGRect) -> Void)?
-    @MainActor static var messageFilterTarget: ((CGRect) -> Void)?
+    @MainActor static var typeTarget: ((WorkflowActivityType, CGRect) -> Void)?
     @MainActor static var jumpToLatestTarget: ((CGRect) -> Void)?
     @MainActor static var latestActivityTarget: ((CGRect) -> Void)?
     @MainActor static var liveActivityRead: (() -> Void)?
@@ -26,7 +26,7 @@ struct WorkflowView: View {
 
     enum Measurement {
         case layout(Duration, detailIDs: [String])
-        case filter(Set<WorkflowCategory>)
+        case filter(Set<WorkflowActivityType>)
         case zoom(DateInterval?)
         case range(DateInterval)
         case scrolledRange(DateInterval)
@@ -79,23 +79,12 @@ struct WorkflowView: View {
     var explain: ((Workspace.WorkflowSelection) -> Void)?
     var submittedMessage: UUID? = nil
     private typealias Feed = Theme.LiveActivity
-    private enum FeedKind: String, CaseIterable {
-        case all = "All", output = "Agent output", tools = "Tools", requests = "Requests"
-    }
-
     private struct FeedFilter: Equatable {
-        var kind = FeedKind.all
         var agent: String?
         var search = ""
 
         func includes(_ span: Span) -> Bool {
             if let agent, agent != span.thread { return false }
-            switch kind {
-            case .all: break
-            case .output: guard span.item?.kind == "agentMessage" else { return false }
-            case .tools: guard span.toolKind != nil || span.category == .tools || span.category == .hooks else { return false }
-            case .requests: guard span.request != nil else { return false }
-            }
             guard !search.isEmpty else { return true }
             if span.name.localizedStandardContains(search) { return true }
             if let request = span.request {
@@ -108,7 +97,7 @@ struct WorkflowView: View {
         }
 
         func includes(_ command: SessionShellCommand, root: String) -> Bool {
-            (agent == nil || agent == root) && (kind == .all || kind == .tools) &&
+            (agent == nil || agent == root) &&
                 (search.isEmpty || command.command.localizedStandardContains(search)
                     || command.result?.output.localizedStandardContains(search) == true)
         }
@@ -126,10 +115,9 @@ struct WorkflowView: View {
     @MainActor static var pendingFrameTarget: ((String, CGRect) -> Void)?
 
     @SessionRemembered("workflow.zoom") private var zoom: DateInterval? = nil
-    @SessionRemembered("workflow.hiddenCategories") private var hidden: Set<WorkflowCategory> = []
-    @SessionRemembered("workflow.filtersOpen") private var showingFilters = false
+    @SessionRemembered("workflow.hiddenTypes") private var hidden: Set<WorkflowActivityType> = []
+    @VisitState private var showingFilters = false
     @SessionRemembered("workflow.follow") private var followOverride: Bool? = nil
-    @SessionRemembered("workflow.activity.myMessages") private var showsMyMessages = true
     @SessionRemembered("workflow.expandedDeliveryCheck") private var expandedDeliveryCheck: String? = nil
     @SessionRemembered("workflow.frozen") private var frozenRange = FrozenWorkflowRange()
     @VisitState private var related: Set<String> = []
@@ -143,7 +131,6 @@ struct WorkflowView: View {
     @State private var resizingFrom: Double?
     @VisitState private var hoveredRow: String? = nil
     @VisitState private var feedJump: FeedJump? = nil
-    @SessionRemembered("workflow.pendingFocus") private var pendingFocus: String? = nil
 
     private struct FeedJump: Equatable {
         let nonce = UUID()
@@ -171,14 +158,7 @@ struct WorkflowView: View {
 
     @ViewBuilder
     private func content(_ layout: Layout) -> some View {
-        if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                horizontalFeed(layout, colors: WorkflowPalette.colors(from: colorData), live: false)
-                liveActivity().id(root)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
+        Group {
             let colors = WorkflowPalette.colors(from: colorData)
             let live = hasLiveActivity(layout)
             let measuresFilter = Self.filterTarget != nil
@@ -190,21 +170,7 @@ struct WorkflowView: View {
                 HStack {
                     navigation(full, viewport: viewport, live: live)
                     Spacer()
-                    ViewThatFits(in: .horizontal) {
-                        blockLegend(colors).fixedSize()
-                        Color.clear.frame(width: 0, height: 0)
-                    }
-                    Button {
-                        showingFilters.toggle()
-                    } label: {
-                        Label("Filters", systemImage: "line.3.horizontal.decrease")
-                    }
-                    .accessibilityIdentifier("workflow-filters")
-                    .onGeometryChange(for: CGRect.self) { proxy in
-                        measuresFilter ? proxy.frame(in: .global) : .zero
-                    } action: { frame in
-                        if !frame.isEmpty { Self.filterTarget?(CGPoint(x: frame.midX, y: frame.midY)) }
-                    }
+                    activityControls(layout, colors: colors, measuresFilter: measuresFilter)
                     Toggle("Follow Live", isOn: Binding(get: { live && following }, set: setFollowing))
                         .toggleStyle(.switch)
                         .fixedSize()
@@ -219,12 +185,16 @@ struct WorkflowView: View {
                 }
                 .controlSize(.small)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                if showingFilters {
-                    filters(colors)
-                }
+                .padding(.vertical, 5)
                 Divider()
-                timeline(layout, full: full, latest: bounds.latest, live: live, colors: colors)
+                Group {
+                    if !layout.hasItems && layout.waits.isEmpty && layout.lanes.allSatisfy({ $0.turns.isEmpty }) {
+                        horizontalFeed(layout, colors: colors, live: false)
+                        liveActivity().id(root)
+                    } else {
+                        timeline(layout, full: full, latest: bounds.latest, live: live, colors: colors)
+                    }
+                }
                     .onChange(of: live && following, initial: true) { _, isFollowing in
                         if isFollowing {
                             frozen = nil
@@ -249,9 +219,10 @@ struct WorkflowView: View {
                         let thread = workspace.activity?.thread ?? workspace.request?.thread
                             ?? workspace.selectedTurn.flatMap { workspace.turns[$0]?.thread } ?? workspace.selectedWorkflowAgent
                         if let item = workspace.activity, let session = workspace.sessions[item.thread] {
-                            hidden.remove(WorkflowCategory(item: item, session: session))
+                            hidden.remove(WorkflowActivityType(kind: item.kind, category: WorkflowCategory(item: item, session: session)))
                         }
                         if workspace.request != nil { hidden.remove(.requests) }
+                        if workspace.selectedTurn != nil { hidden.remove(.turns) }
                         if let id = workspace.selectedActivity ?? workspace.selectedRequest {
                             let spans = thread == root ? [layout.messages, layout.main] : [thread.flatMap { layout.agentSpans[$0] } ?? []]
                             if let span = spans.lazy.compactMap({ $0.first { $0.id == id } }).first {
@@ -281,6 +252,23 @@ struct WorkflowView: View {
                     }
                     .id(root)
             }
+            .overlayPreferenceValue(ActivityMenuAnchor.self) { anchor in
+                if showingFilters, let anchor {
+                    GeometryReader { proxy in
+                        let button = proxy[anchor]
+                        let y = button.maxY + 5
+                        Color.clear.contentShape(Rectangle()).onTapGesture { showingFilters = false }
+                        WorkflowTypeMenu(colors: colors, hidden: hidden) { value in
+                            hidden = value
+                            Self.measurement?(.filter(value))
+                        }
+                        .frame(width: Feed.menuWidth)
+                        .frame(maxHeight: max(0, proxy.size.height - y - 4), alignment: .top)
+                        .offset(x: max(0, button.maxX - Feed.menuWidth), y: y)
+                        .onExitCommand { showingFilters = false }
+                    }
+                }
+            }
         }
     }
 
@@ -296,33 +284,8 @@ struct WorkflowView: View {
         related = Set(workspace.workflowHandoffs(in: root, involving: agents).map(\.id))
     }
 
-    private func blockLegend(_ colors: [WorkflowCategory: Color]) -> some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 4) {
-                RoundedRectangle(cornerRadius: 2).fill(.indigo)
-                    .frame(width: 9, height: 9).accessibilityHidden(true)
-                Text("Agent turns")
-            }
-            ForEach(WorkflowToolKind.allCases, id: \.self) { kind in
-                HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 2).fill(kind.tint(colors))
-                        .frame(width: 9, height: 9).accessibilityHidden(true)
-                    Text(kind.legendTitle)
-                }
-            }
-            ForEach([WorkflowCategory.agents, .requests]) { category in
-                HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 2).fill(colors[category, default: category.defaultColor])
-                        .frame(width: 9, height: 9).accessibilityHidden(true)
-                    Text(category == .agents ? "Handoffs" : category.title)
-                }
-            }
-        }
-        .font(.caption).foregroundStyle(.secondary)
-    }
-
     private func navigation(_ full: DateInterval, viewport: DateInterval, live: Bool) -> some View {
-        let measuresLatest = Self.latestActivityTarget != nil
+        let measuresLatest = Self.latestActivityTarget != nil || Self.jumpToLatestTarget != nil
         return HStack(spacing: 8) {
             Button {
                 let start = max(full.start, viewport.start.addingTimeInterval(-viewport.duration))
@@ -331,7 +294,7 @@ struct WorkflowView: View {
                 Label("Earlier", systemImage: "chevron.left")
             }
             .disabled(viewport.start <= full.start)
-            Button("Latest") {
+            Button(unread > 0 && !followsFeed ? "\(unread) new" : "Latest") {
                 feedJump = FeedJump(id: nil)
                 if live {
                     zoom = nil
@@ -344,17 +307,13 @@ struct WorkflowView: View {
             .onGeometryChange(for: CGRect.self) { proxy in
                 measuresLatest ? proxy.frame(in: .global) : .zero
             } action: { frame in
-                if measuresLatest { Self.latestActivityTarget?(frame) }
+                if measuresLatest {
+                    Self.latestActivityTarget?(frame)
+                    Self.jumpToLatestTarget?(frame)
+                }
             }
         }
         .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func filters(_ colors: [WorkflowCategory: Color]) -> some View {
-        WorkflowFilters(colors: colors, readHidden: { hidden }) { category, visible in
-            if visible { hidden.remove(category) } else { hidden.insert(category) }
-            Self.measurement?(.filter(hidden))
-        }
     }
 
     private func hasLiveActivity(_ layout: Layout) -> Bool {
@@ -391,7 +350,7 @@ struct WorkflowView: View {
                                  colors: [WorkflowCategory: Color]) -> some View {
         VStack(spacing: 0) {
             let height = min(CGFloat(waterfallHeight), max(28, size.height - 210))
-            sessionNavigator(layout, full: full, live: live)
+            sessionNavigator(layout, full: full, live: live, colors: colors)
             if height >= 128 {
                 horizontalChart(layout, size: CGSize(width: size.width, height: height - 28),
                                 domain: full, now: live ? latest : nil, colors: colors)
@@ -481,43 +440,39 @@ struct WorkflowView: View {
         }
     }
 
-    private func activityHeader(_ layout: Layout, pending: [HumanRequest] = []) -> some View {
-        HStack(spacing: 10) {
-            ViewThatFits {
-                Label("Live activity", systemImage: "waveform").font(.caption.weight(.semibold))
-                Image(systemName: "waveform").accessibilityLabel("Live activity")
-            }
-            if let first = pending.first {
-                Button {
-                    let next = pending.firstIndex { $0.id == pendingFocus }.map { pending[($0 + 1) % pending.count] } ?? first
-                    pendingFocus = next.id
-                    workspace.selectWorkflowRequest(next)
-                    feedJump = FeedJump(id: next.id)
-                } label: {
-                    Text("Needs you · \(pending.count)").foregroundStyle(.orange).font(Feed.metadata.bold())
-                }.buttonStyle(.plain).fixedSize()
-                .help("Go to next pending request")
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-                    Self.questionTarget?(first.id, frame)
-                    Self.feedControlTarget?("needs", frame)
-                }.id(first.id)
-            } else if !layout.pendingThreads.isEmpty {
-                Label("Needs you", systemImage: "clock").foregroundStyle(.orange).font(Feed.metadata)
-            }
-            Spacer(minLength: 0)
+    private func activityControls(_ layout: Layout, colors: [WorkflowCategory: Color], measuresFilter: Bool) -> some View {
+        HStack(spacing: Feed.columnSpacing) {
             if searchOpen {
                 TextField("Find activity", text: $feedFilter.search)
-                    .textFieldStyle(.roundedBorder).frame(maxWidth: 170)
+                    .textFieldStyle(.roundedBorder).frame(minWidth: 64, maxWidth: 170)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) {
+                        ForEach(WorkflowActivityType.allCases.filter { !hidden.contains($0) }, id: \.self) { type in
+                            RoundedRectangle(cornerRadius: 2).fill(type.tint(colors))
+                                .frame(width: 9, height: 9).help(type.title).accessibilityLabel(type.title)
+                        }
+                    }.fixedSize()
+                    Color.clear.frame(width: 0, height: 0)
+                }
             }
-            ViewThatFits {
-                Picker("Activity", selection: $feedFilter.kind) {
-                    ForEach(FeedKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
-                Menu(feedFilter.kind.rawValue) {
-                    Picker("Activity", selection: $feedFilter.kind) {
-                        ForEach(FeedKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            Button {
+                showingFilters.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Text("Activity types")
+                    if !hidden.isEmpty {
+                        Text("· \(WorkflowActivityType.allCases.count - hidden.count)/\(WorkflowActivityType.allCases.count)")
+                            .monospacedDigit()
                     }
-                }.fixedSize()
+                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                }
+            }
+            .fixedSize()
+            .accessibilityIdentifier("workflow-filters")
+            .anchorPreference(key: ActivityMenuAnchor.self, value: .bounds) { $0 }
+            .onGeometryChange(for: CGRect.self) { measuresFilter ? $0.frame(in: .global) : .zero } action: { frame in
+                if !frame.isEmpty { Self.filterTarget?(CGPoint(x: frame.midX, y: frame.midY)) }
             }
             Menu {
                 Picker("Agent", selection: $feedFilter.agent) {
@@ -537,10 +492,16 @@ struct WorkflowView: View {
             } label: {
                 Image(systemName: searchOpen ? "xmark.circle" : "magnifyingglass").frame(width: 24, height: 24)
             }.buttonStyle(.plain).help(searchOpen ? "Clear search" : "Find activity")
+            Button {
+                guard let reply = layout.feed.last(where: { event in
+                    guard let span = event.span, span.item?.kind == "agentMessage" else { return false }
+                    return !hidden.contains(span.activityType) && feedFilter.includes(span)
+                }) else { return }
+                feedJump = FeedJump(id: reply.id)
+            } label: { Image(systemName: "text.bubble").frame(width: 24, height: 24) }
+            .buttonStyle(.plain).help("Jump to latest agent reply")
+            .accessibilityLabel("Jump to latest agent reply")
         }
-        .controlSize(.small)
-        .padding(.horizontal, 8)
-        .frame(height: 24)
         .onChange(of: layout.threads) {
             if let id = feedFilter.agent, !layout.threads.contains(id) { feedFilter.agent = nil }
         }
@@ -575,24 +536,35 @@ struct WorkflowView: View {
     }
 
     private enum FeedEvent: Identifiable {
-        case activity(Span), shell(SessionShellCommand), group(Span, Int)
+        case activity(Span), member(Span), shell(SessionShellCommand), group(Span, OperationSummary)
 
         var id: String {
             switch self {
-            case .activity(let span): span.id
+            case .activity(let span), .member(let span): span.id
             case .group(let span, _): "batch/" + span.id
             case .shell(let command): command.id.uuidString
             }
         }
         var date: Date {
             switch self {
-            case .activity(let span), .group(let span, _): span.start
+            case .activity(let span), .member(let span), .group(let span, _): span.start
             case .shell(let command): command.started
             }
         }
         var span: Span? {
             if case .activity(let span) = self { return span }
+            if case .member(let span) = self { return span }
             return nil
+        }
+    }
+
+    private struct OperationSummary {
+        let last: Date
+        let counts: [WorkflowActivityType: Int]
+        var label: String {
+            [.shell, .mcp, .tool, .hooks].compactMap { (kind: WorkflowActivityType) in
+                counts[kind].map { "\(kind.title) · \($0)" }
+            }.joined(separator: "    ")
         }
     }
 
@@ -606,23 +578,25 @@ struct WorkflowView: View {
         while i < events.count {
             let first = events[i]
             i += 1
-            guard let span = first.span, let item = span.item, !span.failed, !span.current, !recovered.contains(span.id),
-                  span.isRoutineHook || (item.kind == "commandExecution" && item.exitCode == 0) else {
+            guard let span = first.span, let item = span.item, span.canGroup, !recovered.contains(span.id) else {
                 result.append(first)
                 continue
             }
             let start = i - 1
-            while i < events.count, let next = events[i].span, !next.current, !next.failed, !recovered.contains(next.id),
-                  let other = next.item, other.kind == item.kind, other.thread == item.thread,
-                  other.turn == item.turn, next.isRoutineHook || other.exitCode == 0 { i += 1 }
+            while i < events.count, let next = events[i].span, next.canGroup, !recovered.contains(next.id),
+                  let other = next.item, other.thread == item.thread, other.turn == item.turn { i += 1 }
             if i == start + 1 { result.append(first); continue }
-            let group = FeedEvent.group(span, i - start)
-            result.append(group)
             let members = events[start..<i]
+            var counts: [WorkflowActivityType: Int] = [:]
+            for member in members {
+                if let type = member.span?.activityType { counts[type, default: 0] += 1 }
+            }
+            let group = FeedEvent.group(span, OperationSummary(last: events[i - 1].date, counts: counts))
+            result.append(group)
             if openGroups.contains(group.id) {
-                result.append(contentsOf: members)
-            } else if let selected = members.first(where: { $0.id == selectedID }) {
-                result.append(selected)
+                result.append(contentsOf: members.compactMap { $0.span.map(FeedEvent.member) })
+            } else if let selected = members.first(where: { $0.id == selectedID })?.span {
+                result.append(.member(selected))
             }
         }
         return result
@@ -631,11 +605,11 @@ struct WorkflowView: View {
     @SessionRemembered("workflow.feed.unread") private var unread = 0
     @SessionRemembered("workflow.activity.follow") private var followsFeed = true
     @VisitState private var userScrolling = false
+    @SessionRemembered("scroll/workflow-activity") private var feedOffset = SessionScrollOffset()
 
     private struct FeedScope: Equatable {
         let filter: FeedFilter
-        let hidden: Set<WorkflowCategory>
-        let showsMyMessages: Bool
+        let hidden: Set<WorkflowActivityType>
         let focus: String?
         let selected: String?
     }
@@ -647,53 +621,25 @@ struct WorkflowView: View {
 
     private func horizontalFeed(_ layout: Layout, colors: [WorkflowCategory: Color], live: Bool) -> some View {
         let pending = layout.waits.reversed().filter { $0.finished == nil }
-        let focus = pending.first { $0.id == pendingFocus }?.id
+        let focus = pending.first { $0.id == workspace.selectedRequest }?.id
         let filter = feedFilter
         let shell = workspace.chatShellCommands[root] ?? []
-        let scope = FeedScope(filter: filter, hidden: hidden, showsMyMessages: showsMyMessages,
+        let scope = FeedScope(filter: filter, hidden: hidden,
                               focus: focus, selected: pending.isEmpty ? nil : workspace.selectedActivity)
         let events = layout.filteredEvents(for: scope, pending: pending)
-        let commands = shell.filter { !hidden.contains(.tools) && filter.includes($0, root: root) }
+        let commands = shell.filter { !hidden.contains(.shell) && filter.includes($0, root: root) }
         let visible = commands.isEmpty ? events : (events + commands.map(FeedEvent.shell)).sorted { $0.date < $1.date }
         let selected = workspace.selectedActivity ?? workspace.selectedRequest
-        let reply = visible.last { $0.span?.item?.kind == "agentMessage" }
         return VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                activityHeader(layout, pending: pending)
-                if !visible.isEmpty, !followsFeed || (live && !following) {
-                    Button {
-                        if live { zoom = nil; frozen = nil; setFollowing(true) }
-                        feedJump = FeedJump(id: nil)
-                    } label: {
-                        Label(unread > 0 ? "\(unread) new" : "Latest", systemImage: "arrow.down")
-                    }
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { Self.jumpToLatestTarget?($0) }
-                    .controlSize(.small).fixedSize()
-                }
-                WorkflowMessageFilter(isOn: $showsMyMessages).fixedSize()
-                if let reply {
-                    Button {
-                        followsFeed = false
-                        feedJump = FeedJump(id: reply.id)
-                    } label: { Image(systemName: "text.bubble").frame(width: 24, height: 24) }
-                    .buttonStyle(.plain).help("Jump to latest agent reply")
-                    .accessibilityLabel("Jump to latest agent reply")
-                }
-            }
-            .padding(.horizontal, 8).frame(height: Feed.header)
-            Divider()
             if workspace.workflowInspectorDestination != nil && selected == nil {
                 inlineDetails
             }
             feedScroll(visible, scope: scope, hasShell: !commands.isEmpty, layout: layout, colors: colors, live: live)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: feedFilter) { pendingFocus = nil }
-        .onChange(of: hidden) { pendingFocus = nil }
-        .onChange(of: pending.map(\.id)) {
-            if focus == nil, let previous = pendingFocus {
-                if workspace.selectedRequest == previous { workspace.clearInspectorSelection() }
-                pendingFocus = nil
+        .onChange(of: workspace.selectedRequest, initial: true) {
+            if let id = workspace.selectedRequest, pending.contains(where: { $0.id == id }) {
+                feedJump = FeedJump(id: id)
             }
         }
     }
@@ -892,7 +838,9 @@ struct WorkflowView: View {
                                 .modifier(WorkflowArrivalEffect(arrival: layout.arrivals[event.span?.activityIdentity ?? event.id],
                                                                 displacement: 4))
                         }
-                        .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: { frame in
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            measure ? proxy.frame(in: .global) : .zero
+                        } action: { frame in
                             guard measure, !frame.isEmpty else { return }
                             if pending { Self.pendingFrameTarget?(event.id, frame) }
                             if Self.liveActivityTarget?.id == event.id {
@@ -934,6 +882,7 @@ struct WorkflowView: View {
                 if tracking, !userScrolling, !new.isAtBottom, let tail,
                    new.viewport != old.viewport || new.contentHeight != old.contentHeight {
                     scroll.scrollTo(tail.id, anchor: .bottom)
+                    followMeasuredBottom(live: live)
                 }
             }
             .onChange(of: inspectedShellID) {
@@ -944,8 +893,10 @@ struct WorkflowView: View {
                 else if tracking, let tail { scroll.scrollTo(tail.id, anchor: .bottom) }
             }
             .onChange(of: FeedSnapshot(scope: scope, ids: ids)) { old, new in
-                if tracking, let tail { scroll.scrollTo(tail.id, anchor: .bottom) }
-                else if old.scope != new.scope { unread = 0 }
+                if tracking, let tail {
+                    scroll.scrollTo(tail.id, anchor: .bottom)
+                    followMeasuredBottom(live: live)
+                } else if old.scope != new.scope { unread = 0 }
                 else if let last = old.ids.last, let index = new.ids.lastIndex(of: last) {
                     unread += new.ids.count - index - 1
                 }
@@ -963,8 +914,23 @@ struct WorkflowView: View {
                 guard let jump = feedJump else { return }
                 followsFeed = jump.id == nil
                 if let id = jump.id { scroll.scrollTo(id, anchor: .center) }
-                else if let tail { unread = 0; scroll.scrollTo(tail.id, anchor: .bottom) }
+                else if let tail {
+                    unread = 0
+                    scroll.scrollTo(tail.id, anchor: .bottom)
+                    followMeasuredBottom(live: live)
+                }
             }
+        }
+    }
+
+    // The lazy stack can revise its document height after scrollTo has resolved
+    // the last row. Finish against the measured clip view after that layout pass.
+    private func followMeasuredBottom(live: Bool) {
+        Task { @MainActor in
+            await Task.yield()
+            guard followsFeed, !userScrolling, !live || following,
+                  workspace.selectedActivity == nil, workspace.selectedRequest == nil else { return }
+            feedOffset.scrollToBottom()
         }
     }
 
@@ -974,47 +940,65 @@ struct WorkflowView: View {
     }
 
     private func sourceColumn(_ span: Span, tint: Color) -> some View {
-        HStack(spacing: 9) {
-            Group {
-                if span.start != .distantPast {
-                    Text(span.start, format: .dateTime.hour().minute().second()).monospacedDigit()
-                } else { Color.clear.frame(height: 1) }
-            }.font(Feed.metadata).foregroundStyle(.secondary).frame(width: Feed.timestampWidth, alignment: .leading)
+        HStack(spacing: Feed.columnSpacing) {
             WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 16)
             Text(bubbleSource(span)).font(Feed.sourceFont).lineLimit(1)
                 .foregroundStyle(span.waiting || span.failed || span.isChatMessage ? tint : .secondary)
         }.frame(width: Feed.sourceWidth, alignment: .leading)
     }
 
+    private func timestamp(_ date: Date) -> some View {
+        Text(date == .distantPast ? "" : date.formatted(.dateTime.hour().minute().second()))
+            .font(Feed.metadata).monospacedDigit().foregroundStyle(.secondary)
+            .frame(minWidth: Feed.timestampWidth, alignment: .trailing).fixedSize()
+    }
+
     @ViewBuilder
     private func feedRow(_ event: FeedEvent, layout: Layout, colors: [WorkflowCategory: Color]) -> some View {
         switch event {
-        case .group(let span, let count):
+        case .group(let span, let summary):
             let expanded = openGroups.contains(event.id)
+            let measuring = Self.feedControlTarget != nil
             Button {
                 if expanded { openGroups.remove(event.id) } else { openGroups.insert(event.id) }
             } label: {
                 HStack(spacing: Feed.columnSpacing) {
-                    sourceColumn(span, tint: span.tint(colors))
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    Text(span.isRoutineHook ? "Hooks · \(count)" : "Commands · \(count)")
-                    Spacer()
+                        .font(.caption2.weight(.semibold))
+                    Text(bubbleSource(span)).font(Feed.sourceFont.weight(.medium)).foregroundStyle(.primary)
+                    if span.start != .distantPast {
+                        ViewThatFits {
+                            HStack(spacing: 3) {
+                                Text(span.start, format: .dateTime.hour().minute().second())
+                                Text("–")
+                                Text(summary.last, format: .dateTime.hour().minute().second())
+                            }.monospacedDigit().fixedSize()
+                            EmptyView()
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Text(summary.label).multilineTextAlignment(.trailing)
                 }
-                .font(Feed.metadata).foregroundStyle(.secondary).padding(.vertical, 5)
-                .padding(.horizontal, Feed.inset + 8).contentShape(Rectangle())
+                .font(Feed.metadata).foregroundStyle(.secondary).padding(.vertical, 7)
+                .padding(.horizontal, Feed.columnSpacing).contentShape(Rectangle())
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: Feed.blockRadius))
             }.buttonStyle(.plain)
+                .onGeometryChange(for: CGRect.self) { measuring ? $0.frame(in: .global) : .zero } action: {
+                    Self.feedControlTarget?(event.id, $0)
+                }
+                .padding(.leading, Feed.readingInset + 8).padding(.trailing, Feed.inset + 8)
+                .padding(.vertical, 3)
+                .accessibilityValue(expanded ? Text("Expanded") : Text("Collapsed"))
         case .shell(let command):
             VStack(alignment: .leading, spacing: 4) {
                 Button { openShell?(command) } label: {
                     HStack(spacing: Feed.columnSpacing) {
-                        HStack(spacing: 9) {
-                            Text(command.started, format: .dateTime.hour().minute().second())
-                                .monospacedDigit().frame(width: Feed.timestampWidth, alignment: .leading)
-                            Label("Local shell", systemImage: "terminal").font(Feed.sourceFont)
-                        }.frame(width: Feed.sourceWidth, alignment: .leading).foregroundStyle(.secondary)
+                        Label("Local shell", systemImage: "terminal").font(Feed.sourceFont)
+                            .frame(width: Feed.sourceWidth, alignment: .leading).foregroundStyle(.secondary)
                         Text(verbatim: "! " + command.command).font(Feed.commandFont).lineLimit(inspectedShellID == command.id ? nil : 1)
                         Spacer()
                         if let result = command.result { Text(result.signal ? "Signal \(result.exitStatus)" : "Exit \(result.exitStatus)") }
+                        timestamp(command.started)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 if inspectedShellID == command.id {
@@ -1030,7 +1014,9 @@ struct WorkflowView: View {
                     .onAppear { WorkView.shellInspectorTarget?(command) }
                 }
             }.font(Feed.metadata).padding(.horizontal, Feed.inset + 8).padding(.vertical, 5)
-        case .activity(let span):
+        case .activity(let span), .member(let span):
+            let grouped: Bool = if case .member = event { true } else { false }
+            let operation = span.canGroup && !layout.recovered.contains(span.id)
             let selected = workspace.selectedActivity == span.id || workspace.selectedRequest == span.id
             let measuring = Self.feedControlTarget != nil
             let active = span.waiting || span.failed
@@ -1043,12 +1029,21 @@ struct WorkflowView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .top, spacing: Feed.columnSpacing) {
                     Button(action: inspect) {
-                        sourceColumn(span, tint: tint)
-                            .padding(.top, span.isReviewInput ? 0 : 1)
-                            .padding(.vertical, span.isReviewInput ? 0 : 4)
-                            .padding(.leading, Feed.inset).contentShape(Rectangle())
+                        if operation {
+                            HStack(spacing: Feed.columnSpacing) {
+                                Image(systemName: selected ? "chevron.down" : "chevron.right")
+                                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                                WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 16)
+                                if !grouped && span.thread != root {
+                                    Text(bubbleSource(span)).font(Feed.sourceFont).lineLimit(1)
+                                }
+                            }.padding(.leading, Feed.columnSpacing).contentShape(Rectangle())
+                        } else {
+                            sourceColumn(span, tint: tint)
+                                .padding(.top, span.isReviewInput ? 0 : 1)
+                                .padding(.leading, Feed.inset).contentShape(Rectangle())
+                        }
                     }.buttonStyle(.plain).help("Show activity details")
-                        .padding(.vertical, span.isReviewInput ? 0 : -4)
                     if let request = span.request, span.waiting {
                         RequestDetails(workspace: workspace, request: request, inline: true)
                             .environment(\.sessionViewScope, "request/" + request.id)
@@ -1082,7 +1077,7 @@ struct WorkflowView: View {
                                 Text(verbatim: span.feedTitle)
                                     .font(span.isReviewInput ? Feed.metadata : span.isCommandText ? Feed.commandFont : Feed.operationFont)
                                     .foregroundStyle(span.isCommandText && !span.current ? Color.primary.opacity(0.84) : Color.primary)
-                                    .lineSpacing(2).lineLimit(selected ? nil : 2)
+                                    .lineSpacing(2).lineLimit(selected ? nil : 1)
                             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         .onGeometryChange(for: CGRect.self) { measuring ? $0.frame(in: .global) : .zero } action: {
@@ -1098,32 +1093,26 @@ struct WorkflowView: View {
                             layout.recovered.contains(span.id) {
                         Text("Recovered").foregroundStyle(.green)
                     }
-                    if !span.waiting && !span.isChatMessage {
+                    if !operation && !span.waiting && !span.isChatMessage {
                         Button(action: inspect) {
                             Image(systemName: selected ? "chevron.up" : "chevron.down")
                                 .frame(width: 18, height: 16).contentShape(Rectangle())
                         }.buttonStyle(.plain).foregroundStyle(.secondary)
                             .accessibilityLabel(selected ? "Collapse details" : "Expand details")
                     }
-                    if !(selected && span.isChatMessage), let elapsed = span.duration ?? span.finish.map({ $0.timeIntervalSince(span.start) }), elapsed > 0 {
+                    if !span.isChatMessage, let elapsed = span.duration ?? span.finish.map({ $0.timeIntervalSince(span.start) }), elapsed > 0 {
                         Text(duration(elapsed)).monospacedDigit().foregroundStyle(.secondary).frame(minWidth: 54, alignment: .trailing).fixedSize()
                     }
+                    timestamp(span.start)
                 }
                 .font(Feed.metadata).frame(minHeight: span.isReviewInput ? Feed.rowHeight : 18)
-                .overlay(alignment: .leading) {
-                    if active || span.isChatMessage {
-                        Rectangle().fill(tint).frame(width: 2)
-                            .padding(.leading, Feed.inset + Feed.timestampWidth + 3)
-                            .allowsHitTesting(false)
-                    }
-                }
                 if selected && !span.waiting {
                     if let item = span.item {
                         expandedActivity(item, span: span)
                             .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
                                 if size.height > 0 { Self.inlineDetailTarget?(item.id) }
                             }
-                            .padding(.leading, Feed.readingInset)
+                            .padding(.leading, operation ? Feed.columnSpacing : Feed.readingInset)
                     } else if let request = span.request {
                         VStack(alignment: .leading, spacing: 6) {
                             RequestDetails(workspace: workspace, request: request, inline: true)
@@ -1134,15 +1123,26 @@ struct WorkflowView: View {
                                     .controlSize(.small)
                             }
                             messageLinks("Related activity", workspace.workflowRelatedActivity(to: .request(request.id)))
-                        }.padding(.leading, Feed.readingInset)
+                        }.padding(.leading, operation ? Feed.columnSpacing : Feed.readingInset)
                     }
                 }
                 if let check = deliveryCheck(for: span.item) {
                     WorkflowDeliveryCheck(check: check, expandedTurn: $expandedDeliveryCheck)
                 }
             }
-            .padding(.vertical, span.isReviewInput ? 0 : span.isChatMessage || active ? 6 : 5).padding(.trailing, Feed.inset)
-            .background(tint.opacity(hover.label?.id == span.id || selected ? 0.12 : active ? 0.055 : 0))
+            .padding(.vertical, span.isReviewInput ? 0 : span.isChatMessage || active ? 11 : 5)
+            .padding(.trailing, operation ? Feed.columnSpacing : Feed.inset)
+            .background {
+                RoundedRectangle(cornerRadius: Feed.blockRadius)
+                    .fill(hover.label?.id == span.id || selected ? tint.opacity(0.12) :
+                            active ? tint.opacity(0.075) : operation ? Color.primary.opacity(0.04) : Color.clear)
+            }
+            .overlay(alignment: .top) {
+                if span.activityType == .user { Divider().padding(.horizontal, Feed.inset) }
+            }
+            .padding(.leading, operation ? Feed.readingInset : 0)
+            .padding(.trailing, operation ? Feed.inset : 0)
+            .padding(.vertical, operation && !grouped ? 2 : 0)
             .onHover { inside in
                 if inside { hoveredRow = span.id } else if hoveredRow == span.id { hoveredRow = nil }
             }
@@ -1288,7 +1288,7 @@ struct WorkflowView: View {
                       width: CGFloat, tracks: [Projection], activityBlocks: [[PlotBlock]],
                       colors: [WorkflowCategory: Color]) -> some View {
         GeometryReader { geometry in
-            let untimed = layout.untimed.filter { !hidden.contains($0.category) && feedFilter.includes($0) }
+            let untimed = layout.untimed.filter { !hidden.contains($0.activityType) && feedFilter.includes($0) }
             let selectionFrame = inspectedRange?.intersection(with: range).map { marked in
                 CGRect(x: 10 + width * marked.start.timeIntervalSince(range.start) / range.duration,
                        y: 0, width: width * marked.duration / range.duration, height: rows.total)
@@ -1751,7 +1751,7 @@ struct WorkflowView: View {
         }
     }
 
-    private func sessionNavigator(_ layout: Layout, full: DateInterval, live: Bool) -> some View {
+    private func sessionNavigator(_ layout: Layout, full: DateInterval, live: Bool, colors: [WorkflowCategory: Color]) -> some View {
         Self.navigatorRange?(full, live)
         let viewport = visibleRange(full, live: live)
         func move(to fraction: Double) {
@@ -1770,7 +1770,7 @@ struct WorkflowView: View {
                     func x(_ date: Date) -> CGFloat {
                         width * min(1, max(0, date.timeIntervalSince(full.start) / full.duration))
                     }
-                    for lane in layout.lanes where !lane.isUser {
+                    for lane in layout.lanes where !lane.isUser && !hidden.contains(.turns) && (feedFilter.agent == nil || feedFilter.agent == lane.id) {
                         for turn in lane.turns {
                             guard let start = turn.started else { continue }
                             let end = turn.finished ?? (workspace.liveTurns[turn.thread] == turn.id && live ? full.end : start)
@@ -1779,18 +1779,18 @@ struct WorkflowView: View {
                             context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(.indigo.opacity(0.65)))
                         }
                     }
-                    for span in layout.overview where !hidden.contains(span.category) {
+                    for span in layout.overview where !hidden.contains(span.activityType) && feedFilter.includes(span) {
                         let start = x(span.start)
                         let end = x(span.finish ?? span.start)
                         let y: CGFloat = span.item?.kind == "userMessage" ? 3 : span.thread == root ? 8 : 14
                         let bar = CGRect(x: start, y: y, width: max(2, end - start), height: 3)
-                        context.fill(Path(bar), with: .color(span.failed ? .red : span.category.defaultColor))
+                        context.fill(Path(bar), with: .color(span.failed ? .red : span.tint(colors)))
                     }
                     let rect = CGRect(x: x(viewport.start), y: 1, width: max(5, x(viewport.end) - x(viewport.start)), height: 18)
                     let outline = Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 3)
                     context.fill(outline, with: .color(.primary.opacity(0.08)))
                     context.stroke(outline, with: .color(.secondary), lineWidth: 1)
-                    let markers = WorkflowAlert.markers(layout.alerts, in: full, width: width, hiding: hidden)
+                    let markers = WorkflowAlert.markers(layout.alerts, in: full, width: width, hiding: [], types: hidden, agent: feedFilter.agent)
                     for marker in markers {
                         let center = marker.x
                         let triangle = Path { path in
@@ -2006,7 +2006,7 @@ struct WorkflowView: View {
     private func projections(_ layout: Layout, rows: Rows, range: DateInterval, width: CGFloat, now: Date?) -> [Projection] {
         let hidden = self.hidden
         let filter = feedFilter
-        let showsMyMessages = self.showsMyMessages
+
         func x(_ date: Date) -> CGFloat {
             10 + width * min(1, max(0, date.timeIntervalSince(range.start) / range.duration))
         }
@@ -2014,8 +2014,7 @@ struct WorkflowView: View {
             let visible = spans.candidates(in: range).compactMap { span -> PositionedSpan? in
                 let finish = span.finish ?? (span.current || span.waiting ? now : nil)
                 guard (finish ?? span.start) >= range.start,
-                      !hidden.contains(span.category), filter.includes(span),
-                      showsMyMessages || span.item?.kind != "userMessage" || span.isReviewInput else { return nil }
+                      !hidden.contains(span.activityType), filter.includes(span) else { return nil }
                 let elapsed = finish.flatMap { end in
                     span.item != nil && span.item?.started == nil ? nil : max(0, end.timeIntervalSince(span.start))
                 }
@@ -2024,6 +2023,7 @@ struct WorkflowView: View {
             }
             let turns = lanes.flatMap { lane in
                 lane.turns.compactMap { turn -> TurnMark? in
+                    guard !hidden.contains(.turns), filter.agent == nil || filter.agent == lane.id else { return nil }
                     if plot >= 2, workspace.selectedWorkflowAgent != lane.id,
                        workspace.workflowInspectorDestination != .turn(turn.id) { return nil }
                     let running = now != nil && workspace.liveTurns[lane.id] == turn.id
@@ -2358,9 +2358,8 @@ struct WorkflowView: View {
                    pending.contains(where: { request in
                        request.item == span.item?.item && request.thread == span.thread &&
                            request.questions.contains { $0.string("question") == span.item?.detail }
-                   }), scope.selected != span.id, scope.filter.kind == .all, scope.filter.search.isEmpty { return false }
-                return span.id == scope.focus || (!scope.hidden.contains(span.category) && scope.filter.includes(span)
-                    && (scope.showsMyMessages || span.item?.kind != "userMessage" || span.isReviewInput))
+                   }), scope.selected != span.id, scope.filter.search.isEmpty { return false }
+                return span.id == scope.focus || (!scope.hidden.contains(span.activityType) && scope.filter.includes(span))
             }
             filteredFeed = (scope, events)
             return events
@@ -2637,11 +2636,12 @@ struct WorkflowView: View {
         var duration: TimeInterval? { record?.activity.reportedDuration }
         var waiting: Bool { request != nil && finish == nil }
         let toolKind: WorkflowToolKind?
+        let activityType: WorkflowActivityType
         var toolTypeName: String? { toolKind?.title }
         var typeIcon: String { toolKind?.icon ?? category.icon }
 
         func tint(_ colors: [WorkflowCategory: Color]) -> Color {
-            toolKind?.tint(colors) ?? colors[category, default: category.defaultColor]
+            activityType.tint(colors)
         }
         var track = 0
 
@@ -2655,6 +2655,7 @@ struct WorkflowView: View {
             self.current = current
             self.category = category
             toolKind = WorkflowToolKind(kind: entry?.record.activity.kind, category: category)
+            activityType = WorkflowActivityType(kind: entry?.record.activity.kind, category: category)
             self.source = source
             failed = entry?.record.activity.failed == true || (entry?.record.activity.exitCode ?? 0) != 0
         }
@@ -2790,6 +2791,16 @@ struct WorkflowView: View {
                 case "plan": return WorkflowOverviewLabel("Update plan", plural: "plan updates")
                 default: return WorkflowOverviewLabel(item.title, plural: category.title.lowercased())
                 }
+            }
+        }
+
+        var canGroup: Bool {
+            guard !failed, !current, let item else { return false }
+            switch activityType {
+            case .shell: return item.exitCode == 0
+            case .hooks: return isRoutineHook
+            case .mcp, .tool: return item.result == "completed" || item.result == "success"
+            default: return false
             }
         }
 
@@ -3102,186 +3113,136 @@ private enum WorkflowIcon {
     }
 }
 
-private struct WorkflowFilters: View {
-    let colors: [WorkflowCategory: Color]
-    let readHidden: () -> Set<WorkflowCategory>
-    let changed: (WorkflowCategory, Bool) -> Void
+enum WorkflowActivityType: CaseIterable {
+    case user, output, turns, requests, shell, mcp, tool, edits, hooks, handoffs, guardian, plans, skills, other
 
-    var body: some View {
-        WorkflowFilterBar(colors: colors, hidden: readHidden(), changed: changed)
+    init(kind: String?, category: WorkflowCategory) {
+        switch category {
+        case .messages: self = kind == "userMessage" ? .user : .output
+        case .tools:
+            switch WorkflowToolKind(kind: kind, category: category) {
+            case .shell: self = .shell
+            case .mcp: self = .mcp
+            default: self = .tool
+            }
+        case .agents: self = .handoffs
+        case .guardian: self = .guardian
+        case .requests: self = .requests
+        case .plans: self = .plans
+        case .edits: self = .edits
+        case .hooks: self = .hooks
+        case .skills: self = .skills
+        case .other: self = .other
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .user: "Your messages"
+        case .output: "Agent output"
+        case .turns: "Agent turns"
+        case .requests: "Requests"
+        case .shell: WorkflowToolKind.shell.legendTitle
+        case .mcp: WorkflowToolKind.mcp.legendTitle
+        case .tool: WorkflowToolKind.tool.legendTitle
+        case .edits: "File Edits"
+        case .hooks: "Hooks"
+        case .handoffs: "Handoffs"
+        case .guardian: "Guardian Review"
+        case .plans: "Plans"
+        case .skills: "Skill Reads"
+        case .other: "Other Activity"
+        }
+    }
+
+    func tint(_ colors: [WorkflowCategory: Color]) -> Color {
+        func color(_ category: WorkflowCategory) -> Color { colors[category] ?? category.defaultColor }
+        switch self {
+        case .user: return color(.messages).opacity(0.75)
+        case .output: return color(.messages)
+        case .turns: return .indigo
+        case .requests: return color(.requests)
+        case .shell: return WorkflowToolKind.shell.tint(colors)
+        case .mcp: return WorkflowToolKind.mcp.tint(colors)
+        case .tool: return WorkflowToolKind.tool.tint(colors)
+        case .edits: return color(.edits)
+        case .hooks: return color(.hooks)
+        case .handoffs: return color(.agents)
+        case .guardian: return color(.guardian)
+        case .plans: return color(.plans)
+        case .skills: return color(.skills)
+        case .other: return color(.other)
+        }
     }
 }
 
-private struct WorkflowFilterBar: NSViewRepresentable {
+private struct ActivityMenuAnchor: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct WorkflowTypeMenu: View {
     let colors: [WorkflowCategory: Color]
-    let hidden: Set<WorkflowCategory>
-    let changed: (WorkflowCategory, Bool) -> Void
+    let hidden: Set<WorkflowActivityType>
+    let changed: (Set<WorkflowActivityType>) -> Void
 
-    func makeNSView(context: Context) -> FilterBar { FilterBar() }
-
-    func updateNSView(_ view: FilterBar, context: Context) {
-        view.changed = changed
-        view.update(colors: colors, hidden: hidden)
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: FilterBar, context: Context) -> CGSize? {
-        guard let width = proposal.width, width.isFinite else { return nil }
-        return CGSize(width: width, height: FilterBar.height(for: width))
-    }
-
-    final class FilterBar: NSView {
-        private static let categories = WorkflowCategory.allCases
-        private let buttons = categories.map { category in
-            let cell = FilterCell(textCell: category.title)
-            cell.setButtonType(.switch)
-            let button = NSButton(frame: .zero)
-            button.cell = cell
-            return button
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            choices.fixedSize(horizontal: false, vertical: true)
+            ScrollView { choices }
         }
-        private var previousColors: [WorkflowCategory: Color] = [:]
-        var changed: ((WorkflowCategory, Bool) -> Void)?
-        override var isFlipped: Bool { true }
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).stroke(.separator).allowsHitTesting(false) }
+    }
 
-        init() {
-            super.init(frame: .zero)
-            setAccessibilityElement(true)
-            setAccessibilityRole(.group)
-            setAccessibilityLabel("Activity filters")
-            for (index, button) in buttons.enumerated() {
-                button.controlSize = .small
-                button.font = .systemFont(ofSize: 11)
-                button.target = self
-                button.action = #selector(changeFilter(_:))
-                button.tag = index
-                button.cell?.lineBreakMode = .byTruncatingTail
-                button.setAccessibilityLabel(Self.categories[index].title)
-                addSubview(button)
+    private var choices: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Button("Select all") { changed([]) }
+                Spacer()
+                Button("Clear all") { changed(Set(WorkflowActivityType.allCases)) }
             }
+            .buttonStyle(.link).padding(8)
+            section("Conversation", [.user, .output, .turns, .requests])
+            section("Execution", [.shell, .mcp, .tool, .edits, .hooks])
+            section("Coordination", [.handoffs, .guardian, .plans, .skills, .other])
         }
+        .padding(5)
+    }
 
-        required init?(coder: NSCoder) { nil }
-
-        func update(colors: [WorkflowCategory: Color], hidden: Set<WorkflowCategory>) {
-            for (category, button) in zip(Self.categories, buttons) {
-                let state: NSControl.StateValue = hidden.contains(category) ? .off : .on
-                if button.state != state { button.state = state }
-                let color = colors[category, default: category.defaultColor]
-                if previousColors[category] != color {
-                    (button.cell as? FilterCell)?.icon = Self.icon(for: category, color: color)
-                    button.needsDisplay = true
-                    previousColors[category] = color
+    private func section(_ title: LocalizedStringKey, _ types: [WorkflowActivityType]) -> some View {
+        Group {
+            Divider().padding(.vertical, 4)
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 8)
+            ForEach(types, id: \.self) { type in
+                let enabled = !hidden.contains(type)
+                let measuring = WorkflowView.typeTarget != nil
+                Button {
+                    var next = hidden
+                    if NSEvent.modifierFlags.contains(.option) {
+                        let isolated = Set(WorkflowActivityType.allCases).subtracting([type])
+                        next = hidden == isolated ? [] : isolated
+                    } else if enabled { next.insert(type) } else { next.remove(type) }
+                    changed(next)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark").opacity(enabled ? 1 : 0).frame(width: 15)
+                        RoundedRectangle(cornerRadius: 2).fill(type.tint(colors)).frame(width: 9, height: 9)
+                        Text(LocalizedStringKey(type.title)).foregroundStyle(enabled ? .primary : .secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 8).frame(height: Theme.LiveActivity.menuRowHeight).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).sessionControlHover()
+                .accessibilityLabel(Text(LocalizedStringKey(type.title)))
+                .accessibilityValue(enabled ? Text("On") : Text("Off"))
+                .onGeometryChange(for: CGRect.self) { measuring ? $0.frame(in: .global) : .zero } action: {
+                    if !$0.isEmpty { WorkflowView.typeTarget?(type, $0) }
                 }
             }
         }
-
-        private static func icon(for category: WorkflowCategory, color: Color) -> NSImage? {
-            if category == .hooks { return WorkflowIcon.anchorImage(size: 10, color: NSColor(color)) }
-            let symbol = NSImage(systemSymbolName: category.icon, accessibilityDescription: nil)
-            let size = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
-            return symbol?.withSymbolConfiguration(size.applying(.init(paletteColors: [NSColor(color)])))
-        }
-
-        private static func columns(for width: CGFloat) -> Int {
-            max(1, Int((width - 40 + 8) / (135 + 8)))
-        }
-
-        static func height(for width: CGFloat) -> CGFloat {
-            let columns = columns(for: width)
-            let rows = (categories.count + columns - 1) / columns
-            return 20 + CGFloat(rows * 14 + (rows - 1) * 7)
-        }
-
-        override func layout() {
-            super.layout()
-            let columns = Self.columns(for: bounds.width)
-            let width = max(0, (bounds.width - 40 + 8) / CGFloat(columns) - 8)
-            for (index, button) in buttons.enumerated() {
-                let frame = CGRect(x: 20 + CGFloat(index % columns) * (width + 8),
-                                   y: 10 + CGFloat(index / columns) * 21,
-                                   width: width, height: 14)
-                if button.frame != frame { button.frame = frame }
-            }
-        }
-
-        @objc private func changeFilter(_ sender: NSButton) {
-            changed?(Self.categories[sender.tag], sender.state == .on)
-        }
-    }
-}
-
-
-private final class FilterCell: NSButtonCell {
-    var icon: NSImage? { didSet { drawing = nil } }
-
-    private struct Appearance: Equatable {
-        let frame: CGRect
-        let scale: CGFloat
-        let style: NSAppearance.Name
-        let accent: NSColor
-        let state: NSControl.StateValue
-        let keyWindow: Bool
-        let mainWindow: Bool
-        let active: Bool
-        let direction: NSUserInterfaceLayoutDirection
-    }
-
-    private var drawing: (appearance: Appearance, layer: CGLayer)?
-
-    override func draw(withFrame frame: NSRect, in view: NSView) {
-        guard isEnabled, !isHighlighted, !showsFirstResponder, !frame.isEmpty,
-              frame.origin == .zero, view.isFlipped, let window = view.window,
-              let graphics = NSGraphicsContext.current?.cgContext,
-              let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB) else {
-            drawing = nil
-            super.draw(withFrame: frame, in: view)
-            return
-        }
-        let scale = window.backingScaleFactor
-        let pixels = graphics.convertToDeviceSpace(frame)
-        // Leave fractional positions, printing at other scales and transformed
-        // controls to AppKit rather than resampling their text.
-        guard pixels == pixels.integral, graphics.ctm.a == scale, graphics.ctm.d == -scale,
-              graphics.ctm.b == 0, graphics.ctm.c == 0 else {
-            super.draw(withFrame: frame, in: view)
-            return
-        }
-        let appearance = Appearance(frame: frame, scale: scale, style: view.effectiveAppearance.name,
-                                    accent: accent, state: state, keyWindow: window.isKeyWindow,
-                                    mainWindow: window.isMainWindow, active: NSApp.isActive,
-                                    direction: view.userInterfaceLayoutDirection)
-        if drawing?.appearance != appearance {
-            guard let layer = CGLayer(graphics, size: pixels.size, auxiliaryInfo: nil),
-                  let context = layer.context else {
-                super.draw(withFrame: frame, in: view)
-                return
-            }
-            context.scaleBy(x: scale, y: scale)
-            context.translateBy(x: 0, y: frame.height)
-            context.scaleBy(x: 1, y: -1)
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-            super.draw(withFrame: frame, in: view)
-            NSGraphicsContext.restoreGraphicsState()
-            drawing = (appearance, layer)
-        }
-        if let drawing {
-            graphics.saveGState()
-            graphics.translateBy(x: 0, y: frame.height)
-            graphics.scaleBy(x: 1, y: -1)
-            graphics.draw(drawing.layer, in: frame)
-            graphics.restoreGState()
-        }
-    }
-
-    override func drawTitle(_ title: NSAttributedString, withFrame frame: NSRect, in controlView: NSView) -> NSRect {
-        guard let icon else { return super.drawTitle(title, withFrame: frame, in: controlView) }
-        let iconFrame = CGRect(x: frame.minX, y: frame.midY - icon.size.height / 2,
-                               width: icon.size.width, height: icon.size.height)
-        icon.draw(in: iconFrame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-        let inset = icon.size.width + 8
-        let textFrame = CGRect(x: frame.minX + inset, y: frame.minY,
-                               width: max(0, frame.width - inset), height: frame.height)
-        return super.drawTitle(title, withFrame: textFrame, in: controlView)
     }
 }
 
@@ -3349,6 +3310,8 @@ struct WorkflowAlert {
     let date: Date
     let failure: Bool
     let category: WorkflowCategory
+    let type: WorkflowActivityType
+    let thread: String
 
     struct Marker {
         let x: CGFloat
@@ -3367,26 +3330,26 @@ struct WorkflowAlert {
             let end = item.finishedWithTurn == true ? nil : item.finished
             guard let date = end ?? item.started else { return nil }
             reportedTurns.insert(item.turn)
-            return Self(date: date, failure: true, category: category)
+            return Self(date: date, failure: true, category: category, type: .init(kind: item.kind, category: category), thread: item.thread)
         }
         alerts += turns.compactMap { turn in
             guard turn.status == "failed", !reportedTurns.contains(turn.id),
                   let date = turn.finished ?? turn.started else { return nil }
-            return Self(date: date, failure: true, category: .other)
+            return Self(date: date, failure: true, category: .other, type: .turns, thread: turn.thread)
         }
         alerts += requests.map { request in
-            Self(date: request.started, failure: false, category: .requests)
+            Self(date: request.started, failure: false, category: .requests, type: .requests, thread: request.thread)
         }
         return alerts.sorted { $0.date < $1.date }
     }
 
     static func markers(_ alerts: [Self], in range: DateInterval, width: CGFloat,
-                        hiding hidden: Set<WorkflowCategory>) -> [Marker] {
+                        hiding hidden: Set<WorkflowCategory>, types: Set<WorkflowActivityType> = [], agent: String? = nil) -> [Marker] {
         guard range.duration > 0 else { return [] }
         let half = min(width / 2, 3.5)
         var markers: [Marker] = []
         for alert in alerts.lazy.drop(while: { $0.date < range.start }).prefix(while: { $0.date <= range.end }) {
-            guard !hidden.contains(alert.category) else { continue }
+            guard !hidden.contains(alert.category), !types.contains(alert.type), agent == nil || alert.thread == agent else { continue }
             let fraction = alert.date.timeIntervalSince(range.start) / range.duration
             let x = min(max(half, width * fraction), width - half)
             if let last = markers.indices.last, x - markers[last].x < 8 {
@@ -5525,21 +5488,6 @@ private struct WorkflowTurnPanel: View {
     }
 }
 
-private struct WorkflowMessageFilter: View {
-    @Binding var isOn: Bool
-
-    var body: some View {
-        let measure = WorkflowView.messageFilterTarget != nil
-        Toggle("Your messages", isOn: $isOn)
-            .toggleStyle(.checkbox)
-            .controlSize(.small)
-            .accessibilityIdentifier("workflow-your-messages")
-            .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: { frame in
-                if !frame.isEmpty { WorkflowView.messageFilterTarget?(frame) }
-            }
-    }
-}
-
 private struct WorkflowDeliveryCheck: View {
     let check: SessionEvaluation.DeliveryCheck
     @Binding var expandedTurn: String?
@@ -5574,6 +5522,7 @@ private struct WorkflowDeliveryCheck: View {
     }
 
     var body: some View {
+        let measuring = WorkflowView.deliveryCheckTarget != nil
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 expandedTurn = expanded ? nil : check.originalTurn
@@ -5596,7 +5545,7 @@ private struct WorkflowDeliveryCheck: View {
             .accessibilityIdentifier("workflow-delivery-check-" + check.originalTurn)
             .accessibilityHint(expanded ? "Collapse delivery check" : "Expand delivery check")
             .onGeometryChange(for: CGRect.self) {
-                WorkflowView.deliveryCheckTarget == nil ? .zero : $0.frame(in: .global)
+                measuring ? $0.frame(in: .global) : .zero
             } action: { frame in
                 if !frame.isEmpty { WorkflowView.deliveryCheckTarget?(frame, expanded) }
             }

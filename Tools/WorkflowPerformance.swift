@@ -354,7 +354,7 @@ enum WorkflowPerformance {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var layoutTimes: [Double] = []
         var detailIDs: [String] = []
-        var filter: Set<WorkflowCategory> = []
+        var filter: Set<WorkflowActivityType> = []
         var zoom: DateInterval?
         var selectedRange: DateInterval?
         var rangeDetailBuilds = 0
@@ -413,21 +413,26 @@ enum WorkflowPerformance {
         _ = try render(fixture)
         guard let filterTarget else { throw Failure.eventTarget }
         let filters = CGPoint(x: filterTarget.x, y: filterTarget.y - titlebarInset)
+        var guardianFrame: CGRect?
+        WorkflowView.typeTarget = { type, frame in
+            if type == .guardian { guardianFrame = frame }
+        }
+        defer { WorkflowView.typeTarget = nil }
         try mouseClick(fixture, at: filters)
         _ = try render(fixture)
-        guard let filterButton = findButton(in: host, label: WorkflowCategory.guardian.title) else {
-            throw Failure.eventTarget
-        }
-        let filterCenter = filterButton.convert(CGPoint(x: filterButton.bounds.midX, y: filterButton.bounds.midY), to: host)
-        let filterHit = CGPoint(x: filterCenter.x, y: host.isFlipped ? filterCenter.y : host.bounds.height - filterCenter.y)
+        guard let guardianFrame else { throw Failure.eventTarget }
+        let filterHit = CGPoint(x: guardianFrame.midX, y: guardianFrame.midY - titlebarInset)
         for trial in 0..<12 {
-            let expected: Set<WorkflowCategory> = trial.isMultiple(of: 2) ? [.guardian] : []
+            let expected: Set<WorkflowActivityType> = trial.isMultiple(of: 2) ? [.guardian] : []
             let toggled = try measure(fixture, perform: { try mouseClick(fixture, at: filterHit) },
                                       check: { filter == expected }, failure: .filter)
             filterTimes.append(toggled.ms)
             if trial == 0 { try save(toggled.image, to: directory.appending(path: "workflow-filtered.png")) }
         }
         try mouseClick(fixture, at: filters)
+        // The outside tap dismisses the overlay on the next run-loop turn.
+        // Finish that separate gesture before timing magnification on the plot.
+        RunLoop.main.run(until: Date.now.addingTimeInterval(0.25))
         _ = try render(fixture)
         for trial in 0..<12 {
             let pinched = try measure(fixture, perform: { try magnify(fixture, at: plotHit, by: 1) },
@@ -697,11 +702,6 @@ enum WorkflowPerformance {
             target.mouseDown(with: down)
             target.mouseUp(with: up)
         }
-    }
-
-    private static func findButton(in view: NSView, label: String) -> NSButton? {
-        if let button = view as? NSButton, button.accessibilityLabel() == label { return button }
-        return view.subviews.lazy.compactMap { findButton(in: $0, label: label) }.first
     }
 
     private static func magnify(_ window: NSWindow, at topLeft: CGPoint, by delta: CGFloat) throws {
