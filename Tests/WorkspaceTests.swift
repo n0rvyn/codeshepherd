@@ -550,18 +550,18 @@ final class WorkspaceTests: XCTestCase {
         workspace.selectWorkflowBlock(.activity(activity.id), nearby: [])
         let block = workspace.workflowBlockSelectionID
         workspace.pane = .insight
-        workspace.sessionViewState(for: "a").value("/workflow.filtersOpen", initial: false).current = true
+        workspace.sessionViewState(for: "a").value("/workflow.hiddenTypes", initial: Set<WorkflowActivityType>()).current = [.user, .shell]
         await workspace.select("b")
         XCTAssertEqual(workspace.pane, .workflow)
         XCTAssertNil(workspace.workflowInspectorDestination)
-        XCTAssertFalse(workspace.sessionViewState(for: "b").value("/workflow.filtersOpen", initial: false).current)
+        XCTAssertFalse(workspace.sessionViewState(for: "b").value("/workflow.hiddenTypes", initial: Set<WorkflowActivityType>()).current.contains(.shell))
         workspace.pane = .changes
 
         await workspace.select("a")
         XCTAssertEqual(workspace.pane, .insight)
         XCTAssertEqual(workspace.workflowInspectorDestination, .activity(activity.id))
         XCTAssertEqual(workspace.workflowBlockSelectionID, block)
-        XCTAssertTrue(workspace.sessionViewState(for: "a").value("/workflow.filtersOpen", initial: false).current)
+        XCTAssertTrue(workspace.sessionViewState(for: "a").value("/workflow.hiddenTypes", initial: Set<WorkflowActivityType>()).current.contains(.shell))
         await workspace.select("b")
         XCTAssertEqual(workspace.pane, .changes)
         XCTAssertNil(workspace.workflowInspectorDestination)
@@ -2797,6 +2797,17 @@ final class WorkspaceTests: XCTestCase {
                        "Proceed")
     }
 
+    func testWorkflowActivityTypesSeparateToolsMessagesAndInternalReviews() {
+        XCTAssertEqual(WorkflowActivityType.allCases.count, 14)
+        XCTAssertEqual(WorkflowActivityType(kind: "userMessage", category: .messages), .user)
+        XCTAssertEqual(WorkflowActivityType(kind: "agentMessage", category: .messages), .output)
+        XCTAssertEqual(WorkflowActivityType(kind: "userMessage", category: .guardian), .guardian)
+        XCTAssertEqual(WorkflowActivityType(kind: "commandExecution", category: .tools), .shell)
+        XCTAssertEqual(WorkflowActivityType(kind: "mcpToolCall", category: .tools), .mcp)
+        XCTAssertEqual(WorkflowActivityType(kind: "imageView", category: .tools), .tool)
+        XCTAssertEqual(WorkflowActivityType(kind: "commandExecution", category: .skills), .skills)
+    }
+
     func testFullSessionMarksRequestsAndFailuresAtTheirRecordedTime() throws {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let failed = try XCTUnwrap(Activity(
@@ -2816,6 +2827,9 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(markers.map(\.x), [200])
         XCTAssertEqual(markers.map(\.failure), [true])
         let visible = WorkflowAlert.markers(alerts, in: range, width: 500, hiding: [.tools])
+        XCTAssertEqual(WorkflowAlert.markers(alerts, in: range, width: 500, hiding: [], types: [.shell]).map(\.x), [205])
+        XCTAssertEqual(WorkflowAlert.markers(alerts, in: range, width: 500, hiding: [], types: [.mcp]).map(\.x), [200])
+        XCTAssertTrue(WorkflowAlert.markers(alerts, in: range, width: 500, hiding: [], agent: "child").isEmpty)
         XCTAssertEqual(visible.map(\.x), [205])
         XCTAssertEqual(visible.map(\.failure), [false])
     }

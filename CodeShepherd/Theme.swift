@@ -274,8 +274,11 @@ enum Theme {
     }
 
     enum LiveActivity {
+        static let menuWidth: CGFloat = 237
+        static let menuRowHeight: CGFloat = 25
         // Horizontal activity has a fixed source column and a flexible reading column.
-        static let sourceWidth: CGFloat = 212
+        static let blockRadius: CGFloat = 6
+        static let sourceWidth: CGFloat = 132
         static let timestampWidth: CGFloat = 70
         static let readingLineSpacing: CGFloat = 2
         static let readingSize: CGFloat = 14
