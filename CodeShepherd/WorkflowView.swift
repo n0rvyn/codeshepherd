@@ -883,24 +883,22 @@ struct WorkflowView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(rows) { event in
-                        // One stable child per element keeps LazyVStack from resolving every
-                        // conditional row just to count the children in a long session.
+                        let pending = Self.pendingFrameTarget != nil && event.span?.item?.result == "pending"
+                        let measure = pending || Self.liveActivityTarget?.id == event.id || Self.liveActivityFrameTarget?.id == event.id
+                        // Keep a single lazy child and observe its own bounds. A conditional background
+                        // can lose reverse wheel steps when the stack revises its estimated height.
                         ActivityCell {
                             feedRow(event, layout: layout, colors: colors)
                                 .modifier(WorkflowArrivalEffect(arrival: layout.arrivals[event.span?.activityIdentity ?? event.id],
                                                                 displacement: 4))
                         }
-                        .background {
-                            if Self.liveActivityTarget?.id == event.id || Self.liveActivityFrameTarget?.id == event.id ||
-                                (Self.pendingFrameTarget != nil && event.span?.item?.result == "pending") {
-                                Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-                                    if event.span?.item?.result == "pending" { Self.pendingFrameTarget?(event.id, frame) }
-                                    if Self.liveActivityTarget?.id == event.id {
-                                        Self.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
-                                    }
-                                    if Self.liveActivityFrameTarget?.id == event.id { Self.liveActivityFrameTarget?.locate(frame) }
-                                }
+                        .onGeometryChange(for: CGRect.self) { measure ? $0.frame(in: .global) : .zero } action: { frame in
+                            guard measure, !frame.isEmpty else { return }
+                            if pending { Self.pendingFrameTarget?(event.id, frame) }
+                            if Self.liveActivityTarget?.id == event.id {
+                                Self.liveActivityTarget?.locate(CGPoint(x: frame.midX, y: frame.midY))
                             }
+                            if Self.liveActivityFrameTarget?.id == event.id { Self.liveActivityFrameTarget?.locate(frame) }
                         }
                     }
                 }
