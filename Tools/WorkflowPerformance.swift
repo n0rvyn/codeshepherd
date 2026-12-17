@@ -21,45 +21,45 @@ enum WorkflowPerformance {
         let window = makeWindow(workspace)
         defer { window.close() }
         _ = try render(window)
-        func wheelSurface(in view: NSView) -> WorkflowPanSurface.PlotView? {
-            if let surface = view as? WorkflowPanSurface.PlotView, case .sharedVertical = surface.mode {
-                return surface
+        func feed(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.bounds.width > window.frame.width / 2,
+               scroll.documentVisibleRect.height > 120, scroll.contentView.documentRect.height > 2000 {
+                return scroll
             }
-            return view.subviews.lazy.compactMap(wheelSurface).first
+            return view.subviews.lazy.compactMap(feed).first
         }
-        guard let host = window.contentView, let surface = wheelSurface(in: host),
-              let clip = surface.enclosingScrollView?.contentView, clip.isFlipped,
-              case .sharedVertical(let chartWidth) = surface.mode else {
-            throw Failure.waterfallScroll("Missing flipped shared chart viewport")
+        guard let host = window.contentView, let scroll = feed(in: host), scroll.contentView.isFlipped else {
+            throw Failure.waterfallScroll("Missing Live activity viewport")
         }
-        func wheel(_ delta: Int32, onChart: Bool) throws {
+        let clip = scroll.contentView
+        func wheel(_ delta: Int32) throws {
             guard let input = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                                       wheel1: delta, wheel2: 0, wheel3: 0),
                   let event = NSEvent(cgEvent: input) else { throw Failure.eventConstruction }
-            let visible = surface.visibleRect
-            let point = CGPoint(x: onChart ? chartWidth / 2 : (surface.bounds.width + chartWidth) / 2,
-                                y: visible.midY)
-            guard event.hasPreciseScrollingDeltas, surface.route(event, at: point) else {
-                throw Failure.waterfallScroll("Precise wheel event did not reach the chart")
-            }
+            guard event.hasPreciseScrollingDeltas else { throw Failure.eventConstruction }
+            scroll.scrollWheel(with: event)
         }
         func layout() {
             RunLoop.main.run(until: Date.now.addingTimeInterval(0.001))
             host.layoutSubtreeIfNeeded()
         }
+        // Settle the initial bottom anchor before positioning the native list for replay.
+        RunLoop.main.run(until: Date.now.addingTimeInterval(0.25))
+        layout()
         let steps = 24
         let stride: Int32 = 64
         let top = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: -clip.documentRect.height)).minY
         let bottom = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: clip.documentRect.height)).minY
         let startingY = top + 128
         guard bottom >= startingY + CGFloat(steps) * CGFloat(stride) + 128 else {
-            throw Failure.waterfallScroll("Fixture did not expose enough vertical history")
+            throw Failure.waterfallScroll("Fixture did not expose enough activity history")
         }
-        try wheel(Int32((clip.bounds.minY - startingY).rounded()), onChart: true)
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: startingY))
+        scroll.reflectScrolledClipView(clip)
         layout()
         let start = clip.bounds.minY
         guard abs(start - startingY) < 2 else {
-            throw Failure.waterfallScroll("Fixture did not reach its starting offset")
+            throw Failure.waterfallScroll("Fixture reached \(start), expected \(startingY)")
         }
         let startImage = try render(window)
         try save(startImage, to: directory.appending(path: "start.png"))
@@ -72,8 +72,11 @@ enum WorkflowPerformance {
                 for step in 1...steps {
                     let before = clip.bounds.minY
                     let began = ContinuousClock.now
-                    try wheel(delta, onChart: step.isMultiple(of: 2))
-                    layout()
+                    try wheel(delta)
+                    repeat {
+                        layout()
+                    } while abs(clip.bounds.minY - before + CGFloat(delta)) >= 2 &&
+                        began.duration(to: .now) < .milliseconds(250)
                     let updated = ContinuousClock.now
                     let image = try render(window)
                     let finished = ContinuousClock.now
@@ -160,7 +163,7 @@ enum WorkflowPerformance {
             WorkView.sessionRowsTarget = nil
             WorkView.openTabTarget = nil
             WorkflowView.filterTarget = nil
-            WorkflowView.liveActivityRead = nil
+            WorkflowView.inlineDetailTarget = nil
             WorkflowView.measurement = nil
         }
 
@@ -254,42 +257,30 @@ enum WorkflowPerformance {
             func historyComplete() -> Bool {
                 ids.reduce(0) { $0 + workspace.activities(in: $1).count } == 3_600
             }
-            var temporaryHistoryReads = 0
-            WorkflowView.liveActivityRead = {
-                if workspace.selectedSession == dense, workspace.hasActivities(in: dense) {
-                    temporaryHistoryReads += 1
-                }
-            }
             try await select(dense, phase: "first-long", details: historyComplete)
-            WorkflowView.liveActivityRead = nil
-            guard temporaryHistoryReads == 0 else {
-                throw Failure.sessionSwitch("Vertical Workflow mounted a temporary activity list during restore")
-            }
             for _ in 0..<4 {
                 try await select(short, phase: "repeat-short") { workspace.hasActivities(in: short) }
                 try await select(dense, phase: "repeat-long", details: historyComplete)
             }
-            var toolbar: CGPoint?
-            WorkflowView.filterTarget = { toolbar = $0 }
-            workspace.objectWillChange.send()
-            await Task.yield()
-            _ = try render(window)
-            guard let toolbarBefore = toolbar,
-                  let activity = workspace.activities(in: dense).first else {
-                throw Failure.sessionSwitch("missing inspector target")
+            guard let activity = workspace.activities(in: dense).last else {
+                throw Failure.sessionSwitch("Missing activity")
             }
+            var opened: String?
+            WorkflowView.inlineDetailTarget = { opened = $0 }
             workspace.select(activity)
-            try await Task.sleep(for: .milliseconds(50))
-            _ = try render(window)
-            guard (toolbar?.x ?? toolbarBefore.x) < toolbarBefore.x - 200 else {
-                throw Failure.sessionSwitch("inspector did not open")
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while opened != activity.id, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+                _ = try render(window)
             }
+            guard opened == activity.id else { throw Failure.sessionSwitch("Inline details did not open") }
+            opened = nil
             try await select(short, phase: "repeat-short-from-inspector") { workspace.hasActivities(in: short) }
-            try await select(dense, phase: "repeat-long-with-inspector", details: historyComplete)
-            guard (toolbar?.x ?? toolbarBefore.x) < toolbarBefore.x - 200 else {
-                throw Failure.sessionSwitch("inspector did not reopen")
+            try await select(dense, phase: "repeat-long-with-inspector") {
+                historyComplete() && opened == activity.id && workspace.selectedActivity == activity.id
             }
-            WorkflowView.filterTarget = nil
+            guard opened == activity.id else { throw Failure.sessionSwitch("Inline details did not reopen") }
+            WorkflowView.inlineDetailTarget = nil
 
             if trial == 4 {
                 try await select(short, phase: "leave-before-history-update") { workspace.hasActivities(in: short) }
@@ -555,18 +546,18 @@ enum WorkflowPerformance {
         guard let host = window.contentView else { throw Failure.eventTarget }
         let anchor = CGPoint(x: start.x, y: host.bounds.height - start.y)
         guard let target = host.hitTest(anchor), !(target is NSButton) else { throw Failure.eventTarget }
-        func event(_ type: NSEvent.EventType, y: CGFloat) throws -> NSEvent {
-            guard let value = NSEvent.mouseEvent(with: type, location: CGPoint(x: anchor.x, y: y), modifierFlags: [],
+        func event(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            guard let value = NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: anchor.y), modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure.eventConstruction }
             return value
         }
         let before = detailBuilds()
-        target.mouseDown(with: try event(.leftMouseDown, y: anchor.y))
+        target.mouseDown(with: try event(.leftMouseDown, x: anchor.x))
         let length: CGFloat = 220
         var readings: [Double] = []
         for index in 1...16 {
-            let signal = try event(.leftMouseDragged, y: anchor.y - length * CGFloat(index) / 16)
+            let signal = try event(.leftMouseDragged, x: anchor.x + length * CGFloat(index) / 16)
             let start = ContinuousClock.now
             target.mouseDragged(with: signal)
             RunLoop.main.run(until: Date.now.addingTimeInterval(0.001))
@@ -574,7 +565,7 @@ enum WorkflowPerformance {
         }
         guard range() == nil, detailBuilds() == before else { throw Failure.rangeSelection }
         let selected = try measure(window, perform: {
-            target.mouseUp(with: try event(.leftMouseUp, y: anchor.y - length))
+            target.mouseUp(with: try event(.leftMouseUp, x: anchor.x + length))
         }, check: {
             range().map { $0.duration > 0 && $0.duration < 235 } == true && detailBuilds() == before + 1
         }, failure: .rangeSelection)
@@ -615,7 +606,7 @@ enum WorkflowPerformance {
         thread(guardian, name: "Guardian review", parent: root)
         item("prompt", "userMessage", thread: root, from: 1, to: 1,
              fields: ["content": [["type": "text", "text": "Investigate checkout failures"]]])
-        // Keep the point marker inside the initial vertical viewport so the click reaches its control.
+        // Keep the point marker inside the initial chart viewport so the click reaches its control.
         item("narrow", "commandExecution", thread: root, from: 10, to: 10, fields: ["command": "Check status"])
         item("plan", "plan", thread: root, from: 15, to: 38, fields: ["text": "Trace checkout"])
         item("tool", "commandExecution", thread: root, from: 41, to: 65, fields: ["command": "Inspect checkout logs"])

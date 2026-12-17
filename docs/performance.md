@@ -1,6 +1,10 @@
 # Performance baseline
 
-## Vertical Workflow scroll baseline
+## Horizontal Workflow verification
+
+The scroll replay now targets the native Live activity list below the chart. Range drags follow the horizontal axis. Tab switches verify that the selected activity reopens inline. The existing report keys containing `inspector` refer to this selection. Fixture size, trial counts and budgets are unchanged. Historical timings below used a different layout and do not establish a horizontal baseline.
+
+## Archived Vertical Workflow scroll baseline
 
 Run the Release benchmark on the reference Intel Mac with macOS 15.8.3 and Xcode 26.3 (17C529).
 
