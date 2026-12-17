@@ -15,6 +15,7 @@ enum WorkflowPerformance {
     }
 
     static func waterfallScroll(in directory: URL) throws {
+        setlinebuf(stdout)
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let workspace = makeWaterfallScrollWorkspace()
@@ -348,6 +349,7 @@ enum WorkflowPerformance {
     }
 
     static func run(in directory: URL) async throws {
+        setlinebuf(stdout)
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var layoutTimes: [Double] = []
@@ -659,11 +661,15 @@ enum WorkflowPerformance {
     }
 
     private static func render(_ window: NSWindow) throws -> NSBitmapImageRep {
-        guard let host = window.contentView else { throw Failure.render }
-        host.layoutSubtreeIfNeeded()
-        guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw Failure.render }
-        host.cacheDisplay(in: host.bounds, to: image)
-        return image
+        // A synchronous replay has no per-event AppKit autorelease pool. Release each
+        // capture's temporary buffers here while the caller keeps the returned image.
+        try autoreleasepool {
+            guard let host = window.contentView else { throw Failure.render }
+            host.layoutSubtreeIfNeeded()
+            guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw Failure.render }
+            host.cacheDisplay(in: host.bounds, to: image)
+            return image
+        }
     }
 
     private static func save(_ image: NSBitmapImageRep, to url: URL) throws {

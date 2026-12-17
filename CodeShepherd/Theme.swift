@@ -459,12 +459,18 @@ struct FullWidthDisclosureGroupStyle: DisclosureGroupStyle {
 extension View {
     func sessionActionSurface() -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.SessionAction.radius, style: .continuous)
+        let shadowRadius: CGFloat = 1
+        let shadowOffset: CGFloat = 1
+        // Bound both shadow and disabled-label compositing, with space for the focus ring.
+        let bleed = shadowRadius * 3 + abs(shadowOffset)
         return self
             .background {
                 shape.fill(Color(nsColor: .controlColor))
-                    .shadow(color: .black.opacity(0.14), radius: 1, y: 1)
+                    .shadow(color: .black.opacity(0.14), radius: shadowRadius, y: shadowOffset)
             }
             .overlay { shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5).allowsHitTesting(false) }
+            .compositingGroup()
+            .padding(bleed).clipped().padding(-bleed)
     }
 
     func sessionControlHover() -> some View { modifier(SessionControlHover()) }
