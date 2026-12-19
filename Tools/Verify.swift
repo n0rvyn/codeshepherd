@@ -1879,7 +1879,11 @@ struct Verify {
         var jumpFrame: CGRect?
         var typeButton: CGPoint?
         WorkflowView.filterTarget = { typeButton = $0 }
-        WorkflowView.typeTarget = { if $0 == .user { filterFrame = $1 } }
+        var hooksFrame: CGRect?
+        WorkflowView.typeTarget = {
+            if $0 == .user { filterFrame = $1 }
+            if $0 == .hooks { hooksFrame = $1 }
+        }
         WorkflowView.jumpToLatestTarget = { jumpFrame = $0.isEmpty ? nil : $0 }
         defer {
             WorkflowView.filterTarget = nil
@@ -2026,6 +2030,9 @@ struct Verify {
         let menuReady = await wait(.seconds(2)) { filterFrame != nil }
         try require(menuReady, "Activity types did not open.")
         let filter = try requireValue(filterFrame, "The Your messages filter did not render.")
+        var filterReads = 0
+        WorkflowView.liveActivityRead = { filterReads += 1 }
+        defer { WorkflowView.liveActivityRead = nil }
         try pressWorkflowControl(CGPoint(x: filter.minX + 6, y: filter.midY), in: window)
         let hiddenTypes = workspace.sessionViewState(for: thread).value("/workflow.hiddenTypes", initial: Set<WorkflowActivityType>())
         let hidden = await wait(.seconds(2)) {
@@ -2033,6 +2040,21 @@ struct Verify {
             return hiddenTypes.current.contains(.user) && (scroll.documentView?.bounds.height ?? fullHeight) <= fullHeight - 12
         }
         try require(hidden, "Your messages did not filter the feed.")
+        try require(filterReads > 0, "The message filter did not exercise the feed filter.")
+        let readsAfterHiding = filterReads
+        for hideHooks in [true, false] {
+            let hooks = try requireValue(hooksFrame, "The Hooks filter did not render.")
+            try pressWorkflowControl(CGPoint(x: hooks.minX + 6, y: hooks.midY), in: window)
+            // The state changes before SwiftUI updates the menu's next action.
+            try await Task.sleep(for: .milliseconds(250))
+            let toggled = await wait(.seconds(2)) {
+                host.layoutSubtreeIfNeeded()
+                return hiddenTypes.current.contains(.hooks) == hideHooks && hiddenTypes.current.contains(.user)
+            }
+            try require(toggled, "Hooks toggle missed. Expected hidden=\(hideHooks), hidden types=\(hiddenTypes.current).")
+            try require(filterReads == readsAfterHiding,
+                        "Toggling Hooks invalidated the message filter. Reads changed from \(readsAfterHiding) to \(filterReads).")
+        }
         let hiddenFilter = try requireValue(filterFrame, "The Your messages filter disappeared.")
         try pressWorkflowControl(CGPoint(x: hiddenFilter.minX + 6, y: hiddenFilter.midY), in: window)
         let shownAgain = await wait(.seconds(2)) {

@@ -632,15 +632,22 @@ struct WorkflowView: View {
         let shell = workspace.chatShellCommands[root] ?? []
         let scope = FeedScope(filter: filter, hidden: hidden,
                               focus: focus, selected: pending.isEmpty ? nil : workspace.selectedActivity)
-        let events = layout.filteredEvents(for: scope, pending: pending)
-        let commands = shell.filter { !hidden.contains(.shell) && filter.includes($0, root: root) }
+        // Filter changes still drive scroll and unread state. Only types in this
+        // layout can affect its cached rows. Local shell commands are merged below.
+        let rowScope = scope.hidden.isEmpty ? scope : FeedScope(
+            filter: filter, hidden: scope.hidden.intersection(layout.feedTypes),
+            focus: scope.focus, selected: scope.selected)
+        let events = layout.filteredEvents(for: rowScope, pending: pending)
+        let commands = shell.filter { !scope.hidden.contains(.shell) && filter.includes($0, root: root) }
         let visible = commands.isEmpty ? events : (events + commands.map(FeedEvent.shell)).sorted { $0.date < $1.date }
+        let display = layout.display(visible, scope: rowScope, groups: openGroups, selected: workspace.selectedActivity,
+                                     hasShell: !commands.isEmpty)
         let selected = workspace.selectedActivity ?? workspace.selectedRequest
         return VStack(spacing: 0) {
             if workspace.workflowInspectorDestination != nil && selected == nil {
                 inlineDetails
             }
-            feedScroll(visible, scope: scope, hasShell: !commands.isEmpty, layout: layout, colors: colors, live: live)
+            feedScroll(visible, scope: scope, display: display, layout: layout, colors: colors, live: live)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: workspace.selectedRequest, initial: true) {
@@ -822,10 +829,8 @@ struct WorkflowView: View {
         .environment(\.sessionViewScope, "feed/" + item.id)
     }
 
-    private func feedScroll(_ events: [FeedEvent], scope: FeedScope, hasShell: Bool, layout: Layout, colors: [WorkflowCategory: Color],
+    private func feedScroll(_ events: [FeedEvent], scope: FeedScope, display: Layout.Display, layout: Layout, colors: [WorkflowCategory: Color],
                             live: Bool) -> some View {
-        let display = layout.display(events, scope: scope, groups: openGroups, selected: workspace.selectedActivity,
-                                     hasShell: hasShell)
         let rows = display.rows
         let tail = rows.last
         let tracking = (!live || following) && followsFeed
@@ -2342,6 +2347,7 @@ struct WorkflowView: View {
         lazy var combinedAgentSpans = WorkflowView.orderByTime(agentLanes.flatMap { agentSpans[$0.id] ?? [] },
                                                                date: \.start, by: <)
         lazy var overview = lanes.flatMap(\.spans).filter { $0.start != .distantPast }
+        lazy var feedTypes = Set(lanes.lazy.flatMap(\.spans).map(\.activityType))
         lazy var feed = WorkflowView.orderByTime(lanes.flatMap(\.spans), date: \.start, by: <,
                                                  breakingTies: { $0.id < $1.id }).map(FeedEvent.activity)
         // A retry is scoped to the same command, thread and turn. Resolve candidates
