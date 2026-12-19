@@ -536,7 +536,8 @@ struct WorkflowView: View {
     }
 
     private enum FeedEvent: Identifiable {
-        case activity(Span), member(Span), shell(SessionShellCommand), group(Span, OperationSummary)
+        case activity(Span), member(Span)
+        indirect case shell(SessionShellCommand), group(Span, OperationSummary)
 
         var id: String {
             switch self {
@@ -573,19 +574,21 @@ struct WorkflowView: View {
     // Only compress adjacent, successful events. A chart selection must remain addressable.
     private static func displayedEvents(_ events: [FeedEvent], openGroups: Set<String>, selectedID: String?,
                                         recovered: Set<String>) -> [FeedEvent] {
+        // Share the input buffer until there is a real group to replace.
         var result: [FeedEvent] = []
+        var unchangedStart = 0
         var i = 0
         while i < events.count {
-            let first = events[i]
+            let start = i
             i += 1
-            guard let span = first.span, let item = span.item, span.canGroup, !recovered.contains(span.id) else {
-                result.append(first)
-                continue
-            }
-            let start = i - 1
+            guard let span = events[start].span, span.canGroup, !recovered.contains(span.id),
+                  let record = span.record else { continue }
             while i < events.count, let next = events[i].span, next.canGroup, !recovered.contains(next.id),
-                  let other = next.item, other.thread == item.thread, other.turn == item.turn { i += 1 }
-            if i == start + 1 { result.append(first); continue }
+                  let other = next.record, other.activity.thread == record.activity.thread,
+                  other.activity.turn == record.activity.turn { i += 1 }
+            guard i > start + 1 else { continue }
+            result.append(contentsOf: events[unchangedStart..<start])
+            unchangedStart = i
             let members = events[start..<i]
             var counts: [WorkflowActivityType: Int] = [:]
             for member in members {
@@ -599,6 +602,8 @@ struct WorkflowView: View {
                 result.append(.member(selected))
             }
         }
+        guard unchangedStart != 0 else { return events }
+        result.append(contentsOf: events[unchangedStart...])
         return result
     }
 
@@ -953,13 +958,13 @@ struct WorkflowView: View {
             .frame(minWidth: Feed.timestampWidth, alignment: .trailing).fixedSize()
     }
 
-    @ViewBuilder
-    private func feedRow(_ event: FeedEvent, layout: Layout, colors: [WorkflowCategory: Color]) -> some View {
+    // Keep the lazy stack's cell type independent of the inactive row variants.
+    private func feedRow(_ event: FeedEvent, layout: Layout, colors: [WorkflowCategory: Color]) -> AnyView {
         switch event {
         case .group(let span, let summary):
             let expanded = openGroups.contains(event.id)
             let measuring = Self.feedControlTarget != nil
-            Button {
+            return AnyView(Button {
                 if expanded { openGroups.remove(event.id) } else { openGroups.insert(event.id) }
             } label: {
                 HStack(spacing: Feed.columnSpacing) {
@@ -988,9 +993,9 @@ struct WorkflowView: View {
                 }
                 .padding(.leading, Feed.readingInset + 8).padding(.trailing, Feed.inset + 8)
                 .padding(.vertical, 3)
-                .accessibilityValue(expanded ? Text("Expanded") : Text("Collapsed"))
+                .accessibilityValue(expanded ? Text("Expanded") : Text("Collapsed")))
         case .shell(let command):
-            VStack(alignment: .leading, spacing: 4) {
+            return AnyView(VStack(alignment: .leading, spacing: 4) {
                 Button { openShell?(command) } label: {
                     HStack(spacing: Feed.columnSpacing) {
                         Label("Local shell", systemImage: "terminal").font(Feed.sourceFont)
@@ -1013,7 +1018,7 @@ struct WorkflowView: View {
                     .padding(.leading, Feed.sourceWidth + Feed.columnSpacing)
                     .onAppear { WorkView.shellInspectorTarget?(command) }
                 }
-            }.font(Feed.metadata).padding(.horizontal, Feed.inset + 8).padding(.vertical, 5)
+            }.font(Feed.metadata).padding(.horizontal, Feed.inset + 8).padding(.vertical, 5))
         case .activity(let span), .member(let span):
             let grouped: Bool = if case .member = event { true } else { false }
             let operation = span.canGroup && !layout.recovered.contains(span.id)
@@ -1026,7 +1031,7 @@ struct WorkflowView: View {
                 else if let item = span.item { workspace.select(item) }
                 else if let request = span.request { workspace.selectWorkflowRequest(request) }
             }
-            VStack(alignment: .leading, spacing: 3) {
+            return AnyView(VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .top, spacing: Feed.columnSpacing) {
                     Button(action: inspect) {
                         if operation {
@@ -1108,7 +1113,7 @@ struct WorkflowView: View {
                 .font(Feed.metadata).frame(minHeight: span.isReviewInput ? Feed.rowHeight : 18)
                 if selected && !span.waiting {
                     if let item = span.item {
-                        expandedActivity(item, span: span)
+                        AnyView(expandedActivity(item, span: span))
                             .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
                                 if size.height > 0 { Self.inlineDetailTarget?(item.id) }
                             }
@@ -1149,7 +1154,7 @@ struct WorkflowView: View {
             .contextMenu {
                 if let item = span.item, item.result == "queued" { queuedClaudeMessageActions(workspace, item: item) }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 8))
         }
     }
 
@@ -2309,6 +2314,7 @@ struct WorkflowView: View {
             struct Key: Hashable {
                 let thread, turn, command: String
             }
+            guard feed.contains(where: { $0.span?.failed == true }) else { return [] }
             var buckets: [Key: [Span]] = [:]
             for event in feed {
                 guard let span = event.span, let item = span.item, item.kind == "commandExecution",
@@ -2348,6 +2354,7 @@ struct WorkflowView: View {
         func filteredEvents(for scope: FeedScope, pending: [HumanRequest]) -> [FeedEvent] {
             if let filteredFeed, filteredFeed.scope == scope { return filteredFeed.events }
             WorkflowView.liveActivityRead?()
+            if pending.isEmpty, scope.hidden.isEmpty, scope.filter == FeedFilter() { return feed }
             let duplicates = Set(pending.compactMap { request -> String? in
                 guard let item = request.item, let turn = request.turn, !request.questions.isEmpty else { return nil }
                 return request.thread + "/" + turn + "/" + item
@@ -2795,16 +2802,16 @@ struct WorkflowView: View {
         }
 
         var canGroup: Bool {
-            guard !failed, !current, let item else { return false }
+            guard !failed, !current, let record else { return false }
             switch activityType {
-            case .shell: return item.exitCode == 0
+            case .shell: return record.activity.exitCode == 0
             case .hooks: return isRoutineHook
-            case .mcp, .tool: return item.result == "completed" || item.result == "success"
+            case .mcp, .tool: return record.activity.result == "completed" || record.activity.result == "success"
             default: return false
             }
         }
 
-        var isRoutineHook: Bool { item?.kind == "hookRun" && !failed }
+        var isRoutineHook: Bool { record?.activity.kind == "hookRun" && !failed }
 
         var groupLabel: WorkflowOverviewLabel {
             cached(\.groupLabel) {
