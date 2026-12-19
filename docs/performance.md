@@ -212,10 +212,15 @@ benchmark="$PWD/.build/performance/Xcode/Build/Products/Release/CodeShepherdPerf
 "$benchmark" check .build/performance/manual-check
 "$benchmark" interactions .build/performance/manual-interactions
 "$benchmark" storage .build/performance/manual-storage
+"$benchmark" metric-ingest .build/performance/manual-metrics
 "$benchmark" session-switch .build/performance/manual-session-switch
 "$benchmark" switch-tabs .build/performance/manual-switch-tabs
 "$benchmark" switch-keys .build/performance/manual-switch-keys
 ```
+
+### Metric export comparison
+
+`metric-ingest` times 12 sequential exports of 1,000 metrics to a fresh SQLite archive. Timing includes each commit and acknowledgement. After reopening, the probe verifies input and output totals and the combined mean. Run alternating pairs of Release binaries on the same Mac. Keep the separate `storage` workload for mixed traffic, search and restore. Only `storage` contributes to the release storage budget.
 
 ### Switching sessions
 

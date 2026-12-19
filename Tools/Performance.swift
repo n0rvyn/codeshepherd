@@ -46,6 +46,9 @@ struct Benchmark {
                 alarm(120)
                 do { try await evaluationTurn(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
                 catch { print("Evaluation turn check failed: \(error)"); exit(1) }
+            case "metric-ingest":
+                do { try await metricIngest(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
+                catch { print("Metric ingest failed: \(error)"); exit(1) }
             case "storage":
                 alarm(60)
                 do { try await checkStorage(in: URL(fileURLWithPath: args[2], isDirectory: true)) }
@@ -233,7 +236,7 @@ struct Benchmark {
     }
 
     static func usage() -> Never {
-        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory> | waterfall-scroll <artifact-directory> | session-tabs <artifact-directory> | session-switch <artifact-directory> | switch-tabs <artifact-directory> | switch-keys <artifact-directory> | evaluation-turn <fixture-directory>]")
+        print("Usage: benchmark [sidebar | render <png> | check <artifact-directory> | metric-ingest <artifact-directory> | storage <artifact-directory> | interactions <artifact-directory> | waterfall-scroll <artifact-directory> | session-tabs <artifact-directory> | session-switch <artifact-directory> | switch-tabs <artifact-directory> | switch-keys <artifact-directory> | evaluation-turn <fixture-directory>]")
         exit(2)
     }
 
@@ -364,6 +367,30 @@ struct Benchmark {
 
     private enum StorageFailure: Error {
         case historyReadback, telemetryWrite, telemetryReadback, restoreBudget, telemetryBudget
+    }
+
+    @MainActor
+    private static func metricIngest(in directory: URL) async throws {
+        let run = directory.appending(path: "metrics-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let records = (0..<12_000).map { index in
+            TelemetryRecord(kind: .metric, name: "codex.fixture", at: date.addingTimeInterval(Double(index)),
+                            attributes: ["token_type": index.isMultiple(of: 2) ? "input" : "output"],
+                            count: 2, sum: index.isMultiple(of: 2) ? 120 : 60)
+        }
+        let store = TelemetryStore(directory: run)
+        let start = ContinuousClock.now
+        for offset in stride(from: 0, to: records.count, by: 1_000) {
+            try await store.acceptExport(Array(records[offset..<offset + 1_000]))
+        }
+        let elapsed = milliseconds(start.duration(to: .now))
+        let reopened = TelemetryStore(directory: run)
+        await reopened.restore()
+        guard reopened.error == nil, reopened.total("fixture", tokenType: "input") == 720_000,
+              reopened.total("fixture", tokenType: "output") == 360_000, reopened.mean("fixture") == 45 else {
+            throw StorageFailure.telemetryReadback
+        }
+        print("12,000 metrics in 12 committed exports: \(elapsed) ms")
     }
 
     @MainActor

@@ -3470,3 +3470,41 @@ struct SessionChangeTests {
         #expect(workspace.sessionChanges(for: "other").hasUnknownFiles)
     }
 }
+
+struct TelemetryMetricBatchTests {
+    @Test func failedMetricRollsBackBatchAndRetryRebindsEverySeries() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = TelemetryArchive(directory: directory)
+        _ = try await archive.load()
+        let db = try Database(url: directory.appending(path: "telemetry.sqlite3"))
+        try db.execute("""
+            CREATE TRIGGER reject_output BEFORE INSERT ON metric_heads WHEN NEW.token_type = 'output'
+            BEGIN SELECT RAISE(ABORT, 'output rejected'); END;
+            """)
+        func metric(_ type: String, _ at: Double, _ sum: Double) -> TelemetryRecord {
+            TelemetryRecord(kind: .metric, name: "codex.fixture", at: Date(timeIntervalSince1970: at),
+                            attributes: ["token_type": type], count: 2, sum: sum, seriesStart: "1", cumulative: true)
+        }
+        let input = metric("input", 1, 10)
+        let output = metric("output", 2, 30)
+        let batch = [input, output, input, metric("input", 3, 50), metric("output", 1, 90)]
+        do {
+            _ = try await archive.append(batch)
+            Issue.record("Expected the second metric to abort the transaction")
+        } catch {
+            #expect(error.localizedDescription.contains("output rejected"))
+        }
+        let empty = try await archive.load()
+        #expect(!empty.hasRecords && empty.rollups.isEmpty)
+        try db.execute("DROP TRIGGER reject_output")
+        _ = try await archive.append(batch)
+        let reopened = TelemetryArchive(directory: directory)
+        let summary = try await reopened.load()
+        #expect(summary.rollups.count == 2)
+        #expect(summary.rollups.first { $0.tokenType == "input" }?.sum == 50)
+        #expect(summary.rollups.first { $0.tokenType == "output" }?.sum == 30)
+        let page = try await reopened.page(kind: .metric, query: "", before: nil, after: nil, size: 10)
+        #expect(page.records.map(\.id) == [batch[4].id, batch[3].id, output.id, input.id])
+    }
+}
