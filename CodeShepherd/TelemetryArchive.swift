@@ -418,12 +418,17 @@ actor TelemetryArchive {
     private func withRecordInsertion(in database: Database, _ work: ((TelemetryRecord) throws -> Void) throws -> Void) throws {
         let sql = "INSERT INTO records(id, kind, search, payload) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING"
         try database.withPreparedStatement(sql) { statement in
-            try work { try self.insert($0, into: database, recordStatement: statement) }
+            // Event-only batches never need to compile the metric rollup triggers.
+            var metricStatement: OpaquePointer?
+            defer { sqlite3_finalize(metricStatement) }
+            try work {
+                try self.insert($0, into: database, recordStatement: statement, metricStatement: &metricStatement)
+            }
         }
     }
 
     private func insert(_ record: TelemetryRecord, into database: Database,
-                        recordStatement: OpaquePointer) throws {
+                        recordStatement: OpaquePointer, metricStatement: inout OpaquePointer?) throws {
         let id = record.id.uuidString
         let search = ([record.name, record.session ?? ""] + record.attributes.values).joined(separator: "\n").lowercased()
         let inserted = try database.write(recordStatement, [
@@ -461,17 +466,19 @@ actor TelemetryArchive {
         let key = record.cumulative == true ? "series:" + record.seriesKey : "sample:" + id
         let outcome = (record.attributes["success"] ?? record.attributes["status"] ?? record.attributes["result"] ?? "").lowercased()
         let counted = record.count != nil && record.sum != nil
-        try database.query("""
+        let statement = try metricStatement ?? database.prepare("""
             INSERT INTO metric_heads(key, date, name, outcome, token_type, value_count, total, mean_sum, mean_count)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(key) DO UPDATE SET date = excluded.date, value_count = excluded.value_count,
                 total = excluded.total, mean_sum = excluded.mean_sum, mean_count = excluded.mean_count
             WHERE excluded.date >= metric_heads.date
-            """, [
-                .text(key), .number(record.at.timeIntervalSinceReferenceDate), .text(record.name), .text(outcome),
-                .text(record.attributes["token_type"] ?? ""), .integer(record.sum == nil ? 0 : 1),
-                .number(record.sum ?? 0), .number(counted ? record.sum ?? 0 : 0), .number(counted ? record.count ?? 0 : 0)
-            ])
+            """)
+        metricStatement = statement
+        _ = try database.write(statement, [
+            .text(key), .number(record.at.timeIntervalSinceReferenceDate), .text(record.name), .text(outcome),
+            .text(record.attributes["token_type"] ?? ""), .integer(record.sum == nil ? 0 : 1),
+            .number(record.sum ?? 0), .number(counted ? record.sum ?? 0 : 0), .number(counted ? record.count ?? 0 : 0)
+        ])
     }
 
     private func migrateLegacy(into database: Database) throws {
@@ -690,7 +697,7 @@ final class Database {
         return try run(statement, values, each: { _ in })
     }
 
-    private func prepare(_ sql: String) throws -> OpaquePointer {
+    fileprivate func prepare(_ sql: String) throws -> OpaquePointer {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw error }
         return statement
