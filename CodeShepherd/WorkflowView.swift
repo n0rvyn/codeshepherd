@@ -878,7 +878,8 @@ struct WorkflowView: View {
             .onScrollGeometryChange(for: ActivityScrollMetrics.self, of: ActivityScrollMetrics.init) { old, new in
                 let wheel = new.viewport == old.viewport && new.contentHeight == old.contentHeight
                 if userScrolling || wheel, new.offset < old.offset - 1, !new.isNearLatest {
-                    followsFeed = false
+                    // A repeated write to the observed session value refreshes the feed on every wheel step.
+                    if followsFeed { followsFeed = false }
                     if live && following { setFollowing(false) }
                 }
                 if new.isNearLatest && userScrolling {
