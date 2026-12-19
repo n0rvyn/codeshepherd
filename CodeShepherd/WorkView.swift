@@ -448,12 +448,12 @@ struct WorkView: View {
                     }
                     Divider().padding(.vertical, 12)
                     ForEach(Module.allCases, id: \.self) { module in
-                        sideRow(module.rawValue, icon: module.icon, selected: module.contains(workspace.page),
+                        moduleRow(module.rawValue, icon: module.icon, selected: module.contains(workspace.page),
                                 notice: module == .finops ? workspace.executionNoticeCount : 0) {
                             if !module.contains(workspace.page) { workspace.page = module.destination }
                         }
                     }
-                    sideRow("Settings", icon: "gearshape", selected: false) { openSettings() }
+                    moduleRow("Settings", icon: "gearshape", selected: false) { openSettings() }
                     if workspace.page == .work || workspace.page == .evals || Module.multiAgent.contains(workspace.page) {
                         Divider().padding(.vertical, Theme.Insight.sectionSpacing)
                         if workspace.page == .work {
@@ -634,9 +634,26 @@ struct WorkView: View {
         SecurityView(workspace: workspace, operations: workspace.operations)
     }
 
+    // Module buttons never display session status, favorites or timestamps.
+    private func moduleRow(_ title: String, icon: String, selected: Bool, notice: Int = 0,
+                           action: @escaping () -> Void) -> some View {
+        SidebarRow(icon: icon, selected: selected, action: action) {
+            Text(title).font(Theme.Sidebar.titleFont(selected: selected)).lineLimit(1)
+            Spacer(minLength: 0)
+            if notice > 0 {
+                Text(notice, format: .number)
+                    .font(.caption.monospacedDigit().bold())
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.17), in: RoundedRectangle(cornerRadius: 4))
+                    .accessibilityLabel("\(notice) rule alerts")
+            }
+        }
+        .help(title)
+    }
+
     private func sideRow(_ title: String, detail: String? = nil, summary: String? = nil, icon: String,
                          selected: Bool, attention: Bool = false, active: Bool = false, showArrow: Bool = false,
-                         notice: Int = 0, unread: Bool = false, evaluationSession: String? = nil,
+                         unread: Bool = false, evaluationSession: String? = nil,
                          sessionActivity: (() -> Date?)? = nil,
                          removeFavorite: (() -> Void)? = nil,
                          action: @escaping () -> Void) -> some View {
@@ -679,13 +696,6 @@ struct WorkView: View {
                     .frame(width: unreadSize)
                     .accessibilityLabel("Unread")
                     .help("Unread")
-            }
-            if notice > 0 {
-                Text(notice, format: .number)
-                    .font(.caption.monospacedDigit().bold())
-                    .padding(.horizontal, 6).padding(.vertical, 1)
-                    .background(Color.orange.opacity(0.17), in: RoundedRectangle(cornerRadius: 4))
-                    .accessibilityLabel("\(notice) rule alerts")
             }
             if showArrow { Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary) }
         }

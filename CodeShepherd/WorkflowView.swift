@@ -441,14 +441,15 @@ struct WorkflowView: View {
     }
 
     private func activityControls(_ layout: Layout, colors: [WorkflowCategory: Color], measuresFilter: Bool) -> some View {
-        HStack(spacing: Feed.columnSpacing) {
+        let excluded = hidden
+        return HStack(spacing: Feed.columnSpacing) {
             if searchOpen {
                 TextField("Find activity", text: $feedFilter.search)
                     .textFieldStyle(.roundedBorder).frame(minWidth: 64, maxWidth: 170)
             } else {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 5) {
-                        ForEach(WorkflowActivityType.allCases.filter { !hidden.contains($0) }, id: \.self) { type in
+                        ForEach(WorkflowActivityType.allCases.filter { !excluded.contains($0) }, id: \.self) { type in
                             RoundedRectangle(cornerRadius: 2).fill(type.tint(colors))
                                 .frame(width: 9, height: 9).help(type.title).accessibilityLabel(type.title)
                         }
@@ -1026,12 +1027,12 @@ struct WorkflowView: View {
             let measuring = Self.feedControlTarget != nil
             let active = span.waiting || span.failed
             let tint = span.waiting ? Color.orange : span.failed ? Color.red : span.tint(colors)
-            let inspect = {
+            let inspect = { [workspace] in
                 if selected { workspace.clearInspectorSelection() }
                 else if let item = span.item { workspace.select(item) }
                 else if let request = span.request { workspace.selectWorkflowRequest(request) }
             }
-            return AnyView(VStack(alignment: .leading, spacing: 3) {
+            let row = VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .top, spacing: Feed.columnSpacing) {
                     Button(action: inspect) {
                         if operation {
@@ -1151,10 +1152,12 @@ struct WorkflowView: View {
             .onHover { inside in
                 if inside { hoveredRow = span.id } else if hoveredRow == span.id { hoveredRow = nil }
             }
-            .contextMenu {
-                if let item = span.item, item.result == "queued" { queuedClaudeMessageActions(workspace, item: item) }
+            if let record = span.record, record.activity.result == "queued" {
+                return AnyView(row.contextMenu {
+                    queuedClaudeMessageActions(workspace, item: record.activity)
+                }.padding(.horizontal, 8))
             }
-            .padding(.horizontal, 8))
+            return AnyView(row.padding(.horizontal, 8))
         }
     }
 
@@ -1185,15 +1188,24 @@ struct WorkflowView: View {
         }
         let fullHeight = rows.total + (layout.untimed.isEmpty ? 0 : 30)
         let chartHeight = size.height
-        return ScrollViewReader { proxy in
+        let chart = HStack(alignment: .top, spacing: 0) {
+            laneHeaders(layout, rows: rows, colors: colors)
+            plot(layout, rows: rows, domain: domain, now: now, range: range, width: width,
+                 tracks: tracks, activityBlocks: activityBlocks, colors: colors)
+        }
+        .frame(height: fullHeight)
+        // A fitting chart has no scroll target. Once overflow occurs, keep the
+        // scroll view mounted across subsequent range and height changes.
+        if fullHeight > chartHeight { layoutCache.hasUsedChartScroll = true }
+        if !layoutCache.hasUsedChartScroll {
+            return AnyView(chart.frame(height: chartHeight, alignment: .top)
+                .clipped()
+                .scrollDisabled(true)
+                .accessibilityIdentifier("workflow-chart-scroll"))
+        }
+        return AnyView(ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                HStack(alignment: .top, spacing: 0) {
-                    laneHeaders(layout, rows: rows, colors: colors)
-                    plot(layout, rows: rows, domain: domain, now: now, range: range, width: width,
-                         tracks: tracks, activityBlocks: activityBlocks, colors: colors)
-                }
-                .frame(height: fullHeight)
-                .rememberSessionScroll("workflow-chart")
+                chart.rememberSessionScroll("workflow-chart")
             }
             .scrollDisabled(chartHeight >= fullHeight)
             .accessibilityIdentifier("workflow-chart-scroll")
@@ -1204,7 +1216,7 @@ struct WorkflowView: View {
                 }
             }
         }
-        .frame(height: chartHeight)
+        .frame(height: chartHeight))
     }
 
     private func laneHeaders(_ layout: Layout, rows: Rows, colors: [WorkflowCategory: Color]) -> some View {
@@ -1772,10 +1784,12 @@ struct WorkflowView: View {
             GeometryReader { geometry in
                 let width = max(1, geometry.size.width)
                 Canvas { context, _ in
+                    let filter = feedFilter
+                    let excluded = hidden
                     func x(_ date: Date) -> CGFloat {
                         width * min(1, max(0, date.timeIntervalSince(full.start) / full.duration))
                     }
-                    for lane in layout.lanes where !lane.isUser && !hidden.contains(.turns) && (feedFilter.agent == nil || feedFilter.agent == lane.id) {
+                    for lane in layout.lanes where !lane.isUser && !excluded.contains(.turns) && (filter.agent == nil || filter.agent == lane.id) {
                         for turn in lane.turns {
                             guard let start = turn.started else { continue }
                             let end = turn.finished ?? (workspace.liveTurns[turn.thread] == turn.id && live ? full.end : start)
@@ -1784,18 +1798,39 @@ struct WorkflowView: View {
                             context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(.indigo.opacity(0.65)))
                         }
                     }
-                    for span in layout.overview where !hidden.contains(span.activityType) && feedFilter.includes(span) {
-                        let start = x(span.start)
-                        let end = x(span.finish ?? span.start)
-                        let y: CGFloat = span.item?.kind == "userMessage" ? 3 : span.thread == root ? 8 : 14
-                        let bar = CGRect(x: start, y: y, width: max(2, end - start), height: 3)
-                        context.fill(Path(bar), with: .color(span.failed ? .red : span.tint(colors)))
+                    // Draw the history in order so overlapping translucent bars still composite.
+                    // Resolve each tint once per canvas pass, including appearance changes.
+                    let environment = context.environment
+                    context.withCGContext { cg in
+                        var tints: [WorkflowActivityType: CGColor] = [:]
+                        var failureTint: CGColor?
+                        var previous: CGColor?
+                        for span in layout.overview where !excluded.contains(span.activityType) && filter.includes(span) {
+                            let tint: CGColor
+                            if span.failed {
+                                tint = failureTint ?? Color.red.resolve(in: environment).cgColor
+                                failureTint = tint
+                            } else if let cached = tints[span.activityType] {
+                                tint = cached
+                            } else {
+                                tint = span.tint(colors).resolve(in: environment).cgColor
+                                tints[span.activityType] = tint
+                            }
+                            if previous !== tint {
+                                cg.setFillColor(tint)
+                                previous = tint
+                            }
+                            let start = x(span.start)
+                            let end = x(span.finish ?? span.start)
+                            let y: CGFloat = span.record?.activity.kind == "userMessage" ? 3 : span.thread == root ? 8 : 14
+                            cg.fill(CGRect(x: start, y: y, width: max(2, end - start), height: 3))
+                        }
                     }
                     let rect = CGRect(x: x(viewport.start), y: 1, width: max(5, x(viewport.end) - x(viewport.start)), height: 18)
                     let outline = Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 3)
                     context.fill(outline, with: .color(.primary.opacity(0.08)))
                     context.stroke(outline, with: .color(.secondary), lineWidth: 1)
-                    let markers = WorkflowAlert.markers(layout.alerts, in: full, width: width, hiding: [], types: hidden, agent: feedFilter.agent)
+                    let markers = WorkflowAlert.markers(layout.alerts, in: full, width: width, hiding: [], types: excluded, agent: filter.agent)
                     for marker in markers {
                         let center = marker.x
                         let triangle = Path { path in
@@ -2512,6 +2547,7 @@ struct WorkflowView: View {
         private var structure: Structure?
         private var activityRevisions: [String: UInt64] = [:]
         private var cached: Layout?
+        fileprivate var hasUsedChartScroll = false
         private var latestShellID: UUID?
         private var presentation: UUID?
         private var spansByLane: [String: (version: SpanVersion, spans: [Span])] = [:]
@@ -2522,6 +2558,7 @@ struct WorkflowView: View {
             let shell = view.workspace.chatShellCommands[view.root]?.last
             if !samePresentation {
                 // Restore history directly when opening the pane.
+                hasUsedChartScroll = false
                 layout.arrivals = WorkflowArrivals()
             } else if let shell, shell.id != latestShellID, shell.result == nil, shell.launchError == nil {
                 layout.arrivals.insert(shell.id.uuidString)
