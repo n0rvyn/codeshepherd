@@ -867,12 +867,22 @@ struct WorkflowView: View {
             .task(id: root) {
                 // Lazy rows can change height between visits. Restore the open detail by identity.
                 let selected = workspace.selectedActivity ?? workspace.selectedRequest
+                // A bottom offset based on estimated lazy row heights can land beyond
+                // every rendered row. Resolve the actual tail even when geometry says
+                // the scroll view is already at the bottom.
+                if selected == nil, tracking, let tail {
+                    await Task.yield()
+                    guard !Task.isCancelled, followsFeed, !userScrolling, !live || following,
+                          workspace.selectedActivity == nil, workspace.selectedRequest == nil else { return }
+                    scroll.scrollTo(tail.id, anchor: .bottom)
+                    return
+                }
                 guard let id = selected, rows.contains(where: { $0.id == id }) else { return }
                 await Task.yield()
                 guard !Task.isCancelled, selected == (workspace.selectedActivity ?? workspace.selectedRequest) else { return }
                 scroll.scrollTo(id, anchor: .center)
             }
-            .modifier(ActivityInitialAnchor(followsLatest: tracking))
+            .defaultScrollAnchor(.top, for: .initialOffset)
             .defaultScrollAnchor(tracking ? .bottom : nil, for: .sizeChanges)
             .overlay {
                 if events.isEmpty { Text("No matching activity").foregroundStyle(.secondary) }
@@ -5713,18 +5723,6 @@ private func queuedClaudeMessageActions(_ workspace: Workspace, item: Activity) 
         Button("Remove queued message", systemImage: "xmark") {
             workspace.removeQueuedClaudeMessage(id, from: item.thread)
         }
-    }
-}
-
-private struct ActivityInitialAnchor: ViewModifier {
-    @State private var anchor: UnitPoint
-
-    init(followsLatest: Bool) {
-        _anchor = State(initialValue: followsLatest ? .bottom : .top)
-    }
-
-    func body(content: Content) -> some View {
-        content.defaultScrollAnchor(anchor, for: .initialOffset)
     }
 }
 

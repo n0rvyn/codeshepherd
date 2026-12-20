@@ -457,11 +457,37 @@ struct Verify {
                 $0.detail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         }
         try require(!records.isEmpty, "The copied session had no conversation messages.")
-        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1420, height: 822), scheme: .dark)
+        let checkOpening = ProcessInfo.processInfo.environment["CODESHEPHERD_VERIFY_FEED_OPEN"] == "1"
+        let defaults = checkOpening ? UserDefaults(suiteName: "WorkflowScroll." + UUID().uuidString)! : .standard
+        if checkOpening {
+            defaults.setVolatileDomain(["workflow.waterfallHeight": 28.0], forName: UserDefaults.argumentDomain)
+        }
+        let size = checkOpening ? CGSize(width: 1920, height: 1013) : CGSize(width: 1420, height: 822)
+        let window = makeRenderWindow(WorkView(workspace: workspace).defaultAppStorage(defaults), size: size, scheme: .dark)
         defer { window.close() }
         let host = try requireValue(window.contentView, "The workspace has no native host.")
         let ready = await wait(.seconds(3)) { activityViewport(in: host) != nil }
         try require(ready && messageEditor(in: host) != nil, "Live activity did not render its feed and composer.")
+        if checkOpening {
+            let scroll = try requireValue(activityViewport(in: host), "Missing activity viewport.")
+            func hasMessage(_ view: NSView) -> Bool {
+                if let text = view as? NSTextView, !text.isEditable, !text.string.isEmpty,
+                   !text.visibleRect.isEmpty { return true }
+                return view.subviews.contains(where: hasMessage)
+            }
+            // An estimated document can report bottom while every message is offscreen.
+            try await Task.sleep(for: .milliseconds(500))
+            let visible = hasMessage(scroll)
+            capture(window, path: output)
+            try require(visible, "No visible conversation text before the first scroll.")
+            let start = scroll.contentView.bounds.minY
+            try scrollConversationTowardHistory(scroll, pixels: 520)
+            try await Task.sleep(for: .milliseconds(250))
+            try require(hasMessage(scroll), "Scrolling left the conversation blank.")
+            capture(window, path: output + ".history.png")
+            try require(scroll.contentView.bounds.minY < start, "Opening did not leave scrollable history above the latest message.")
+            return
+        }
         capture(window, path: output)
         if let deliveryDirectory {
             let original = try requireValue(records.last { $0.messagePhase == "final_answer" },
