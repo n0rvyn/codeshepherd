@@ -14,6 +14,7 @@ struct InspectorImagePreview: View {
         _ = try await InspectorImagePreview.openInPreview(url)
     }
 
+    @Environment(\.colorScheme) private var scheme
     @State private var thumbnail: CGImage?
     @State private var loading = true
     @State private var openError: String?
@@ -22,18 +23,11 @@ struct InspectorImagePreview: View {
         let url = Self.fileURL(path, directory: directory)
         VStack(alignment: .leading, spacing: 8) {
             if let thumbnail, let url {
-                Button {
-                    openError = nil
-                    Task {
-                        do { try await openDocument(url) }
-                        catch { openError = error.localizedDescription }
-                    }
-                } label: {
-                    let aspect = CGFloat(thumbnail.width) / CGFloat(thumbnail.height)
+                Button { showOriginal(url) } label: {
                     Image(decorative: thumbnail, scale: 1)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: inline ? min(640, 240 * aspect) : .infinity,
+                        .frame(maxWidth: inline ? CGFloat(thumbnail.width) : .infinity,
                                maxHeight: inline ? nil : 220, alignment: inline ? .leading : .center)
                         .background(.quaternary.opacity(inline ? 0 : 0.35), in: RoundedRectangle(cornerRadius: 8))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -51,9 +45,17 @@ struct InspectorImagePreview: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             if inline {
-                if showsCaption || (!loading && thumbnail == nil) {
-                    Text(verbatim: caption ?? path).font(.caption).foregroundStyle(.secondary)
-                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .firstTextBaseline) {
+                    if showsCaption || (!loading && thumbnail == nil) {
+                        Text(verbatim: caption ?? path).font(.caption).foregroundStyle(.secondary)
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let url, thumbnail != nil {
+                        Spacer(minLength: 8)
+                        Button("Open original", systemImage: "arrow.up.right.square") { showOriginal(url) }
+                            .buttonStyle(.plain).foregroundStyle(Theme.LiveActivity.accent(scheme)).font(Theme.LiveActivity.metadata)
+                            .fixedSize()
+                    }
                 }
             } else {
                 Text(caption ?? path).font(.caption).foregroundStyle(.secondary)
@@ -68,7 +70,8 @@ struct InspectorImagePreview: View {
             openError = nil
             loading = true
             guard let url else { loading = false; return }
-            let load = Task.detached(priority: .utility) { Self.loadThumbnail(url) }
+            let limit = inline ? 2048 : 640
+            let load = Task.detached(priority: .utility) { Self.loadThumbnail(url, limit: limit) }
             let result = await withTaskCancellationHandler {
                 await load.value
             } onCancel: {
@@ -78,6 +81,14 @@ struct InspectorImagePreview: View {
             thumbnail = result
             loading = false
             if inline { Self.renderedInlineImage?(url, result != nil) }
+        }
+    }
+
+    private func showOriginal(_ url: URL) {
+        openError = nil
+        Task {
+            do { try await openDocument(url) }
+            catch { openError = error.localizedDescription }
         }
     }
 
@@ -92,12 +103,12 @@ struct InspectorImagePreview: View {
             .appendingPathComponent(expanded).standardizedFileURL
     }
 
-    nonisolated private static func loadThumbnail(_ url: URL) -> CGImage? {
+    nonisolated private static func loadThumbnail(_ url: URL, limit: Int) -> CGImage? {
         guard !Task.isCancelled, let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 640,
+            kCGImageSourceThumbnailMaxPixelSize: limit,
             kCGImageSourceShouldCacheImmediately: true
         ] as CFDictionary)
     }

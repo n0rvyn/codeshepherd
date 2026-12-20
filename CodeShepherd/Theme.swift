@@ -276,17 +276,34 @@ enum Theme {
     enum LiveActivity {
         static let menuWidth: CGFloat = 237
         static let menuRowHeight: CGFloat = 25
-        // Horizontal activity has a fixed source column and a flexible reading column.
+        // The timestamp and event icon share one gutter across all feed rows.
         static let blockRadius: CGFloat = 6
-        static let sourceWidth: CGFloat = 132
+        static let sourceWidth: CGFloat = 100
+        static let markerWidth: CGFloat = 34
+        static let messageSpacing: CGFloat = 12
+        static let messageHeading: CGFloat = 21
+        static let codeSize: CGFloat = 13
+
+        static func accent(_ scheme: ColorScheme) -> Color {
+            WorkflowPalette.color(scheme == .dark ? 0xA5B8FF : 0x344D99)
+        }
+
+        static func literal(_ scheme: ColorScheme) -> Color {
+            WorkflowPalette.color(scheme == .dark ? 0x87D8CC : 0x00665D)
+        }
+
+        static func keyword(_ scheme: ColorScheme) -> Color {
+            WorkflowPalette.color(scheme == .dark ? 0xF1A7CC : 0x9A285E)
+        }
+
         static let timestampWidth: CGFloat = 70
-        static let readingLineSpacing: CGFloat = 2
-        static let readingSize: CGFloat = 14
+        static let readingLineSpacing: CGFloat = 4
+        static let readingSize: CGFloat = 15
         static let readingFont = Font.system(size: readingSize, weight: .regular)
         static let operationFont = Font.system(size: 13, weight: .regular)
-        static let sourceFont = Font.system(size: 12, weight: .regular)
-        static let commandFont = Font.system(size: 12, weight: .regular, design: .monospaced)
-        static let readingInset = inset + sourceWidth + columnSpacing
+        static let sourceFont = Font.system(size: 13, weight: .regular)
+        static let commandFont = Font.system(size: codeSize, weight: .regular, design: .monospaced)
+        static let readingInset = inset + timestampWidth + markerWidth + columnSpacing
         static let heading = Font.system(size: 14, weight: .medium)
         static let metadata = Font.system(size: 12)
         static let bodySize: CGFloat = 15

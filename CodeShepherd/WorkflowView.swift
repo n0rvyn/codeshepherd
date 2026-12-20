@@ -526,16 +526,6 @@ struct WorkflowView: View {
         return span.source ?? (span.item?.kind == "userMessage" ? "You" : "Main agent")
     }
 
-    private func copyControl(_ value: String) -> some View {
-        Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(value, forType: .string)
-        } label: {
-            Image(systemName: "doc.on.doc").frame(width: 22, height: 22)
-        }
-        .buttonStyle(.plain).help("Copy").accessibilityLabel("Copy")
-    }
-
     private enum FeedEvent: Identifiable {
         case activity(Span), member(Span)
         indirect case shell(SessionShellCommand), group(Span, OperationSummary)
@@ -681,6 +671,7 @@ struct WorkflowView: View {
                         Text(durationLabel(seconds))
                     }
                 }
+                Spacer(minLength: 0)
                 if let turn = workspace.turns[item.turn] {
                     Button("View turn", systemImage: "arrow.turn.up.right") { workspace.revealWorkflowTurn(turn) }
                 }
@@ -691,7 +682,9 @@ struct WorkflowView: View {
             }
             .monospacedDigit()
             .controlSize(.small)
-            .buttonStyle(.bordered)
+            .buttonStyle(.plain)
+            .padding(.vertical, 5)
+            .overlay(alignment: .top) { Divider() }
             messageLinks("Related activity", related)
             messageLinks("Nearby activity", nearby)
         }
@@ -725,12 +718,7 @@ struct WorkflowView: View {
     }
 
     private func payload(_ title: LocalizedStringKey, icon: String, value: String, structured: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Label(title, systemImage: icon).foregroundStyle(.secondary)
-                Spacer()
-                copyControl(value)
-            }
+        FeedPanel(title: title, icon: icon, value: value, single: false) {
             ViewThatFits(in: .vertical) {
                 payloadContent(value, structured: structured).fixedSize(horizontal: false, vertical: true)
                 ScrollView {
@@ -739,11 +727,8 @@ struct WorkflowView: View {
                 }
             }
             .frame(maxHeight: 220, alignment: .topLeading)
+            .font(Feed.metadata)
         }
-        .font(Feed.metadata)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
     }
 
     @ViewBuilder
@@ -961,18 +946,48 @@ struct WorkflowView: View {
         var body: some View { VStack(spacing: 0, content: content) }
     }
 
-    private func sourceColumn(_ span: Span, tint: Color) -> some View {
-        HStack(spacing: Feed.columnSpacing) {
-            WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 16)
-            Text(bubbleSource(span)).font(Feed.sourceFont).lineLimit(1)
-                .foregroundStyle(span.waiting || span.failed || span.isChatMessage ? tint : .secondary)
-        }.frame(width: Feed.sourceWidth, alignment: .leading)
+    private struct ActivityRail: ViewModifier {
+        let top: CGFloat
+        func body(content: Content) -> some View {
+            content.background(alignment: .leading) {
+                VStack(spacing: 0) {
+                    Rectangle().frame(height: max(0, top - 3))
+                    Spacer().frame(height: Feed.rowHeight + 6)
+                    Rectangle()
+                }
+                .foregroundStyle(.primary.opacity(0.11)).frame(width: 1)
+                .padding(.leading, Feed.inset + Feed.timestampWidth + Feed.markerWidth / 2)
+                .allowsHitTesting(false)
+            }
+        }
     }
 
-    private func timestamp(_ date: Date) -> some View {
-        Text(date == .distantPast ? "" : date.formatted(.dateTime.hour().minute().second()))
-            .font(Feed.metadata).monospacedDigit().foregroundStyle(.secondary)
-            .frame(minWidth: Feed.timestampWidth, alignment: .trailing).fixedSize()
+    private func marker(_ date: Date, icon: String, tint: Color) -> some View {
+        HStack(spacing: 0) {
+            Text(date == .distantPast ? "" : date.formatted(.dateTime.hour().minute().second()))
+                .font(Feed.metadata).monospacedDigit().foregroundStyle(.secondary)
+                .frame(width: Feed.timestampWidth, alignment: .leading).minimumScaleFactor(0.8).lineLimit(1)
+            WorkflowIcon.image(icon).font(Feed.metadata).foregroundStyle(tint).frame(width: Feed.markerWidth)
+        }
+        .frame(height: Feed.rowHeight)
+        .padding(.leading, Feed.inset).contentShape(Rectangle())
+    }
+
+    private func author(_ span: Span, tint: Color, inspect: @escaping () -> Void) -> some View {
+        Button(action: inspect) {
+            Text(bubbleSource(span)).font(Feed.sourceFont).lineLimit(1)
+                .foregroundStyle(tint).frame(maxWidth: Feed.sourceWidth, alignment: .trailing)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).help(bubbleSource(span))
+    }
+
+    private func message(_ span: Span, text: String, tint: Color, inspect: @escaping () -> Void) -> some View {
+        let cwd = span.thread.flatMap { workspace.sessions[$0]?.cwd }
+        let directory = cwd?.isEmpty == false ? cwd : workspace.sessions[root]?.cwd
+        return InspectorMarkdownMessage(text: text, openDetails: inspect, directory: directory,
+                                        prompt: span.plainUserLines, suffix: span.item?.isSteeredUserMessage == true ? "Steered" : nil)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .topTrailing) { author(span, tint: tint, inspect: inspect) }
     }
 
     // Keep the lazy stack's cell type independent of the inactive row variants.
@@ -1015,12 +1030,11 @@ struct WorkflowView: View {
             return AnyView(VStack(alignment: .leading, spacing: 4) {
                 Button { openShell?(command) } label: {
                     HStack(spacing: Feed.columnSpacing) {
-                        Label("Local shell", systemImage: "terminal").font(Feed.sourceFont)
-                            .frame(width: Feed.sourceWidth, alignment: .leading).foregroundStyle(.secondary)
+                        marker(command.started, icon: "terminal", tint: .secondary)
                         Text(verbatim: "! " + command.command).font(Feed.commandFont).lineLimit(inspectedShellID == command.id ? nil : 1)
                         Spacer()
                         if let result = command.result { Text(result.signal ? "Signal \(result.exitStatus)" : "Exit \(result.exitStatus)") }
-                        timestamp(command.started)
+                        Text("Local shell").font(Feed.sourceFont).foregroundStyle(.secondary)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 if inspectedShellID == command.id {
@@ -1032,16 +1046,16 @@ struct WorkflowView: View {
                             else { Label("No output", systemImage: "terminal").foregroundStyle(.secondary) }
                         } else { ProgressView("Running").controlSize(.small) }
                     }
-                    .padding(.leading, Feed.sourceWidth + Feed.columnSpacing)
+                    .padding(.leading, Feed.readingInset)
                     .onAppear { WorkView.shellInspectorTarget?(command) }
                 }
-            }.font(Feed.metadata).padding(.horizontal, Feed.inset + 8).padding(.vertical, 5))
+            }.font(Feed.metadata).padding(.horizontal, 8).padding(.trailing, Feed.inset).padding(.vertical, 7)
+                .modifier(ActivityRail(top: 7)))
         case .activity(let span), .member(let span):
             let grouped: Bool = if case .member = event { true } else { false }
-            let operation = span.canGroup && !layout.recovered.contains(span.id)
             let selected = workspace.selectedActivity == span.id || workspace.selectedRequest == span.id
             let measuring = Self.feedControlTarget != nil
-            let active = span.waiting || span.failed
+            let rowPadding: CGFloat = span.isReviewInput ? 0 : span.isChatMessage ? Feed.messageSpacing : grouped ? 4 : 8
             let tint = span.waiting ? Color.orange : span.failed ? Color.red : span.tint(colors)
             let inspect = { [workspace] in
                 if selected { workspace.clearInspectorSelection() }
@@ -1051,20 +1065,7 @@ struct WorkflowView: View {
             let row = VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .top, spacing: Feed.columnSpacing) {
                     Button(action: inspect) {
-                        if operation {
-                            HStack(spacing: Feed.columnSpacing) {
-                                Image(systemName: selected ? "chevron.down" : "chevron.right")
-                                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                                WorkflowIcon.image(span.typeIcon).foregroundStyle(tint).frame(width: 16)
-                                if !grouped && span.thread != root {
-                                    Text(bubbleSource(span)).font(Feed.sourceFont).lineLimit(1)
-                                }
-                            }.padding(.leading, Feed.columnSpacing).contentShape(Rectangle())
-                        } else {
-                            sourceColumn(span, tint: tint)
-                                .padding(.top, span.isReviewInput ? 0 : 1)
-                                .padding(.leading, Feed.inset).contentShape(Rectangle())
-                        }
+                        marker(span.start, icon: span.typeIcon, tint: tint)
                     }.buttonStyle(.plain).help("Show activity details")
                     if let request = span.request, span.waiting {
                         RequestDetails(workspace: workspace, request: request, inline: true)
@@ -1081,14 +1082,8 @@ struct WorkflowView: View {
                                 Text(verbatim: review.reason).font(Feed.readingFont)
                                     .lineSpacing(Feed.readingLineSpacing).textSelection(.enabled)
                             }.frame(maxWidth: .infinity, alignment: .leading)
-                        } else if message.contains("![") {
-                            InspectorMarkdownMessage(text: message, openDetails: inspect)
-                                .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
-                            WorkflowMarkdownMessage(text: message, sender: nil, suffix: span.item?.isSteeredUserMessage == true ? "Steered" : nil,
-                                                    fontSize: Feed.readingSize, openDetails: inspect,
-                                                    parsedMarkdown: span.plainUserLines, reading: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            self.message(span, text: message, tint: tint, inspect: inspect)
                         }
                     } else {
                         Button(action: inspect) {
@@ -1110,22 +1105,26 @@ struct WorkflowView: View {
                         Text(span.waiting ? request.waitLabel : request.closedLabel).foregroundStyle(tint).fixedSize()
                     } else if span.failed {
                         Text(span.item?.exitCode.map { "Exit \($0)" } ?? "Failed").foregroundStyle(.red)
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(.red.opacity(0.12), in: RoundedRectangle(cornerRadius: Feed.blockRadius))
                     } else if span.current { Text("Running").foregroundStyle(.secondary) }
                     else if let item = span.item, item.kind == "commandExecution",
                             layout.recovered.contains(span.id) {
                         Text("Recovered").foregroundStyle(.green)
                     }
-                    if !operation && !span.waiting && !span.isChatMessage {
+                    if !span.isChatMessage, let elapsed = span.duration ?? span.finish.map({ $0.timeIntervalSince(span.start) }), elapsed > 0 {
+                        Text(duration(elapsed)).monospacedDigit().foregroundStyle(.secondary).frame(minWidth: 54, alignment: .trailing).fixedSize()
+                    }
+                    if !span.waiting && !span.isChatMessage {
                         Button(action: inspect) {
                             Image(systemName: selected ? "chevron.up" : "chevron.down")
                                 .frame(width: 18, height: 16).contentShape(Rectangle())
                         }.buttonStyle(.plain).foregroundStyle(.secondary)
                             .accessibilityLabel(selected ? "Collapse details" : "Expand details")
                     }
-                    if !span.isChatMessage, let elapsed = span.duration ?? span.finish.map({ $0.timeIntervalSince(span.start) }), elapsed > 0 {
-                        Text(duration(elapsed)).monospacedDigit().foregroundStyle(.secondary).frame(minWidth: 54, alignment: .trailing).fixedSize()
+                    if !span.isChatMessage || span.reviewSummary != nil {
+                        author(span, tint: tint, inspect: inspect)
                     }
-                    timestamp(span.start)
                 }
                 .font(Feed.metadata).frame(minHeight: span.isReviewInput ? Feed.rowHeight : 18)
                 if selected && !span.waiting {
@@ -1134,7 +1133,7 @@ struct WorkflowView: View {
                             .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
                                 if size.height > 0 { Self.inlineDetailTarget?(item.id) }
                             }
-                            .padding(.leading, operation ? Feed.columnSpacing : Feed.readingInset)
+                            .padding(.leading, Feed.readingInset)
                     } else if let request = span.request {
                         VStack(alignment: .leading, spacing: 6) {
                             RequestDetails(workspace: workspace, request: request, inline: true)
@@ -1145,26 +1144,24 @@ struct WorkflowView: View {
                                     .controlSize(.small)
                             }
                             messageLinks("Related activity", workspace.workflowRelatedActivity(to: .request(request.id)))
-                        }.padding(.leading, operation ? Feed.columnSpacing : Feed.readingInset)
+                        }.padding(.leading, Feed.readingInset)
                     }
                 }
                 if let check = deliveryCheck(for: span.item) {
                     WorkflowDeliveryCheck(check: check, expandedTurn: $expandedDeliveryCheck)
                 }
             }
-            .padding(.vertical, span.isReviewInput ? 0 : span.isChatMessage || active ? 11 : 5)
-            .padding(.trailing, operation ? Feed.columnSpacing : Feed.inset)
+            .padding(.vertical, rowPadding)
+            .padding(.trailing, Feed.inset)
             .background {
                 RoundedRectangle(cornerRadius: Feed.blockRadius)
-                    .fill(hover.label?.id == span.id || selected ? tint.opacity(0.12) :
-                            active ? tint.opacity(0.075) : operation ? Color.primary.opacity(0.04) : Color.clear)
+                    .fill(hover.label?.id == span.id ? tint.opacity(0.09) :
+                            span.waiting ? tint.opacity(0.075) : Color.clear)
             }
             .overlay(alignment: .top) {
-                if span.activityType == .user { Divider().padding(.horizontal, Feed.inset) }
+                if span.activityType == .user { Divider().padding(.leading, Feed.readingInset) }
             }
-            .padding(.leading, operation ? Feed.readingInset : 0)
-            .padding(.trailing, operation ? Feed.inset : 0)
-            .padding(.vertical, operation && !grouped ? 2 : 0)
+            .modifier(ActivityRail(top: rowPadding))
             .onHover { inside in
                 if inside { hoveredRow = span.id } else if hoveredRow == span.id { hoveredRow = nil }
             }
@@ -5746,58 +5743,158 @@ private struct ActivityScrollMetrics: Equatable {
 private struct InspectorMarkdownMessage: View {
     let text: String
     var openDetails: (() -> Void)? = nil
+    var directory: String?
+    var prompt: AttributedString?
+    var suffix: String?
     private var inline: Bool { openDetails != nil }
     private var fontSize: CGFloat { inline ? Theme.LiveActivity.readingSize : NSFont.systemFontSize }
 
     private enum Content {
         case text(AttributedString)
         case image(path: String, caption: String, repeatsLabel: Bool)
+        case code(String, String?)
     }
 
+    // Split at parsed block boundaries. Keep prose, lists and tables in one
+    // selectable TextKit view, even when the message contains multiple links.
     private var content: [Content] {
-        let options = AttributedString.MarkdownParsingOptions(appliesSourcePositionAttributes: true)
-        guard let parsed = try? AttributedString(markdown: text, options: options) else { return [] }
+        guard text.contains("![") || (inline && (text.contains("```") || text.contains("~~~"))),
+              let parsed = try? AttributedString(markdown: text) else { return [] }
         var sections: [Content] = []
-        var precedingText = parsed.startIndex
+        var start = parsed.startIndex
         for run in parsed.runs {
-            guard let url = run.imageURL, url.host?.isEmpty != false,
-                  url.scheme == nil || url.isFileURL, url.path.hasPrefix("/") else { continue }
-            if precedingText < run.range.lowerBound {
-                sections.append(.text(AttributedString(parsed[precedingText..<run.range.lowerBound])))
-            }
-            let caption = String(parsed[run.range].characters)
-            let preceding = String(parsed[precedingText..<run.range.lowerBound].characters)
-            sections.append(.image(path: url.path, caption: caption,
-                                   repeatsLabel: preceding.trimmingCharacters(in: .whitespacesAndNewlines) == caption))
-            precedingText = run.range.upperBound
+            let fragment = parsed[run.range].characters
+            let previous = parsed[start..<run.range.lowerBound]
+            let section: Content
+            if inline, let kind = run.presentationIntent?.components.first?.kind,
+               case .codeBlock(let language) = kind {
+                section = .code(String(fragment), language)
+            } else if let url = run.imageURL, url.host?.isEmpty != false,
+                      url.scheme == nil || url.isFileURL, !url.path.isEmpty,
+                      let file = InspectorImagePreview.fileURL(url.path, directory: directory) {
+                section = .image(path: file.path, caption: String(fragment),
+                                 repeatsLabel: String(previous.characters).trimmingCharacters(in: .whitespacesAndNewlines) == String(fragment))
+            } else { continue }
+            if start < run.range.lowerBound { sections.append(.text(AttributedString(previous))) }
+            sections.append(section)
+            start = run.range.upperBound
         }
         guard !sections.isEmpty else { return [] }
-        if precedingText < parsed.endIndex {
-            sections.append(.text(AttributedString(parsed[precedingText..<parsed.endIndex])))
-        }
+        if start < parsed.endIndex { sections.append(.text(AttributedString(parsed[start...]))) }
         return sections
     }
 
     var body: some View {
         let sections = content
         if sections.isEmpty {
-            WorkflowMarkdownMessage(text: text, fontSize: fontSize, openDetails: openDetails, reading: inline)
+            WorkflowMarkdownMessage(text: text, suffix: suffix, fontSize: fontSize, openDetails: openDetails,
+                                    parsedMarkdown: prompt, reading: inline, reservesAuthor: inline)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
+            VStack(alignment: .leading, spacing: inline ? Theme.LiveActivity.messageSpacing : 8) {
+                ForEach(Array(sections.enumerated()), id: \.offset) { index, section in
                     switch section {
                     case .text(let markdown):
-                        WorkflowMarkdownMessage(text: String(markdown.characters),
-                                                fontSize: fontSize, openDetails: openDetails, parsedMarkdown: markdown, reading: inline)
+                        WorkflowMarkdownMessage(text: String(markdown.characters), fontSize: fontSize,
+                                                openDetails: openDetails, parsedMarkdown: markdown,
+                                                reading: inline, reservesAuthor: inline && index == 0)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     case .image(let path, let caption, let repeatsLabel):
                         InspectorImagePreview(path: path, directory: nil, caption: caption.isEmpty ? nil : caption,
                                               inline: inline, showsCaption: !repeatsLabel)
+                            .padding(.top, inline && index == 0 ? Theme.LiveActivity.controlHeight : 0)
+                    case .code(let code, let language):
+                        FeedCodeBlock(source: code, language: language)
+                            .padding(.top, index == 0 ? Theme.LiveActivity.controlHeight : 0)
                     }
                 }
+                if let suffix { Text(suffix).font(Theme.LiveActivity.metadata).foregroundStyle(.secondary) }
             }
         }
+    }
+}
+
+private struct FeedPanel<Content: View>: View {
+    let title: LocalizedStringKey
+    let icon: String
+    let value: String
+    let single: Bool
+    @ViewBuilder let content: () -> Content
+
+    private var copy: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc").frame(width: 22, height: 22)
+        }.buttonStyle(.plain).help("Copy").accessibilityLabel("Copy")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Label(title, systemImage: icon)
+                if single {
+                    Divider().frame(height: 18)
+                    content()
+                }
+                Spacer(minLength: 0)
+                copy
+            }
+            .font(Theme.LiveActivity.metadata).foregroundStyle(.secondary)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(.primary.opacity(0.055))
+            if !single { content().padding(14) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.black.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.LiveActivity.blockRadius))
+    }
+}
+
+private struct FeedCodeBlock: View {
+    let source: String
+    let language: String?
+    private var code: String { source.hasSuffix("\n") ? String(source.dropLast()) : source }
+    private var single: Bool { !code.contains("\n") }
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        FeedPanel(title: language.map { "\($0)" } ?? "Code", icon: "terminal", value: code, single: single) {
+            snippet
+        }
+    }
+
+    private var snippet: some View {
+        Text(highlighted).font(Theme.LiveActivity.code).foregroundStyle(.primary)
+            .lineSpacing(4).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var highlighted: AttributedString {
+        let code = self.code
+        var result = AttributedString(code)
+        let pattern: String
+        switch language?.lowercased() {
+        case "swift": pattern = #"//[^\n]*|"[^"\n]*"|\b(?:func|let|var|enum|struct|class|if|guard|case|else|return|throw|try|async|await|import|switch|for|in|self|true|false|nil)\b|\.[A-Za-z_]\w*|\b[A-Z]\w*"#
+        case "sh", "bash", "zsh", "shell": pattern = #"(?m)^\s*[\w.-]+"#
+        default: return result
+        }
+        guard let expression = try? NSRegularExpression(pattern: pattern) else { return result }
+        for match in expression.matches(in: code, range: NSRange(code.startIndex..., in: code)) {
+            guard let range = Range(match.range(at: 0), in: code),
+                  let lower = AttributedString.Index(range.lowerBound, within: result),
+                  let upper = AttributedString.Index(range.upperBound, within: result) else { continue }
+            let token = code[range]
+            let color: Color
+            if token.hasPrefix("//") { color = .secondary }
+            else if token.hasPrefix(".") || token.hasPrefix("\"") { color = Theme.LiveActivity.literal(scheme) }
+            else if token.first?.isUppercase == true || language?.lowercased() != "swift" {
+                color = Theme.LiveActivity.accent(scheme)
+            } else { color = Theme.LiveActivity.keyword(scheme) }
+            result[lower..<upper].foregroundColor = color
+        }
+        return result
     }
 }
 
@@ -5809,6 +5906,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
     var openDetails: (() -> Void)? = nil
     var parsedMarkdown: AttributedString? = nil
     var reading = false
+    var reservesAuthor = false
     @Environment(\.openURL) private var openURL
 
     func makeNSView(context: Context) -> MessageView {
@@ -5816,6 +5914,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
     }
 
     func updateNSView(_ view: MessageView, context: Context) {
+        view.reservesAuthor = reservesAuthor
         view.openDetails = openDetails
         view.openLink = { url in
             if !InspectorImagePreview.openLocalImageLink(url) { openURL(url) }
@@ -5839,6 +5938,8 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
         }
 
         private var content: Content?
+        var reservesAuthor = false
+        private var authorInset: CGFloat = 0
         private let storage: NSTextStorage
         var openDetails: (() -> Void)?
         var openLink: ((URL) -> Void)?
@@ -5875,7 +5976,18 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
 
         func height(for width: CGFloat) -> CGFloat {
             guard let container = textContainer, let layout = layoutManager else { return 0 }
-            if container.size.width != width { container.size.width = width }
+            // Only the first line shares space with the source. A table must
+            // start below the source so its column widths stay intact.
+            let tableFirst = storage.length > 0 &&
+                (storage.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks.isEmpty == false
+            let inset = reservesAuthor ? (tableFirst ? width : min(width, Theme.LiveActivity.sourceWidth + 12)) : 0
+            if container.size.width != width || authorInset != inset {
+                container.size.width = width
+                authorInset = inset
+                container.exclusionPaths = inset == 0 ? [] : [
+                    NSBezierPath(rect: NSRect(x: width - inset, y: 0, width: inset, height: 18))
+                ]
+            }
             layout.ensureLayout(for: container)
             return ceil(layout.usedRect(for: container).maxY)
         }
@@ -5933,7 +6045,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             guard block.length > 0 else { return }
             let components = blockIntent?.components ?? []
             let paragraph = NSMutableParagraphStyle()
-            paragraph.paragraphSpacing = reading ? 3 : fontSize * 0.45
+            paragraph.paragraphSpacing = reading ? 9 : fontSize * 0.45
             if reading { paragraph.lineSpacing = Theme.LiveActivity.readingLineSpacing }
             var blockFont = font
             var listPrefix: String?
@@ -5945,8 +6057,9 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             for component in components {
                 switch component.kind {
                 case .header(let level):
+                    if reading && result.length > 0 { paragraph.paragraphSpacingBefore = 6 }
                     blockFont = reading
-                        ? .systemFont(ofSize: fontSize + (level <= 2 ? 1 : 0), weight: .medium)
+                        ? .systemFont(ofSize: level <= 2 ? Theme.LiveActivity.messageHeading : fontSize + 1, weight: .semibold)
                         : .systemFont(ofSize: fontSize * (level <= 2 ? 1.28 : 1.15), weight: .semibold)
                 case .codeBlock:
                     blockFont = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
@@ -5955,6 +6068,12 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
                     block.addAttribute(.backgroundColor, value: NSColor.quaternaryLabelColor,
                                        range: NSRange(location: 0, length: block.length))
                 case .blockQuote:
+                    if reading {
+                        let quote = NSTextBlock()
+                        quote.setWidth(3, type: .absoluteValueType, for: .border, edge: .minX)
+                        quote.setBorderColor(.secondaryLabelColor, for: .minX)
+                        paragraph.textBlocks = [quote]
+                    }
                     paragraph.headIndent = fontSize
                     paragraph.firstLineHeadIndent = paragraph.headIndent
                     block.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor,
@@ -5965,7 +6084,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
                     let depth = components.filter { if case .listItem = $0.kind { return true }; return false }.count
                     paragraph.firstLineHeadIndent = CGFloat(depth - 1) * fontSize
                     paragraph.headIndent = CGFloat(depth) * fontSize
-                    paragraph.paragraphSpacing = reading ? 2 : fontSize * 0.2
+                    paragraph.paragraphSpacing = reading ? 5 : fontSize * 0.2
                 case .tableCell(let column): cell = column
                 case .tableHeaderRow: isTableHeader = true
                 case .tableRow(let index): row = index
@@ -5987,8 +6106,13 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             }
             if let table, let cell, columns.indices.contains(cell) {
                 let column = NSTextTableBlock(table: table, startingRow: row, rowSpan: 1, startingColumn: cell, columnSpan: 1)
-                column.setWidth(4, type: .absoluteValueType, for: .padding)
-                column.setWidth(0.5, type: .absoluteValueType, for: .border)
+                column.setWidth(reading ? 9 : 4, type: .absoluteValueType, for: .padding)
+                if reading {
+                    column.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .maxY)
+                    if isTableHeader { column.backgroundColor = .quaternaryLabelColor }
+                } else {
+                    column.setWidth(0.5, type: .absoluteValueType, for: .border)
+                }
                 column.setBorderColor(.separatorColor)
                 paragraph.textBlocks = [column]
                 paragraph.paragraphSpacing = 0
@@ -6002,6 +6126,11 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
                     blockFont = .systemFont(ofSize: fontSize, weight: .semibold)
                 }
             }
+            if reading, result.length > 0, table == nil,
+               let previous = result.attribute(.paragraphStyle, at: result.length - 1, effectiveRange: nil) as? NSParagraphStyle,
+               previous.textBlocks.first is NSTextTableBlock {
+                paragraph.paragraphSpacingBefore = Theme.LiveActivity.messageSpacing
+            }
             if result.length == 0, let sender {
                 let inline = components.first.map { if case .paragraph = $0.kind { return components.count == 1 }; return false } ?? false
                 if inline {
@@ -6010,12 +6139,25 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
                     result.append(NSAttributedString(string: sender + "\n", attributes: base))
                 }
             }
-            if let listPrefix { block.insert(NSAttributedString(string: listPrefix, attributes: base), at: 0) }
+            if let listPrefix {
+                if reading, let marker = ["[ ] ", "[x] ", "[X] "].first(where: { block.string.hasPrefix($0) }) {
+                    var style = base
+                    style[.foregroundColor] = marker == "[ ] " ? NSColor.secondaryLabelColor : NSColor.systemTeal
+                    block.replaceCharacters(in: NSRange(location: 0, length: 4),
+                                            with: NSAttributedString(string: marker == "[ ] " ? "☐  " : "☑  ", attributes: style))
+                } else {
+                    block.insert(NSAttributedString(string: listPrefix, attributes: base), at: 0)
+                }
+            }
             let range = NSRange(location: 0, length: block.length)
             block.enumerateAttribute(.init("WorkflowInlineIntent"), in: range) { value, range, _ in
                 let intent = InlinePresentationIntent(rawValue: value as? UInt ?? 0)
                 var inlineFont = intent.contains(.code)
                     ? NSFont.monospacedSystemFont(ofSize: blockFont.pointSize, weight: .regular) : blockFont
+                if reading && intent.contains(.code) {
+                    inlineFont = .monospacedSystemFont(ofSize: Theme.LiveActivity.codeSize, weight: .regular)
+                    block.addAttribute(.backgroundColor, value: NSColor.quaternaryLabelColor, range: range)
+                }
                 if intent.contains(.stronglyEmphasized) { inlineFont = NSFontManager.shared.convert(inlineFont, toHaveTrait: .boldFontMask) }
                 if intent.contains(.emphasized) { inlineFont = NSFontManager.shared.convert(inlineFont, toHaveTrait: .italicFontMask) }
                 block.addAttribute(.font, value: inlineFont, range: range)

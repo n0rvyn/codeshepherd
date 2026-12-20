@@ -88,6 +88,12 @@ struct Verify {
             guard args.count == 3 else { exit(2) }
             try await verifyInspectorMedia(at: URL(fileURLWithPath: args[1], isDirectory: true),
                                            image: URL(fileURLWithPath: args[2]))
+        case "workflow-reading":
+            guard args.count == 2 else { exit(2) }
+            _ = NSApplication.shared.setActivationPolicy(.prohibited)
+            let directory = URL(fileURLWithPath: args[1], isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try await verifyChatScrolling(directory: directory)
         case "workflow-message-images":
             guard args.count == 3 else { exit(2) }
             try await verifyWorkflowMessageImages(at: URL(fileURLWithPath: args[1], isDirectory: true),
@@ -176,7 +182,7 @@ struct Verify {
             guard args.count == 2 else { exit(2) }
             try await history(id: args[1], forkSession: args[0] == "history")
         default:
-            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | workflow-message-images <output-directory> <png> | waterfall-render <fixture-directory> | waterfall-navigation <output-directory> | workflow-stability <output-directory> | workflow-event-refresh <output-directory> | compact-activity <fixture-directory> | live-activity <fixture-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
+            print("Usage: verify render <png> | runs-render <fixture-directory> | trace <fixture-directory> | platform-render <fixture-directory> | workbench-render <fixture-directory> | inspector-media <output-directory> <image> | workflow-reading <output-directory> | workflow-message-images <output-directory> <png> | waterfall-render <fixture-directory> | waterfall-navigation <output-directory> | workflow-stability <output-directory> | workflow-event-refresh <output-directory> | compact-activity <fixture-directory> | live-activity <fixture-directory> | session-chat <fixture-directory> | session-judge <png> | insights-cache-render <cache-copy-directory> <png> | hook-cache-render <cache-copy-directory> <png> <activity-id> | turn-cache-render <cache-copy-directory> <png> <turn-id> | workbench-live <fixture-directory> <codex-executable> | existing | live | sessions <fixture-directory> | guardian-review <parent-id> <review-id> <output-directory> | repair-history <thread-id> <turn-id> <cache-directory> | goal | operations <fixture-directory> | parallel | prompt <approval|option> | history <test-thread-id>")
             exit(2)
         }
     }
@@ -2041,6 +2047,11 @@ struct Verify {
                     && (storage.attribute(.paragraphStyle, at: cellIndex, effectiveRange: nil) as? NSParagraphStyle)?
                         .textBlocks.first is NSTextTableBlock,
                     "Live activity did not preserve selection, emphasis, link, and table formatting.")
+        func viewportEvidence(_ name: String) -> String {
+            capture(window, path: directory.appending(path: name + ".png").path)
+            let actual = renderedMessage(in: host).map { $0.convert($0.bounds, to: nil) }
+            return "row=\(String(describing: userRow)) text=\(String(describing: actual)) clip=\(clip.bounds) viewport=\(clip.convert(clip.bounds, to: nil)) document=\(String(describing: scroll.documentView?.bounds)) following=\(follow.current)"
+        }
         let initialViewportHeight = scroll.contentView.bounds.height
         let draft = workspace.sessionViewState(for: thread).value("workflow.draft", initial: SessionChatDraft()).current
         draft.edit("A draft that adds\none line to the composer.")
@@ -2048,7 +2059,9 @@ struct Verify {
             host.layoutSubtreeIfNeeded()
             return scroll.contentView.bounds.height < initialViewportHeight && wholeMessageVisible()
         }
-        try require(stayedVisible, "Expanding the composer cut off the latest message.")
+        if !stayedVisible {
+            throw RPCError.rejected("Expanding the composer cut off the latest message. " + viewportEvidence("Composer-Failure"))
+        }
         draft.edit("")
         let fullHeight = try requireValue(scroll.documentView, "Missing feed with the user message.").bounds.height
         let menuPoint = try requireValue(typeButton, "Missing Activity types.")
@@ -2095,7 +2108,9 @@ struct Verify {
             host.layoutSubtreeIfNeeded()
             return wholeMessageVisible()
         }
-        try require(restored, "The restored message did not return to the viewport.")
+        if !restored {
+            throw RPCError.rejected("The restored message did not return to the viewport. " + viewportEvidence("Restore-Failure"))
+        }
         capture(window, path: directory.appending(path: "Workflow-Restored.png").path)
         let row = try requireValue(userRow, "Missing message row after enabling Your messages.")
         func clickMessageSource(_ bounds: CGRect) throws {
@@ -2349,7 +2364,6 @@ struct Verify {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let sample = directory.appending(path: "Export preview.png")
         try FileManager.default.copyItem(at: image, to: sample)
-        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
         let thread = "workflow-image-fixture"
         let turn = "image-turn"
         let item = "assistant-images"
@@ -2365,19 +2379,24 @@ struct Verify {
 
         [Open the original](<\(sample.path)>).
         """
-        let now = Date.now
-        workspace.consume(["method": "thread/started", "params": ["thread": [
-            "id": thread, "name": "Review export settings", "cwd": directory.path, "status": ["type": "active"]
-        ]]], received: now.addingTimeInterval(-20))
-        workspace.consume(["method": "turn/started", "params": [
-            "threadId": thread, "turn": ["id": turn, "status": "inProgress"]
-        ]], received: now.addingTimeInterval(-20))
-        workspace.consume(["method": "item/completed", "params": [
-            "threadId": thread, "turnId": turn,
-            "item": ["id": item, "type": "agentMessage", "text": text]
-        ]], received: now.addingTimeInterval(-10))
-        workspace.selectedSession = thread
+        func example(_ text: String) -> Workspace {
+            let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
+            let now = Date.now
+            workspace.consume(["method": "thread/started", "params": ["thread": [
+                "id": thread, "name": "Review export settings", "cwd": directory.path, "status": ["type": "active"]
+            ]]], received: now.addingTimeInterval(-20))
+            workspace.consume(["method": "turn/started", "params": [
+                "threadId": thread, "turn": ["id": turn, "status": "inProgress"]
+            ]], received: now.addingTimeInterval(-20))
+            workspace.consume(["method": "item/completed", "params": [
+                "threadId": thread, "turnId": turn,
+                "item": ["id": item, "type": "agentMessage", "text": text]
+            ]], received: now.addingTimeInterval(-10))
+            workspace.selectedSession = thread
+            return workspace
+        }
 
+        let workspace = example(text)
         var mark: CGPoint?
         var messageRow: CGRect?
         var inlineImages: [String: Bool] = [:]
@@ -2417,6 +2436,60 @@ struct Verify {
             let added = (messageRow?.height ?? 0) - initialHeight
             try require(added > 0 && added < 60, "The image message should add one action row. Height change: \(added).")
             capture(window, path: directory.appending(path: "Workflow-horizontal-inspector.png").path)
+        }
+        let rich = """
+        ## Checkout results
+
+        **One test failed.** The payment was still pending when the order changed to `submitted`.
+
+        - [x] Reproduce the failure
+        - [ ] Verify the payment callback
+
+        > Submit only after confirmation.
+
+        | Payment | Expected | Actual |
+        | --- | --- | --- |
+        | Pending | Pending | Submitted |
+        | Confirmed | Submitted | Submitted |
+
+        ```swift
+        guard payment.isConfirmed else { return }
+        order.state = .submitted
+        ```
+
+        ![Checkout timeline](<Export preview.png>)
+
+        ```sh
+        swift test --filter CheckoutTests
+        ```
+        """
+        let size = try requireValue(NSImage(contentsOf: sample)?.size, "Invalid fixture image.")
+        for scheme in [ColorScheme.dark, .light] {
+            inlineImages.removeAll()
+            let workspace = example(rich)
+            let width: CGFloat = scheme == .dark ? 1420 : 1024
+            let height = max(1480, 1050 + (width - 300) * size.height / max(1, size.width))
+            let window = makeRenderWindow(WorkView(workspace: workspace),
+                                          size: CGSize(width: width, height: height), scheme: scheme)
+            defer { window.close() }
+            let host = try requireValue(window.contentView, "Missing the rich message host.")
+            func messageText(_ view: NSView) -> NSTextView? {
+                if let text = view as? NSTextView, text.string.contains("Checkout results") { return text }
+                return view.subviews.lazy.compactMap(messageText).first
+            }
+            let ready = await wait(.seconds(4)) {
+                host.layoutSubtreeIfNeeded()
+                return inlineImages[sample.lastPathComponent] == true && messageText(host) != nil
+            }
+            capture(window, path: directory.appending(path: "Rich-\(scheme).png").path)
+            try require(ready, "Project-relative image or formatted text missing.")
+            let view = try requireValue(messageText(host), "Missing rich text.")
+            let storage = try requireValue(view.textStorage, "Missing native Markdown storage.")
+            let heading = storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+            try require(heading?.pointSize == Theme.LiveActivity.messageHeading && view.isSelectable
+                        && view.string.contains("☑") && view.string.contains("☐")
+                        && !view.string.contains("guard payment"),
+                        "Heading, checklist, selection or fenced code separation failed.")
         }
         print("Verified horizontal inline image previews.")
     }
@@ -2692,10 +2765,11 @@ struct Verify {
             WorkView.sessionInsightTarget = (id, { point = $0 })
         }
         defer { WorkView.sessionInsightTarget = nil }
+        // The lazy Insight dashboard mounts this card below the tool charts.
         target("repeat-picker")
-        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 1100), scheme: .dark)
+        let window = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 2400), scheme: .dark)
         defer { window.close() }
-        window.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        window.setFrameOrigin(CGPoint(x: -1500, y: -2600))
         window.orderFront(nil)
         let pickerReady = await wait(.seconds(2)) { point != nil }
         try require(pickerReady, "The session Insight did not render the Repeated activity card.")
@@ -2727,18 +2801,22 @@ struct Verify {
         try require(selected, "Clicking an occurrence did not reveal the exact Workflow activity.")
         capture(window, path: directory.appending(path: "Selected-Workflow.png").path)
 
+        // A second window shares this session's picker state. Seed the command
+        // fixture before mounting it, or the row still represents file reads.
+        workspace.sessionViewState(for: root)
+            .value("/insight.repeatedKind", initial: SessionRepeatedActivity.Kind.commands).current = .commands
         workspace.pane = .insight
         target("repeat:" + command)
-        let commandWindow = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 1100), scheme: .dark)
+        let commandWindow = makeRenderWindow(WorkView(workspace: workspace), size: CGSize(width: 1350, height: 2400), scheme: .dark)
         defer { commandWindow.close() }
-        commandWindow.setFrameOrigin(CGPoint(x: -1500, y: -1500))
+        commandWindow.setFrameOrigin(CGPoint(x: -1500, y: -2600))
         commandWindow.orderFront(nil)
         let commandReady = await wait(.seconds(2)) { point != nil }
         try require(commandReady, "The repeated command row did not render.")
-        let commandRow = point
+        let commandRow = try requireValue(point, "Missing command")
         let firstRun = root + "/" + turn + "/first"
         target("repeat-event:" + firstRun)
-        try pressSessionRow(commandRow, in: commandWindow)
+        try pressWorkflowControl(commandRow, in: commandWindow)
         let chartReady = await wait(.seconds(2)) { point != nil && commandWindow.attachedSheet != nil }
         try require(chartReady, "The repeated command duration sheet did not open.")
         let chart = try requireValue(commandWindow.attachedSheet, "Missing command duration sheet.")
