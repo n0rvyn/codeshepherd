@@ -12,6 +12,33 @@ func writeAppServerFixture(in directory: URL, script: String) throws -> URL {
     return executable
 }
 
+struct MarkdownLinkTests {
+    @MainActor @Test
+    func documentLinksUseFileURLs() throws {
+        for target in ["docs/report%201.md#L12", "/Users/test/project/docs/report%201.md",
+                       "file:///Users/test/project/docs/report%201.md"] {
+            let message = try AttributedString(markdown: "[report](\(target))")
+            let link = try #require(message.runs.first?.link)
+            var opened: [URL] = []
+            InspectorImagePreview.openLink(link, directory: "/Users/test/project") { opened.append($0) }
+            #expect(opened == [URL(fileURLWithPath: "/Users/test/project/docs/report 1.md")])
+        }
+    }
+
+    @MainActor @Test
+    func imageWebAndUnresolvedLinks() throws {
+        let image = try #require(URL(string: "assets/photo%201.png"))
+        #expect(InspectorImagePreview.localLink(image, directory: "/Users/test") ==
+                URL(fileURLWithPath: "/Users/test/assets/photo 1.png"))
+        let web = try #require(URL(string: "https://example.org/photo.png?q=a#section"))
+        var opened: [URL] = []
+        for link in [web, image, try #require(URL(string: "#section")), try #require(URL(string: "//host/path"))] {
+            InspectorImagePreview.openLink(link, directory: nil) { opened.append($0) }
+        }
+        #expect(opened == [web])
+    }
+}
+
 struct TelemetryLinkTests {
     @Test("Explicit item links distinguish missing, repeated, conflicting, and invalid attributes")
     func explicitItemLinks() throws {

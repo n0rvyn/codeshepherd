@@ -113,18 +113,26 @@ struct InspectorImagePreview: View {
         ] as CFDictionary)
     }
 
+    nonisolated static func localLink(_ url: URL, directory: String?) -> URL? {
+        guard url.scheme == nil || url.isFileURL, url.host?.isEmpty != false,
+              !url.path.isEmpty else { return nil }
+        return fileURL(url.path, directory: directory)
+    }
+
     @MainActor
-    static func openLocalImageLink(_ url: URL) -> Bool {
-        guard url.scheme == nil || url.isFileURL,
-              url.host?.isEmpty != false,
-              url.path.hasPrefix("/"),
-              UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true else { return false }
-        let file = URL(fileURLWithPath: url.path, isDirectory: false)
+    static func openLink(_ url: URL, directory: String?, open: (URL) -> Void) {
+        guard let file = localLink(url, directory: directory) else {
+            if url.scheme != nil { open(url) }
+            return
+        }
+        guard UTType(filenameExtension: file.pathExtension)?.conforms(to: .image) == true else {
+            open(file)
+            return
+        }
         Task {
             do { _ = try await openInPreview(file) }
             catch { NSApp.presentError(error) }
         }
-        return true
     }
 
     @MainActor

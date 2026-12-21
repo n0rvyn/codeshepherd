@@ -770,7 +770,9 @@ struct WorkflowView: View {
             if let detail = item.detail, !detail.isEmpty, detail != item.command, detail != output,
                detail != item.diagnostics?.input, detail != span.feedTitle {
                 if item.kind == "plan" {
-                    WorkflowMarkdownMessage(text: detail, fontSize: Feed.readingSize, reading: true)
+                    let cwd = workspace.sessions[item.thread]?.cwd
+                    WorkflowMarkdownMessage(text: detail, fontSize: Feed.readingSize, reading: true,
+                                            directory: cwd?.isEmpty == false ? cwd : workspace.sessions[root]?.cwd)
                 } else {
                     payload(span.isReviewInput ? "Review input" : item.kind == "hookRun" ? "Hook source" : "Details",
                             icon: "doc.text", value: detail, structured: true)
@@ -4402,6 +4404,8 @@ private struct InspectorPages: View {
 
     @ViewBuilder
     private func activityContent(_ item: Activity) -> some View {
+        let cwd = workspace.sessions[item.thread]?.cwd
+        let directory = cwd?.isEmpty == false ? cwd : workspace.sessions[workspace.root(for: item.thread)]?.cwd
         if item.kind == "hookRun" {
             if let source = item.detail, !source.isEmpty {
                 InspectorDisclosure(key: "hook-source") {
@@ -4416,9 +4420,7 @@ private struct InspectorPages: View {
         } else if item.kind == "commandExecution" {
             commandDetails(item)
         } else if item.kind == "imageView" || item.kind == "imageGeneration", let path = item.detail, !path.isEmpty {
-            let directory = workspace.sessions[item.thread]?.cwd
-            InspectorImagePreview(path: path,
-                                  directory: directory?.isEmpty == false ? directory : workspace.sessions[workspace.root(for: item.thread)]?.cwd)
+            InspectorImagePreview(path: path, directory: directory)
         } else if item.kind == "runtimeIssue", let turn = workspace.turns[item.turn] {
             turnLink(turn)
         } else if let evidence = item.diagnostics, item.kind != "runtimeIssue", item.kind != "imageGeneration" {
@@ -4433,14 +4435,14 @@ private struct InspectorPages: View {
                 if item.kind == "userMessage", workspace.sessions[item.thread]?.isGuardianReview == true {
                     InspectorContent(raw: value, markdown: false)
                 } else if item.kind == "agentMessage" {
-                    InspectorMarkdownMessage(text: value)
+                    InspectorMarkdownMessage(text: value, directory: directory)
                 } else {
-                    WorkflowMarkdownMessage(text: value, fontSize: NSFont.systemFontSize)
+                    WorkflowMarkdownMessage(text: value, fontSize: NSFont.systemFontSize, directory: directory)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         } else if let value = item.detail, !value.isEmpty {
-            InspectorContent(raw: value, markdown: item.kind == "agentMessage" || item.kind == "plan")
+            InspectorContent(raw: value, markdown: item.kind == "agentMessage" || item.kind == "plan", directory: directory)
         }
     }
 
@@ -5845,7 +5847,7 @@ private struct InspectorMarkdownMessage: View {
         let sections = content
         if sections.isEmpty {
             WorkflowMarkdownMessage(text: text, suffix: suffix, fontSize: fontSize, openDetails: openDetails,
-                                    parsedMarkdown: prompt, reading: inline, reservesAuthor: inline)
+                                    parsedMarkdown: prompt, reading: inline, reservesAuthor: inline, directory: directory)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             VStack(alignment: .leading, spacing: inline ? Theme.LiveActivity.messageSpacing : 8) {
@@ -5854,7 +5856,7 @@ private struct InspectorMarkdownMessage: View {
                     case .text(let markdown):
                         WorkflowMarkdownMessage(text: String(markdown.characters), fontSize: fontSize,
                                                 openDetails: openDetails, parsedMarkdown: markdown,
-                                                reading: inline, reservesAuthor: inline && index == 0)
+                                                reading: inline, reservesAuthor: inline && index == 0, directory: directory)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     case .image(let path, let caption, let repeatsLabel):
                         InspectorImagePreview(path: path, directory: nil, caption: caption.isEmpty ? nil : caption,
@@ -5964,6 +5966,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
     var parsedMarkdown: AttributedString? = nil
     var reading = false
     var reservesAuthor = false
+    var directory: String?
     @Environment(\.openURL) private var openURL
 
     func makeNSView(context: Context) -> MessageView {
@@ -5974,7 +5977,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
         view.reservesAuthor = reservesAuthor
         view.openDetails = openDetails
         view.openLink = { url in
-            if !InspectorImagePreview.openLocalImageLink(url) { openURL(url) }
+            InspectorImagePreview.openLink(url, directory: directory) { openURL($0) }
         }
         view.update(text: text, sender: sender, suffix: suffix, fontSize: fontSize, parsedMarkdown: parsedMarkdown, reading: reading)
     }
@@ -6372,6 +6375,8 @@ private struct InspectorContent: View {
     let markdown: Bool
     var monospaced = false
     var framedCode = true
+    var directory: String?
+    @Environment(\.openURL) private var openURL
     @SessionRemembered("inspector.rawOutputOpen") private var rawOutputOpen = false
 
     var body: some View {
@@ -6401,7 +6406,8 @@ private struct InspectorContent: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .environment(\.openURL, OpenURLAction { url in
-                    InspectorImagePreview.openLocalImageLink(url) ? .handled : .systemAction
+                    InspectorImagePreview.openLink(url, directory: directory) { openURL($0) }
+                    return .handled
                 })
         } else if monospaced && framedCode {
             code(text, wrap: true)
