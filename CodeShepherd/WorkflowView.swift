@@ -553,16 +553,18 @@ struct WorkflowView: View {
     private struct OperationSummary {
         let last: Date
         let counts: [WorkflowActivityType: Int]
+        let runningHooks: Int
         var label: String {
-            [.shell, .mcp, .tool, .hooks].compactMap { (kind: WorkflowActivityType) in
+            let totals = [.shell, .mcp, .tool, .hooks].compactMap { (kind: WorkflowActivityType) in
                 counts[kind].map { "\(kind.title) · \($0)" }
             }.joined(separator: "    ")
+            return runningHooks == 0 ? totals : totals + "    Running · \(runningHooks)"
         }
     }
 
     @SessionRemembered("workflow.feed.openGroups") private var openGroups: Set<String> = []
 
-    // Only compress adjacent, successful events. A chart selection must remain addressable.
+    // Group routine hooks on arrival so completion does not collapse a burst of rows. A chart selection must remain addressable.
     private static func displayedEvents(_ events: [FeedEvent], openGroups: Set<String>, selectedID: String?,
                                         recovered: Set<String>) -> [FeedEvent] {
         // Share the input buffer until there is a real group to replace.
@@ -582,10 +584,13 @@ struct WorkflowView: View {
             unchangedStart = i
             let members = events[start..<i]
             var counts: [WorkflowActivityType: Int] = [:]
+            var runningHooks = 0
             for member in members {
-                if let type = member.span?.activityType { counts[type, default: 0] += 1 }
+                guard let item = member.span else { continue }
+                counts[item.activityType, default: 0] += 1
+                if item.activityType == .hooks && item.current { runningHooks += 1 }
             }
-            let group = FeedEvent.group(span, OperationSummary(last: events[i - 1].date, counts: counts))
+            let group = FeedEvent.group(span, OperationSummary(last: events[i - 1].date, counts: counts, runningHooks: runningHooks))
             result.append(group)
             if openGroups.contains(group.id) {
                 result.append(contentsOf: members.compactMap { $0.span.map(FeedEvent.member) })
@@ -2853,7 +2858,7 @@ struct WorkflowView: View {
         }
 
         var canGroup: Bool {
-            guard !failed, !current, let record else { return false }
+            guard !failed, let record, !current || isRoutineHook else { return false }
             switch activityType {
             case .shell: return record.activity.exitCode == 0
             case .hooks: return isRoutineHook

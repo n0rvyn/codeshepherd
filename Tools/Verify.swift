@@ -1095,6 +1095,26 @@ struct Verify {
             let batch = "batch/" + thread + "/chat-live/group-command"
             try await click("latest")
             capture(window, path: directory.appending(path: "collapsed.png").path)
+            func hook(_ index: Int, _ status: String) {
+                let method = status == "running" ? "hook/started" : "hook/completed"
+                let run: JSONObject = ["id": "burst-\(index)", "eventName": "preToolUse",
+                                       "sourcePath": "/fixture/hooks.json", "status": status]
+                workspace.consume(["method": method, "params": ["threadId": thread, "turnId": "chat-live", "run": run]])
+            }
+            for index in 0..<10 { hook(index, "running") }
+            try await Task.sleep(for: .milliseconds(350))
+            capture(window, path: directory.appending(path: "running-hooks.png").path)
+            try require(!controls.keys.contains { $0.hasPrefix("hook:burst-") }, "Running hooks escaped the collapsed group.")
+            try await click(batch)
+            capture(window, path: directory.appending(path: "running-expanded.png").path)
+            let expandedHook = await wait(.seconds(2)) { controls["hook:burst-0"] != nil }
+            try require(expandedHook, "Expanding did not reveal the running hook. Batch: \(String(describing: controls[batch])), rendered: \(controls.keys.filter { $0.hasPrefix("hook:") })")
+            try await click(batch)
+            controls["hook:burst-5"] = nil
+            for index in 0..<10 { hook(index, index == 5 ? "blocked" : "completed") }
+            let failedVisible = await wait(.seconds(2)) { controls["hook:burst-5"] != nil }
+            try require(failedVisible, "The failed hook stayed inside the collapsed group.")
+            capture(window, path: directory.appending(path: "failed-hook.png").path)
             try await click(batch)
             capture(window, path: directory.appending(path: "expanded.png").path)
             try await click("group-tool")
