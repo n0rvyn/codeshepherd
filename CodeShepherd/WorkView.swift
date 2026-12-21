@@ -64,6 +64,7 @@ struct SessionRemembered<Value>: DynamicProperty {
 final class SessionScrollOffset {
     var point: CGPoint?
     weak var viewport: NSClipView?
+    var liveScrollOffset: CGFloat?
 
     func scrollToBottom() {
         guard let viewport, let scroll = viewport.enclosingScrollView,
@@ -121,6 +122,11 @@ private struct SessionScrollMemory: NSViewRepresentable {
             guard let nextClip else { return }
 
             saved.viewport = nextClip
+            saved.liveScrollOffset = nil
+            if let scroll {
+                NotificationCenter.default.addObserver(self, selector: #selector(recordLiveScroll),
+                    name: NSScrollView.didLiveScrollNotification, object: scroll)
+            }
             nextClip.postsBoundsChangedNotifications = true
             NotificationCenter.default.addObserver(self, selector: #selector(storeOffset),
                                                    name: NSView.boundsDidChangeNotification, object: nextClip)
@@ -136,6 +142,10 @@ private struct SessionScrollMemory: NSViewRepresentable {
                 self.ready = true
                 self.storeOffset()
             }
+        }
+
+        @objc private func recordLiveScroll() {
+            saved.liveScrollOffset = clip?.bounds.minY
         }
 
         @objc private func storeOffset() {
@@ -299,7 +309,13 @@ struct WorkView: View {
             SessionSwitchKeys(workspace: workspace)
         }
         .focusedSceneValue(\.openNewSession, canOpenNewSession ? openNewSession : nil)
-        .sheet(isPresented: $showingNewSession) {
+        .onChange(of: workspace.selectedSession, initial: true) { _, thread in
+            composerFocus = nil
+            if let thread { focusComposer(for: thread) }
+        }
+        .sheet(isPresented: $showingNewSession, onDismiss: {
+            if let thread = workspace.selectedSession { focusComposer(for: thread) }
+        }) {
             AnyView(NewSessionSheet(workspace: workspace, directory: $directory))
         }
         .sheet(isPresented: $showingLaunchProfiles) {
@@ -558,6 +574,9 @@ struct WorkView: View {
                             removeFavorite: favorite ? {
                                 Task { await workspace.setSessionFavorite(false, for: task.session.id) }
                             } : nil) {
+                        if workspace.selectedSession == task.session.id {
+                            focusComposer(for: task.session.id)
+                        }
                         let failedTurn = task.status == "Failed" ? task.turn : nil
                         Task { await workspace.selectTask(task.session.id, failedTurn: failedTurn) }
                     }
@@ -930,6 +949,17 @@ struct WorkView: View {
 
     private func explainEvent(_ selection: Workspace.WorkflowSelection) {
         eventExplanation = WorkflowEventExplanation(workspace: workspace, selection: selection)
+    }
+
+    private func focusComposer(for thread: String) {
+        guard workspace.page == .work, workspace.pane == .workflow,
+              workspace.selectedRequest == nil, !showingNewSession,
+              !workspace.showingCommandPalette, !confirmStop,
+              NSApp.keyWindow?.attachedSheet == nil, NSApp.keyWindow?.sheetParent == nil,
+              (NSApp.keyWindow?.firstResponder as? NSTextView)?.isFieldEditor != true else { return }
+        if let event = NSApp.currentEvent, event.type == .keyDown,
+           [kVK_UpArrow, kVK_DownArrow, kVK_LeftArrow, kVK_RightArrow].contains(Int(event.keyCode)) { return }
+        composerFocus = (thread, UUID())
     }
 
     private func composer(for session: Session) -> SessionChatComposer {
@@ -2172,7 +2202,7 @@ struct SessionChatComposer: View {
     var messageHistory: (() -> [String])? = nil
     let send: () -> Void
     @FocusState private var editing: Bool
-    @State private var editorHeight: CGFloat = ActivityStyle.controlHeight - ActivityStyle.rowSpacing
+    @State private var editorHeight: CGFloat = Style.composerHeight - 4 * ActivityStyle.rowSpacing
     @State private var sendNowPrefix = false
     @AppStorage(CommandPaletteShortcutSettings.enterSendsChatKey) private var enterSends = false
 
@@ -2235,11 +2265,11 @@ struct SessionChatComposer: View {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: ActivityStyle.rowHeight, height: ActivityStyle.controlHeight)
+                    .frame(width: ActivityStyle.rowHeight, height: Style.composerHeight)
                     .accessibilityHidden(true)
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: $draft.editableText)
-                        .font(.caption.monospaced())
+                        .font(ActivityStyle.readingFont)
                         .scrollContentBackground(.hidden)
                         .focused($editing)
                         .accessibilityLabel("Message")
@@ -2265,34 +2295,34 @@ struct SessionChatComposer: View {
                             above: true, historyKey: messageHistory == nil ? nil : handleHistoryKey))
                     if draft.text.isEmpty {
                         Text("Message this session")
-                            .font(.caption)
+                            .font(ActivityStyle.readingFont)
                             .foregroundStyle(.secondary)
                             .padding(Style.placeholderInset)
                             .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
-                .frame(height: max(ActivityStyle.controlHeight - ActivityStyle.rowSpacing, editorHeight))
-                .padding(.top, ActivityStyle.rowSpacing)
+                .frame(height: max(Style.composerHeight - 4 * ActivityStyle.rowSpacing, editorHeight))
+                .padding(.vertical, 2 * ActivityStyle.rowSpacing)
                 if draft.isSending {
                     ProgressView().controlSize(.small)
-                        .frame(height: ActivityStyle.controlHeight)
+                        .frame(height: Style.composerHeight)
                         .accessibilityLabel("Sending")
                 }
                 if let sendNow, !sendsShellCommand {
                     Button("Send now", action: sendNow)
-                        .font(.caption.weight(.medium))
-                        .frame(minHeight: ActivityStyle.controlHeight)
+                        .font(ActivityStyle.metadata.weight(.medium))
+                        .frame(minHeight: Style.composerHeight)
                         .help("Send queued messages and the draft now (Ctrl+X, Ctrl+S)")
                         .sessionControlHover()
                         .disabled(!canSendNow)
                 }
                 Button(action: send) {
                     Label(sendTitle, systemImage: action == .queue && !sendsShellCommand ? "clock" : "arrow.up")
-                        .font(.caption.weight(.medium))
+                        .font(ActivityStyle.metadata.weight(.medium))
                         .labelStyle(.titleAndIcon)
                         .fixedSize()
                         .padding(.horizontal, ActivityStyle.actionInset)
-                        .frame(minHeight: ActivityStyle.controlHeight)
+                        .frame(minHeight: Style.composerHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(SessionSendButtonStyle())

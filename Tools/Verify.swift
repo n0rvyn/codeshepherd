@@ -553,7 +553,7 @@ struct Verify {
         return scrollers(host).filter { scroll in
             let frame = scroll.convert(scroll.bounds, to: nil)
             return scroll !== editorScroll && frame.width >= editorFrame.width - 12 &&
-                abs(frame.midX - editorFrame.midX) < 35 && frame.minY >= editorFrame.maxY
+                frame.minX <= editorFrame.minX && frame.maxX >= editorFrame.maxX && frame.minY >= editorFrame.maxY
         }.min { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }
     }
 
@@ -1062,6 +1062,9 @@ struct Verify {
                 try await Task.sleep(for: .milliseconds(250))
             }
             try await Task.sleep(for: .milliseconds(500))
+            let initialEditor = try requireValue(window.contentView.flatMap(messageEditor), "Missing composer.")
+            try require(window.firstResponder === initialEditor, "Opening the session did not focus its composer.")
+            try require(initialEditor.font?.pointSize == Theme.LiveActivity.readingSize, "Unexpected input font.")
             capture(window, path: directory.appending(path: "activity.png").path)
             try await click("types")
             try await click("Requests")
@@ -1120,6 +1123,73 @@ struct Verify {
             try await click("group-tool")
             try require(workspace.activity?.item == "group-tool", "The grouped tool did not open its own record.")
             capture(window, path: directory.appending(path: "group.png").path)
+            workspace.clearInspectorSelection()
+            for n in 1...24 { complete(["type": "agentMessage", "id": "line-\(n)", "text": "Previous result \(n)"]) }
+            complete(["id": "anchor", "type": "agentMessage", "delivery": "async", "text": "Which version?",
+                      "questions": [["title": "Which version?", "options": ["Local", "Remote"]]]])
+            complete(["type": "commandExecution", "id": "first", "command": "pwd", "exitCode": 0, "status": "completed"])
+            complete(["type": "commandExecution", "id": "second", "command": "pwd", "exitCode": 0, "status": "completed"])
+            func startCommand(_ id: String) {
+                workspace.consume(["method": "item/started", "params": ["threadId": thread, "turnId": "chat-live",
+                    "item": ["type": "commandExecution", "id": id, "command": "echo working", "status": "inProgress"]]])
+            }
+            startCommand("working")
+            try await click("latest")
+            try await Task.sleep(for: .milliseconds(300))
+            let host = try requireValue(window.contentView, "Missing Workflow host.")
+            let scrollState = workspace.sessionViewState(for: thread).value("/scroll/workflow-activity", initial: SessionScrollOffset())
+            let clip = try requireValue(scrollState.current.viewport, "Missing activity viewport.")
+            try require(clip.bounds.minY > 0, "The activity fixture must overflow.")
+            capture(window, path: directory.appending(path: "question.png").path)
+            func answerField(_ view: NSView) -> NSTextField? {
+                if let field = view as? NSTextField, field.isEditable, field.placeholderString == "Your answer" { return field }
+                return view.subviews.lazy.compactMap(answerField).first
+            }
+            let field = try requireValue(answerField(host), "Missing native answer field.")
+            let restingY = field.convert(field.bounds, to: nil).minY
+            complete(["type": "commandExecution", "id": "working", "command": "echo working", "exitCode": 0, "status": "completed"])
+            try await Task.sleep(for: .milliseconds(300))
+            let restingMovement = abs(field.convert(field.bounds, to: nil).minY - restingY)
+            print("Movement without focus: \(restingMovement) pt")
+            startCommand("typing")
+            try await Task.sleep(for: .milliseconds(300))
+            try require(window.makeFirstResponder(field), "Could not focus the inline answer.")
+            try await Task.sleep(for: .milliseconds(180))
+            let answer = try requireValue(window.firstResponder as? NSTextView, "Missing focused answer.")
+            try require(answer.isFieldEditor, "The answer field did not receive focus.")
+            answer.insertText("Keep this draft", replacementRange: answer.selectedRange())
+            try await Task.sleep(for: .milliseconds(200))
+            capture(window, path: directory.appending(path: "answer-before.png").path)
+            let origin = field.convert(field.bounds, to: nil).minY
+            var movement: CGFloat = 0
+            for index in 0..<60 {
+                if index == 0 || index == 40 {
+                    complete(["type": "commandExecution", "id": index == 0 ? "typing" : "again",
+                              "command": "echo working", "exitCode": 0, "status": "completed"])
+                }
+                if index == 20 { startCommand("again") }
+                try await Task.sleep(for: .milliseconds(16))
+                host.layoutSubtreeIfNeeded()
+                let y = field.convert(field.bounds, to: nil).minY
+                movement = max(movement, abs(y - origin))
+                try require(window.firstResponder === answer && answer.string == "Keep this draft", "Lost answer or focus.")
+            }
+            capture(window, path: directory.appending(path: "answer-after.png").path)
+            print("Peak question movement: \(movement) pt")
+            try require(movement <= 0.5, "The question moved by \(movement) pt during command updates.")
+            workspace.consume(["method": "thread/started", "params": ["thread": ["id": "focus-check", "name": "Focus check"]]])
+            await workspace.select("focus-check")
+            let focused = await wait(.seconds(2)) {
+                guard let input = messageEditor(in: host) else { return false }
+                return window.firstResponder === input
+            }
+            try require(focused, "Switching sessions did not focus the composer.")
+            let input = try requireValue(messageEditor(in: host), "No composer after switch.")
+            input.insertText("Keep the hooks collapsed and show me the next update.", replacementRange: input.selectedRange())
+            try await Task.sleep(for: .milliseconds(200))
+            capture(window, path: directory.appending(path: "typed.png").path)
+            try require(input.string.hasPrefix("Keep the hooks"), "The newly focused composer did not accept typing.")
+            try require(restingMovement <= 0.5, "The message moved when the unfocused command finished.")
             print("Verified activity types, sidebar reveal, inline acknowledgement and grouped tool selection.")
             return
         }
@@ -1641,21 +1711,26 @@ struct Verify {
             let ready = await wait(.seconds(2)) { activityViewport(in: host) != nil }
             try require(ready, "The shell feed was missing.")
             let scroll = try requireValue(activityViewport(in: host), "Missing shell activity viewport.")
-            var targetOffset: CGFloat?
-            let rendered = await wait(.seconds(2)) {
+            // Restoration can run after the first layout. A cached geometry
+            // callback alone does not mean the command is still inside the clip.
+            let clip = scroll.contentView
+            func rowVisible() -> Bool {
+                guard let shellRow else { return false }
+                let point = CGPoint(x: shellRow.x, y: window.frame.height - shellRow.y)
+                return clip.convert(clip.bounds, to: nil).contains(point)
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            let rendered = await wait(.seconds(3)) {
                 host.layoutSubtreeIfNeeded()
-                guard shellRow == nil else { return true }
-                // Reaching the end can refine the lazy stack's estimated height.
-                let bottom = max(0, (scroll.documentView?.bounds.maxY ?? 0) - scroll.contentView.bounds.height)
-                if bottom != targetOffset {
-                    targetOffset = bottom
-                    scroll.contentView.scroll(to: CGPoint(x: 0, y: bottom))
-                    scroll.reflectScrolledClipView(scroll.contentView)
-                }
+                if rowVisible(), let document = scroll.documentView,
+                   document.bounds.maxY - clip.bounds.maxY < 4 { return true }
+                guard let document = scroll.documentView else { return false }
+                clip.scroll(to: CGPoint(x: 0, y: max(0, document.bounds.maxY - clip.bounds.height)))
+                scroll.reflectScrolledClipView(clip)
                 return false
             }
             capture(window, path: directory.appending(path: "Shell-" + platform.rawValue + ".png").path)
-            try require(rendered, "The saved shell output did not appear in Live activity. Viewport: \(scroll.contentView.bounds), target: \(String(describing: targetOffset)).")
+            try require(rendered && rowVisible(), "The saved shell command was not visible after restoration.")
             try pressSessionRow(shellRow, in: window)
             let detailsVisible = await wait(.seconds(2)) {
                 openedShell?.id == command.id && openedShell?.result?.output == result.output
@@ -2083,6 +2158,11 @@ struct Verify {
             throw RPCError.rejected("Expanding the composer cut off the latest message. " + viewportEvidence("Composer-Failure"))
         }
         draft.edit("")
+        let resized = await wait(.seconds(2)) {
+            host.layoutSubtreeIfNeeded()
+            return scroll.contentView.bounds.height >= initialViewportHeight - 1 && wholeMessageVisible()
+        }
+        try require(resized, "The latest message moved outside the viewport after clearing the draft.")
         let fullHeight = try requireValue(scroll.documentView, "Missing feed with the user message.").bounds.height
         let menuPoint = try requireValue(typeButton, "Missing Activity types.")
         try pressWorkflowControl(menuPoint, in: window)
@@ -2225,11 +2305,10 @@ struct Verify {
         }
         try await type("typing should stay smooth while reading older messages ", position: "latest")
         capture(window, path: directory.appending(path: "Conversation-Typing.png").path)
-        transcript.contentView.scroll(to: .zero)
-        transcript.reflectScrolledClipView(transcript.contentView)
+        try scrollConversationTowardHistory(transcript, pixels: Int32(ceil(transcript.contentView.bounds.minY)))
         try await Task.sleep(for: .milliseconds(200))
         try require(transcript.contentView.bounds.minY < 24,
-                    "Could not move to older messages before typing.")
+                    "Could not move to older messages before typing. Offset \(transcript.contentView.bounds), document \(String(describing: transcript.documentView?.bounds)), following \(workspace.sessionViewState(for: thread).value("/workflow.activity.follow", initial: true).current)")
         activityReads = 0
         try await type("without moving the view", position: "history")
         capture(window, path: directory.appending(path: "Conversation-Typing-History.png").path)
@@ -2293,22 +2372,28 @@ struct Verify {
                     try await workspace.sendSessionChat(draft.text, thread: thread, action: .steer("chat-live"))
                 }
                 let viewport = try requireValue(editor.enclosingScrollView?.contentView, "Missing the editor viewport.")
-                let wrappedDraft = String(repeating: "Wrap this draft at the native editor width. ", count: 4)
-                    + "End of draft."
-                editor.insertText(wrappedDraft, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-                let expanded = await wait(.seconds(2)) {
-                    guard let layout = editor.layoutManager, let container = editor.textContainer else { return false }
-                    layout.ensureLayout(for: container)
-                    let textHeight = layout.usedRect(for: container).maxY + 2 * editor.textContainerInset.height
-                    return draft.text == wrappedDraft
-                        && textHeight > 3 * Theme.LiveActivity.controlHeight
-                        && viewport.bounds.height >= textHeight - 1
+                let visibleHeight = floor(try requireValue(window.contentView, "Missing composer window.").bounds.height / 3)
+                // At 15 pt the fourth repetition exceeds the one-third window cap.
+                // Check both a fully visible wrapped draft and the scroll transition.
+                for repetitions in [3, 4] {
+                    let wrappedDraft = String(repeating: "Wrap this draft at the native editor width. ", count: repetitions)
+                        + "End of draft."
+                    editor.insertText(wrappedDraft, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                    let expanded = await wait(.seconds(2)) {
+                        guard let layout = editor.layoutManager, let container = editor.textContainer else { return false }
+                        layout.ensureLayout(for: container)
+                        let textHeight = layout.usedRect(for: container).maxY + 2 * editor.textContainerInset.height
+                        return draft.text == wrappedDraft
+                            && textHeight > 3 * Theme.LiveActivity.controlHeight
+                            && (repetitions != 3 || textHeight <= visibleHeight)
+                            && abs(viewport.bounds.height - min(textHeight, visibleHeight)) <= 1
+                            && (textHeight <= visibleHeight || editor.frame.height > viewport.bounds.height)
+                    }
+                    capture(window, path: directory.appending(path: "Conversation-Wrapped-Draft-\(repetitions).png").path)
+                    try require(expanded, "The native editor clipped the wrapped draft. Viewport: \(viewport.bounds).")
                 }
-                capture(window, path: directory.appending(path: "Conversation-Wrapped-Draft.png").path)
-                try require(expanded, "The native editor clipped the wrapped draft. Viewport: \(viewport.bounds).")
                 let longDraft = String(repeating: "Keep this long draft editable.\n", count: 2_400) + "Last line."
                 editor.insertText(longDraft, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-                let visibleHeight = floor(try requireValue(window.contentView, "Missing composer window.").bounds.height / 3)
                 let capped = await wait(.seconds(2)) {
                     draft.text == longDraft && abs(viewport.bounds.height - visibleHeight) <= 1
                         && editor.frame.height > viewport.bounds.height

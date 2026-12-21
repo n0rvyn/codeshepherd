@@ -397,6 +397,7 @@ struct WorkflowView: View {
     private func liveActivity() -> AnyView {
         AnyView(WorkflowFooter(workspace: workspace, root: root,
                                composer: composer)
+            .padding(.top, composer == nil ? 0 : Theme.Conversation.composerGap)
             .padding(.horizontal, 12).padding(.bottom, 8))
     }
 
@@ -606,6 +607,8 @@ struct WorkflowView: View {
     @SessionRemembered("workflow.feed.unread") private var unread = 0
     @SessionRemembered("workflow.activity.follow") private var followsFeed = true
     @VisitState private var userScrolling = false
+    @VisitState private var answering = false
+    @VisitState private var retainedHeight: CGFloat = 0
     @SessionRemembered("scroll/workflow-activity") private var feedOffset = SessionScrollOffset()
 
     private struct FeedScope: Equatable {
@@ -823,7 +826,9 @@ struct WorkflowView: View {
                             live: Bool) -> some View {
         let rows = display.rows
         let tail = rows.last
-        let tracking = (!live || following) && followsFeed
+        let inspectingMembers: Bool = if case .member = tail { true } else { false }
+        let tracking = (!live || following) && followsFeed && !answering && !inspectingMembers
+        let transient = tail?.span?.current == true
         let ids = display.ids
         let submitted = submittedMessage.flatMap { id in events.last { $0.span?.item?.workflowMessageID == id } }
         return ScrollViewReader { scroll in
@@ -851,9 +856,35 @@ struct WorkflowView: View {
                         }
                     }
                 }
+                // A finished operation can merge into the preceding summary. Keep its
+                // vacated space below the transcript until new rows fill it, so AppKit
+                // never clamps the viewport upward when the document gets shorter.
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { old, size in
+                    if retainedHeight > 0, old.width != size.width || (!answering && !transient && size.height >= retainedHeight) {
+                        retainedHeight = 0
+                    }
+                    if transient, tracking, !userScrolling, size.height > retainedHeight {
+                        retainedHeight = size.height
+                    }
+                }
+                .frame(minHeight: retainedHeight, alignment: .top)
                 .rememberSessionScroll("workflow-activity", when: !tracking && scope.focus == nil)
             }
             .accessibilityIdentifier("workflow-activity-scroll")
+            .onPreferenceChange(AnswerEditing.self) { active in
+                answering = active
+                if active, let clip = feedOffset.viewport, clip.bounds.minY > 0 {
+                    retainedHeight = max(retainedHeight, clip.bounds.maxY)
+                }
+            }
+            .onChange(of: scope) { retainedHeight = 0 }
+            .onChange(of: openGroups) { previous, current in
+                retainedHeight = 0
+                if let opened = current.subtracting(previous).first {
+                    // Keep the disclosure visible even if its children exceed the viewport.
+                    scroll.scrollTo(opened, anchor: .top)
+                }
+            }
             .task(id: root) {
                 // Lazy rows can change height between visits. Restore the open detail by identity.
                 let selected = workspace.selectedActivity ?? workspace.selectedRequest
@@ -881,7 +912,10 @@ struct WorkflowView: View {
                 userScrolling = phase == .interacting || phase == .decelerating
             }
             .onScrollGeometryChange(for: ActivityScrollMetrics.self, of: ActivityScrollMetrics.init) { old, new in
-                let wheel = new.viewport == old.viewport && new.contentHeight == old.contentHeight
+                // Resizing a lazy document can revise just the offset on a later
+                // pass. Only a live AppKit scroll or a gesture should pause following.
+                let wheel = feedOffset.liveScrollOffset.map { $0 < old.offset - 1 } ?? false
+                if new.offset != old.offset { feedOffset.liveScrollOffset = nil }
                 if userScrolling || wheel, new.offset < old.offset - 1, !new.isNearLatest {
                     // A repeated write to the observed session value refreshes the feed on every wheel step.
                     if followsFeed { followsFeed = false }
@@ -891,8 +925,12 @@ struct WorkflowView: View {
                     followsFeed = true
                     unread = 0
                 }
-                if tracking, !userScrolling, !new.isAtBottom, let tail,
-                   new.viewport != old.viewport || new.contentHeight != old.contentHeight {
+                if tracking, !userScrolling, !wheel, new.viewport.height != old.viewport.height {
+                    // The tail is already mounted during a composer resize. Resolving
+                    // its lazy index again can jump to an estimated row position.
+                    followMeasuredBottom(live: live)
+                } else if tracking, !userScrolling, !wheel, !new.isAtBottom, let tail,
+                          new.contentHeight != old.contentHeight {
                     scroll.scrollTo(tail.id, anchor: .bottom)
                     followMeasuredBottom(live: live)
                 }
@@ -906,6 +944,10 @@ struct WorkflowView: View {
             }
             .onChange(of: FeedSnapshot(scope: scope, ids: ids)) { old, new in
                 if tracking, let tail {
+                    if retainedHeight > 0, case .group = tail {
+                        followMeasuredBottom(live: live)
+                        return
+                    }
                     scroll.scrollTo(tail.id, anchor: .bottom)
                     followMeasuredBottom(live: live)
                 } else if old.scope != new.scope { unread = 0 }
@@ -940,7 +982,7 @@ struct WorkflowView: View {
     private func followMeasuredBottom(live: Bool) {
         Task { @MainActor in
             await Task.yield()
-            guard followsFeed, !userScrolling, !live || following,
+            guard followsFeed, !answering, !userScrolling, !live || following,
                   workspace.selectedActivity == nil, workspace.selectedRequest == nil else { return }
             feedOffset.scrollToBottom()
         }
@@ -4599,7 +4641,15 @@ private struct InspectorLinkSurface: ViewModifier {
     }
 }
 
+private struct AnswerEditing: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 private struct WorkflowQuestions: View {
+    @FocusState private var editingAnswer: Bool
     @ObservedObject var workspace: Workspace
     let request: HumanRequest
     let inline: Bool
@@ -4732,6 +4782,8 @@ private struct WorkflowQuestions: View {
                         }
                     }
                     .textFieldStyle(.roundedBorder)
+                    .focused($editingAnswer)
+                    .preference(key: AnswerEditing.self, value: editingAnswer)
                 }
                 .padding(.horizontal, 10)
                 .frame(minHeight: compact ? 26 : Theme.LiveActivity.optionHeight)

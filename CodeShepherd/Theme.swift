@@ -270,6 +270,8 @@ enum Theme {
     enum Conversation {
         static let composerInset: CGFloat = 7
         static let composerRadius: CGFloat = 8
+        static let composerHeight: CGFloat = 36
+        static let composerGap: CGFloat = 16
         static let placeholderInset = EdgeInsets(top: 1, leading: 5, bottom: 0, trailing: 0)
     }
 
