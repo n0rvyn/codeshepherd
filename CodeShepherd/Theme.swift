@@ -36,6 +36,12 @@ enum Theme {
     }
 
     enum Quota {
+        // The mark and the first digit also have their own side bearings.
+        static let menuBarGap: CGFloat = 5
+        static let menuBarMarkOffset: CGFloat = -0.5
+        static let menuBarFont = NSFont.monospacedDigitSystemFont(
+            ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .medium
+        )
         static let buttonWidth: CGFloat = 32
         static let buttonHeight: CGFloat = 31
         static let width: CGFloat = 373
@@ -53,6 +59,18 @@ enum Theme {
 
     enum Sidebar {
         static let background = Color(nsColor: .windowBackgroundColor)
+        static let brandSize: CGFloat = 33
+        // The macOS app icon includes transparent space around its visible tile.
+        static let brandCanvasSize: CGFloat = 41
+        @MainActor static let appIcon: NSImage = {
+            // The command-line renderers run from the checkout without an asset catalog.
+            if Bundle.main.bundleURL.pathExtension != "app",
+               let image = NSImage(contentsOfFile: "CodeShepherd/Assets.xcassets/AppIcon.appiconset/Icon-128.png") {
+                return image
+            }
+            return NSApplication.shared.applicationIconImage
+        }()
+
         static let inset: CGFloat = 11
         static let rowSpacing: CGFloat = 4
         static let groupSpacing = Insight.sectionSpacing

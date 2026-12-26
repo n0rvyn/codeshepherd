@@ -131,12 +131,40 @@ struct SubscriptionTests {
 }
 
 extension SubscriptionTests {
+    @MainActor @Test func menuBarArtwork() throws {
+        let icon = try #require(NSImage(named: "MenuBarIcon"))
+        #expect(icon.isTemplate)
+        #expect(icon.size == NSSize(width: 16, height: 16))
+        #expect(icon.isValid)
+        #expect(Bundle.main.object(forInfoDictionaryKey: "CFBundleIconName") as? String == "AppIcon")
+        #expect(Theme.Sidebar.appIcon.isValid)
+        #expect(!Theme.Sidebar.appIcon.isTemplate)
+
+        let hidden = MenuBarReadout(readings: [])
+        let symbol = hidden.image(mark: icon)
+        #expect(symbol.size == icon.size)
+        #expect(symbol.isTemplate)
+        #expect(symbol.accessibilityDescription == "CodeShepherd")
+        #expect(hidden.label == "CodeShepherd")
+        let cases: [([Double?], String)] = [
+            ([37], "37%"), ([37, 18], "37% · 18%"), ([nil, nil], "— · —"), ([0.2, 99.75], "<1% · >99%")
+        ]
+        for (readings, expected) in cases {
+            let readout = MenuBarReadout(readings: readings)
+            let image = readout.image(mark: icon)
+            #expect(image.isTemplate)
+            #expect(image.size.height == icon.size.height)
+            #expect(image.size.width > icon.size.width + Theme.Quota.menuBarGap)
+            #expect(image.accessibilityDescription == "CodeShepherd, \(expected)")
+        }
+    }
+
     @MainActor @Test func menuBarQuotaFollowsSelectionAndVisibility() async throws {
         let domain = "menu.quota." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
         let monitor = SubscriptionMonitor(defaults: defaults, legacy: nil)
-        #expect(monitor.menuBarText == "— · —")
+        #expect(monitor.menuBarReadout.text == "— · —")
         let week = QuotaWindow(usedPercent: 63, windowDurationMins: 10080, resetsAt: nil)
         let short = QuotaWindow(usedPercent: 82, windowDurationMins: 300, resetsAt: nil)
         func load(_ source: SubscriptionSource, _ windows: [QuotaWindow], updated: Date = .now) async {
@@ -145,32 +173,32 @@ extension SubscriptionTests {
             await source.waitForReading()
         }
         await load(monitor.codex, [week])
-        #expect(monitor.menuBarText == "37% · —")
+        #expect(monitor.menuBarReadout.text == "37% · —")
         await load(monitor.claude, [short, week])
-        #expect(monitor.menuBarText == "37% · 18%")
+        #expect(monitor.menuBarReadout.text == "37% · 18%")
         monitor.setIconProviders([.claudeCode])
-        #expect(monitor.menuBarText == "18%")
+        #expect(monitor.menuBarReadout.text == "18%")
         monitor.setIconProviders([.codex])
-        #expect(monitor.menuBarText == "37%")
+        #expect(monitor.menuBarReadout.text == "37%")
         monitor.showsMenuBarPercentages = false
-        #expect(monitor.menuBarText == nil)
+        #expect(monitor.menuBarReadout.text == nil)
         #expect(monitor.iconReadings == [37])
         let restored = SubscriptionMonitor(defaults: defaults, legacy: nil)
         #expect(!restored.showsMenuBarPercentages)
         #expect(restored.iconProviders == [.codex])
         monitor.setIconProviders([.codex, .claudeCode])
-        #expect(monitor.menuBarText == nil)
+        #expect(monitor.menuBarReadout.text == nil)
         monitor.showsMenuBarPercentages = true
         #expect(SubscriptionMonitor(defaults: defaults, legacy: nil).showsMenuBarPercentages)
         await load(monitor.codex, [week], updated: .now.addingTimeInterval(-601))
-        #expect(monitor.menuBarText == "— · 18%")
+        #expect(monitor.menuBarReadout.text == "— · 18%")
         await load(monitor.codex, [.init(usedPercent: 100, windowDurationMins: 300, resetsAt: nil)])
-        #expect(monitor.menuBarText == "0% · 18%")
+        #expect(monitor.menuBarReadout.text == "0% · 18%")
         await load(monitor.claude, [.init(usedPercent: 0, windowDurationMins: 300, resetsAt: 1)])
-        #expect(monitor.menuBarText == "0% · —")
+        #expect(monitor.menuBarReadout.text == "0% · —")
         await load(monitor.codex, [.init(usedPercent: 99.75, windowDurationMins: 300, resetsAt: nil)])
         await load(monitor.claude, [.init(usedPercent: 0.2, windowDurationMins: 300, resetsAt: nil)])
-        #expect(monitor.menuBarText == "<1% · >99%")
+        #expect(monitor.menuBarReadout.text == "<1% · >99%")
     }
 
     @MainActor @Test func weeklyOnlyPlanAndNativeControls() async throws {
@@ -220,6 +248,8 @@ extension SubscriptionTests {
         #expect(monitor.iconReadings == [18])
         monitor.setIconProviders([.codex, .claudeCode])
         try capture(WorkView(workspace: workspace).frame(width: 1200, height: 720), name: "split-workspace")
+        try capture(WorkView(workspace: workspace).frame(width: 1200, height: 720),
+                    name: "split-workspace-light", appearance: .aqua)
         try capture(UsageSettings(monitor: monitor).padding(18).frame(width: 373)
             .background(Color(nsColor: .windowBackgroundColor)), name: "usage-settings")
         for scheme in [ColorScheme.dark, .light] {

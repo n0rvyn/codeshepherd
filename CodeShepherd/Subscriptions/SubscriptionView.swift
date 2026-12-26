@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 
 struct SubscriptionButton: View {
@@ -75,9 +76,56 @@ private func quotaPercent(_ value: Double) -> String {
 }
 
 extension SubscriptionMonitor {
-    var menuBarText: String? {
-        guard showsMenuBarPercentages else { return nil }
-        return iconReadings.map { $0.map(quotaPercent) ?? "—" }.joined(separator: " · ")
+    var menuBarReadout: MenuBarReadout {
+        MenuBarReadout(readings: showsMenuBarPercentages ? iconReadings : [])
+    }
+}
+
+struct MenuBarReadout {
+    private let parts: [String]
+
+    init(readings: [Double?]) {
+        let values = readings.map { reading -> [String] in
+            let value = reading.map(quotaPercent) ?? "—"
+            if let first = value.first, first == "<" || first == ">" {
+                return [String(first), String(value.dropFirst())]
+            }
+            return [value]
+        }
+        parts = Array(values.joined(separator: [" · "]))
+    }
+
+    var text: String? { parts.isEmpty ? nil : parts.joined() }
+    var label: String { text.map { "CodeShepherd, \($0)" } ?? "CodeShepherd" }
+
+    // MenuBarExtra discards stack spacing and baseline offsets. Draw one template
+    // so the system can tint it while we center the visible ink of each part.
+    @MainActor
+    func image(mark: NSImage) -> NSImage {
+        let size = mark.size
+        var x = size.width + (parts.isEmpty ? 0 : Theme.Quota.menuBarGap)
+        let runs = parts.map { part in
+            let line = CTLineCreateWithAttributedString(NSAttributedString(
+                string: part, attributes: [.font: Theme.Quota.menuBarFont, .foregroundColor: NSColor.black]
+            ))
+            let bounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+            let origin = CGPoint(x: x, y: size.height / 2 - bounds.midY)
+            x += CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            return (line, origin)
+        }
+        let image = NSImage(size: NSSize(width: ceil(x), height: size.height), flipped: false) { _ in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            mark.draw(in: NSRect(origin: .init(x: 0, y: Theme.Quota.menuBarMarkOffset), size: size))
+            context.textMatrix = .identity
+            for (line, origin) in runs {
+                context.textPosition = origin
+                CTLineDraw(line, context)
+            }
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = label
+        return image
     }
 }
 
@@ -85,9 +133,11 @@ struct SubscriptionMenuLabel: View {
     let monitor: SubscriptionMonitor
 
     var body: some View {
-        Image(systemName: "square.3.layers.3d").accessibilityLabel("CodeShepherd")
-        if let text = monitor.menuBarText {
-            Text(verbatim: text).monospacedDigit()
+        let readout = monitor.menuBarReadout
+        if let mark = NSImage(named: "MenuBarIcon") {
+            Image(nsImage: readout.image(mark: mark)).accessibilityLabel(Text(verbatim: readout.label))
+        } else {
+            Text(verbatim: readout.label)
         }
     }
 }

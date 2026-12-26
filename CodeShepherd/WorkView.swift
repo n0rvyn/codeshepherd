@@ -407,11 +407,12 @@ struct WorkView: View {
     private var sidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "square.3.layers.3d")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 33, height: 33)
-                    .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 9))
+                Image(nsImage: Theme.Sidebar.appIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: Theme.Sidebar.brandCanvasSize, height: Theme.Sidebar.brandCanvasSize)
+                    .frame(width: Theme.Sidebar.brandSize, height: Theme.Sidebar.brandSize)
+                    .accessibilityHidden(true)
                 Text("CodeShepherd").font(.title3.bold())
                 Spacer(minLength: 0)
                 SubscriptionButton(monitor: workspace.subscriptions)
