@@ -414,8 +414,10 @@ struct WorkView: View {
                     .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 9))
                 Text("CodeShepherd").font(.title3.bold())
                 Spacer(minLength: 0)
+                SubscriptionButton(monitor: workspace.subscriptions)
             }
-            .padding([.horizontal, .top], 17)
+            .padding([.leading, .top], 17)
+            .padding(.trailing, Theme.Sidebar.inset)
             .padding(.bottom, 15)
 
             ScrollView {

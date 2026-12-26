@@ -32,13 +32,14 @@ final class ClaudeCode {
         return url.flatMap { FileManager.default.isReadableFile(atPath: $0.path) ? $0 : nil }
     }
 
-    static var available: Bool { bridgeURL != nil && executable("claude", override: "AGENTTRACTER_CLAUDE") != nil }
+    static var subscriptionExecutable: String? { executable("claude", override: "AGENTTRACTER_CLAUDE") }
+    static var available: Bool { bridgeURL != nil && subscriptionExecutable != nil }
 
     private func launch() throws {
         guard process == nil else { return }
         guard let bridge = Self.bridgeURL,
               let node = Self.executable("node", override: "AGENTTRACTER_CLAUDE_NODE"),
-              let claude = Self.executable("claude", override: "AGENTTRACTER_CLAUDE") else {
+              let claude = Self.subscriptionExecutable else {
             throw RPCError.launch("Claude Code needs its installed CLI, Node.js and the CodeShepherd Claude Code bridge.")
         }
         let process = Process()

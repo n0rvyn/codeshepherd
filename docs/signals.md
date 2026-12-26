@@ -36,7 +36,8 @@ The App Server inventory below was generated from installed Codex CLI **0.169.1*
 - Background discovery stays offline while the expected Unix socket path is absent. It continues checking every three seconds and starts the normal App Server handshake when the socket appears. Explicit connection attempts and path or permission errors use the normal connection diagnostics.
 - On an existing connection, an active `thread/status/changed` notification prompts an immediate subscription attempt for the thread. Periodic discovery still covers late connections and unsuccessful subscription attempts. Live rules require observable events for a verified turn. A new external thread can appear in the loaded-thread list before App Server can resume it, and turns that finish before live attachment supply no replayed usage events for a rolling rule. [App Server thread lifecycle](https://learn.chatgpt.com/docs/app-server#threads)
 - Session diffs come from file changes and combined diff notifications. Per-session token totals come from App Server. Insights findings use session activity, while exported metrics remain available in **Exported telemetry**.
-- The menu bar shows observed active agents and increases in App Server token totals over the last minute. The first token sample establishes a baseline for each thread. Counter resets establish a new baseline. A disconnected server and a minute without paired samples have explicit unavailable states.
+- The menu bar percentages and sidebar circle use the same ordered selection and plan readings. Each shows the lowest remaining share among a provider's current main windows. An unavailable reading keeps its position as a dash in the menu bar. Hiding percentages leaves the status panel and the quota readers active.
+- The status panel also shows observed active agents and increases in App Server token totals over the last minute. The first token sample establishes a baseline for each thread. Counter resets establish a new baseline. A disconnected server and a minute without paired samples have explicit unavailable states.
 - FinOps rules also offer **Observed tokens in the last 60 seconds** for each matching live turn. This uses the receipt times of positive increases from `thread/tokenUsage/updated` and ignores duplicate, decreasing, and other-turn counters. An attached turn begins with the first observed total as its baseline and reports a lower bound. The rolling rule measures tokens independently of tariff or reported charges.
 - **Insights → Explore → Process Usage** samples the App Server that CodeShepherd launched and its live process descendants when the disclosure is open. macOS supplies the process parent, start time, CPU counters and resident bytes. CPU is measured over consecutive samples for the same process identity with 100% representing one logical CPU. Each row reports that process's resident bytes. Short-lived processes can exit between reads, and shared memory can appear in multiple rows. A connection to an existing App Server has no managed-process measurements. Samples are transient.
 - **Insights → Explore → Active Traces** lists traces with an exported span linked to a currently active Codex turn. The span must identify the same turn and exact thread or unambiguous conversation alias. The count covers observed links. An active turn can have zero linked trace exports. When the turn ends or the server disconnects, the live association clears and the saved trace remains available.
@@ -63,6 +64,12 @@ The App Server inventory below was generated from installed Codex CLI **0.169.1*
 - The installed Codex 0.170.0 surfaced a provider's `openai-model` header through `model/rerouted` with thread and turn identifiers. In a synthetic turn with two consecutive responses, the provider supplied different served models. App Server emitted just the first reroute and separately reported both response IDs and counts. OTLP `codex.turn.token_usage` and the Responses request span still named the requested model. Those signals support estimates keyed to the exported model and cannot establish the chargeable model for each response. [Installed wire readback](../.build/platform/response-cost-evidence/same-turn.XzaCXQ/readback.log) · [Codex SSE reader](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses.rs) · [Reroute schema](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/typescript/v2/ModelReroutedNotification.ts).
 - Item deltas duplicate fields in the final item except for intermediate streaming. Workflow uses the final snapshot to avoid interleaving partial output. User messages in the root session appear in their own lane. Raw reasoning, audio, authentication material, account events, configuration internals, and unrelated transport events stay outside the workflow. Legacy approval requests are excluded because this client initializes v2.
 - Explicit settings, auth, filesystem, process, project administration, plugin installation, and other commands outside the shipped workflow remain operations of their owning clients.
+
+## Subscription data outside the App Server
+
+Claude Code uses its local subscription CLI even without the optional Node session adapter. The experimental stream-json control request `get_usage` matches Claude Agent SDK 0.3.330. It requests `skip_behaviors`, disables session persistence, hooks, tools and MCP servers, and sends no user messages. Parse only a matching control response. Utilization is a percentage from 0 to 100 and reset timestamps are ISO 8601. Missing windows, unsupported versions and absent plan data never imply a full allowance. No session token estimate or gateway bill substitutes for a plan reading.
+
+The optional OpenAI organization cost reader uses a separately verified Admin key. It reads daily USD costs for the selected UTC billing interval. It does not export credentials, quota responses or cost records to session telemetry.
 
 ## OpenTelemetry usage policy
 
@@ -140,6 +147,9 @@ The Trace Inspector also shows the span's `gen_ai.response.finish_reasons` when 
 
 ### Server notifications used by Work or session diagnostics
 
+- `account/rateLimits/updated` schedules a full read. The installed 0.180.0 schema describes a sparse update, so missing fields in it cannot clear other buckets.
+- `account/updated` invalidates outstanding reads and clears the previous account's snapshot before reloading.
+
 - `error`
 - `hook/completed`
 - `hook/started`
@@ -167,8 +177,6 @@ An explicit **Share final response** dependency adds a second text item to `turn
 
 - `account/gatewayOAuth/changed`
 - `account/login/completed`
-- `account/rateLimits/updated`
-- `account/updated`
 - `app/list/updated`
 - `autoApprovalReview/strictReviewRequired`
 - `command/exec/outputDelta`
@@ -271,6 +279,8 @@ their existing reply behavior.
 
 ### App Server commands used by CodeShepherd
 
+- `account/rateLimits/read` supplies the sidebar and menu bar from a shared Codex reading. Use the attached connection when available, otherwise open a temporary stdio session with the configured executable. Interpret `windowDurationMins` on each returned window independently. A primary window can cover seven days. The legacy `rateLimits` mirrors a bucket in `rateLimitsByLimitId`. Model-specific or reserve pools never replace the main allowance.
+
 - `config/batchWrite`
 - `config/mcpServer/reload`
 - `config/read`
@@ -311,7 +321,6 @@ their existing reply behavior.
 - `account/login/start`
 - `account/logout`
 - `account/rateLimitResetCredit/consume`
-- `account/rateLimits/read`
 - `account/read`
 - `account/securitySetup/read`
 - `account/sendAddCreditsNudgeEmail`

@@ -163,6 +163,13 @@ struct StatusPanel: View {
     @ObservedObject var workspace: Workspace
     let showWorkspace: () -> Void
 
+    private func metric(_ label: LocalizedStringKey, value: String) -> some View {
+        LabeledContent(label) {
+            Text(value).monospacedDigit().foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.StatusPanel.rowSpacing) {
             HStack {
@@ -171,23 +178,34 @@ struct StatusPanel: View {
                 StatusBadge(title: workspace.connected ? "Connected" : "Offline",
                             tint: workspace.connected ? .green : .gray)
             }
-            LabeledContent("Active Agents", value: workspace.liveAgentCount?.formatted() ?? "Unavailable")
+            metric("Active Agents", value: workspace.liveAgentCount?.formatted() ?? "Unavailable")
             TimelineView(.periodic(from: .now, by: 1)) { time in
-                LabeledContent("Observed Tokens / Min",
-                               value: workspace.observedTokensLastMinute(at: time.date)?.formatted() ?? "No data")
+                metric("Observed Tokens / Min",
+                       value: workspace.observedTokensLastMinute(at: time.date)?.formatted() ?? "No data")
                     .help("App Server token increases observed in the last minute.")
             }
             Divider()
+            SubscriptionPanel(monitor: workspace.subscriptions)
+            Divider()
             if !workspace.pending.isEmpty {
-                Button("Needs You (\(workspace.pending.count))") {
+                Button {
                     workspace.page = .approvals
                     showWorkspace()
-                }
+                } label: {
+                    Text("Needs You (\(workspace.pending.count))").frame(maxWidth: .infinity)
+                }.buttonStyle(SessionActionStyle()).sessionActionSurface()
             }
-            Button("Open CodeShepherd", action: showWorkspace)
-            SettingsLink { Label("Settings…", systemImage: "gearshape") }
+            HStack {
+                Button(action: showWorkspace) {
+                    Text("Open CodeShepherd").frame(maxWidth: .infinity)
+                }.sessionActionSurface()
+                SettingsLink {
+                    Label("Settings…", systemImage: "gearshape").frame(maxWidth: .infinity)
+                }.sessionActionSurface()
+            }.buttonStyle(SessionActionStyle())
         }
         .padding(Theme.StatusPanel.inset)
         .frame(width: Theme.StatusPanel.width)
+        .onAppear { workspace.subscriptions.refresh(force: true) }
     }
 }

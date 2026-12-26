@@ -35,6 +35,22 @@ enum Theme {
         static let radius: CGFloat = 7
     }
 
+    enum Quota {
+        static let buttonWidth: CGFloat = 32
+        static let buttonHeight: CGFloat = 31
+        static let width: CGFloat = 373
+        static let inset: CGFloat = 18
+        static let rowGap: CGFloat = 15
+        static let windowWidth: CGFloat = 48
+        static let valueWidth: CGFloat = 46
+        static let barHeight: CGFloat = 4
+        static let tint = Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                ? NSColor(srgbRed: 0.64, green: 0.78, blue: 0.73, alpha: 1)
+                : NSColor(srgbRed: 0.18, green: 0.48, blue: 0.42, alpha: 1)
+        })
+    }
+
     enum Sidebar {
         static let background = Color(nsColor: .windowBackgroundColor)
         static let inset: CGFloat = 11
@@ -103,9 +119,10 @@ enum Theme {
     }
 
     enum StatusPanel {
-        static let width: CGFloat = 286
-        static let inset = Projects.cardInset
+        static let width = Quota.width
+        static let inset = Quota.inset
         static let rowSpacing = Insight.sectionSpacing
+        static let readingsHeight: CGFloat = 330
     }
 
     enum NewSession {

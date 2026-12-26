@@ -6,6 +6,7 @@ struct CodeShepherdApp: App {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     @StateObject private var workspace = Workspace()
+    @State private var menuBarInserted = true
     @NSApplicationDelegateAdaptor private var lifecycle: AppLifecycle
 
     var body: some Scene {
@@ -21,6 +22,7 @@ struct CodeShepherdApp: App {
                     workspace.operations.start()
                     await workspace.startSessionEvaluation()
                     await workspace.open()
+                    workspace.startSubscriptions()
                 }
         }
         .defaultSize(width: 1420, height: 850)
@@ -38,8 +40,10 @@ struct CodeShepherdApp: App {
                 }
             }
         }
-        MenuBarExtra("CodeShepherd", systemImage: "square.3.layers.3d") {
+        MenuBarExtra(isInserted: $menuBarInserted) {
             StatusPanel(workspace: workspace, showWorkspace: showWorkspace)
+        } label: {
+            SubscriptionMenuLabel(monitor: workspace.subscriptions)
         }.menuBarExtraStyle(.window)
         Settings {
             SettingsCenter(workspace: workspace, shortcut: lifecycle.shortcut, reminders: lifecycle.reminders)

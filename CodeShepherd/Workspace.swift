@@ -1643,6 +1643,27 @@ final class Workspace: ObservableObject {
         sessionEvaluation.conversationChanged(session)
     }
     private let rpc: RPC
+    lazy var subscriptions = SubscriptionMonitor()
+
+    func startSubscriptions() {
+        subscriptions.start(codex: { [weak self] in
+            guard let self else { throw UsageFailure.unavailable }
+            let attached = connected
+            let wire = attached ? rpc : RPC()
+            defer { if !attached { wire.close() } }
+            if !attached {
+                _ = try await wire.connect(mode: .managed, executable: executable, telemetry: nil)
+            }
+            try Task.checkCancellation()
+            let result = try await wire.request("account/rateLimits/read", timeout: .seconds(15))
+            return try QuotaReport.codex(JSONSerialization.data(withJSONObject: result))
+        }, claude: { [weak self] in
+            guard self?.claudeSubscriptionEnabled == true else { throw UsageFailure.disabled }
+            guard let executable = ClaudeCode.subscriptionExecutable else { throw UsageFailure.noCLI }
+            let task = Task.detached(priority: .utility) { try ClaudeUsage.read(executable: executable) }
+            return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        })
+    }
     private var receiver: TelemetryReceiver?
     private var telemetryStartup: Task<Void, Never>?
     private var grpcReceiver: GRPCTelemetryReceiver?
@@ -1733,6 +1754,7 @@ final class Workspace: ObservableObject {
     }
 
     func saveBeforeQuit() async {
+        subscriptions.stop()
         observationTask?.cancel()
         connectionTask?.cancel()
         asyncQuestionExpiryTask?.cancel()
@@ -2477,6 +2499,7 @@ final class Workspace: ObservableObject {
             self.socketPath = socketPath
             lastCodexConnectionID = evaluationConnectionIdentity(target)
             mode = target
+            subscriptions.codexChanged(account: true)
             scheduleCacheWrite()
             if target == .existing {
                 telemetryStatus = "Existing Codex sessions keep their own export settings."
@@ -2539,6 +2562,7 @@ final class Workspace: ObservableObject {
         }
         refreshTask?.cancel()
         refreshTask = nil
+        if mode != nil { subscriptions.codex.reset() }
         mode = nil
         liveTurns = liveTurns.filter { self.sessionManager.origin(for: $0.key).platform == .claudeCode }
         observedTokenTotals.removeAll()
@@ -3756,6 +3780,8 @@ final class Workspace: ObservableObject {
     func setClaudeSubscriptionEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: Self.claudeSubscriptionPreference)
         claudeSubscriptionEnabled = enabled
+        subscriptions.claude.reset()
+        subscriptions.refresh()
     }
 
     func saveClaudeRuntime(_ runtime: ClaudeRuntime) async throws -> ClaudeRuntimeCatalog {
@@ -5102,6 +5128,11 @@ final class Workspace: ObservableObject {
             return
         }
         switch method {
+        case "account/updated":
+            subscriptions.codexChanged(account: true)
+        case "account/rateLimits/updated":
+            // These notifications are sparse. Refresh the complete set of buckets.
+            subscriptions.codexChanged(account: false)
         case "skills/changed":
             invalidateCodexSkillCatalogs()
         case "thread/started":
