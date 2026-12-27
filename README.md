@@ -4,7 +4,7 @@ CodeShepherd is a native SwiftUI macOS app for following Codex and Claude Code s
 
 CodeShepherd's original source is available under the [MIT License](LICENSE). The generated OpenTelemetry bindings retain the [upstream license](CodeShepherd/OTLPBindings/OpenTelemetry-LICENSE.txt). External runtimes and dependencies are subject to their own terms.
 
-This project was previously named AgentTracter. The App keeps its existing bundle identifier and Application Support paths so it can reopen saved sessions, telemetry and preferences. Existing `AGENTTRACTER_*` overrides and telemetry field names continue to work. Earlier plans and verification records use the names of the artifacts they describe.
+The rename from AgentTracter changed the bundle identifier from `com.norvyn.AgentTracter` to `com.norvyn.CodeShepherd`. Saved sessions and telemetry still use `~/Library/Application Support/AgentTracter/`. Preferences use the new bundle domain. Existing `AGENTTRACTER_*` overrides and telemetry field names continue to work. Earlier plans and verification records use the names of the artifacts they describe.
 
 ## Run
 
@@ -67,10 +67,31 @@ The run confirmation shows the selected provider and the test content. A local e
 
 ```sh
 xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherd \
-  -configuration Debug -destination 'platform=macOS' -derivedDataPath .build/Xcode build
+  -configuration Debug -destination 'platform=macOS' -derivedDataPath .build/Xcode -jobs 2 build
 ```
 
 The resulting bundle is at `.build/Xcode/Build/Products/Debug/CodeShepherd.app`. The Xcode project can be regenerated from `project.yml` with XcodeGen when its file list changes. The app target builds directly in Xcode.
+
+### Local review build
+
+For a project-local review build, pass `PRODUCT_BUNDLE_IDENTIFIER=com.norvyn.CodeShepherd.Preview` to the build command. Give each running build its own copied data profile and use the same review bundle identifier across builds so settings carry forward. The launcher seeds the review preferences once from the regular app. Previous review preference domains can be passed after the three paths, oldest first, for the initial import.
+
+```sh
+xcrun swiftc -j2 -parse-as-library Tools/OpenPreview.swift -o .build/open-preview
+.build/open-preview .build/review/CodeShepherd.app .build/review/home "${CODEX_HOME:-$HOME/.codex}"
+```
+
+Use the path of the copied review bundle and its data profile in place of the example paths. Seed ordinary review builds from the regular app's data. Keep verification fixture databases and homes separate from review builds.
+
+### Verification tool
+
+Build the native probes once and set `verify` in the shell used for the examples below.
+
+```sh
+xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherdVerify \
+  -configuration Debug -destination 'platform=macOS' -derivedDataPath .build/Verify -jobs 2 build
+verify="$PWD/.build/Verify/Build/Products/Debug/CodeShepherdVerify"
+```
 
 ### Session Evaluation
 
@@ -102,7 +123,7 @@ Each task starts with five model requests and permits at most three automatic at
 
 When a pinned connection changes, open **Review Destinations** in Evaluation to approve the updated profiles for the same task. Its saved criteria, attempts, and budgets remain available. Evaluation uses Workflow command results and patches reported by file tools. A reported path without a patch is recorded as a limitation, and a tool patch covers only that operation. Saved evaluations retain their recorded Git evidence.
 
-Build the `CodeShepherdVerify` scheme and use these probes with new, project-local output directories:
+Use the [verification tool](#verification-tool) with fresh project-local output directories. The first two probes render fixtures. The Python probes below use a local evaluator. The `codex` probe sends execution requests through the configured Codex provider and can incur charges.
 
 ```sh
 "$verify" session-evaluation-render .build/evaluation-renders
@@ -114,18 +135,9 @@ python3 Tools/SessionEvaluationFixture.py "$verify" claude .build/evaluation-cla
 python3 Tools/SessionEvaluationFixture.py "$verify" claude-side .build/evaluation-claude-side
 ```
 
-The Python probes use isolated execution sessions and a labeled evaluator fixture. For the Claude probe, point `AGENTTRACTER_CLAUDE_BRIDGE` at the prepared bridge and set `AGENTTRACTER_CLAUDE_NODE` to the locally working Node executable if needed.
+For the Claude probes, point `AGENTTRACTER_CLAUDE_BRIDGE` at the prepared bridge and set `AGENTTRACTER_CLAUDE_NODE` to the locally working Node executable if needed.
 
 With a signed-in Codex connection that advertises `gpt-6-luna`, run `"$verify" session-evaluation-luna .build/evaluation-luna`. The probe uses an isolated CSV fixture with three planned check outcomes. It sends real execution and evaluation requests, confirms feedback delivery in the original session, and renders the saved results.
-
-For a project-local review build, pass `PRODUCT_BUNDLE_IDENTIFIER=com.norvyn.CodeShepherd.Preview` to the build command. Give each running build its own copied data profile and use the same review bundle identifier across builds so settings carry forward. The launcher seeds the review preferences once from the regular app. Previous review preference domains can be passed after the three paths, oldest first, for the initial import.
-
-```sh
-xcrun swiftc -parse-as-library Tools/OpenPreview.swift -o .build/open-preview
-.build/open-preview .build/review/CodeShepherd.app .build/review/home "${CODEX_HOME:-$HOME/.codex}"
-```
-
-Use the path of the copied review bundle and its data profile in place of the example paths. Seed ordinary review builds from the regular app's data. Keep verification fixture databases and homes separate from review builds.
 
 ## Claude Code setup
 
@@ -152,19 +164,17 @@ Run `bash Tools/BumpVersion.sh <major.minor.patch>` to set the next app version,
 
 Build a release with `bash Tools/Release.sh` on the reference Mac. The command checks the [Workflow performance baseline](docs/performance.md) before building and verifying the universal app bundle. It saves the bundle and benchmark evidence together under `.build/releases/`.
 
-For the acceptance probes, compile the native views and client into the offscreen verification tool.
+## Acceptance probes
+
+Use the [verification tool](#verification-tool) in the same shell. Run only the probes you need. Start with the local fixtures and offscreen renders.
 
 ```sh
-xcodebuild -project CodeShepherd.xcodeproj -scheme CodeShepherdVerify \
-  -configuration Debug -destination 'platform=macOS' -derivedDataPath .build/Verify build
-verify="$PWD/.build/Verify/Build/Products/Debug/CodeShepherdVerify"
-"$verify" existing
-"$verify" live
-"$verify" sessions /tmp/agenttracter-new-fixture
 AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" compact-activity .build/compact-activity-fixture
 AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" live-activity .build/live-activity-fixture
 AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" session-chat .build/session-chat-fixture
 AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" "$verify" workflow-event-refresh .build/workflow-refresh
+AGENTTRACTER_CODEX="$PWD/Tools/SessionJudgeFixture.py" "$verify" session-judge .build/judge.png .build/chart.png
+AGENTTRACTER_CODEX="$PWD/Tools/SessionJudgeFixture.py" "$verify" event-explain .build/event-explain
 # Check both matching and excluded submissions while reading earlier rows.
 for query in waterfall history; do
   CODESHEPHERD_VERIFY_SEARCH="$query" AGENTTRACTER_CODEX="$PWD/Tools/SessionChatFixture.py" \
@@ -175,22 +185,30 @@ CODESHEPHERD_VERIFY_DOUBLE_RETURN=1 python3 Tools/ConnectionRecoveryFixture.py "
 python3 Tools/ConnectionRecoveryFixture.py "$verify" "$verify" managed
 python3 Tools/ConnectionRecoveryFixture.py "$verify" "$verify" existing
 "$verify" subprocess-disconnect "$(mktemp -d .build/disconnect.XXXXXX)/run" "$PWD/Tools/SubprocessDisconnectFixture.py"
-"$verify" goal
-"$verify" operations /tmp/agenttracter-operations-fixture
 "$verify" runs-render /tmp/agenttracter-runs-render
 "$verify" trace /tmp/agenttracter-trace-fixture
 "$verify" platform-render /tmp/agenttracter-platform-render
-"$verify" prompt approval
-"$verify" prompt option
 approval_fixture="$(mktemp -d "$PWD/.build/approvals.XXXXXX")"
 cp Tools/ApprovalFixture.py "$approval_fixture/app-server"
 "$verify" approvals-render "$approval_fixture/render" "$approval_fixture/app-server"
 profile_fixture="$(mktemp -d "$PWD/.build/decision-profile.XXXXXX")"
 cp Tools/ApprovalFixture.py "$profile_fixture/app-server"
 CODESHEPHERD_APPROVAL_MODEL_FIXTURE=1 "$verify" decision-profile-render "$profile_fixture/render" "$profile_fixture/app-server"
-"$verify" parallel
 CODEX_HOME="$(mktemp -d)" "$verify" render .build/CodeShepherd-preview.png
 CODEX_HOME="$(mktemp -d)" "$verify" waterfall-render .build/waterfall-preview
+```
+
+These probes connect to the existing server or run live sessions. Model requests can incur charges.
+
+```sh
+"$verify" existing
+"$verify" live
+"$verify" sessions /tmp/agenttracter-new-fixture
+"$verify" goal
+"$verify" operations /tmp/agenttracter-operations-fixture
+"$verify" prompt approval
+"$verify" prompt option
+"$verify" parallel
 ```
 
 `live` runs one short model turn. `sessions` runs two short turns and verifies offline restore and incremental refresh in a new fixture directory. The prompt and parallel checks use isolated test sessions with a harmless printf command, a sample choice, and simple arithmetic across two agents. `operations` exercises a due schedule, a real approval and subagent, local eval, recovery and a second manual run. The offscreen renders open no visible window and use example data. The waterfall run checks live selection, timing, handoffs, hooks, skill reads, and the Insights drill-down. To render Insights using copied local data, run `"$verify" insights-cache-render <cache-copy-directory> <png>` with a copy containing the `Sessions` directory and a consistent `telemetry.sqlite3` snapshot. Run the CodeShepherd scheme’s tests for event routing, schedule and eval persistence, and telemetry aggregation.

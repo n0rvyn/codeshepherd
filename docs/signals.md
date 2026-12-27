@@ -1,6 +1,6 @@
 # Signal coverage
 
-The App Server inventory below was generated from installed Codex CLI **0.169.1** with `codex app-server generate-json-schema --experimental`. Runtime data depends on which server is connected and which features a session uses. The observed local daemon reported 0.170.0.
+The inventory lists the methods in Codex CLI **0.180.0**, generated with `codex app-server generate-json-schema --experimental --out <directory>` and grouped by their use in CodeShepherd. Runtime coverage depends on the connected server and the features a session uses.
 
 ## App Server usage policy
 
@@ -12,14 +12,14 @@ The App Server inventory below was generated from installed Codex CLI **0.169.1*
 - **Sessions → Workflow** nests automatic approval reviews under their recorded parent in a **Guardian review** lane. Codex 0.171.0 can omit the parent in the state-database-only `thread/list` response. CodeShepherd uses the reported Guardian source to identify the review and reads that exact thread with `thread/read` to recover a missing parent ID.
 - **Sessions** skips ephemeral Codex threads with `threadSource: "thread_title"` and ignores their subsequent events. CodeShepherd checks metadata with `thread/read` before attaching to an already-loaded thread. On connection, it hides an empty cached **Untitled session** with a recorded missing rollout only after the server also reports that exact thread as unavailable. Its saved cache records remain available for later checks.
 - Pending server requests supply Needs you approvals and questions. The resolve event closes the matching request, including when someone responds from another client. The inspector marks a request resolved after that event and displays the status of its original turn when available. A turn ending can also close a request. Locally evaluated rule hits open the exact recorded thread and turn.
-- Asynchronous Codex questions arrive as structured `agentMessage.questions` items. Needs you opens the original session’s inspector. Answers use Codex’s question ID and go to the same thread through `turn/steer` or `turn/start`. A matching reply from another client also closes the question. After the original turn ends, unanswered questions stay available for five minutes by default. Change that window in **Settings → Workflow → Questions**. Expiry closes the answer controls and keeps the question in session history.
+- Asynchronous Codex questions arrive as structured `agentMessage.questions` items. **Needs you** opens the question inline in the original session’s **Live activity**. Answers use Codex’s question ID and go to the same thread through `turn/steer` or `turn/start`. A matching reply from another client also closes the question. After the original turn ends, unanswered questions stay available for five minutes by default. Change that window in **Settings → Workflow → Questions**. Expiry closes the answer controls and keeps the question in session history.
 - Security stores a local receipt and allowlisted approval phases. A reply sent through the app, an exact server resolution, a turn ending and a disconnect remain distinct. The journal excludes raw commands, grant payloads, hostnames and free-text answers.
 - **Sessions → Workflow** uses a horizontal local-time axis for the messages, main agent, and subagent lanes. Chart marks link to the corresponding rows in Live activity. Turn and item intervals come from their observed start and end. A connected live turn can extend to Now. Shell exit codes and reported tool durations survive cache restore. Activity without a timestamp remains selectable from **Time not recorded**. Dense blocks show the primary item, with nearby activity and routine hooks available in the same panel. Request waits open the matching receipt.
 - The Inspector preserves reported hook messages and tool diagnostics with the saved activity. **Live activity** identifies non-routine hooks and shows their outcome. Hook-to-tool links require a matching item ID in the same thread and turn. A session error opens from the warning button beside the session actions. **Project** skill discovery errors and observed skill requests and reads describe different events.
 - **Selected turn** uses exact thread and turn IDs for the zoomed chart, request, and final reply. Its tool-time split merges overlapping measured intervals inside the turn. Time outside recorded calls is unclassified. Same-second Hook groups report the recorded entries and leave their order unspecified. Verifiable XCTest and window-list output can link back to the exact tool item. **Follow Live** shows incoming activity in a rolling list without replacing the selected turn or Inspector selection.
 - **Full session** marks failures and approval or answer requests with small triangles on the existing time-range control. The outlined rectangle shows the visible time range. The selected turn is highlighted in the main timeline. Click the track to move the visible time range. The activity blocks in the agent lanes open the original records.
 - The longest completed main-agent turn shows its share of recorded completed main-agent turn time. Selecting a wait connects the activity to its recorded recipients. Selecting a failed shell command or its later successful attempt highlights the corresponding pair in the same thread and turn.
-- Drag across the activity lanes to select a range. The selection rectangle moves with the pointer. Releasing shows overlapping tools, Hooks, handoffs, agent waits and human requests below. Click a record to locate its activity in the main timeline and open the Inspector. The lower panel appears for a selected range or turn.
+- Drag across the activity lanes to select a range. The selection rectangle moves with the pointer. Releasing shows overlapping tools, Hooks, handoffs, agent waits and human requests below. Click a record to locate its activity in the main timeline and open its inline details. The lower panel appears for a selected range or turn.
 - Selecting an agent shows the union of its observed turn intervals, tool intervals and approval waits as separate measurements. Tool intervals and approval waits can overlap. Missing or synthetic end times do not supply a measured duration. Handoff links use the reported sending and receiving threads, so users can jump between observed starts, waits and returns.
 - Hook notifications use the reported start and measured duration. Each invocation remains selectable when Codex reuses the same handler ID in a turn. Older saved records derive their end from the recorded start and measured duration when both are available. The notification supplies no tool item ID. A skill read requires a successful command with a structured read action for a file named `SKILL.md`. This records the file read and contributes to the underlying tool call time.
 - Session Insight groups repeated shell commands by exact command text and recorded working directory. With no recorded directory it groups matching commands within their own thread. File reads count distinct command executions that completed with exit code 0 and reported the same file through `commandActions[].path`. Relative paths require the command's recorded `cwd`. Older cached history can have partial file-action coverage.
@@ -145,21 +145,26 @@ The Trace Inspector also shows the span's `gen_ai.response.finish_reasons` when 
 
 ## Generated App Server inventory
 
-### Server notifications used by Work or session diagnostics
+### Server notifications used by CodeShepherd
 
 - `account/rateLimits/updated` schedules a full read. The installed 0.180.0 schema describes a sparse update, so missing fields in it cannot clear other buckets.
 - `account/updated` invalidates outstanding reads and clears the previous account's snapshot before reloading.
-
+- `configWarning` records the summary, path and details for configuration diagnostics.
 - `error`
 - `hook/completed`
 - `hook/started`
-- `item/fileChange/patchUpdated` replaces the change list on an existing file edit with the same thread, turn and item IDs. The edit keeps its original status.
 - `item/completed`
+- `item/fileChange/patchUpdated` replaces the change list on an existing file edit with the same thread, turn and item IDs. The edit keeps its original status.
 - `item/started`
+- `mcpServer/startupStatus/updated` adds a runtime issue for a failed server startup with a thread ID.
+- `model/rerouted` records the served model in Evaluation Experiments. A mismatch invalidates the recorded configuration.
 - `serverRequest/resolved`
+- `skills/changed` invalidates cached Codex skill catalogs.
 - `thread/archived`
 - `thread/closed`
 - `thread/deleted`
+- `thread/goal/cleared` clears the completed goal turn for that thread.
+- `thread/goal/updated` tracks goal completion for Auto Evaluation.
 - `thread/name/updated`
 - `thread/started`
 - `thread/status/changed`
@@ -173,14 +178,13 @@ Multi-Agent → Topology uses `subAgentActivity.agentThreadId` for observed star
 
 An explicit **Share final response** dependency adds a second text item to `turn/start.input` with the selected step labels and credential-redacted final responses. The workflow stores the upstream run, thread, turn and response identifiers for inspection. Credential-redacted response content goes to the downstream agent, and the source identifiers remain local.
 
-### Server notifications outside the shipped views
+### Other server notifications
 
 - `account/gatewayOAuth/changed`
 - `account/login/completed`
 - `app/list/updated`
 - `autoApprovalReview/strictReviewRequired`
 - `command/exec/outputDelta`
-- `configWarning`
 - `deprecationNotice`
 - `externalAgentConfig/import/completed`
 - `externalAgentConfig/import/progress`
@@ -201,8 +205,6 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - `item/reasoning/textDelta`
 - `mcpServer/event/stream/notification`
 - `mcpServer/oauthLogin/completed`
-- `mcpServer/startupStatus/updated`
-- `model/rerouted`
 - `model/safetyBuffering/updated`
 - `model/verification`
 - `modelProvider/authRecoveryCompleted`
@@ -211,13 +213,10 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - `process/outputDelta`
 - `project/changed`
 - `remoteControl/status/changed`
-- `skills/changed`
 - `thread/attachment/updated`
 - `thread/compacted`
 - `thread/environment/connected`
 - `thread/environment/disconnected`
-- `thread/goal/cleared`
-- `thread/goal/updated`
 - `thread/prediction/updated`
 - `thread/project/updated`
 - `thread/queue/changed`
@@ -234,6 +233,8 @@ An explicit **Share final response** dependency adds a second text item to `turn
 - `thread/realtime/transcript/delta`
 - `thread/realtime/transcript/done`
 - `thread/reverted`
+- `thread/sample/textDelta`
+- `thread/search/partial`
 - `thread/section/changed`
 - `thread/settings/updated`
 - `thread/unarchived`
@@ -268,22 +269,24 @@ Legacy empty forms without recognized scope metadata retain **Allow** and
 **Decline** (`decline` with null content). Other MCP forms and URL requests keep
 their existing reply behavior.
 
+### Evidence tool requests
+
+- `item/tool/call` is handled only for the unnamespaced `agenttracter_read_evidence` tool. Workspace checks the granted evidence ID, live turn and connection before returning a snapshot. These calls do not create a **Needs you** prompt.
+
 ### Server requests handled by other clients or outside this workflow
 
 - `account/chatgptAuthTokens/refresh`
 - `applyPatchApproval`
 - `attestation/generate`
-- `currentTime/read`
 - `execCommandApproval`
-- `item/tool/call`
 
 ### App Server commands used by CodeShepherd
 
 - `account/rateLimits/read` supplies the sidebar and menu bar from a shared Codex reading. Use the attached connection when available, otherwise open a temporary stdio session with the configured executable. Interpret `windowDurationMins` on each returned window independently. A primary window can cover seven days. The legacy `rateLimits` mirrors a bucket in `rateLimitsByLimitId`. Model-specific or reserve pools never replace the main allowance.
-
 - `config/batchWrite`
 - `config/mcpServer/reload`
 - `config/read`
+- `experimentalFeature/list` checks whether the thread supports live model switching.
 - `hooks/list`
 - `initialize`
 - `mcpServerStatus/list`
@@ -293,6 +296,7 @@ their existing reply behavior.
 - `skills/list`
 - `thread/archive`
 - `thread/fork`
+- `thread/goal/get` checks goal status for Auto Evaluation.
 - `thread/goal/set`
 - `thread/items/list`
 - `thread/list`
@@ -300,11 +304,13 @@ their existing reply behavior.
 - `thread/name/set`
 - `thread/read`
 - `thread/resume`
+- `thread/start`
 - `thread/timeline/list`
 - `thread/turns/list`
 - `thread/unarchive`
-- `thread/start`
+- `thread/unsubscribe` releases the evaluation thread after a reply or error.
 - `turn/interrupt`
+- `turn/settings/update` applies a model switch to the active turn when supported.
 - `turn/start`
 - `turn/steer`
 
@@ -320,12 +326,16 @@ their existing reply behavior.
 - `account/login/cancel`
 - `account/login/start`
 - `account/logout`
+- `account/organizationMessages/dismiss`
 - `account/rateLimitResetCredit/consume`
 - `account/read`
 - `account/securitySetup/read`
 - `account/sendAddCreditsNudgeEmail`
 - `account/usage/read`
+- `account/voiceSettings/read`
+- `account/voiceSettings/write`
 - `account/workspaceMessages/read`
+- `accountSession/add`
 - `accountSession/list`
 - `accountSession/switch`
 - `app/installed`
@@ -342,7 +352,6 @@ their existing reply behavior.
 - `environment/info`
 - `environment/status`
 - `experimentalFeature/enablement/set`
-- `experimentalFeature/list`
 - `externalAgentConfig/detect`
 - `externalAgentConfig/import`
 - `externalAgentConfig/import/readHistories`
@@ -351,6 +360,7 @@ their existing reply behavior.
 - `feedback/upload`
 - `fs/copy`
 - `fs/createDirectory`
+- `fs/createUniqueDirectory`
 - `fs/getMetadata`
 - `fs/readDirectory`
 - `fs/readFile`
@@ -375,6 +385,7 @@ their existing reply behavior.
 - `mock/experimentalMethod`
 - `modelProvider/capabilities/read`
 - `modelProvider/config/write`
+- `modelProvider/default/set`
 - `permissionProfile/list`
 - `plugin/install`
 - `plugin/installed`
@@ -422,14 +433,16 @@ their existing reply behavior.
 - `thread/compact/start`
 - `thread/decrement_elicitation`
 - `thread/delete`
+- `thread/environment/attach`
 - `thread/goal/clear`
-- `thread/goal/get`
 - `thread/guardianReview`
+- `thread/images/read`
 - `thread/increment_elicitation`
 - `thread/inject_items`
 - `thread/items/read`
 - `thread/memory/read`
 - `thread/memoryMode/set`
+- `thread/metadata/list`
 - `thread/metadata/update`
 - `thread/prediction/request`
 - `thread/prepareApprovedPlan`
@@ -443,6 +456,7 @@ their existing reply behavior.
 - `thread/realtime/appendAudio`
 - `thread/realtime/appendSpeech`
 - `thread/realtime/appendText`
+- `thread/realtime/list`
 - `thread/realtime/listVoices`
 - `thread/realtime/start`
 - `thread/realtime/stop`
@@ -450,16 +464,17 @@ their existing reply behavior.
 - `thread/sample`
 - `thread/sample/cancel`
 - `thread/search`
+- `thread/search/cancel`
+- `thread/search/stream`
+- `thread/search/stream/cancel`
 - `thread/searchOccurrences`
 - `thread/section/move`
 - `thread/settings/update`
 - `thread/shellCommand`
-- `thread/unsubscribe`
 - `threadSection/create`
 - `threadSection/delete`
 - `threadSection/list`
 - `threadSection/update`
-- `turn/settings/update`
 - `userVerification/cancel`
 - `userVerification/delete`
 - `userVerification/enroll`
@@ -468,7 +483,9 @@ their existing reply behavior.
 - `windowsSandbox/readiness`
 - `windowsSandbox/setupStart`
 
-## Existing daemon schema comparison
+## Historical schema comparison
+
+The earlier CLI 0.169.1 and daemon 0.170.0 reported these counts.
 
 - ClientRequest: CLI 184, daemon 184.
 - ServerNotification: CLI 86, daemon 86.
