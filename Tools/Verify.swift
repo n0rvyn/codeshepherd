@@ -153,10 +153,15 @@ struct Verify {
             try await verifySessionDeliveryLive(at: URL(fileURLWithPath: args[1], isDirectory: true), goalOnly: args.count == 3)
         case "session-judge":
             guard args.count == 2 || args.count == 3 else { exit(2) }
-            try await verifySessionJudge(path: args[1], chartPath: args.count == 3 ? args[2] : nil)
+            try await withJudgeFixture { workspace, route, target in
+                try await verifySessionJudge(in: workspace, route: route, target: target, path: args[1],
+                                             chartPath: args.count == 3 ? args[2] : nil)
+            }
         case "event-explain":
             guard args.count == 2 else { exit(2) }
-            try await verifyWorkflowExplanation(at: URL(fileURLWithPath: args[1], isDirectory: true))
+            try await withJudgeFixture { workspace, _, _ in
+                try await verifyWorkflowExplanation(in: workspace, at: URL(fileURLWithPath: args[1], isDirectory: true))
+            }
         case "insights-cache-render", "hook-cache-render":
             guard args.count == 3 || (args.count == 4 && args[0] == "hook-cache-render") else { exit(2) }
             try await renderCachedInsights(directory: URL(fileURLWithPath: args[1], isDirectory: true), path: args[2],
@@ -188,21 +193,32 @@ struct Verify {
     }
 
     @MainActor
-    private static func verifyWorkflowExplanation(at directory: URL) async throws {
+    private static func withJudgeFixture(
+        _ verify: @MainActor (Workspace, SessionTurnJudgeRoute, EvaluationJudgeTarget) async throws -> Void
+    ) async throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let route = SessionTurnJudgeRoute(provider: "fixture-provider", model: "fixture-model")
+        let defaults = UserDefaults.standard
+        let arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defaults.setVolatileDomain(arguments.merging([
+            "codexExecutable": RPC.executable,
+            SessionTurnJudgeRoute.providerKey: route.provider, SessionTurnJudgeRoute.modelKey: route.model
+        ]) { _, new in new }, forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
         let rpc = RPC()
         defer { rpc.close() }
         let workspace = Workspace(telemetry: TelemetryStore(persistence: false), rpc: rpc)
         await workspace.connect(.managed)
-        let route = SessionTurnJudgeRoute(provider: "fixture-provider", model: "fixture-model")
-        UserDefaults.standard.setVolatileDomain([
-            SessionTurnJudgeRoute.providerKey: route.provider, SessionTurnJudgeRoute.modelKey: route.model
-        ], forName: UserDefaults.argumentDomain)
-        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+        try require(workspace.connected, workspace.error ?? "The isolated judge catalog could not connect.")
         let target = try await route.target(in: workspace)
         try require(target.endpoint.host == "127.0.0.1" && target.credentialEnvironment == nil,
-                    "Activity Explain must use the isolated provider for this test.")
+                    "The judge fixture must be a credential-free loopback endpoint.")
+        try await verify(workspace, route, target)
+    }
+
+    @MainActor
+    private static func verifyWorkflowExplanation(in workspace: Workspace, at directory: URL) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let thread = "explain-fixture"
         let clock = Date.now.addingTimeInterval(-60)
         workspace.consume(["method": "thread/started", "params": ["thread": ["id": thread, "name": "Check export",
@@ -269,16 +285,8 @@ struct Verify {
     }
 
     @MainActor
-    private static func verifySessionJudge(path: String, chartPath: String?) async throws {
-        _ = NSApplication.shared.setActivationPolicy(.prohibited)
-        let workspace = Workspace(telemetry: TelemetryStore(persistence: false))
-        await workspace.connect(.managed)
-        try require(workspace.connected, "The isolated judge catalog could not connect.")
-        let route = SessionTurnJudgeRoute(provider: "fixture-provider", model: "fixture-model")
-        UserDefaults.standard.setVolatileDomain([
-            SessionTurnJudgeRoute.providerKey: route.provider, SessionTurnJudgeRoute.modelKey: route.model
-        ], forName: UserDefaults.argumentDomain)
-        defer { UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+    private static func verifySessionJudge(in workspace: Workspace, route: SessionTurnJudgeRoute,
+                                           target: EvaluationJudgeTarget, path: String, chartPath: String?) async throws {
         let thread = "judge-fixture"
         let turn = "fixture-turn"
         for (offset, item) in ([
@@ -299,9 +307,6 @@ struct Verify {
         let reply = try requireValue(events.first { $0.item == "reply" }, "The final reply was not recorded.")
         let key = SessionInsightTurn(reply)
         let input = try SessionTurnJudgeRequest(turn: key, events: events, includeEarlier: false, turnStart: nil)
-        let target = try await route.target(in: workspace)
-        try require(target.endpoint.host == "127.0.0.1" && target.credentialEnvironment == nil,
-                    "The judge fixture must be a credential-free loopback endpoint.")
         let state = SessionTurnJudgments()
         await state.judge(input, body: try input.body(model: route.model), route: route, target: target, workspace: workspace)
         let report = try requireValue(state.reports[key], state.errors[key] ?? "The judge report was not recorded.")
