@@ -678,7 +678,7 @@ final class SessionEvaluationCoordinator: ObservableObject {
                         return opening.source(session: session).id
                     }
                     let source = SessionEvaluation.Source(
-                        id: openingID ?? session + "/goal/" + String(created) + "/" + SourceEvidence.hash(Data(objective.utf8)),
+                        id: openingID ?? session + "/goal/" + String(created) + "/" + EvaluationPrivacy.digest(objective),
                         turn: terminal.turn, text: sanitized, redacted: sanitized != objective)
                     if sourceOwners(session)[source.id] == nil {
                         timeline.removeAll { $0.id == source.id }

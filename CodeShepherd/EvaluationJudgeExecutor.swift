@@ -210,6 +210,13 @@ enum EvaluationJudgeExecutor {
         var costEstimated: Bool = false
     }
 
+    static func insightBody(model: String, instructions: String, evidence: Data,
+                            format: (name: String, schema: JSONObject)? = nil) throws -> Data {
+        let body = responsesBody(model: model, instructions: instructions,
+                                 content: String(decoding: evidence, as: UTF8.self), format: format)
+        return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+    }
+
     static func requestInsight(body: Data, model: String, target: EvaluationJudgeTarget) async throws -> Data {
         let result = try await requestDecision(body: body, model: model, target: target)
         return Data(result.text.utf8)

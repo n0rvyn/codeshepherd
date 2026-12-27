@@ -35,7 +35,7 @@ struct MCPIntegritySnapshot: Codable, Identifiable, Sendable {
                 throw MCPIntegrityError.invalidResponse
             }
             try SourceEvidence.checkShareable(name)
-            let origin = record.string("httpOrigin").map { SourceEvidence.hash(Data($0.utf8)) }
+            let origin = record.string("httpOrigin").map { EvaluationPrivacy.digest($0) }
             let authentication = record.string("authStatus").flatMap {
                 ["unknown", "unsupported", "notLoggedIn", "bearerToken", "oAuth"].contains($0) ? $0 : nil
             }
@@ -66,7 +66,7 @@ struct MCPIntegritySnapshot: Codable, Identifiable, Sendable {
     }
 
     private static func digest(_ value: Any) throws -> String {
-        SourceEvidence.hash(try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed]))
+        EvaluationPrivacy.digest(try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed]))
     }
 }
 

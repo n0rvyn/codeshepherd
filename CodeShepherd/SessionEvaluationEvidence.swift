@@ -270,7 +270,7 @@ enum SessionEvaluationAttachment {
             }
             content = .text(EvaluationPrivacy.redact(text))
         }
-        return .init(review: .init(reference: reference, digest: SourceEvidence.hash(data), limitation: nil), content: content)
+        return .init(review: .init(reference: reference, digest: EvaluationPrivacy.digest(data), limitation: nil), content: content)
     }
 
     static func paths(in text: String) -> [String] {

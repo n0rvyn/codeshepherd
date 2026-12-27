@@ -328,10 +328,6 @@ actor OperationsStore {
         return revision
     }
 
-    func schedule(template: RunTemplate, rule: RunSchedule.Rule, first: Date, now: Date = .now) throws -> RunSchedule {
-        try schedule(destination: .template(template), rule: rule, first: first, now: now)
-    }
-
     func schedule(destination: RunSchedule.Destination, rule: RunSchedule.Rule, first: Date, now: Date = .now) throws -> RunSchedule {
         let db = try open()
         switch destination {

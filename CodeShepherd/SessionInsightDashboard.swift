@@ -1569,9 +1569,8 @@ struct SessionChartExplanationRequest: Identifiable {
         ]
         let schema: JSONObject = ["type": "object", "properties": properties, "required": properties.keys.sorted(),
                                   "additionalProperties": false]
-        let body = EvaluationJudgeExecutor.responsesBody(model: model, instructions: rules,
-            content: String(decoding: data, as: UTF8.self), format: ("session_chart_explanation", schema))
-        return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        return try EvaluationJudgeExecutor.insightBody(model: model, instructions: rules,
+            evidence: data, format: ("session_chart_explanation", schema))
     }
 
     func validate(_ data: Data) throws -> Result {
@@ -1596,10 +1595,7 @@ struct SessionChartExplanationRequest: Identifiable {
 
     @MainActor
     func explain(in workspace: Workspace) async throws -> (result: Result, chat: SessionInsightChatContext) {
-        guard let route = SessionTurnJudgeRoute.selected else { throw SessionTurnJudgeError.unconfigured }
-        let target = try await route.target(in: workspace)
-        try Task.checkCancellation()
-        guard SessionTurnJudgeRoute.selected == route else { throw EvaluationJudgeExecutionError.routeChanged }
+        let (route, target) = try await SessionTurnJudgeRoute.resolve(in: workspace)
         let payload = try body(model: route.model)
         let data = try await EvaluationJudgeExecutor.requestInsight(body: payload, model: route.model, target: target)
         try Task.checkCancellation()

@@ -555,11 +555,7 @@ final class TelemetryStore: ObservableObject {
             records.append(contentsOf: incoming)
             indexMetrics(in: incoming)
             revision &+= 1
-            notifyFinOpsChanges(in: incoming)
-            notifyTraceChanges(in: incoming)
-            notifyEvaluationChanges(in: incoming)
-            notifyPropagationChanges(in: incoming)
-            notifyLatencyChanges(in: incoming)
+            notifyChanges(in: incoming)
             return
         }
         enqueue(Batch(records: incoming), archive: archive)
@@ -720,11 +716,7 @@ final class TelemetryStore: ObservableObject {
             let incoming = batches.flatMap(\.records)
             do {
                 publish(try await archive.append(incoming))
-                notifyFinOpsChanges(in: incoming)
-                notifyTraceChanges(in: incoming)
-                notifyEvaluationChanges(in: incoming)
-                notifyPropagationChanges(in: incoming)
-                notifyLatencyChanges(in: incoming)
+                notifyChanges(in: incoming)
                 for batch in batches { batch.receipt?.resume() }
             }
             catch {
@@ -743,30 +735,22 @@ final class TelemetryStore: ObservableObject {
         revision &+= 1
     }
 
-    private func notifyTraceChanges(in records: [TelemetryRecord]) {
-        let identities = Set(records.compactMap { $0.trace?.traceID })
-        if !identities.isEmpty { traceChanges.send(identities) }
-    }
-
-    private func notifyFinOpsChanges(in records: [TelemetryRecord]) {
+    private func notifyChanges(in records: [TelemetryRecord]) {
         if records.contains(where: {
             $0.kind == .metric && ($0.name == FinOpsUsage.metric || InferenceTokenUsage.Category(rawValue: $0.name) != nil)
         }) {
             finOpsRevision &+= 1
         }
-    }
 
-    private func notifyEvaluationChanges(in records: [TelemetryRecord]) {
+        let identities = Set(records.compactMap { $0.trace?.traceID })
+        if !identities.isEmpty { traceChanges.send(identities) }
+
         let scoresChanged = records.contains { $0.evaluation != nil }
         if scoresChanged { evaluationRevision &+= 1 }
         if scoresChanged || records.contains(where: { $0.completionID != nil }) { evaluationTargetRevision &+= 1 }
-    }
 
-    private func notifyPropagationChanges(in records: [TelemetryRecord]) {
         if records.contains(where: { $0.exchange != nil }) { propagationRevision &+= 1 }
-    }
 
-    private func notifyLatencyChanges(in records: [TelemetryRecord]) {
         if records.contains(where: { $0.histogram != nil && LatencyMetric(rawValue: $0.name) != nil }) {
             latencyRevision &+= 1
         }

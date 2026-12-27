@@ -341,13 +341,11 @@ enum Theme {
         static let sourceFont = Font.system(size: 13, weight: .regular)
         static let commandFont = Font.system(size: codeSize, weight: .regular, design: .monospaced)
         static let readingInset = inset + timestampWidth + markerWidth + columnSpacing
-        static let heading = Font.system(size: 14, weight: .medium)
         static let metadata = Font.system(size: 12)
         static let bodySize: CGFloat = 15
         static let body = Font.system(size: bodySize)
         static let code = Font.system(size: 13, design: .monospaced)
         static let inset: CGFloat = 16
-        static let header: CGFloat = 36
         static let optionHeight: CGFloat = 36
         static let rowHeight: CGFloat = 16
         static let rowSpacing: CGFloat = 4

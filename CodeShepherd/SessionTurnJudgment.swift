@@ -142,9 +142,8 @@ struct WorkflowEventExplanation: Identifiable {
             "summary": string, "evidence": ["type": "array", "items": string],
             "attention": ["anyOf": [alert, ["type": "null"]]]
         ], "required": ["summary", "evidence", "attention"], "additionalProperties": false]
-        let body = EvaluationJudgeExecutor.responsesBody(model: model, instructions: instructions,
-            content: String(decoding: data, as: UTF8.self), format: ("workflow_event_explanation", schema))
-        return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        return try EvaluationJudgeExecutor.insightBody(model: model, instructions: instructions,
+            evidence: data, format: ("workflow_event_explanation", schema))
     }
 
     func validate(_ data: Data) throws -> Result {
@@ -164,10 +163,7 @@ struct WorkflowEventExplanation: Identifiable {
 
     @MainActor
     func explain(in workspace: Workspace) async throws -> Result {
-        guard let route = SessionTurnJudgeRoute.selected else { throw SessionTurnJudgeError.unconfigured }
-        let target = try await route.target(in: workspace)
-        try Task.checkCancellation()
-        guard SessionTurnJudgeRoute.selected == route else { throw EvaluationJudgeExecutionError.routeChanged }
+        let (route, target) = try await SessionTurnJudgeRoute.resolve(in: workspace)
         let result = try await EvaluationJudgeExecutor.requestInsight(body: body(model: route.model),
                                                                       model: route.model, target: target)
         try Task.checkCancellation()
@@ -375,9 +371,8 @@ struct SessionTurnJudgeRequest {
         ]
         let schema: JSONObject = ["type": "object", "properties": properties, "required": properties.keys.sorted(),
                                   "additionalProperties": false]
-        let body = EvaluationJudgeExecutor.responsesBody(model: model, instructions: Self.rules,
-            content: String(decoding: evidence, as: UTF8.self), format: ("session_turn_judgment", schema))
-        return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        return try EvaluationJudgeExecutor.insightBody(model: model, instructions: Self.rules,
+            evidence: evidence, format: ("session_turn_judgment", schema))
     }
 
     func validated(_ data: Data) throws -> SessionTurnJudgment {
@@ -438,6 +433,21 @@ struct SessionTurnJudgeRoute: Equatable {
     }
 
     @MainActor
+    static func resolve(in workspace: Workspace) async throws -> (Self, EvaluationJudgeTarget) {
+        guard let route = selected else { throw SessionTurnJudgeError.unconfigured }
+        let target = try await route.target(in: workspace)
+        try Task.checkCancellation()
+        guard selected == route else { throw EvaluationJudgeExecutionError.routeChanged }
+        return (route, target)
+    }
+
+    @MainActor
+    func requireCurrent(_ expected: EvaluationJudgeTarget, in workspace: Workspace) async throws {
+        guard Self.selected == self, try await target(in: workspace) == expected,
+              Self.selected == self else { throw EvaluationJudgeExecutionError.routeChanged }
+    }
+
+    @MainActor
     func target(in workspace: Workspace) async throws -> EvaluationJudgeTarget {
         try await workspace.evaluationAPITarget(provider: provider, model: model)
     }
@@ -462,8 +472,7 @@ final class SessionTurnJudgments: ObservableObject {
         errors[turn] = nil
         defer { running.remove(turn) }
         do {
-            guard SessionTurnJudgeRoute.selected == route, try await route.target(in: workspace) == target,
-                  SessionTurnJudgeRoute.selected == route else { throw EvaluationJudgeExecutionError.routeChanged }
+            try await route.requireCurrent(target, in: workspace)
             let data = try await EvaluationJudgeExecutor.requestInsight(body: body, model: route.model, target: target)
             let result = try request.validated(data)
             let chat = try SessionInsightChatContext(body: body, result: data, route: route, target: target)
@@ -512,15 +521,13 @@ struct SessionInsightChatContext {
             metric labels where useful. Explain what would confirm or overturn a finding when asked. Never claim
             to have inspected new data, changed files, or run a check. Do not invent evidence, causes, or outcomes.
             """
-        let body = EvaluationJudgeExecutor.responsesBody(model: route.model, instructions: instructions,
-            content: String(decoding: context, as: UTF8.self))
-        return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        return try EvaluationJudgeExecutor.insightBody(model: route.model, instructions: instructions,
+            evidence: context)
     }
 
     @MainActor
     func ask(_ question: String, exchanges: [Exchange], in workspace: Workspace) async throws -> Exchange {
-        guard SessionTurnJudgeRoute.selected == route, try await route.target(in: workspace) == target,
-              SessionTurnJudgeRoute.selected == route else { throw EvaluationJudgeExecutionError.routeChanged }
+        try await route.requireCurrent(target, in: workspace)
         try Task.checkCancellation()
         let safeQuestion = EvaluationPrivacy.redact(question)
         let payload = try body(question: safeQuestion, exchanges: exchanges)

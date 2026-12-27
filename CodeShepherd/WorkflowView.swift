@@ -29,7 +29,6 @@ struct WorkflowView: View {
         case filter(Set<WorkflowActivityType>)
         case zoom(DateInterval?)
         case range(DateInterval)
-        case scrolledRange(DateInterval)
         case rangeDetail
     }
 
@@ -1493,7 +1492,7 @@ struct WorkflowView: View {
     private func plotContent(_ tracks: [Projection], activityBlocks: [[PlotBlock]], layout: Layout,
                              untimed: [Span], rows: Rows, range: DateInterval,
                              width: CGFloat, now: Date?, colors: [WorkflowCategory: Color]) -> some View {
-        let hasVisible = tracks.contains { !$0.spans.isEmpty || !$0.turns.isEmpty }
+        let hasVisible = tracks.contains { !$0.groups.isEmpty || !$0.turns.isEmpty }
         if let read = Self.plotBlockFrames {
             read(Dictionary(activityBlocks.joined().compactMap { block in
                 block.primary.span.item.map { ($0.item, block.rect) }
@@ -1572,9 +1571,7 @@ struct WorkflowView: View {
         .contentShape(Rectangle())
         .onContinuousHover { phase in
             guard case .active(let point) = phase,
-                  let block = activityBlocks.reversed().lazy.compactMap({ row in
-                      row.last { $0.rect.contains(point) }
-                  }).first else {
+                  let block = WorkflowMark.hovered(in: activityBlocks, at: point, rect: \.rect) else {
                 if hover.label != nil { hover.label = nil }
                 return
             }
@@ -1979,11 +1976,6 @@ struct WorkflowView: View {
         Self.measurement?(.range(selection))
     }
 
-    private func blockHelp(_ block: PlotBlock) -> String {
-        let description = blockDescription(block)
-        return ([description.title] + description.details).joined(separator: " · ")
-    }
-
     private func recentRange(in full: DateInterval, duration: TimeInterval) -> DateInterval {
         DateInterval(start: max(full.start, full.end.addingTimeInterval(-duration)), end: full.end)
     }
@@ -2059,13 +2051,8 @@ struct WorkflowView: View {
 
     private struct Projection: Identifiable {
         let id: Int
-        let spans: [PositionedSpan]
         let turns: [TurnMark]
         let groups: [ActivityGroup]
-
-        func stretched(by scale: CGFloat) -> Self {
-            Projection(id: id, spans: spans, turns: turns.map { $0.stretched(by: scale) }, groups: groups)
-        }
     }
 
     private struct PositionedSpan {
@@ -2075,11 +2062,6 @@ struct WorkflowView: View {
         let elapsed: TimeInterval?
         var isCompact: Bool {
             WorkflowMark.compact(width: trailing - leading, routineHook: span.isRoutineHook)
-        }
-
-        func stretched(by scale: CGFloat) -> Self {
-            PositionedSpan(span: span, leading: 10 + (leading - 10) * scale,
-                           trailing: 10 + (trailing - 10) * scale, elapsed: elapsed)
         }
     }
 
@@ -2092,12 +2074,6 @@ struct WorkflowView: View {
         let running: Bool
         let longest: Bool
         let share: Double?
-
-        func stretched(by scale: CGFloat) -> Self {
-            TurnMark(id: id, leading: 10 + (leading - 10) * scale,
-                     trailing: 10 + (trailing - 10) * scale, elapsed: elapsed,
-                     label: label, running: running, longest: longest, share: share)
-        }
     }
 
     private struct ActivityGroup {
@@ -2147,7 +2123,7 @@ struct WorkflowView: View {
                     groups.append(ActivityGroup(entries: [mark], leading: mark.leading))
                 }
             }
-            return Projection(id: plot, spans: visible, turns: turns, groups: groups)
+            return Projection(id: plot, turns: turns, groups: groups)
         }
         let base = [
             project(0, spans: layout.messageIndex, lanes: []),
@@ -2176,15 +2152,6 @@ struct WorkflowView: View {
         let primary: PositionedSpan
         var id: String { primary.span.id }
         var activityIdentity: String { primary.span.activityIdentity }
-
-        func stretched(by scale: CGFloat) -> Self {
-            let anchor = 10 + (primary.leading - 10) * scale
-            let isPoint = message || rect.width <= 8
-            let start = isPoint ? anchor + rect.minX - primary.leading : 10 + (rect.minX - 10) * scale
-            let frame = CGRect(x: start, y: rect.minY, width: isPoint ? rect.width : rect.width * scale, height: rect.height)
-            return PlotBlock(marks: marks.map { $0.stretched(by: scale) }, nearby: nearby, rect: frame, message: message,
-                             primary: primary.stretched(by: scale))
-        }
 
         func offsetBy(dy: CGFloat) -> Self {
             Self(marks: marks, nearby: nearby, rect: rect.offsetBy(dx: 0, dy: dy), message: message, primary: primary)
@@ -2774,7 +2741,6 @@ struct WorkflowView: View {
             var overviewLabel: WorkflowOverviewLabel?
             var groupLabel: WorkflowOverviewLabel?
             var overviewName: String?
-            var help: String?
         }
 
         private lazy var labels = Labels()
@@ -2929,13 +2895,6 @@ struct WorkflowView: View {
                 return WorkflowOverviewLabel.executable(in: item.title).map { action + " · " + $0 } ?? action
             }
         }
-
-        var help: String {
-            cached(\.help) {
-                let status = failed ? " · Failed" : current ? " · Running" : ""
-                return "\(name) · \(category.title)\(status)"
-            }
-        }
     }
 
     private func spans(_ items: [Entry], requests: [HumanRequest], session: Session, child: Bool) -> [Span] {
@@ -2998,25 +2957,15 @@ enum WorkflowMark {
     static let labeledWidth: CGFloat = 24
     static let operationNameWidth: CGFloat = 110
 
+    static func hovered<Mark>(in rows: [[Mark]], at point: CGPoint, rect: (Mark) -> CGRect) -> Mark? {
+        for row in rows.reversed() {
+            if let mark = row.last(where: { rect($0).contains(point) }) { return mark }
+        }
+        return nil
+    }
+
     static func compact(width: CGFloat, routineHook: Bool) -> Bool {
         width < (routineHook ? labeledWidth : 8)
-    }
-}
-
-enum WorkflowHitTest {
-    static func matches<Mark>(_ marks: [Mark], rect: KeyPath<Mark, CGRect>, at point: CGPoint) -> [Mark] {
-        let exact = marks.filter { $0[keyPath: rect].contains(point) }
-        if !exact.isEmpty { return exact }
-
-        let nearby = marks.filter { $0[keyPath: rect].insetBy(dx: -6, dy: -2).contains(point) }
-        func distance(_ mark: Mark) -> CGFloat {
-            let bounds = mark[keyPath: rect]
-            let dx = max(bounds.minX - point.x, point.x - bounds.maxX, 0)
-            let dy = max(bounds.minY - point.y, point.y - bounds.maxY, 0)
-            return hypot(dx, dy)
-        }
-        guard let closest = nearby.map(distance).min() else { return [] }
-        return nearby.filter { abs(distance($0) - closest) < 0.5 }
     }
 }
 
@@ -3485,11 +3434,6 @@ enum WorkflowZoom {
         let span = min(domain.duration, max(current.duration, target.duration))
         let center = target.start.addingTimeInterval(target.duration / 2)
         return clamped(start: center.addingTimeInterval(-span / 2), duration: span, within: domain)
-    }
-
-    static func plotRefreshInterval(duration: TimeInterval, width: CGFloat) -> TimeInterval {
-        // On long sessions, a one-second tick only moves the plot by a fraction of a point.
-        max(1, min(60, floor(duration / (2 * Double(max(1, width))))))
     }
 
     static func magnify(_ current: DateInterval, within domain: DateInterval, by magnification: CGFloat,
@@ -5627,17 +5571,6 @@ private struct WorkflowDeliveryCheck: View {
         return [question] + (check.answer.map { [(check.origin.platform.title, $0)] } ?? [])
     }
 
-    static func height(_ check: SessionEvaluation.DeliveryCheck, width: CGFloat, expanded: Bool) -> CGFloat {
-        guard expanded else { return headerHeight }
-        let font = NSFont.systemFont(ofSize: fontSize)
-        let textWidth = max(1, width - 2 * padding - labelWidth - 4)
-        return headerHeight + 1 + 2 * padding + details(check).reduce(CGFloat(0)) { result, row in
-            result + max(14, ceil((row.1 as NSString).boundingRect(
-                with: CGSize(width: textWidth, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height)) + 4
-        }
-    }
-
     var body: some View {
         let measuring = WorkflowView.deliveryCheckTarget != nil
         VStack(alignment: .leading, spacing: 0) {
@@ -6025,7 +5958,7 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
         required init?(coder: NSCoder) { nil }
 
         func update(text: String, sender: String?, suffix: String?, fontSize: CGFloat,
-                    parsedMarkdown: AttributedString? = nil, reading: Bool = false) {
+                    parsedMarkdown: AttributedString?, reading: Bool) {
             let next = Content(text: text, sender: sender, suffix: suffix, fontSize: fontSize, parsedMarkdown: parsedMarkdown, reading: reading)
             guard content != next else { return }
             content = next
@@ -6081,12 +6014,6 @@ private struct WorkflowMarkdownMessage: NSViewRepresentable {
             openLink?(url)
             return true
         }
-    }
-
-    static func contentHeight(_ text: String, width: CGFloat) -> CGFloat {
-        let view = MessageView()
-        view.update(text: text, sender: nil, suffix: nil, fontSize: NSFont.smallSystemFontSize)
-        return view.height(for: width)
     }
 
     private static func render(_ text: String, sender: String?, suffix: String?, fontSize: CGFloat,

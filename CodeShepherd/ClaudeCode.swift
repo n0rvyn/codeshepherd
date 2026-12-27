@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Security
 
@@ -185,7 +184,7 @@ struct ClaudeRuntime: Codable, Equatable, Identifiable, Sendable {
     var environment: [String: String] { connection?.environment ?? [:] }
 
     var endpointFingerprint: String? {
-        connection.map { SHA256.hash(data: Data($0.baseURL.utf8)).map { String(format: "%02x", $0) }.joined() }
+        connection.map { EvaluationPrivacy.digest($0.baseURL) }
     }
 
     func validated() throws -> Self {

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 struct EvidenceFile: Sendable {
@@ -12,7 +11,7 @@ struct EvidenceFile: Sendable {
         }
         lines = text.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
-        digest = SourceEvidence.hash(data)
+        digest = EvaluationPrivacy.digest(data)
     }
 
     static func read(_ url: URL) throws -> Self {
@@ -57,19 +56,17 @@ struct SourceEvidence: Codable, Equatable, Identifiable, Sendable {
         firstLine = first
         lastLine = last
         fileDigest = file.digest
-        excerptDigest = Self.hash(Data(excerpt.utf8))
+        excerptDigest = EvaluationPrivacy.digest(excerpt)
         self.excerpt = excerpt
     }
 
-    var excerptIsIntact: Bool { Self.hash(Data(excerpt.utf8)) == excerptDigest }
+    var excerptIsIntact: Bool { EvaluationPrivacy.digest(excerpt) == excerptDigest }
 
     func matchesFile(_ file: EvidenceFile) -> Bool {
         guard file.digest == fileDigest,
               let candidate = try? file.excerpt(first: firstLine, last: lastLine) else { return false }
-        return Self.hash(Data(candidate.utf8)) == excerptDigest && excerptIsIntact
+        return EvaluationPrivacy.digest(candidate) == excerptDigest && excerptIsIntact
     }
-
-    static func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
     static func checkShareable(_ text: String) throws {
         let credential = #"(?im)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{18,}|AKIA[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{12,})\b|\bAuthorization\s*:\s*(?:Bearer|Basic)\s+\S+|\b(?:password|secret|access[_-]?token|api[_-]?key)\s*[:=]\s*["']?[^\s"']+"#
@@ -98,7 +95,7 @@ struct EvidenceRead: Codable, Identifiable, Sendable {
         self.evidence = evidence.id
         self.thread = thread
         self.turn = turn
-        callDigest = SourceEvidence.hash(Data(callID.utf8))
+        callDigest = EvaluationPrivacy.digest(callID)
         resultDigest = evidence.excerptDigest
         time = .now
         status = .prepared
@@ -148,10 +145,10 @@ struct EvidenceFieldLink: Codable, Identifiable, Sendable {
         self.read = read.id
         thread = read.thread
         turn = read.turn
-        self.response = SourceEvidence.hash(Data(response.id.utf8))
-        responseDigest = SourceEvidence.hash(Data(response.text.utf8))
+        self.response = EvaluationPrivacy.digest(response.id)
+        responseDigest = EvaluationPrivacy.digest(response.text)
         self.pointer = pointer
-        valueDigest = SourceEvidence.hash(value)
+        valueDigest = EvaluationPrivacy.digest(value)
         linked = .now
     }
 
@@ -181,10 +178,10 @@ struct EvidenceFieldLink: Codable, Identifiable, Sendable {
 
     func matchesResponse(_ item: RunResponse) -> Bool {
         guard thread == item.thread, turn == item.turn,
-              response == SourceEvidence.hash(Data(item.id.utf8)),
-              responseDigest == SourceEvidence.hash(Data(item.text.utf8)),
+              response == EvaluationPrivacy.digest(item.id),
+              responseDigest == EvaluationPrivacy.digest(item.text),
               let value = try? Self.resolve(pointer, in: item.text) else { return false }
-        return SourceEvidence.hash(value) == valueDigest
+        return EvaluationPrivacy.digest(value) == valueDigest
     }
 
     // Foundation's JSON dictionary cannot report duplicate or canonically equivalent keys after decoding.

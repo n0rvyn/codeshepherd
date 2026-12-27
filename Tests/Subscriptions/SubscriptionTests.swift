@@ -22,7 +22,7 @@ struct SubscriptionTests {
         #expect(plan.indicator(at: instant.addingTimeInterval(-1)) == nil)
         let partial = QuotaReport(windows: [window(90, 300)], updated: instant)
         #expect(partial.indicator(at: instant) == 90)
-        #expect(partial.value(300, at: instant)?.remaining == 90)
+        #expect(partial.windows.filter { !$0.resetPassed(at: instant) }.map(\.remaining) == [90])
         let exhausted = QuotaReport(windows: [window(0, 300, after: 1)], updated: instant)
         #expect(exhausted.indicator(at: instant) == 0)
         #expect(exhausted.indicator(at: instant.addingTimeInterval(1)) == nil)
@@ -42,8 +42,8 @@ struct SubscriptionTests {
         }
         let one = try QuotaReport.codex(Data(#"{"rateLimits":{"primary":{"usedPercent":20,"windowDurationMins":10080}}}"#.utf8))
         #expect(one.indicator(at: .now) == 80)
-        #expect(one.value(10080, at: .now)?.remaining == 80)
-        #expect(one.value(300, at: .now) == nil)
+        #expect(one.windows.map(\.windowDurationMins) == [10080])
+        #expect(one.windows.map(\.remaining) == [80])
     }
 
     @Test func claudeControlRequestsOnly() throws {

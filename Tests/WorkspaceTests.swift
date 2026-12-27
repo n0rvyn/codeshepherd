@@ -12,6 +12,79 @@ func writeAppServerFixture(in directory: URL, script: String) throws -> URL {
     return executable
 }
 
+@Test func storedFingerprintsKeepTheirHexEncoding() throws {
+    let digest = "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+    #expect(EvaluationPrivacy.digest("42") == digest)
+    #expect(try EvidenceFile(data: Data("42".utf8)).digest == digest)
+    let gateway = ClaudeConnection(baseURL: "http://127.0.0.1:8080", credential: "fixture")
+    let runtime = ClaudeRuntime(id: "test", name: "Test", connection: gateway)
+    #expect(runtime.endpointFingerprint == "d30a576c0318716717366ab932e3d7dfbc4009a5bc10176403b60892912f070e")
+    #expect(ClaudeRuntime.subscription.endpointFingerprint == nil)
+}
+
+@MainActor @Test(arguments: [false, true])
+func failedEvaluationUnsubscribesOnce(canSend: Bool) async throws {
+    let evaluation = CodexEvaluationSession()
+    var requests: [String] = []
+    evaluation.wire.onRequest = { method, params in
+        requests.append(method)
+        #expect(params.string("threadId") == "check")
+    }
+    do {
+        _ = try await evaluation.reply(thread: "check", request: ["threadId": "check"], maySend: { canSend })
+        Issue.record("The fixture has no connection.")
+    } catch SessionEvaluationError.busy {
+        #expect(!canSend)
+    } catch RPCError.offline {
+        #expect(canSend)
+    }
+    #expect(requests == (canSend ? ["turn/start", "thread/unsubscribe"] : ["thread/unsubscribe"]))
+}
+
+@MainActor @Test(arguments: [false, true])
+func telemetryNotifiesOnlyAffectedViewsOncePerBatch(persistence: Bool) async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = TelemetryStore(persistence: persistence, directory: directory)
+    try await store.acceptExport([])
+    #expect(store.revision == 0)
+    try await store.acceptExport([TelemetryRecord(kind: .event, name: FinOpsUsage.metric, at: .now, attributes: [:])])
+    #expect(store.finOpsRevision == 0)
+    let metrics = [1, 2].map { TelemetryRecord(kind: .metric, name: FinOpsUsage.metric, at: .now,
+                                              attributes: [:], sum: Double($0)) }
+    try await store.acceptExport(metrics)
+    #expect(store.revision == 2)
+    #expect(store.finOpsRevision == 1)
+    #expect(store.evaluationRevision == 0)
+    #expect(store.evaluationTargetRevision == 0)
+    #expect(store.propagationRevision == 0)
+    #expect(store.latencyRevision == 0)
+}
+
+@Test(arguments: [600.0, 3_600.0, 172_800.0])
+func horizontalZoomKeepsThePointUnderTheCursor(duration: TimeInterval) {
+    let domain = DateInterval(start: Date(timeIntervalSinceReferenceDate: 0), duration: duration)
+    let zoomed = WorkflowZoom.magnify(domain, within: domain, by: 2, anchor: 0.75)
+    #expect(zoomed.duration == duration / 2)
+    #expect(zoomed.start.addingTimeInterval(zoomed.duration * 0.75) == domain.start.addingTimeInterval(duration * 0.75))
+    #expect(WorkflowZoom.magnify(zoomed, within: domain, by: 0.5, anchor: 0.75) == domain)
+}
+
+@Test func horizontalHoverChoosesTheTopmostContainingMark() {
+    let first = CGRect(x: 10, y: 20, width: 8, height: 20)
+    let next = CGRect(x: 15, y: 20, width: 10, height: 20)
+    let front = CGRect(x: 12, y: 25, width: 10, height: 20)
+    let rows = [[first, next], [], [front]]
+    func hit(_ x: CGFloat, _ y: CGFloat) -> CGRect? {
+        WorkflowMark.hovered(in: rows, at: CGPoint(x: x, y: y), rect: \.self)
+    }
+    #expect(hit(11, 28) == first)
+    #expect(hit(16, 22) == next)
+    #expect(hit(16, 28) == front)
+    #expect(hit(23, 28) == next)
+    #expect(hit(9, 28) == nil)
+}
+
 struct MarkdownLinkTests {
     @MainActor @Test
     func documentLinksUseFileURLs() throws {
@@ -2349,24 +2422,6 @@ final class WorkspaceTests: XCTestCase {
         } catch DecodingError.keyNotFound(let key, _) {
             XCTAssertEqual(key.stringValue, "title")
         }
-    }
-
-    func testLivePlotRefreshFollowsVisibleTimeScale() {
-        XCTAssertEqual(WorkflowZoom.plotRefreshInterval(duration: 600, width: 700), 1)
-        XCTAssertEqual(WorkflowZoom.plotRefreshInterval(duration: 3_600, width: 720), 2)
-        XCTAssertEqual(WorkflowZoom.plotRefreshInterval(duration: 172_800, width: 720), 60)
-    }
-
-    func testTimelineClickTargetsIncludeNearbyMarksAndKeepOverlapsSelectable() {
-        let first = CGRect(x: 10, y: 20, width: 3, height: 20)
-        let next = CGRect(x: 20, y: 20, width: 3, height: 20)
-        let otherTrack = CGRect(x: 10, y: 44, width: 3, height: 20)
-        let marks = [first, next, otherTrack]
-        XCTAssertEqual(WorkflowHitTest.matches(marks, rect: \.self, at: CGPoint(x: 15, y: 28)), [first])
-        XCTAssertEqual(WorkflowHitTest.matches(marks, rect: \.self, at: CGPoint(x: 16.5, y: 28)), [first, next])
-        XCTAssertEqual(WorkflowHitTest.matches(marks + [first], rect: \.self, at: CGPoint(x: 11, y: 28)), [first, first])
-        XCTAssertTrue(WorkflowHitTest.matches(marks, rect: \.self, at: CGPoint(x: 40, y: 28)).isEmpty)
-        XCTAssertEqual(WorkflowHitTest.matches(marks, rect: \.self, at: CGPoint(x: 11, y: 43)), [otherTrack])
     }
 
     func testWorkflowColorsKeepGuardianActivityDistinctFromMessages() throws {

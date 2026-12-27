@@ -224,15 +224,51 @@ extension Workspace {
 }
 
 @MainActor
-final class CodexEvaluationEvents {
-    var thread: String?
-    var responses: [String: [String: String]] = [:]
-    var completed: [String: String] = [:]
-    var usage: [String: JSONObject] = [:]
-    var unsafeTurnIDs: Set<String> = []
-    var disconnected = false
+final class CodexEvaluationSession {
+    let wire = RPC()
+    private(set) var usage: [String: JSONObject] = [:]
+    private var thread: String?
+    private var responses: [String: [String: String]] = [:]
+    private var completed: [String: String] = [:]
+    private var unsafeTurnIDs: Set<String> = []
+    private var disconnected = false
 
-    func consume(_ event: JSONObject, wire: RPC) {
+    init() {
+        wire.onMessage = { [weak self] in self?.consume($0) }
+        wire.onDisconnect = { [weak self] _ in self?.disconnected = true }
+    }
+
+    func reply(thread: String, request: JSONObject, maySend: () -> Bool) async throws -> (String, String) {
+        self.thread = thread
+        let result: Result<(String, String), Error>
+        do {
+            guard maySend() else { throw SessionEvaluationError.busy }
+            let started = try await wire.request("turn/start", request)
+            guard let turn = started.object("turn")?.string("id") else { throw EvaluationJudgeExecutionError.invalidEnvelope }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+            while completed[turn] == nil, !disconnected, ContinuousClock.now < deadline {
+                if unsafeTurnIDs.contains(turn) { break }
+                if Task.isCancelled || !maySend() { break }
+                try? await Task.sleep(for: .milliseconds(75))
+            }
+            guard completed[turn] == "completed", !unsafeTurnIDs.contains(turn),
+                  let replies = responses[turn], replies.count == 1, let text = replies.values.first else {
+                _ = try? await wire.request("turn/interrupt", ["threadId": thread, "turnId": turn], timeout: .seconds(2))
+                if unsafeTurnIDs.contains(turn) {
+                    throw RPCError.rejected("The Codex runtime exposed an execution tool during evaluation.")
+                }
+                throw RPCError.rejected("Codex did not complete a structured evaluation. Status: " +
+                                        (completed[turn] ?? (disconnected ? "Disconnected" : "Timed out")))
+            }
+            result = .success((turn, text))
+        } catch {
+            result = .failure(error)
+        }
+        _ = try? await wire.request("thread/unsubscribe", ["threadId": thread], timeout: .seconds(2))
+        return try result.get()
+    }
+
+    private func consume(_ event: JSONObject) {
         guard let method = event.string("method"), let params = event.object("params"),
               let thread, params.string("threadId") == thread else { return }
         if let request = event["id"] {

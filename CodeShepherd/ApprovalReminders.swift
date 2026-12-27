@@ -68,7 +68,7 @@ final class ApprovalReminders: NSObject, ObservableObject, UNUserNotificationCen
             let delivered = await center.deliveredNotifications()
             guard let self else { return }
             let receipts = (pending + delivered.map(\.request)).compactMap { Self.approvalReceipt(in: $0) }
-            remove(receipts.filter { !requests.contains($0) })
+            remove(receipts.filter { !self.requests.contains($0) })
         }
     }
 

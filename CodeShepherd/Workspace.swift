@@ -1151,7 +1151,7 @@ final class Workspace: ObservableObject {
     private func evaluationConnectionIdentity(_ mode: RPC.Mode) -> String {
         let source = mode == .existing ? RPC.existingSocketPath(override: socketPath) :
             executable + "\n" + (ProcessInfo.processInfo.environment["CODEX_HOME"] ?? "~/.codex")
-        return SourceEvidence.hash(Data((mode.rawValue + "\n" + source).utf8))
+        return EvaluationPrivacy.digest(mode.rawValue + "\n" + source)
     }
 
     func evaluateWithCodex(_ input: SessionEvaluationRuntimeInput, model: String,
@@ -1159,12 +1159,8 @@ final class Workspace: ObservableObject {
         guard connected, let mode, evaluationConnectionIdentity == target.connectionIdentity else {
             throw EvaluationJudgeExecutionError.routeChanged
         }
-        let wire = RPC()
-        let options = CodexEvaluationEvents()
-        wire.onMessage = { [weak wire] event in
-            if let wire { options.consume(event, wire: wire) }
-        }
-        wire.onDisconnect = { _ in options.disconnected = true }
+        let evaluation = CodexEvaluationSession()
+        let wire = evaluation.wire
         defer { wire.close() }
         let directory = FileManager.default.temporaryDirectory.appending(path: "codeshepherd-decider-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -1186,12 +1182,11 @@ final class Workspace: ObservableObject {
             "environments": [], "outputSchema": input.schema
         ]
         if let effort = input.effort { request["effort"] = effort }
-        let (turn, text) = try await evaluationReply(on: wire, events: options, thread: thread,
-                                                     request: request, maySend: maySend)
+        let (turn, text) = try await evaluation.reply(thread: thread, request: request, maySend: maySend)
         return .init(id: turn, model: model, text: text,
-                     inputTokens: options.usage[turn]?.number("inputTokens").flatMap(Int.init(exactly:)),
-                     outputTokens: options.usage[turn]?.number("outputTokens").flatMap(Int.init(exactly:)),
-                     cachedInputTokens: options.usage[turn]?.number("cachedInputTokens").flatMap(Int.init(exactly:)))
+                     inputTokens: evaluation.usage[turn]?.number("inputTokens").flatMap(Int.init(exactly:)),
+                     outputTokens: evaluation.usage[turn]?.number("outputTokens").flatMap(Int.init(exactly:)),
+                     cachedInputTokens: evaluation.usage[turn]?.number("cachedInputTokens").flatMap(Int.init(exactly:)))
     }
 
     private func evaluationConfig(_ wire: RPC, cwd: String, extraDisabled: [String] = []) async throws -> JSONObject {
@@ -1203,36 +1198,6 @@ final class Workspace: ObservableObject {
             config["mcp_servers"] = servers.mapValues { _ in ["command": "/usr/bin/false", "enabled": false] as JSONObject }
         }
         return config
-    }
-
-    private func evaluationReply(on wire: RPC, events options: CodexEvaluationEvents, thread: String,
-                                 request: JSONObject, maySend: () -> Bool) async throws -> (String, String) {
-        options.thread = thread
-        do {
-            guard maySend() else { throw SessionEvaluationError.busy }
-            let started = try await wire.request("turn/start", request)
-            guard let turn = started.object("turn")?.string("id") else { throw EvaluationJudgeExecutionError.invalidEnvelope }
-            let deadline = ContinuousClock.now.advanced(by: .seconds(120))
-            while options.completed[turn] == nil, !options.disconnected, ContinuousClock.now < deadline {
-                if options.unsafeTurnIDs.contains(turn) { break }
-                if Task.isCancelled || !maySend() { break }
-                try? await Task.sleep(for: .milliseconds(75))
-            }
-            guard options.completed[turn] == "completed", !options.unsafeTurnIDs.contains(turn),
-                  let replies = options.responses[turn], replies.count == 1, let text = replies.values.first else {
-                _ = try? await wire.request("turn/interrupt", ["threadId": thread, "turnId": turn], timeout: .seconds(2))
-                if options.unsafeTurnIDs.contains(turn) {
-                    throw RPCError.rejected("The Codex runtime exposed an execution tool during evaluation.")
-                }
-                throw RPCError.rejected("Codex did not complete a structured evaluation. Status: " +
-                                        (options.completed[turn] ?? (options.disconnected ? "Disconnected" : "Timed out")))
-            }
-            _ = try? await wire.request("thread/unsubscribe", ["threadId": thread], timeout: .seconds(2))
-            return (turn, text)
-        } catch {
-            _ = try? await wire.request("thread/unsubscribe", ["threadId": thread], timeout: .seconds(2))
-            throw error
-        }
     }
 
     func evaluateWithClaude(_ input: SessionEvaluationRuntimeInput, model: String,
@@ -1276,12 +1241,8 @@ final class Workspace: ObservableObject {
                 evaluationFeedbackBlocker(check.session, origin: check.origin) == nil
         }
         guard current() else { throw SessionEvaluationError.stale }
-        let wire = RPC()
-        let events = CodexEvaluationEvents()
-        wire.onMessage = { [weak wire] event in
-            if let wire { events.consume(event, wire: wire) }
-        }
-        wire.onDisconnect = { _ in events.disconnected = true }
+        let evaluation = CodexEvaluationSession()
+        let wire = evaluation.wire
         defer { wire.close() }
         _ = try await wire.connect(mode: mode, executable: executable, telemetry: nil, socketPath: socketPath)
         let config = try await evaluationConfig(wire, cwd: session.cwd,
@@ -1307,8 +1268,7 @@ final class Workspace: ObservableObject {
             "input": [["type": "text", "text": check.prompt, "text_elements": []] as JSONObject]
         ]
         request["effort"] = session.launchReceipt?.effort
-        let (turn, text) = try await evaluationReply(on: wire, events: events, thread: id,
-                                                     request: request, maySend: current)
+        let (turn, text) = try await evaluation.reply(thread: id, request: request, maySend: current)
         guard current() else { throw SessionEvaluationError.stale }
         return .init(turn: turn, status: "completed", ended: .now, evidence: [], deliveryIDs: [],
                      finalReply: text, deliveryCheckID: check.messageID)
@@ -4989,7 +4949,7 @@ final class Workspace: ObservableObject {
         case .managed: locator = executable + "\n" + home
         case .existing: locator = RPC.existingSocketPath(override: socketPath)
         }
-        return MCPIntegrityScope(endpoint: SourceEvidence.hash(Data((mode.rawValue + "\n" + locator).utf8)),
+        return MCPIntegrityScope(endpoint: EvaluationPrivacy.digest(mode.rawValue + "\n" + locator),
                                  connection: mode.rawValue, thread: thread)
     }
 

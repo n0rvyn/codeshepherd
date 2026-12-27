@@ -37,11 +37,6 @@ struct QuotaReport: Sendable {
         now.timeIntervalSince(updated) >= 600 || now < updated
     }
 
-    func value(_ minutes: Int, at now: Date) -> QuotaWindow? {
-        guard !stale(now) else { return nil }
-        return windows.first { $0.windowDurationMins == minutes && !$0.resetPassed(at: now) }
-    }
-
     // A weekly-only plan is complete. Secondary/model pools never constrain
     // the main indicator. An expired reading is unknown until refreshed.
     func indicator(at now: Date) -> Double? {

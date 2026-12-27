@@ -366,7 +366,6 @@ enum WorkflowPerformance {
             case .filter(let hidden): filter = hidden
             case .zoom(let range): zoom = range
             case .range(let range): selectedRange = range
-            case .scrolledRange: break
             case .rangeDetail: rangeDetailBuilds += 1
             }
         }

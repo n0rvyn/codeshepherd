@@ -12,7 +12,7 @@ final class OperationsTests: XCTestCase {
         let applied = try await store.applyAgentProfile(original.reference, expected: nil, restore: false)
         var draft = try await store.saveTemplate(.init(id: UUID(), version: 0, name: "Pinned", directory: "/tmp",
                                                        prompt: "Fixture task", profile: applied))
-        let scheduled = try await store.schedule(template: draft, rule: .once, first: .now.addingTimeInterval(3600))
+        let scheduled = try await store.schedule(destination: .template(draft), rule: .once, first: .now.addingTimeInterval(3600))
         var revised = original
         revised.instructions = "New instructions"
         let next = try await store.saveAgentProfile(revised)
@@ -171,7 +171,7 @@ final class OperationsTests: XCTestCase {
         let links = try await reopened.evidenceLinks()
         XCTAssertEqual(links.map(\.id), [twinLink.id, link.id])
         try await reopened.verifyEvidenceSource(for: link)
-        XCTAssertEqual(link.valueDigest, SourceEvidence.hash(Data("42".utf8)))
+        XCTAssertEqual(link.valueDigest, EvaluationPrivacy.digest("42"))
         XCTAssertTrue(link.matchesResponse(response))
         XCTAssertTrue(twinLink.matchesResponse(twin))
         XCTAssertFalse(link.matchesResponse(twin))
@@ -703,7 +703,7 @@ final class OperationsTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let first = start.addingTimeInterval(30)
         let template = try await store.saveTemplate(draft())
-        let scheduled = try await store.schedule(template: template, rule: .once, first: first, now: start)
+        let scheduled = try await store.schedule(destination: .template(template), rule: .once, first: first, now: start)
         let edited = try await store.saveTemplate(RunTemplate(id: template.id, version: template.version,
                                                               name: "New name", directory: "/tmp", prompt: "Different"))
         let reopened = OperationsStore(directory: directory)
@@ -715,7 +715,7 @@ final class OperationsTests: XCTestCase {
         XCTAssertEqual(claims.filter { $0 }.count, 1)
 
         let wake = first.addingTimeInterval(120)
-        let missed = try await reopened.schedule(template: edited, rule: .once,
+        let missed = try await reopened.schedule(destination: .template(edited), rule: .once,
                                                   first: first.addingTimeInterval(60), now: first)
         _ = try await store.claimDue(through: wake, after: wake)
         let after = try await reopened.snapshot()
@@ -754,8 +754,8 @@ final class OperationsTests: XCTestCase {
 
         let store = OperationsStore(directory: directory)
         let template = try await store.saveTemplate(draft())
-        let scheduled = try await store.schedule(template: template, rule: daily, first: first, now: before)
-        let legacy = try await store.schedule(template: template, rule: daily, first: repeated, now: launch)
+        let scheduled = try await store.schedule(destination: .template(template), rule: daily, first: first, now: before)
+        let legacy = try await store.schedule(destination: .template(template), rule: daily, first: repeated, now: launch)
         let reopened = OperationsStore(directory: directory)
         _ = try await reopened.claimDue(through: launch, after: launch)
         let recovered = try await reopened.snapshot()
