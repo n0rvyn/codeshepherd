@@ -249,7 +249,7 @@ struct SessionChanges {
                 return (report.directory as NSString).appendingPathComponent(value)
             }
             var seen: Set<String> = []
-            let combined = Self.combinedChanges(report.combined)
+            let combined = Self.combinedChanges(report.combined, hasUnknownFiles: &hasUnknownFiles)
             if let raw = report.combined, !raw.isEmpty, report.changes.isEmpty && combined.isEmpty {
                 hasUnknownFiles = true
             }
@@ -281,25 +281,67 @@ struct SessionChanges {
         }.sorted { $0.path < $1.path }
     }
 
+    // Git quotes paths as bytes. One octal escape may encode just part of a UTF-8 scalar.
+    private static func headerPath(_ line: String, prefix: String) -> String? {
+        let field = line.utf8.dropFirst(4).prefix { $0 != UInt8(ascii: "\t") }
+        let quoted = field.first == UInt8(ascii: "\"")
+        if quoted && field.last != UInt8(ascii: "\"") { return nil }
+        let value = quoted ? field.dropFirst().dropLast() : field
+        guard value.starts(with: prefix.utf8) else { return nil }
+        let path = value.dropFirst(prefix.utf8.count)
+        guard !path.isEmpty, !path.contains(0) else { return nil }
+        if !quoted { return String(decoding: path, as: UTF8.self) }
+
+        var bytes: [UInt8] = []
+        var input = path.makeIterator()
+        while let byte = input.next() {
+            guard byte != UInt8(ascii: "\"") else { return nil }
+            guard byte == UInt8(ascii: "\\") else { bytes.append(byte); continue }
+            guard let escaped = input.next() else { return nil }
+            switch Unicode.Scalar(escaped) {
+            case "\"", "\\": bytes.append(escaped)
+            case "a": bytes.append(7)
+            case "b": bytes.append(8)
+            case "t": bytes.append(9)
+            case "n": bytes.append(10)
+            case "v": bytes.append(11)
+            case "f": bytes.append(12)
+            case "r": bytes.append(13)
+            case "0"..."3":
+                guard let b = input.next(), let c = input.next(),
+                      let octet = UInt8(String(decoding: [escaped, b, c], as: UTF8.self), radix: 8),
+                      octet != 0 else { return nil }
+                bytes.append(octet)
+            default: return nil
+            }
+        }
+        return String(validating: bytes, as: UTF8.self)
+    }
+
     // Turn notifications replace earlier snapshots. Only use them for files with
     // no structured edit in that turn, so one edit cannot be counted twice.
-    private static func combinedChanges(_ diff: String?) -> [JSONObject] {
+    private static func combinedChanges(_ diff: String?, hasUnknownFiles: inout Bool) -> [JSONObject] {
         guard let diff else { return [] }
-        return ("\n" + diff).components(separatedBy: "\ndiff --git ").dropFirst().compactMap { section in
+        let sections = ("\n" + diff).components(separatedBy: "\ndiff --git ").dropFirst()
+        let changes: [JSONObject] = sections.compactMap { section in
             let lines = section.components(separatedBy: "\n")
             let header = lines.prefix { !$0.hasPrefix("@@ ") }
-            let old = header.first { $0.hasPrefix("--- a/") }.map { String($0.dropFirst(6)) }
-            let new = header.first { $0.hasPrefix("+++ b/") }.map { String($0.dropFirst(6)) }
-            guard let path = old ?? new else { return nil }
+            let old = header.first { $0.hasPrefix("--- ") }.flatMap { headerPath($0, prefix: "a/") }
+            let new = header.first { $0.hasPrefix("+++ ") }.flatMap { headerPath($0, prefix: "b/") }
+            guard old != nil || header.contains("--- /dev/null"),
+                  new != nil || header.contains("+++ /dev/null"),
+                  let path = old ?? new else { return nil }
             var metadata: JSONObject = ["type": "update"]
             var body = lines.dropFirst(header.count).joined(separator: "\n")
-            if header.contains("--- /dev/null") || header.contains("+++ /dev/null") {
+            if old == nil || new == nil {
                 guard let hunks = PatchHunk.parse(body), hunks.count == 1 else { return nil }
                 metadata["type"] = old == nil ? "add" : "delete"
                 body = (old == nil ? hunks[0].after : hunks[0].before).joined()
             } else if old != new { metadata["move_path"] = new }
             return ["combined": true, "path": path, "kind": metadata, "diff": body]
         }
+        if changes.count != sections.count { hasUnknownFiles = true }
+        return changes
     }
 }
 

@@ -3387,6 +3387,59 @@ struct SessionChangeTests {
         #expect(workspace.sessionChanges(for: "demo").files.isEmpty)
     }
 
+    @Test func quotedCombinedPaths() {
+        let first = """
+        diff --git a/a.txt b/a.txt
+        --- /dev/null
+        +++ b/a.txt
+        @@ -0,0 +1 @@
+        +a
+        """
+        for (old, new) in [("a/笔记.md", "b/笔记.md"),
+                           (#""a/\347\254\224\350\256\260.md""#, #""b/\347\254\224\350\256\260.md""#)] {
+            let diff = """
+            \(first)
+            diff --git \(old) \(new)
+            --- /dev/null
+            +++ \(new)
+            @@ -0,0 +1,2 @@
+            +one
+            +two
+            """
+            let changes = SessionChanges(reports: [
+                .init(turn: "t", time: .now, directory: "/fixture", changes: [], combined: diff)
+            ])
+            #expect(!changes.hasUnknownFiles)
+            #expect(changes.files.map(\.path) == ["/fixture/a.txt", "/fixture/笔记.md"])
+            #expect(changes.files.map(\.additions) == [1, 2])
+            #expect(changes.files.allSatisfy { $0.kind == "Added" && $0.deletions == 0 })
+        }
+    }
+
+    @Test func partiallyReadableCombinedDiff() {
+        let diff = #"""
+        diff --git "a/tab\tname" "b/tab\tname"
+        --- "a/tab\tname"
+        +++ "b/tab\tname"
+        @@ -1 +1 @@
+        -old
+        +new
+        diff --git a/bad b/bad
+        --- a/bad
+        +++ "b/\377"
+        @@ -1 +1 @@
+        -old
+        +new
+        """#
+        let changes = SessionChanges(reports: [
+            .init(turn: "t", time: .now, directory: "", changes: [], combined: diff)
+        ])
+        #expect(changes.hasUnknownFiles)
+        #expect(changes.files.map(\.path) == ["tab\tname"])
+        #expect(changes.files.first?.deletions == 1)
+        #expect(changes.files.first?.additions == 1)
+    }
+
     @Test func snapshotsReplaceRatherThanAccumulate() throws {
         let workspace = sample()
         func snapshot(_ patch: String) {
